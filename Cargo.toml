@@ -9,7 +9,6 @@ taffy = "0.7"
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
 nucleo-matcher = "0.3"
-bitflags = "2.6"
 
 [dependencies.windows]
 version = "0.59"

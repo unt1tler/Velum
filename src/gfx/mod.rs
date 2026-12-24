@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -16,7 +17,9 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
     ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
     ID3D11DeviceContext,
@@ -31,7 +34,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory,
-    IDWriteFactory, IDWriteFontCollection, IDWriteInlineObject, IDWriteTextFormat,
+    IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
     IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -147,8 +150,11 @@ pub struct Renderer {
     brush: ID2D1SolidColorBrush,
     _stroke_round: ID2D1StrokeStyle,
     fonts: HashMap<FontKey, IDWriteTextFormat>,
-    ellipsis_trim: HashMap<FontKey, IDWriteInlineObject>,
+    font_states: RefCell<HashMap<FontKey, (i32, i32, i32)>>,
+    wide_buf: RefCell<Vec<u16>>,
+    measure_cache: RefCell<HashMap<(FontKey, String), f32>>,
     pub font_names: FontNames,
+    pub device_generation: u64,
     width_px: u32,
     height_px: u32,
     dpi: f32,
@@ -203,8 +209,11 @@ impl Renderer {
                 brush,
                 _stroke_round: stroke_round,
                 fonts: HashMap::new(),
-                ellipsis_trim: HashMap::new(),
+                font_states: RefCell::new(HashMap::new()),
+                wide_buf: RefCell::new(Vec::with_capacity(128)),
+                measure_cache: RefCell::new(HashMap::with_capacity(128)),
                 font_names,
+                device_generation: 0,
                 width_px: width_px.max(1),
                 height_px: height_px.max(1),
                 dpi,
@@ -266,7 +275,6 @@ impl Renderer {
                     delimiterCount: 0,
                 };
                 let _ = fmt.SetTrimming(&trimming, Some(&ellipsis));
-                self.ellipsis_trim.insert(key, ellipsis);
                 self.fonts.insert(key, fmt);
             }
         }
@@ -292,8 +300,11 @@ impl Renderer {
                 .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())
                 .is_ok()
             {
-                let _ = bind_swapchain_target(&self.swapchain, &self.d2d_ctx, dpi);
-                let _ = self.dcomp_device.Commit();
+                if bind_swapchain_target(&self.swapchain, &self.d2d_ctx, dpi).is_ok() {
+                    let _ = self.dcomp_device.Commit();
+                } else {
+                    self.recreate();
+                }
             } else {
                 self.recreate();
             }
@@ -308,6 +319,23 @@ impl Renderer {
             self.height_px,
             self.dpi,
         ) {
+            unsafe {
+                let Ok(rt) = d2d_ctx.cast::<ID2D1RenderTarget>() else {
+                    return;
+                };
+                let Ok(b) = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                    None,
+                ) else {
+                    return;
+                };
+                self.brush = b;
+            }
             self.d3d_device = d3d_device;
             self._d3d_ctx = d3d_ctx;
             self.swapchain = swapchain;
@@ -316,21 +344,7 @@ impl Renderer {
             self._dcomp_visual = dcomp_visual;
             self._d2d_device = d2d_device;
             self.d2d_ctx = d2d_ctx;
-            unsafe {
-                if let Ok(rt) = self.d2d_ctx.cast::<ID2D1RenderTarget>() {
-                    if let Ok(b) = rt.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 1.0,
-                        },
-                        None,
-                    ) {
-                        self.brush = b;
-                    }
-                }
-            }
+            self.device_generation = self.device_generation.wrapping_add(1);
         }
     }
 
@@ -356,11 +370,13 @@ impl Renderer {
     pub fn end_draw(&mut self) {
         unsafe {
             let hr_end = self.d2d_ctx.EndDraw(None, None);
+            if hr_end.is_err() {
+                let _ = self.d3d_device.GetDeviceRemovedReason();
+                self.recreate();
+                return;
+            }
             let hr_pres = self.swapchain.Present(1, DXGI_PRESENT(0));
-            if hr_end.is_err()
-                || hr_pres == DXGI_ERROR_DEVICE_REMOVED
-                || hr_pres == DXGI_ERROR_DEVICE_RESET
-            {
+            if hr_pres == DXGI_ERROR_DEVICE_REMOVED || hr_pres == DXGI_ERROR_DEVICE_RESET {
                 let _ = self.d3d_device.GetDeviceRemovedReason();
                 self.recreate();
             }
@@ -592,9 +608,10 @@ impl Renderer {
             });
 
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            let _ = sink.Close();
-            self.set_color(color);
-            self.d2d_ctx.FillGeometry(&geom, &self.brush, None);
+            if sink.Close().is_ok() {
+                self.set_color(color);
+                self.d2d_ctx.FillGeometry(&geom, &self.brush, None);
+            }
         }
     }
 
@@ -789,10 +806,16 @@ impl Renderer {
                 TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             };
-            let _ = fmt.SetTextAlignment(d_align);
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let wide: Vec<u16> = text.encode_utf16().collect();
+            self.apply_font_state(
+                font,
+                fmt,
+                d_align,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_WORD_WRAPPING_NO_WRAP,
+            );
+            let mut wide = self.wide_buf.borrow_mut();
+            wide.clear();
+            wide.extend(text.encode_utf16());
             self.set_color(color);
             self.d2d_ctx.DrawText(
                 &wide,
@@ -806,17 +829,23 @@ impl Renderer {
     }
 
     pub fn draw_text_wrapped(&self, text: &str, rect: Rect, font: FontKey, color: Color) {
-        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 || color.a <= 0.0 {
             return;
         }
         let Some(fmt) = self.fonts.get(&font) else {
             return;
         };
         unsafe {
-            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            let wide: Vec<u16> = text.encode_utf16().collect();
+            self.apply_font_state(
+                font,
+                fmt,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                DWRITE_WORD_WRAPPING_WRAP,
+            );
+            let mut wide = self.wide_buf.borrow_mut();
+            wide.clear();
+            wide.extend(text.encode_utf16());
             self.set_color(color);
             self.d2d_ctx.DrawText(
                 &wide,
@@ -826,8 +855,32 @@ impl Renderer {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+
+    unsafe fn apply_font_state(
+        &self,
+        font: FontKey,
+        fmt: &IDWriteTextFormat,
+        align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+        para: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
+        wrap: windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING,
+    ) {
+        let mut states = self.font_states.borrow_mut();
+        let entry = states.entry(font).or_insert((i32::MIN, i32::MIN, i32::MIN));
+        unsafe {
+            if entry.0 != align.0 {
+                let _ = fmt.SetTextAlignment(align);
+                entry.0 = align.0;
+            }
+            if entry.1 != para.0 {
+                let _ = fmt.SetParagraphAlignment(para);
+                entry.1 = para.0;
+            }
+            if entry.2 != wrap.0 {
+                let _ = fmt.SetWordWrapping(wrap);
+                entry.2 = wrap.0;
+            }
         }
     }
 
@@ -835,29 +888,58 @@ impl Renderer {
         if text.is_empty() {
             return 0.0;
         }
+        let cacheable = text.len() <= 160;
+        if cacheable {
+            let cache = self.measure_cache.borrow();
+            if let Some(&w) = cache.get(&(font, text.to_string())) {
+                return w;
+            }
+        }
         let Some(fmt) = self.fonts.get(&font) else {
             return 0.0;
         };
+        let mut result = text.len() as f32 * 7.0;
         unsafe {
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let wide: Vec<u16> = text.encode_utf16().collect();
+            self.apply_font_state(
+                font,
+                fmt,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_WORD_WRAPPING_NO_WRAP,
+            );
+            let mut wide = self.wide_buf.borrow_mut();
+            wide.clear();
+            wide.extend(text.encode_utf16());
             if let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 64.0) {
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 if layout.GetMetrics(&mut metrics).is_ok() {
-                    return metrics.widthIncludingTrailingWhitespace;
+                    result = metrics.widthIncludingTrailingWhitespace;
                 }
             }
         }
-        text.len() as f32 * 7.0
+        if cacheable {
+            let mut cache = self.measure_cache.borrow_mut();
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert((font, text.to_string()), result);
+        }
+        result
     }
 
     pub fn create_single_line_layout(&self, text: &str, font: FontKey) -> Option<IDWriteTextLayout> {
         let fmt = self.fonts.get(&font)?;
         unsafe {
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let wide: Vec<u16> = text.encode_utf16().collect();
+            self.apply_font_state(
+                font,
+                fmt,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_WORD_WRAPPING_NO_WRAP,
+            );
+            let mut wide = self.wide_buf.borrow_mut();
+            wide.clear();
+            wide.extend(text.encode_utf16());
             self.dwrite.CreateTextLayout(&wide, fmt, 8192.0, 64.0).ok()
         }
     }
@@ -1027,6 +1109,9 @@ impl Renderer {
 
             let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
             let hdc = CreateCompatibleDC(None);
+            if hdc.is_invalid() {
+                return None;
+            }
             let res = GetDIBits(
                 hdc,
                 hbmp,
@@ -1256,7 +1341,7 @@ fn create_device_resources(
         let mut d3d_device: Option<ID3D11Device> = None;
         let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
         let feature_levels = [D3D_FEATURE_LEVEL_11_0];
-        D3D11CreateDevice(
+        let mut hr = D3D11CreateDevice(
             None,
             D3D_DRIVER_TYPE_HARDWARE,
             HMODULE::default(),
@@ -1266,9 +1351,25 @@ fn create_device_resources(
             Some(&mut d3d_device),
             None,
             Some(&mut d3d_ctx),
-        )?;
-        let d3d_device = d3d_device.unwrap();
-        let d3d_ctx = d3d_ctx.unwrap();
+        );
+        if hr.is_err() {
+            d3d_device = None;
+            d3d_ctx = None;
+            hr = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut d3d_device),
+                None,
+                Some(&mut d3d_ctx),
+            );
+        }
+        hr?;
+        let d3d_device = d3d_device.ok_or_else(windows::core::Error::from_win32)?;
+        let d3d_ctx = d3d_ctx.ok_or_else(windows::core::Error::from_win32)?;
 
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
         let adapter = dxgi_device.GetAdapter()?;

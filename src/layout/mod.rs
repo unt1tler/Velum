@@ -47,10 +47,10 @@ impl ShellLayoutEngine {
     ) -> ShellLayout {
         self.tree.clear();
 
-        let effective_sidebar_w = if win_w < 500.0 {
-            0.0
-        } else if win_w < 740.0 {
-            sidebar_w.min(54.0)
+        let effective_sidebar_w = if win_w < 500.0_f32 {
+            0.0_f32
+        } else if win_w < 740.0_f32 {
+            sidebar_w.min(theme::SIDEBAR_WIDTH_COLLAPSED)
         } else {
             sidebar_w
         };
@@ -60,9 +60,9 @@ impl ShellLayoutEngine {
             .new_leaf(Style {
                 size: Size {
                     width: length(effective_sidebar_w),
-                    height: percent(1.0),
+                    height: percent(1.0_f32),
                 },
-                flex_shrink: 0.0,
+                flex_shrink: 0.0_f32,
                 ..Default::default()
             })
             .unwrap();
@@ -70,9 +70,9 @@ impl ShellLayoutEngine {
         let tab_strip_node = self
             .tree
             .new_leaf(Style {
-                flex_grow: 1.0,
+                flex_grow: 1.0_f32,
                 min_size: Size {
-                    width: length(48.0),
+                    width: length(48.0_f32),
                     height: auto(),
                 },
                 ..Default::default()
@@ -82,10 +82,10 @@ impl ShellLayoutEngine {
             .tree
             .new_leaf(Style {
                 size: Size {
-                    width: length(132.0),
-                    height: percent(1.0),
+                    width: length(132.0_f32),
+                    height: percent(1.0_f32),
                 },
-                flex_shrink: 0.0,
+                flex_shrink: 0.0_f32,
                 ..Default::default()
             })
             .unwrap();
@@ -95,10 +95,10 @@ impl ShellLayoutEngine {
                 Style {
                     flex_direction: FlexDirection::Row,
                     size: Size {
-                        width: percent(1.0),
+                        width: percent(1.0_f32),
                         height: length(theme::TAB_BAR_HEIGHT),
                     },
-                    flex_shrink: 0.0,
+                    flex_shrink: 0.0_f32,
                     ..Default::default()
                 },
                 &[tab_strip_node, win_controls_node],
@@ -112,55 +112,48 @@ impl ShellLayoutEngine {
                     width: length(88.0_f32),
                     height: length(28.0_f32),
                 },
-                flex_shrink: 0.0,
+                flex_shrink: 0.0_f32,
                 ..Default::default()
             })
             .unwrap();
         let address_node = self
             .tree
             .new_leaf(Style {
-                flex_grow: 1.0,
+                flex_grow: 1.0_f32,
                 size: Size {
                     width: auto(),
-                    height: length(26.0),
+                    height: length(26.0_f32),
                 },
                 min_size: Size {
-                    width: length(72.0),
-                    height: length(26.0),
+                    width: length(72.0_f32),
+                    height: length(26.0_f32),
                 },
                 margin: taffy::Rect {
-                    left: length(6.0),
-                    right: length(if win_w < 480.0 { 0.0 } else { 12.0 }),
-                    top: length(0.0),
-                    bottom: length(0.0),
+                    left: length(6.0_f32),
+                    right: length(if win_w < 480.0_f32 { 0.0_f32 } else { 12.0_f32 }),
+                    top: length(0.0_f32),
+                    bottom: length(0.0_f32),
                 },
                 ..Default::default()
             })
             .unwrap();
-        let spacer_node = self
-            .tree
-            .new_leaf(Style {
-                flex_grow: 0.0,
-                ..Default::default()
-            })
-            .unwrap();
-        let search_w = if win_w > 1100.0 {
-            210.0
-        } else if win_w >= 640.0 {
-            172.0
-        } else if win_w >= 480.0 {
-            124.0
+        let search_w = if win_w > 1100.0_f32 {
+            210.0_f32
+        } else if win_w >= 640.0_f32 {
+            172.0_f32
+        } else if win_w >= 480.0_f32 {
+            124.0_f32
         } else {
-            0.0
+            0.0_f32
         };
         let search_node = self
             .tree
             .new_leaf(Style {
                 size: Size {
                     width: length(search_w),
-                    height: length(26.0),
+                    height: length(26.0_f32),
                 },
-                flex_shrink: 0.0,
+                flex_shrink: 0.0_f32,
                 ..Default::default()
             })
             .unwrap();
@@ -171,19 +164,19 @@ impl ShellLayoutEngine {
                     flex_direction: FlexDirection::Row,
                     align_items: Some(AlignItems::Center),
                     padding: taffy::Rect {
-                        left: length(12.0),
-                        right: length(12.0),
-                        top: length(0.0),
-                        bottom: length(0.0),
+                        left: length(12.0_f32),
+                        right: length(12.0_f32),
+                        top: length(0.0_f32),
+                        bottom: length(0.0_f32),
                     },
                     size: Size {
-                        width: percent(1.0),
+                        width: percent(1.0_f32),
                         height: length(theme::TOOLBAR_HEIGHT),
                     },
-                    flex_shrink: 0.0,
+                    flex_shrink: 0.0_f32,
                     ..Default::default()
                 },
-                &[nav_btns_node, address_node, spacer_node, search_node],
+                &[nav_btns_node, address_node, search_node],
             )
             .unwrap();
 
@@ -191,10 +184,10 @@ impl ShellLayoutEngine {
             .tree
             .new_leaf(Style {
                 size: Size {
-                    width: percent(1.0),
+                    width: percent(1.0_f32),
                     height: length(theme::SUBTOOLBAR_HEIGHT),
                 },
-                flex_shrink: 0.0,
+                flex_shrink: 0.0_f32,
                 ..Default::default()
             })
             .unwrap();
@@ -296,10 +289,10 @@ impl ShellLayoutEngine {
             .tree
             .new_leaf(Style {
                 size: Size {
-                    width: percent(1.0),
+                    width: percent(1.0_f32),
                     height: length(theme::STATUS_BAR_HEIGHT),
                 },
-                flex_shrink: 0.0,
+                flex_shrink: 0.0_f32,
                 ..Default::default()
             })
             .unwrap();
@@ -309,14 +302,14 @@ impl ShellLayoutEngine {
             .new_with_children(
                 Style {
                     flex_direction: FlexDirection::Column,
-                    flex_grow: 1.0,
+                    flex_grow: 1.0_f32,
                     size: Size {
                         width: auto(),
-                        height: percent(1.0),
+                        height: percent(1.0_f32),
                     },
                     min_size: Size {
-                        width: length(0.0),
-                        height: length(0.0),
+                        width: length(0.0_f32),
+                        height: length(0.0_f32),
                     },
                     ..Default::default()
                 },

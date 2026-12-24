@@ -1,19 +1,33 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
+fn parse_ver(s: &str) -> (u32, u32, u32, u32) {
+    let mut it = s.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+    )
+}
+
 fn find_rc_exe() -> Option<PathBuf> {
-    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let pf86 = std::env::var_os("ProgramFiles(x86)")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+    let kits = pf86.join("Windows Kits").join("10").join("bin");
     let entries = std::fs::read_dir(kits).ok()?;
-    let mut best: Option<(String, PathBuf)> = None;
+    let mut best: Option<((u32, u32, u32, u32), PathBuf)> = None;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if !name.starts_with("10.") {
             continue;
         }
+        let ver = parse_ver(&name);
         let rc = entry.path().join("x64").join("rc.exe");
         if rc.is_file() {
-            if best.as_ref().map(|(v, _)| name > *v).unwrap_or(true) {
-                best = Some((name, rc));
+            if best.as_ref().map(|(v, _)| ver > *v).unwrap_or(true) {
+                best = Some((ver, rc));
             }
         }
     }

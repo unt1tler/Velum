@@ -260,7 +260,7 @@ impl SelectionAccent {
 
     pub fn parse_hex(s: &str) -> Option<Self> {
         let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
-        if hex.len() != 6 {
+        if hex.len() != 6 || !hex.is_ascii() {
             return None;
         }
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -472,25 +472,39 @@ impl AppSettings {
             if self.open_tabs_in_dual_pane { 1 } else { 0 },
             if self.ctx_open_in_new_pane { 1 } else { 0 },
         );
+        let sanitize = |s: &str| -> String {
+            if s.contains(['\r', '\n']) {
+                s.replace(['\r', '\n'], "")
+            } else {
+                s.to_string()
+            }
+        };
         for p in &self.hidden_qa_paths {
-            body.push_str(&format!("hidden_qa_path={}\n", p.to_string_lossy()));
+            let s = p.to_string_lossy();
+            body.push_str(&format!("hidden_qa_path={}\n", sanitize(&s)));
         }
         for p in &self.pinned_qa_paths {
-            body.push_str(&format!("pinned_qa_path={}\n", p.to_string_lossy()));
+            let s = p.to_string_lossy();
+            body.push_str(&format!("pinned_qa_path={}\n", sanitize(&s)));
         }
         for p in &self.hidden_recent_paths {
-            body.push_str(&format!("hidden_recent_path={}\n", p.to_string_lossy()));
+            let s = p.to_string_lossy();
+            body.push_str(&format!("hidden_recent_path={}\n", sanitize(&s)));
         }
         for id in &self.hidden_sidebar_ids {
-            body.push_str(&format!("hidden_sidebar_id={id}\n"));
+            body.push_str(&format!("hidden_sidebar_id={}\n", sanitize(id)));
         }
         for p in &self.pinned_sidebar_paths {
-            body.push_str(&format!("pinned_sidebar_path={}\n", p.to_string_lossy()));
+            let s = p.to_string_lossy();
+            body.push_str(&format!("pinned_sidebar_path={}\n", sanitize(&s)));
         }
         for net in &self.saved_network_locations {
-            body.push_str(&format!("saved_network={net}\n"));
+            body.push_str(&format!("saved_network={}\n", sanitize(net)));
         }
-        let _ = std::fs::write(p, body);
+        let tmp = p.with_extension("ini.tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
     }
 }
 
@@ -588,6 +602,7 @@ mod tests {
         assert_eq!(SelectionAccent::parse_hex("#E5E7EB"), Some(SelectionAccent::Custom(0xE5, 0xE7, 0xEB)));
         assert_eq!(SelectionAccent::parse_hex("06b6d4"), Some(SelectionAccent::Custom(0x06, 0xB6, 0xD4)));
         assert_eq!(SelectionAccent::parse_hex("#FFF"), None);
+        assert_eq!(SelectionAccent::parse_hex("ééé"), None);
         assert_eq!(SelectionAccent::parse(&SelectionAccent::Cyan.serialize()), SelectionAccent::Cyan);
         assert_eq!(
             SelectionAccent::parse(&SelectionAccent::Custom(18, 52, 86).serialize()),

@@ -223,7 +223,6 @@ checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 name = "velum"
 version = "0.1.0"
 dependencies = [
- "bitflags",
  "crossbeam-channel",
  "nucleo-matcher",
  "parking_lot",

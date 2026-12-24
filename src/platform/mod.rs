@@ -1,9 +1,12 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMSBT_TABBEDWINDOW, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
@@ -18,7 +21,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::MARGINS;
@@ -34,8 +37,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, CS_DBLCLKS, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HICON, IMAGE_ICON, IsZoomed,
-    LR_SHARED, LoadCursorW, LoadImageW, NCCALCSIZE_PARAMS, PostMessageW,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HCURSOR, HICON, IMAGE_ICON,
+    IsZoomed, LR_SHARED, LoadCursorW, LoadImageW, NCCALCSIZE_PARAMS, PostMessageW,
     PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SetTimer,
     KillTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
@@ -43,8 +46,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NCRBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NCRBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
     WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, IDC_ARROW, IDC_HAND, IDC_IBEAM,
     IDC_SIZEWE, IDC_SIZENS, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, MSG, HTBOTTOM,
@@ -136,7 +139,7 @@ pub trait WindowHandler {
     fn on_event(&mut self, window: &Window, event: PlatformEvent);
     fn is_caption_area(&self, x: f32, y: f32) -> bool;
     fn cursor_at(&self, x: f32, y: f32) -> CursorKind;
-    fn wants_animation(&self) -> bool;
+    fn next_wakeup_ms(&self) -> Option<u32>;
 }
 
 pub struct Window {
@@ -292,9 +295,15 @@ pub fn is_windows_light_theme() -> bool {
 struct WindowState<H: WindowHandler> {
     handler: H,
     dpi: f32,
-    anim_running: bool,
+    timer_ms: Option<u32>,
     current_cursor: CursorKind,
     tracking_leave: bool,
+    cursors: [HCURSOR; 5],
+}
+
+fn preferred_drop_effect_fmt() -> u32 {
+    static FMT: OnceLock<u32> = OnceLock::new();
+    *FMT.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) })
 }
 
 pub fn run_app<H: WindowHandler + 'static>(
@@ -305,7 +314,7 @@ pub fn run_app<H: WindowHandler + 'static>(
 ) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let co_init_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
 
         let hinstance = GetModuleHandleW(None).unwrap();
         let class_name = w!("VelumMainWindowClass");
@@ -398,12 +407,21 @@ pub fn run_app<H: WindowHandler + 'static>(
         let win = Window { hwnd, dpi };
         let handler = init_handler(&win);
 
+        let cursors = [
+            LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+            LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
+            LoadCursorW(None, IDC_SIZEWE).unwrap_or_default(),
+            LoadCursorW(None, IDC_SIZENS).unwrap_or_default(),
+        ];
+
         let state = Box::new(WindowState {
             handler,
             dpi,
-            anim_running: false,
+            timer_ms: None,
             current_cursor: CursorKind::Arrow,
             tracking_leave: false,
+            cursors,
         });
         SetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA, Box::into_raw(state) as isize);
 
@@ -420,20 +438,15 @@ pub fn run_app<H: WindowHandler + 'static>(
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
-            as *mut WindowState<H>;
-        if !ptr.is_null() {
-            SetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
-        }
-
         MAIN_HWND.store(0, Ordering::Relaxed);
-        CoUninitialize();
+        if co_init_ok {
+            CoUninitialize();
+        }
     }
 }
 
@@ -465,8 +478,9 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
 
         if msg == WM_GETMINMAXINFO {
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            mmi.ptMinTrackSize.x = 400;
-            mmi.ptMinTrackSize.y = 340;
+            let dpi_scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            mmi.ptMinTrackSize.x = (400.0 * dpi_scale).round() as i32;
+            mmi.ptMinTrackSize.y = (340.0 * dpi_scale).round() as i32;
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -493,10 +507,43 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             return LRESULT(1);
         }
 
+        if msg == WM_NCDESTROY {
+            let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if !ptr.is_null() {
+                SetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            return LRESULT(0);
+        }
+
         let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
             as *mut WindowState<H>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        if msg == WM_DPICHANGED {
+            let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
+            let rect = *(lparam.0 as *const RECT);
+            (*ptr).dpi = new_dpi;
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let ptr2 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if !ptr2.is_null() {
+                let state = &mut *ptr2;
+                let w = Window { hwnd, dpi: state.dpi };
+                state.handler.on_event(&w, PlatformEvent::DpiChanged { dpi: state.dpi });
+            }
+            return LRESULT(0);
         }
 
         let state = &mut *ptr;
@@ -504,13 +551,18 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         let scale = state.dpi / 96.0;
 
         let sync_anim_timer = |state: &mut WindowState<H>| {
-            let want = state.handler.wants_animation();
-            if want && !state.anim_running {
-                SetTimer(Some(hwnd), TIMER_ANIM_ID, 8, None);
-                state.anim_running = true;
-            } else if !want && state.anim_running {
-                let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
-                state.anim_running = false;
+            let want = state.handler.next_wakeup_ms().map(|ms| ms.max(10));
+            match (want, state.timer_ms) {
+                (Some(ms), Some(cur)) if ms == cur => {}
+                (Some(ms), _) => {
+                    SetTimer(Some(hwnd), TIMER_ANIM_ID, ms, None);
+                    state.timer_ms = Some(ms);
+                }
+                (None, Some(_)) => {
+                    let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
+                    state.timer_ms = None;
+                }
+                (None, None) => {}
             }
         };
 
@@ -582,37 +634,21 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                         let _ = ScreenToClient(hwnd, &mut pt);
                         let kind = state.handler.cursor_at(pt.x as f32 / scale, pt.y as f32 / scale);
                         state.current_cursor = kind;
-                        let idc = match kind {
-                            CursorKind::Arrow => IDC_ARROW,
-                            CursorKind::Pointer => IDC_HAND,
-                            CursorKind::Text => IDC_IBEAM,
-                            CursorKind::ResizeEW => IDC_SIZEWE,
-                            CursorKind::ResizeNS => IDC_SIZENS,
+                        let idx = match kind {
+                            CursorKind::Arrow => 0,
+                            CursorKind::Pointer => 1,
+                            CursorKind::Text => 2,
+                            CursorKind::ResizeEW => 3,
+                            CursorKind::ResizeNS => 4,
                         };
-                        if let Ok(h) = LoadCursorW(None, idc) {
+                        let h = state.cursors[idx];
+                        if !h.is_invalid() {
                             windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(h));
                         }
                         return LRESULT(1);
                     }
                 }
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
-            }
-            WM_DPICHANGED => {
-                let new_dpi = (wparam.0 & 0xFFFF) as f32;
-                state.dpi = new_dpi.max(96.0);
-                let rect = &*(lparam.0 as *const RECT);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                let w = Window { hwnd, dpi: state.dpi };
-                state.handler.on_event(&w, PlatformEvent::DpiChanged { dpi: state.dpi });
-                return LRESULT(0);
             }
             WM_SETTINGCHANGE => {
                 let is_light = is_windows_light_theme();
@@ -809,6 +845,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             }
             WM_DESTROY => {
                 let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
+                MAIN_HWND.store(0, Ordering::Relaxed);
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
@@ -836,7 +873,11 @@ pub fn set_clipboard_text(text: &str) {
             if !ptr.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
                 let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_UNICODETEXT_U32, Some(HANDLE(hmem.0)));
+                if SetClipboardData(CF_UNICODETEXT_U32, Some(HANDLE(hmem.0))).is_err() {
+                    let _ = GlobalFree(Some(hmem));
+                }
+            } else {
+                let _ = GlobalFree(Some(hmem));
             }
         }
         let _ = CloseClipboard();
@@ -854,14 +895,17 @@ pub fn get_clipboard_text() -> Option<String> {
         let mut out = None;
         if let Ok(handle) = GetClipboardData(CF_UNICODETEXT_U32) {
             let hmem = HGLOBAL(handle.0);
+            let max_u16 = GlobalSize(hmem) / 2;
             let ptr = GlobalLock(hmem) as *const u16;
-            if !ptr.is_null() {
+            if !ptr.is_null() && max_u16 > 0 {
                 let mut len = 0usize;
-                while *ptr.add(len) != 0 {
+                while len < max_u16 && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(ptr, len);
                 out = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(hmem);
+            } else if !ptr.is_null() {
                 let _ = GlobalUnlock(hmem);
             }
         }
@@ -901,24 +945,36 @@ pub fn set_clipboard_files(paths: &[PathBuf], is_cut: bool) {
                     wide_list.len() * 2,
                 );
                 let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_HDROP_U32, Some(HANDLE(hmem.0)));
+                if SetClipboardData(CF_HDROP_U32, Some(HANDLE(hmem.0))).is_err() {
+                    let _ = GlobalFree(Some(hmem));
+                }
+            } else {
+                let _ = GlobalFree(Some(hmem));
             }
         }
 
-        let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        let fmt = preferred_drop_effect_fmt();
         if fmt != 0 {
             if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4) {
                 let ptr = GlobalLock(hmem) as *mut u32;
                 if !ptr.is_null() {
                     *ptr = if is_cut { 2 } else { 1 };
                     let _ = GlobalUnlock(hmem);
-                    let _ = SetClipboardData(fmt, Some(HANDLE(hmem.0)));
+                    if SetClipboardData(fmt, Some(HANDLE(hmem.0))).is_err() {
+                        let _ = GlobalFree(Some(hmem));
+                    }
+                } else {
+                    let _ = GlobalFree(Some(hmem));
                 }
             }
         }
 
         let _ = CloseClipboard();
     }
+}
+
+pub fn has_clipboard_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP_U32).is_ok() }
 }
 
 pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
@@ -931,14 +987,16 @@ pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
         }
 
         let mut is_cut = false;
-        let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        let fmt = preferred_drop_effect_fmt();
         if fmt != 0 && IsClipboardFormatAvailable(fmt).is_ok() {
             if let Ok(handle) = GetClipboardData(fmt) {
                 let hmem = HGLOBAL(handle.0);
-                let ptr = GlobalLock(hmem) as *const u32;
-                if !ptr.is_null() {
-                    is_cut = (*ptr & 2) != 0;
-                    let _ = GlobalUnlock(hmem);
+                if GlobalSize(hmem) >= 4 {
+                    let ptr = GlobalLock(hmem) as *const u32;
+                    if !ptr.is_null() {
+                        is_cut = (*ptr & 2) != 0;
+                        let _ = GlobalUnlock(hmem);
+                    }
                 }
             }
         }
