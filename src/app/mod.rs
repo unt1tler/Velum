@@ -80,6 +80,8 @@ pub struct VelumApp {
     pub(crate) requested_icons: HashSet<String>,
     pending_icon_uploads: VecDeque<(String, IconPayload)>,
     last_verb_catalog_len: usize,
+    last_device_gen: u64,
+    pub batch_previews: HashMap<PathBuf, render::BatchPreview>,
     pub dir_non_empty: HashMap<PathBuf, bool>,
     pub(crate) probed_dirs: HashSet<PathBuf>,
     pub folder_sizes: HashMap<PathBuf, (u64, bool)>,
@@ -238,6 +240,8 @@ impl VelumApp {
             requested_icons: HashSet::new(),
             pending_icon_uploads: VecDeque::new(),
             last_verb_catalog_len: 0,
+            last_device_gen: 0,
+            batch_previews: HashMap::new(),
             dir_non_empty: HashMap::new(),
             probed_dirs: HashSet::new(),
             folder_sizes: HashMap::new(),
@@ -666,6 +670,7 @@ impl VelumApp {
             forward: Vec::new(),
         });
         self.active_tab_id = id;
+        self.active_pane_idx = 0;
         self.navigate_to(0, dir, false);
     }
 
@@ -1091,6 +1096,18 @@ impl VelumApp {
 
     fn render_frame(&mut self) {
         if let Some(mut gfx) = self.gfx.take() {
+            if gfx.device_generation != self.last_device_gen {
+                self.last_device_gen = gfx.device_generation;
+                self.icon_cache.clear();
+                self.requested_icons.clear();
+                self.pending_icon_uploads.clear();
+                self.preview.image_bmp = None;
+                self.preview.pdf_pages.clear();
+                self.preview.pdf_requested.clear();
+                self.gfx = Some(gfx);
+                self.preload_shell_icons();
+                gfx = self.gfx.take().unwrap();
+            }
             let layout = self.layout;
             render::render_app(self, &mut gfx, &layout);
             self.gfx = Some(gfx);
@@ -1465,7 +1482,7 @@ impl VelumApp {
                 .raw_entries
                 .iter()
                 .filter(|e| {
-                    if !matches_filters(&e.name, e.is_dir, e.size, e.modified_unix, e.tag, &parsed, now) {
+                    if !matches_filters(&e.name, &e.ext, e.is_dir, e.size, e.modified_unix, e.tag, &parsed, now) {
                         return false;
                     }
                     if let Some(ref p) = pat {
@@ -1485,6 +1502,9 @@ impl VelumApp {
                 pane.is_search_mode = true;
                 let sg = self.fs.request_search(pane_idx, pane.dir.clone(), query_str);
                 pane.search_gen = sg;
+            } else {
+                pane.is_search_mode = false;
+                pane.search_gen = pane.search_gen.wrapping_add(1);
             }
         }
 
@@ -2266,8 +2286,14 @@ impl VelumApp {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9E37_79B9_7F4A_7C15);
 
+        let vis_map: HashMap<&Path, (usize, &FileEntry)> = visible
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.path.as_path(), (i, e)))
+            .collect();
+
         for (fallback_idx, p) in targets.into_iter().enumerate() {
-            if let Some((vis_idx, entry)) = visible.iter().enumerate().find(|(_, e)| e.path == p) {
+            if let Some(&(vis_idx, entry)) = vis_map.get(p.as_path()) {
                 ordered.push((
                     vis_idx,
                     BatchTarget {
@@ -4087,21 +4113,42 @@ impl VelumApp {
                     }
                 }
                 FsEvent::DirChanged { dir } => {
+                    self.folder_sizes.remove(&dir);
                     self.folder_sizes.retain(|p, _| p.parent() != Some(dir.as_path()));
+                    self.dir_non_empty.remove(&dir);
                     self.dir_non_empty.retain(|p, _| p.parent() != Some(dir.as_path()));
+                    self.probed_dirs.remove(&dir);
                     self.probed_dirs.retain(|p| p.parent() != Some(dir.as_path()));
                     for idx in 0..self.panes.len() {
-                        if self.panes[idx].dir == dir && !self.panes[idx].is_search_mode {
+                        let p = &self.panes[idx];
+                        if p.dir == dir
+                            && !p.is_search_mode
+                            && !p.is_home_view
+                            && !p.is_recycle_view
+                            && !p.is_cloud_view
+                            && !p.is_network_view
+                            && p.ftp.is_none()
+                            && p.active_tag_view.is_none()
+                        {
                             self.load_pane_dir(idx, dir.clone(), false);
                         }
                     }
                 }
                 FsEvent::DirOccupancy { states } => {
+                    if self.dir_non_empty.len() > 4096 {
+                        self.dir_non_empty.clear();
+                    }
+                    if self.probed_dirs.len() > 4096 {
+                        self.probed_dirs.clear();
+                    }
                     for (p, non_empty) in states {
                         self.dir_non_empty.insert(p, non_empty);
                     }
                 }
                 FsEvent::FolderSizeReady { path, bytes, approx } => {
+                    if self.folder_sizes.len() > 4096 {
+                        self.folder_sizes.clear();
+                    }
                     self.folder_sizes.insert(path, (bytes, approx));
                 }
                 FsEvent::NetworkLoaded { pane_id, gen_id, container, entries } => {
@@ -4162,6 +4209,9 @@ impl VelumApp {
                     }
                 }
                 FsEvent::HashComputed { path, sha256 } => {
+                    if self.preview.sha256.len() >= 256 {
+                        self.preview.sha256.clear();
+                    }
                     self.preview.sha256.insert(path, sha256);
                 }
                 FsEvent::IconReady { key, payload } => {
@@ -4277,6 +4327,21 @@ impl VelumApp {
                 break;
             };
             uploaded += 1;
+            if key.starts_with("thumb:") && self.icon_cache.len() > 600 {
+                let mut evicted = Vec::new();
+                for k in self.icon_cache.keys() {
+                    if k.starts_with("thumb:") {
+                        evicted.push(k.clone());
+                        if evicted.len() >= 200 {
+                            break;
+                        }
+                    }
+                }
+                for k in evicted {
+                    self.icon_cache.remove(&k);
+                    self.requested_icons.remove(&k);
+                }
+            }
             match payload {
                 IconPayload::Bitmap(raw) => {
                     let h = HBITMAP(raw as *mut _);
@@ -4388,20 +4453,61 @@ impl WindowHandler for VelumApp {
             .unwrap_or(CursorKind::Arrow)
     }
 
-    fn wants_animation(&self) -> bool {
+    fn next_wakeup_ms(&self) -> Option<u32> {
         let sb = (self.sidebar_w - self.sidebar_target_w).abs() > 0.25;
         let sc = self.panes.iter().any(|p| {
             (p.scroll_y - p.target_scroll_y).abs() > 0.3
                 || (p.miller_scroll_x - p.miller_target_scroll_x).abs() > 0.3
         });
-        let toast = self.toast.is_some();
-        let cloud_wait = self.pending_cloud_open.is_some();
         let pending_icons = !self.pending_icon_uploads.is_empty();
+        if sb || sc || pending_icons {
+            return Some(16);
+        }
+
+        let mut best: Option<u32> = None;
+        let mut consider = |ms: u32| {
+            best = Some(best.map_or(ms, |cur| cur.min(ms)));
+        };
+
+        if let Some(ref t) = self.toast {
+            let now = Instant::now();
+            if now >= t.expires_at {
+                consider(16);
+            } else {
+                let elapsed = (now - t.created_at).as_secs_f32();
+                let rem = (t.expires_at - now).as_secs_f32();
+                if elapsed < 0.20 || rem < 0.25 {
+                    consider(16);
+                } else {
+                    let until_fade = ((rem - 0.24) * 1000.0).max(16.0) as u32;
+                    consider(until_fade);
+                }
+            }
+        }
+
+        if let Some((_, expires, last_poll)) = self.pending_cloud_open {
+            let now = Instant::now();
+            if now >= expires {
+                consider(16);
+            } else {
+                let elapsed_ms = now.duration_since(last_poll).as_millis() as u32;
+                consider(600u32.saturating_sub(elapsed_ms).max(16));
+            }
+        }
+
         let caret = matches!(
             self.focus,
-            FocusField::PathInput | FocusField::SearchInput | FocusField::InlineRename | FocusField::Modal
+            FocusField::PathInput
+                | FocusField::SearchInput
+                | FocusField::InlineRename
+                | FocusField::BatchRename
+                | FocusField::Modal
         );
-        sb || sc || toast || caret || cloud_wait || pending_icons
+        if caret {
+            consider(530);
+        }
+
+        best
     }
 
     fn on_event(&mut self, win: &Window, event: PlatformEvent) {
@@ -4557,8 +4663,12 @@ impl WindowHandler for VelumApp {
                         let y1 = mq.start_y.max(mq.cur_y);
                         let pane = &mut self.panes[pane_idx];
                         if matches!(pane.view_mode, ViewMode::List | ViewMode::Details | ViewMode::Content) {
-                            let row_h = self.settings.row_density.list_row_height();
-                            let body_y = pane_rect.y + theme::LIST_HEADER_HEIGHT;
+                            let (header_h, row_h) = if pane.view_mode == ViewMode::Content {
+                                (0.0, 54.0)
+                            } else {
+                                (theme::LIST_HEADER_HEIGHT, self.settings.row_density.list_row_height())
+                            };
+                            let body_y = pane_rect.y + header_h;
                             pane.selected.clear();
                             for (i, e) in pane.visible_entries.iter().enumerate() {
                                 let ry0 = body_y + i as f32 * row_h - pane.scroll_y;
@@ -4860,6 +4970,13 @@ impl WindowHandler for VelumApp {
                                     self.load_recycle_bin_view(dest_pane, false);
                                 } else if dragged_tab.is_network_view {
                                     self.load_network_view(dest_pane, None);
+                                } else if dragged_tab.is_cloud_view {
+                                    self.load_cloud_view(dest_pane, false);
+                                } else if let Some(loc) = dragged_tab.ftp {
+                                    self.navigate_ftp(dest_pane, loc, false);
+                                } else if let Some(tag) = dragged_tab.active_tag_view {
+                                    self.active_pane_idx = dest_pane;
+                                    self.load_tag_view(tag);
                                 } else {
                                     self.navigate_to(dest_pane, dragged_tab.dir, false);
                                 }
@@ -5580,6 +5697,16 @@ pub fn sort_entries(entries: &mut [FileEntry], sort_by: SortBy, asc: bool) {
     sort_entries_with_group(entries, sort_by, asc, GroupBy::None);
 }
 
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 pub fn sort_entries_with_group(
     entries: &mut [FileEntry],
     sort_by: SortBy,
@@ -5588,21 +5715,37 @@ pub fn sort_entries_with_group(
 ) {
     if group_by == GroupBy::Date {
         let now_ymd = current_local_ymd();
-        entries.sort_by(|a, b| {
-            let ga = entry_date_group(a.modified_unix, now_ymd);
-            let gb = entry_date_group(b.modified_unix, now_ymd);
+        let mut keyed: Vec<(DateGroup, usize)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (entry_date_group(e.modified_unix, now_ymd), i))
+            .collect();
+        keyed.sort_by(|&(ga, ia), &(gb, ib)| {
             let g_ord = if asc { gb.cmp(&ga) } else { ga.cmp(&gb) };
             if g_ord != std::cmp::Ordering::Equal {
                 return g_ord;
             }
+            let a = &entries[ia];
+            let b = &entries[ib];
             let ord = match sort_by {
-                SortBy::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+                SortBy::Name => cmp_ascii_ci(&a.name, &b.name),
                 SortBy::Modified => a.modified_unix.cmp(&b.modified_unix),
-                SortBy::Type => a.ext.cmp(&b.ext).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
-                SortBy::Size => a.size.cmp(&b.size).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                SortBy::Type => a.ext.cmp(&b.ext).then_with(|| cmp_ascii_ci(&a.name, &b.name)),
+                SortBy::Size => a.size.cmp(&b.size).then_with(|| cmp_ascii_ci(&a.name, &b.name)),
             };
             if asc { ord } else { ord.reverse() }
         });
+        let mut target = vec![0usize; keyed.len()];
+        for (new_idx, &(_, old_idx)) in keyed.iter().enumerate() {
+            target[old_idx] = new_idx;
+        }
+        for i in 0..target.len() {
+            while target[i] != i {
+                let dst = target[i];
+                entries.swap(i, dst);
+                target.swap(i, dst);
+            }
+        }
         return;
     }
     entries.sort_by(|a, b| {
@@ -5614,10 +5757,10 @@ pub fn sort_entries_with_group(
             };
         }
         let ord = match sort_by {
-            SortBy::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            SortBy::Name => cmp_ascii_ci(&a.name, &b.name),
             SortBy::Modified => a.modified_unix.cmp(&b.modified_unix),
-            SortBy::Type => a.ext.cmp(&b.ext).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
-            SortBy::Size => a.size.cmp(&b.size).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+            SortBy::Type => a.ext.cmp(&b.ext).then_with(|| cmp_ascii_ci(&a.name, &b.name)),
+            SortBy::Size => a.size.cmp(&b.size).then_with(|| cmp_ascii_ci(&a.name, &b.name)),
         };
         if asc { ord } else { ord.reverse() }
     });
@@ -5751,5 +5894,35 @@ mod tests {
         assert!(is_pinned_in_sidebar(&places, &s, &places.downloads));
         assert!(s.hidden_sidebar_ids.is_empty());
         assert!(s.pinned_sidebar_paths.is_empty());
+    }
+
+    #[test]
+    fn sort_entries_date_group_orders_accurately() {
+        let now = crate::fs::search::now_unix_secs();
+        let mk = |name: &str, mtime: u64| FileEntry {
+            name: name.into(),
+            path: PathBuf::from(name),
+            display_rel: name.into(),
+            is_dir: false,
+            is_hidden: false,
+            is_reparse: false,
+            size: 10,
+            modified_unix: mtime,
+            modified_label: String::new(),
+            size_label: String::new(),
+            kind: FileKind::File,
+            ext: String::new(),
+            tag: None,
+            cloud_state: crate::fs::CloudSyncState::None,
+        };
+        let mut items = vec![
+            mk("old.txt", 1_600_000_000),
+            mk("beta.txt", now),
+            mk("alpha.txt", now),
+            mk("yest.txt", now.saturating_sub(86_400)),
+        ];
+        sort_entries_with_group(&mut items, SortBy::Name, false, GroupBy::Date);
+        let names: Vec<&str> = items.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["beta.txt", "alpha.txt", "yest.txt", "old.txt"]);
     }
 }

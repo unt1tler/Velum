@@ -29,6 +29,23 @@ pub fn render_app(app: &mut VelumApp, gfx: &mut Renderer, layout: &ShellLayout) 
     draw_subtoolbar(app, gfx, layout.subtoolbar, &pal);
 
     gfx.fill_rect(layout.workspace, pal.bg_main);
+    app.batch_previews.clear();
+    if let Some(ref br) = app.batch_rename {
+        let mut counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(br.targets.len());
+        let mut computed: Vec<(PathBuf, BatchPreview)> = Vec::with_capacity(br.targets.len());
+        for (i, t) in br.targets.iter().enumerate() {
+            let p = compute_batch_preview(t, i, br);
+            *counts.entry(p.full_name.to_ascii_lowercase()).or_insert(0) += 1;
+            computed.push((t.path.clone(), p));
+        }
+        for (path, mut p) in computed {
+            let key = p.full_name.to_ascii_lowercase();
+            let dup = counts.get(&key).copied().unwrap_or(0) > 1;
+            p.has_conflict = dup || p.full_name.trim().is_empty();
+            app.batch_previews.insert(path, p);
+        }
+    }
     draw_pane(app, gfx, layout.pane_primary, 0, &pal);
     if let Some(div_rect) = layout.split_divider {
         draw_split_divider(app, gfx, div_rect, app.split_vertical, &pal);
@@ -921,7 +938,7 @@ fn draw_subtoolbar(app: &mut VelumApp, gfx: &Renderer, bar: Rect, pal: &Palette)
             .unwrap_or(false);
         (has_sel, has_zip, pane.view_mode, pane.is_recycle_view, pane.is_network_view, !pane.visible_entries.is_empty())
     };
-    let has_clip = crate::platform::get_clipboard_files().is_some();
+    let has_clip = crate::platform::has_clipboard_files();
     let fit = SubToolbarFit::compute(bar.w, is_recycle, is_net);
 
     app.anchor_new = Rect::default();
@@ -1533,7 +1550,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
     if total_items == 0 {
         if app.panes[pane_idx].is_network_view && !app.panes[pane_idx].loading {
-            draw_network_empty_state(app, gfx, body, pal);
+            draw_network_empty_state(app, gfx, body, pane_idx, pal);
             return;
         }
         let msg = if app.panes[pane_idx].loading {
@@ -1812,7 +1829,7 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
     let entries_len = app.panes[pane_idx].visible_entries.len();
     if entries_len == 0 {
         if app.panes[pane_idx].is_network_view && !app.panes[pane_idx].loading {
-            draw_network_empty_state(app, gfx, rect, pal);
+            draw_network_empty_state(app, gfx, rect, pane_idx, pal);
             return;
         }
         let msg = if app.panes[pane_idx].loading {
@@ -3267,7 +3284,7 @@ fn draw_preview_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palet
         }
         gfx.pop_clip();
 
-        if app.preview.pdf_pages.len() > 24 {
+        while app.preview.pdf_pages.len() > 24 {
             let anchor = first_vis.unwrap_or(last_vis);
             if let Some(&furthest) = app
                 .preview
@@ -3277,6 +3294,8 @@ fn draw_preview_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palet
             {
                 app.preview.pdf_pages.remove(&furthest);
                 app.preview.pdf_requested.remove(&furthest);
+            } else {
+                break;
             }
         }
 
@@ -3938,7 +3957,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::COPY), None, "Copy", "Ctrl+C", HitAction::ToolbarCopy)));
                     pushed_actions = true;
                 }
-                if !fit.show_paste && crate::platform::get_clipboard_files().is_some() {
+                if !fit.show_paste && crate::platform::has_clipboard_files() {
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::PASTE), None, "Paste", "Ctrl+V", HitAction::ToolbarPaste)));
                     pushed_actions = true;
                 }
@@ -4061,14 +4080,12 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                 }
                 let in_cloud = !is_ftp
                     && (app.cloud_drive_for_path(&pane_dir).is_some()
-                        || app
-                            .active_pane()
+                        || app.panes[*pane_id]
                             .visible_entries
                             .iter()
                             .any(|e| sel_paths.contains(&e.path) && e.cloud_state != crate::fs::CloudSyncState::None));
                 if in_cloud && !sel_paths.is_empty() {
-                    let sel_state = app
-                        .active_pane()
+                    let sel_state = app.panes[*pane_id]
                         .visible_entries
                         .iter()
                         .find(|e| Some(&e.path) == primary_sel.as_ref())
@@ -4142,7 +4159,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::MORE), None, "More options", "›", HitAction::CtxToggleMoreMenu)));
                 }
             } else {
-                if crate::platform::get_clipboard_files().is_some() {
+                if crate::platform::has_clipboard_files() {
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::PASTE), None, "Paste", "Ctrl+V", HitAction::CtxPaste)));
                 }
                 items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::REFRESH), None, "Refresh", "F5", HitAction::NavRefresh)));
@@ -5224,6 +5241,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
     app.active_modal = Some(modal);
 }
 
+#[derive(Clone)]
 pub struct BatchPreview {
     pub highlighted: String,
     pub suffix: String,
@@ -5351,17 +5369,7 @@ fn batch_preview_for_path(app: &VelumApp, pane_idx: usize, path: &PathBuf) -> Op
     if br.pane_id != pane_idx {
         return None;
     }
-    let (idx, target) = br.targets.iter().enumerate().find(|(_, t)| &t.path == path)?;
-    let mut prev = compute_batch_preview(target, idx, br);
-
-    let key = prev.full_name.to_ascii_lowercase();
-    let dup_in_batch = br
-        .targets
-        .iter()
-        .enumerate()
-        .any(|(j, t)| j != idx && compute_batch_preview(t, j, br).full_name.to_ascii_lowercase() == key);
-    prev.has_conflict = dup_in_batch || prev.full_name.trim().is_empty();
-    Some(prev)
+    app.batch_previews.get(path).cloned()
 }
 
 fn draw_inline_batch_preview(
@@ -6135,8 +6143,8 @@ fn draw_network_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
     draw_scrollbar(gfx, rect, content_h, scroll_y, pal);
 }
 
-fn draw_network_empty_state(app: &mut VelumApp, gfx: &Renderer, body: Rect, pal: &Palette) {
-    draw_network_pane(app, gfx, body, app.active_pane_idx, pal);
+fn draw_network_empty_state(app: &mut VelumApp, gfx: &Renderer, body: Rect, pane_idx: usize, pal: &Palette) {
+    draw_network_pane(app, gfx, body, pane_idx, pal);
 }
 
 fn draw_bitmap_fit(gfx: &Renderer, bmp: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap1, box_r: Rect, opacity: f32) {
