@@ -1,0 +1,600 @@
+#[derive(Clone, Copy, Debug)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Color {
+    pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Self {
+        Self {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a,
+        }
+    }
+
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self::rgba(r, g, b, 1.0)
+    }
+
+    pub const fn with_alpha(self, a: f32) -> Self {
+        Self { a, ..self }
+    }
+}
+
+pub const TRANSPARENT: Color = Color {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 0.0,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub is_dark: bool,
+    pub bg_sidebar: Color,
+    pub bg_tab_bar: Color,
+    pub bg_main: Color,
+    pub bg_toolbar: Color,
+    pub bg_subtoolbar: Color,
+    pub bg_tab_active: Color,
+    pub bg_status_bar: Color,
+    pub bg_menu: Color,
+    pub bg_input: Color,
+    pub bg_input_focus: Color,
+    pub bg_hover: Color,
+    pub bg_nav_active: Color,
+    pub bg_selected: Color,
+    pub bg_grid_card: Color,
+    pub bg_grid_selected: Color,
+    pub bg_toast: Color,
+    pub bg_modal_backdrop: Color,
+    pub border_subtle: Color,
+    pub border_row: Color,
+    pub border_menu: Color,
+    pub border_selected: Color,
+    pub border_focus: Color,
+    pub border_window: Color,
+    pub text_primary: Color,
+    pub text_body: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+    pub text_dim: Color,
+    pub scrollbar_thumb: Color,
+    pub selection_fill: Color,
+    pub shadow: Color,
+}
+
+impl Palette {
+    pub const fn light_mica() -> Self {
+        Self {
+            is_dark: false,
+            bg_sidebar: Color::rgba(244, 245, 247, 0.78),
+            bg_tab_bar: Color::rgba(238, 240, 243, 0.76),
+            bg_main: Color::rgb(0xff, 0xff, 0xff),
+            bg_toolbar: Color::rgb(0xff, 0xff, 0xff),
+            bg_subtoolbar: Color::rgb(0xff, 0xff, 0xff),
+            bg_tab_active: Color::rgb(0xff, 0xff, 0xff),
+            bg_status_bar: Color::rgb(0xf9, 0xf9, 0xfb),
+            bg_menu: Color::rgb(0xff, 0xff, 0xff),
+            bg_input: Color::rgba(0, 0, 0, 0.045),
+            bg_input_focus: Color::rgb(0xff, 0xff, 0xff),
+            bg_hover: Color::rgba(0, 0, 0, 0.042),
+            bg_nav_active: Color::rgba(0, 0, 0, 0.072),
+            bg_selected: Color::rgba(0, 0, 0, 0.085),
+            bg_grid_card: Color::rgba(0, 0, 0, 0.025),
+            bg_grid_selected: Color::rgba(0, 0, 0, 0.085),
+            bg_toast: Color::rgb(0xff, 0xff, 0xff),
+            bg_modal_backdrop: Color::rgba(0, 0, 0, 0.22),
+            border_subtle: Color::rgba(0, 0, 0, 0.068),
+            border_row: Color::rgba(0, 0, 0, 0.032),
+            border_menu: Color::rgba(0, 0, 0, 0.10),
+            border_selected: Color::rgba(0, 0, 0, 0.20),
+            border_focus: Color::rgba(0, 0, 0, 0.36),
+            border_window: Color::rgba(0, 0, 0, 0.12),
+            text_primary: Color::rgb(0x18, 0x18, 0x1b),
+            text_body: Color::rgb(0x27, 0x27, 0x2a),
+            text_secondary: Color::rgb(0x52, 0x52, 0x5b),
+            text_muted: Color::rgb(0x71, 0x71, 0x7a),
+            text_dim: Color::rgb(0xa1, 0xa1, 0xaa),
+            scrollbar_thumb: Color::rgba(0, 0, 0, 0.18),
+            selection_fill: Color::rgba(0, 0, 0, 0.14),
+            shadow: Color::rgba(0, 0, 0, 0.14),
+        }
+    }
+
+    pub const fn dark_mica() -> Self {
+        Self {
+            is_dark: true,
+            bg_sidebar: Color::rgba(30, 30, 34, 0.72),
+            bg_tab_bar: Color::rgba(24, 24, 28, 0.70),
+            bg_main: Color::rgb(0x20, 0x20, 0x24),
+            bg_toolbar: Color::rgb(0x20, 0x20, 0x24),
+            bg_subtoolbar: Color::rgb(0x20, 0x20, 0x24),
+            bg_tab_active: Color::rgb(0x20, 0x20, 0x24),
+            bg_status_bar: Color::rgb(0x1b, 0x1b, 0x1f),
+            bg_menu: Color::rgb(0x28, 0x28, 0x2d),
+            bg_input: Color::rgba(255, 255, 255, 0.065),
+            bg_input_focus: Color::rgba(255, 255, 255, 0.10),
+            bg_hover: Color::rgba(255, 255, 255, 0.055),
+            bg_nav_active: Color::rgba(255, 255, 255, 0.095),
+            bg_selected: Color::rgba(255, 255, 255, 0.12),
+            bg_grid_card: Color::rgba(255, 255, 255, 0.035),
+            bg_grid_selected: Color::rgba(255, 255, 255, 0.12),
+            bg_toast: Color::rgb(0x28, 0x28, 0x2e),
+            bg_modal_backdrop: Color::rgba(0, 0, 0, 0.45),
+            border_subtle: Color::rgba(255, 255, 255, 0.075),
+            border_row: Color::rgba(255, 255, 255, 0.032),
+            border_menu: Color::rgba(255, 255, 255, 0.12),
+            border_selected: Color::rgba(255, 255, 255, 0.24),
+            border_focus: Color::rgba(255, 255, 255, 0.42),
+            border_window: Color::rgba(255, 255, 255, 0.10),
+            text_primary: Color::rgb(0xf4, 0xf4, 0xf5),
+            text_body: Color::rgb(0xe4, 0xe4, 0xe7),
+            text_secondary: Color::rgb(0xa1, 0xa1, 0xaa),
+            text_muted: Color::rgb(0x71, 0x71, 0x7a),
+            text_dim: Color::rgb(0x52, 0x52, 0x5b),
+            scrollbar_thumb: Color::rgba(255, 255, 255, 0.18),
+            selection_fill: Color::rgba(255, 255, 255, 0.20),
+            shadow: Color::rgba(0, 0, 0, 0.45),
+        }
+    }
+
+    pub fn with_selection_accent(mut self, accent: SelectionAccent) -> Self {
+        match accent {
+            SelectionAccent::White => {
+                if self.is_dark {
+                    self.bg_selected = Color::rgba(255, 255, 255, 0.12);
+                    self.bg_grid_selected = Color::rgba(255, 255, 255, 0.12);
+                    self.border_selected = Color::rgba(255, 255, 255, 0.24);
+                    self.border_focus = Color::rgba(255, 255, 255, 0.42);
+                    self.selection_fill = Color::rgba(255, 255, 255, 0.20);
+                } else {
+                    self.bg_selected = Color::rgba(0, 0, 0, 0.085);
+                    self.bg_grid_selected = Color::rgba(0, 0, 0, 0.085);
+                    self.border_selected = Color::rgba(0, 0, 0, 0.20);
+                    self.border_focus = Color::rgba(0, 0, 0, 0.36);
+                    self.selection_fill = Color::rgba(0, 0, 0, 0.14);
+                }
+            }
+            _ => {
+                let (r, g, b) = accent.rgb();
+                if self.is_dark {
+                    self.bg_selected = Color::rgba(r, g, b, 0.22);
+                    self.bg_grid_selected = Color::rgba(r, g, b, 0.20);
+                    self.border_selected = Color::rgba(r, g, b, 0.46);
+                    self.border_focus = Color::rgba(r, g, b, 0.72);
+                    self.selection_fill = Color::rgba(r, g, b, 0.28);
+                } else {
+                    self.bg_selected = Color::rgba(r, g, b, 0.14);
+                    self.bg_grid_selected = Color::rgba(r, g, b, 0.13);
+                    self.border_selected = Color::rgba(r, g, b, 0.38);
+                    self.border_focus = Color::rgba(r, g, b, 0.65);
+                    self.selection_fill = Color::rgba(r, g, b, 0.22);
+                }
+            }
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionAccent {
+    White,
+    Silver,
+    Blue,
+    Cyan,
+    Purple,
+    Green,
+    Amber,
+    Custom(u8, u8, u8),
+}
+
+impl SelectionAccent {
+    pub const PRESETS: [(&'static str, SelectionAccent); 7] = [
+        ("White", SelectionAccent::White),
+        ("Silver", SelectionAccent::Silver),
+        ("Blue", SelectionAccent::Blue),
+        ("Cyan", SelectionAccent::Cyan),
+        ("Purple", SelectionAccent::Purple),
+        ("Green", SelectionAccent::Green),
+        ("Amber", SelectionAccent::Amber),
+    ];
+
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::White => (255, 255, 255),
+            Self::Silver => (161, 161, 170),
+            Self::Blue => (10, 132, 255),
+            Self::Cyan => (6, 182, 212),
+            Self::Purple => (168, 85, 247),
+            Self::Green => (34, 197, 94),
+            Self::Amber => (245, 158, 11),
+            Self::Custom(r, g, b) => (r, g, b),
+        }
+    }
+
+    pub fn swatch_color(self, is_dark: bool) -> Color {
+        if matches!(self, Self::White) && !is_dark {
+            Color::rgb(0x3f, 0x3f, 0x46)
+        } else {
+            let (r, g, b) = self.rgb();
+            Color::rgb(r, g, b)
+        }
+    }
+
+    pub fn to_hex(self) -> String {
+        let (r, g, b) = self.rgb();
+        format!("#{r:02X}{g:02X}{b:02X}")
+    }
+
+    pub fn serialize(self) -> String {
+        match self {
+            Self::White => "white".into(),
+            Self::Silver => "silver".into(),
+            Self::Blue => "blue".into(),
+            Self::Cyan => "cyan".into(),
+            Self::Purple => "purple".into(),
+            Self::Green => "green".into(),
+            Self::Amber => "amber".into(),
+            Self::Custom(r, g, b) => format!("#{r:02X}{g:02X}{b:02X}"),
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        let t = s.trim();
+        match t.to_ascii_lowercase().as_str() {
+            "white" | "" => Self::White,
+            "silver" => Self::Silver,
+            "blue" => Self::Blue,
+            "cyan" => Self::Cyan,
+            "purple" => Self::Purple,
+            "green" => Self::Green,
+            "amber" => Self::Amber,
+            _ => Self::parse_hex(t).unwrap_or(Self::White),
+        }
+    }
+
+    pub fn parse_hex(s: &str) -> Option<Self> {
+        let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+        if hex.len() != 6 {
+            return None;
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        Some(Self::Custom(r, g, b))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconStyle {
+    Windows,
+    Minimal,
+}
+
+impl IconStyle {
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::Minimal => "minimal",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "monochrome" | "vector" => Self::Minimal,
+            _ => Self::Windows,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconSizePreset {
+    Compact,
+    Default,
+    Large,
+}
+
+impl IconSizePreset {
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Compact => 0.84,
+            Self::Default => 1.0,
+            Self::Large => 1.22,
+        }
+    }
+
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Default => "default",
+            Self::Large => "large",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compact" | "small" => Self::Compact,
+            "large" | "big" => Self::Large,
+            _ => Self::Default,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowDensity {
+    Compact,
+    Default,
+    Relaxed,
+}
+
+impl RowDensity {
+    pub fn list_row_height(self) -> f32 {
+        match self {
+            Self::Compact => 28.0,
+            Self::Default => LIST_ROW_HEIGHT,
+            Self::Relaxed => 40.0,
+        }
+    }
+
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Default => "default",
+            Self::Relaxed => "relaxed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compact" => Self::Compact,
+            "relaxed" | "spacious" => Self::Relaxed,
+            _ => Self::Default,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AppSettings {
+    pub selection_accent: SelectionAccent,
+    pub icon_style: IconStyle,
+    pub icon_size: IconSizePreset,
+    pub row_density: RowDensity,
+    pub show_thumbnails: bool,
+    pub show_hidden: bool,
+    pub show_extensions: bool,
+    pub show_file_sizes: bool,
+    pub show_folder_sizes: bool,
+    pub show_tags: bool,
+    pub show_sidebar_drive_storage: bool,
+    pub open_tabs_in_dual_pane: bool,
+    pub ctx_open_in_new_pane: bool,
+    pub hidden_qa_paths: Vec<std::path::PathBuf>,
+    pub pinned_qa_paths: Vec<std::path::PathBuf>,
+    pub hidden_recent_paths: Vec<std::path::PathBuf>,
+    pub hidden_sidebar_ids: Vec<String>,
+    pub pinned_sidebar_paths: Vec<std::path::PathBuf>,
+    pub saved_network_locations: Vec<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            selection_accent: SelectionAccent::White,
+            icon_style: IconStyle::Windows,
+            icon_size: IconSizePreset::Default,
+            row_density: RowDensity::Default,
+            show_thumbnails: true,
+            show_hidden: false,
+            show_extensions: true,
+            show_file_sizes: true,
+            show_folder_sizes: true,
+            show_tags: false,
+            show_sidebar_drive_storage: false,
+            open_tabs_in_dual_pane: false,
+            ctx_open_in_new_pane: true,
+            hidden_qa_paths: Vec::new(),
+            pinned_qa_paths: Vec::new(),
+            hidden_recent_paths: Vec::new(),
+            hidden_sidebar_ids: Vec::new(),
+            pinned_sidebar_paths: Vec::new(),
+            saved_network_locations: Vec::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    fn path() -> std::path::PathBuf {
+        std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("Velum")
+            .join("settings.ini")
+    }
+
+    pub fn load() -> Self {
+        let mut s = Self::default();
+        let Ok(content) = std::fs::read_to_string(Self::path()) else {
+            return s;
+        };
+        for line in content.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let val = v.trim();
+                match k.trim() {
+                    "selection_accent" => s.selection_accent = SelectionAccent::parse(val),
+                    "icon_style" => s.icon_style = IconStyle::parse(val),
+                    "icon_size" => s.icon_size = IconSizePreset::parse(val),
+                    "row_density" => s.row_density = RowDensity::parse(val),
+                    "show_thumbnails" => s.show_thumbnails = val != "0",
+                    "show_hidden" => s.show_hidden = val == "1",
+                    "show_extensions" => s.show_extensions = val != "0",
+                    "show_file_sizes" => s.show_file_sizes = val != "0",
+                    "show_folder_sizes" => s.show_folder_sizes = val != "0",
+                    "show_tags" => s.show_tags = val == "1",
+                    "show_sidebar_drive_storage" => s.show_sidebar_drive_storage = val == "1",
+                    "open_tabs_in_dual_pane" => s.open_tabs_in_dual_pane = val == "1",
+                    "ctx_open_in_new_pane" => s.ctx_open_in_new_pane = val != "0",
+                    "hidden_qa_path" if !val.is_empty() => s.hidden_qa_paths.push(std::path::PathBuf::from(val)),
+                    "pinned_qa_path" if !val.is_empty() => s.pinned_qa_paths.push(std::path::PathBuf::from(val)),
+                    "hidden_recent_path" if !val.is_empty() => s.hidden_recent_paths.push(std::path::PathBuf::from(val)),
+                    "hidden_sidebar_id" if !val.is_empty() => s.hidden_sidebar_ids.push(val.to_string()),
+                    "pinned_sidebar_path" if !val.is_empty() => s.pinned_sidebar_paths.push(std::path::PathBuf::from(val)),
+                    "saved_network" if !val.is_empty() => s.saved_network_locations.push(val.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let p = Self::path();
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut body = format!(
+            "selection_accent={}\nicon_style={}\nicon_size={}\nrow_density={}\nshow_thumbnails={}\nshow_hidden={}\nshow_extensions={}\nshow_file_sizes={}\nshow_folder_sizes={}\nshow_tags={}\nshow_sidebar_drive_storage={}\nopen_tabs_in_dual_pane={}\nctx_open_in_new_pane={}\n",
+            self.selection_accent.serialize(),
+            self.icon_style.serialize(),
+            self.icon_size.serialize(),
+            self.row_density.serialize(),
+            if self.show_thumbnails { 1 } else { 0 },
+            if self.show_hidden { 1 } else { 0 },
+            if self.show_extensions { 1 } else { 0 },
+            if self.show_file_sizes { 1 } else { 0 },
+            if self.show_folder_sizes { 1 } else { 0 },
+            if self.show_tags { 1 } else { 0 },
+            if self.show_sidebar_drive_storage { 1 } else { 0 },
+            if self.open_tabs_in_dual_pane { 1 } else { 0 },
+            if self.ctx_open_in_new_pane { 1 } else { 0 },
+        );
+        for p in &self.hidden_qa_paths {
+            body.push_str(&format!("hidden_qa_path={}\n", p.to_string_lossy()));
+        }
+        for p in &self.pinned_qa_paths {
+            body.push_str(&format!("pinned_qa_path={}\n", p.to_string_lossy()));
+        }
+        for p in &self.hidden_recent_paths {
+            body.push_str(&format!("hidden_recent_path={}\n", p.to_string_lossy()));
+        }
+        for id in &self.hidden_sidebar_ids {
+            body.push_str(&format!("hidden_sidebar_id={id}\n"));
+        }
+        for p in &self.pinned_sidebar_paths {
+            body.push_str(&format!("pinned_sidebar_path={}\n", p.to_string_lossy()));
+        }
+        for net in &self.saved_network_locations {
+            body.push_str(&format!("saved_network={net}\n"));
+        }
+        let _ = std::fs::write(p, body);
+    }
+}
+
+pub const ACCENT_RED: Color = Color::rgb(0xef, 0x44, 0x44);
+pub const ACCENT_RED_BG: Color = Color::rgba(239, 68, 68, 0.15);
+pub const ACCENT_AMBER: Color = Color::rgb(0xd9, 0x77, 0x06);
+pub const ACCENT_GREEN: Color = Color::rgb(0x16, 0xa3, 0x4a);
+pub const ACCENT_CYAN: Color = Color::rgb(0x02, 0x84, 0xc7);
+pub const ACCENT_PURPLE: Color = Color::rgb(0x93, 0x33, 0xea);
+
+pub const SIDEBAR_WIDTH_OPEN: f32 = 220.0;
+pub const SIDEBAR_WIDTH_COLLAPSED: f32 = 56.0;
+pub const TAB_BAR_HEIGHT: f32 = 38.0;
+pub const TOOLBAR_HEIGHT: f32 = 44.0;
+pub const SUBTOOLBAR_HEIGHT: f32 = 36.0;
+pub const STATUS_BAR_HEIGHT: f32 = 28.0;
+pub const PREVIEW_PANE_WIDTH: f32 = 288.0;
+pub const LIST_HEADER_HEIGHT: f32 = 30.0;
+pub const LIST_ROW_HEIGHT: f32 = 34.0;
+pub const MILLER_COL_WIDTH: f32 = 240.0;
+pub const MILLER_ROW_HEIGHT: f32 = 28.0;
+pub const GRID_CELL_MIN_W: f32 = 132.0;
+pub const GRID_CELL_H: f32 = 118.0;
+
+pub mod icons {
+    pub const HOME: &str = "\u{E80F}";
+    pub const MONITOR: &str = "\u{E7F4}";
+    pub const DOWNLOAD: &str = "\u{E896}";
+    pub const DOCUMENT: &str = "\u{E8A5}";
+    pub const IMAGE: &str = "\u{EB9F}";
+    pub const TRASH: &str = "\u{E74D}";
+    pub const DRIVE: &str = "\u{EDA2}";
+    pub const MAP_DRIVE: &str = "\u{E8CE}";
+    pub const FOLDER: &str = "\u{E8B7}";
+    pub const FOLDER_OPEN: &str = "\u{E838}";
+    pub const CLOUD: &str = "\u{E753}";
+    pub const GLOBE: &str = "\u{E774}";
+    pub const TAG: &str = "\u{E8EC}";
+    pub const PANEL_LEFT_CLOSE: &str = "\u{EA5C}";
+    pub const PANEL_LEFT_OPEN: &str = "\u{EA5B}";
+    pub const PLUS: &str = "\u{E710}";
+    pub const MINUS: &str = "\u{E921}";
+    pub const MAXIMIZE: &str = "\u{E922}";
+    pub const RESTORE: &str = "\u{E923}";
+    pub const CLOSE: &str = "\u{E8BB}";
+    pub const CHEVRON_LEFT: &str = "\u{E76B}";
+    pub const CHEVRON_RIGHT: &str = "\u{E76C}";
+    pub const CHEVRON_DOWN: &str = "\u{E70D}";
+    pub const CHEVRON_UP: &str = "\u{E70E}";
+    pub const COPY: &str = "\u{E8C8}";
+    pub const CUT: &str = "\u{E8C6}";
+    pub const PASTE: &str = "\u{E77F}";
+    pub const RENAME: &str = "\u{E8AC}";
+    pub const SHARE: &str = "\u{E72D}";
+    pub const ARCHIVE: &str = "\u{F012}";
+    pub const SEARCH: &str = "\u{E721}";
+    pub const SORT: &str = "\u{E8CB}";
+    pub const LIST: &str = "\u{EA37}";
+    pub const GRID: &str = "\u{F0E2}";
+    pub const COLUMNS: &str = "\u{E737}";
+    pub const MORE: &str = "\u{E712}";
+    pub const PREVIEW: &str = "\u{E8A0}";
+    pub const SPLIT: &str = "\u{E726}";
+    pub const CODE: &str = "\u{E943}";
+    pub const VIDEO: &str = "\u{E714}";
+    pub const AUDIO: &str = "\u{E8D6}";
+    pub const FILE: &str = "\u{E7C3}";
+    pub const GIT_BRANCH: &str = "\u{E8AD}";
+    pub const SYNC: &str = "\u{E895}";
+    pub const REFRESH: &str = "\u{E72C}";
+    pub const UPLOAD: &str = "\u{E898}";
+    pub const TERMINAL: &str = "\u{E756}";
+    pub const CHECK: &str = "\u{E73E}";
+    pub const COMMAND: &str = "\u{E756}";
+    pub const PIN: &str = "\u{E718}";
+    pub const UNPIN: &str = "\u{E77A}";
+    pub const OPEN_WITH: &str = "\u{E7AC}";
+    pub const OPEN_NEW_WINDOW: &str = "\u{E8A7}";
+    pub const SELECT_ALL: &str = "\u{E8B3}";
+    pub const CLEAR_SELECTION: &str = "\u{E8E6}";
+    pub const SHIELD: &str = "\u{EA18}";
+    pub const LINK: &str = "\u{E71B}";
+    pub const INFO: &str = "\u{E946}";
+    pub const GEAR: &str = "\u{E713}";
+    pub const SUN: &str = "\u{E706}";
+    pub const MOON: &str = "\u{E708}";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_accent_roundtrip_and_palette() {
+        assert_eq!(SelectionAccent::parse_hex("#E5E7EB"), Some(SelectionAccent::Custom(0xE5, 0xE7, 0xEB)));
+        assert_eq!(SelectionAccent::parse_hex("06b6d4"), Some(SelectionAccent::Custom(0x06, 0xB6, 0xD4)));
+        assert_eq!(SelectionAccent::parse_hex("#FFF"), None);
+        assert_eq!(SelectionAccent::parse(&SelectionAccent::Cyan.serialize()), SelectionAccent::Cyan);
+        assert_eq!(
+            SelectionAccent::parse(&SelectionAccent::Custom(18, 52, 86).serialize()),
+            SelectionAccent::Custom(18, 52, 86)
+        );
+        let dark = Palette::dark_mica();
+        let custom = dark.with_selection_accent(SelectionAccent::Custom(255, 255, 255));
+        assert!(custom.bg_selected.r > 0.9 && custom.bg_selected.a > 0.05);
+    }
+}

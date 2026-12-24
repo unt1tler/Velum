@@ -1,0 +1,1378 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use windows::Win32::Foundation::{GENERIC_READ, HMODULE, HWND};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED,
+    D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteFontCollection, IDWriteInlineObject, IDWriteTextFormat,
+    IDWriteTextLayout,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
+    IDXGISurface, IDXGISwapChain1,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    GetDIBits, GetObjectW, HBITMAP,
+};
+use windows::Win32::UI::WindowsAndMessaging::HICON;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder, IWICBitmapSource,
+    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
+use windows::core::{Interface, PCWSTR, w};
+
+use crate::platform::to_wide_null;
+use crate::theme::Color;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+
+    pub fn inset(&self, dx: f32, dy: f32) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            w: (self.w - dx * 2.0).max(0.0),
+            h: (self.h - dy * 2.0).max(0.0),
+        }
+    }
+
+    fn to_d2d(self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: self.x,
+            top: self.y,
+            right: self.x + self.w,
+            bottom: self.y + self.h,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FontKey {
+    Ui105Semi,
+    Ui11,
+    Ui115,
+    Ui12,
+    Ui12Medium,
+    Ui125,
+    Ui125Semi,
+    Ui13,
+    Ui14Semi,
+    Mono11,
+    Mono115,
+    Mono12,
+    Mono13,
+    Icon10,
+    Icon12,
+    Icon14,
+    Icon16,
+    Icon22,
+    Icon32,
+    Icon44,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+pub struct FontNames {
+    pub ui: Vec<u16>,
+    pub mono: Vec<u16>,
+    pub icon: Vec<u16>,
+}
+
+pub struct Renderer {
+    hwnd: HWND,
+    d3d_device: ID3D11Device,
+    _d3d_ctx: ID3D11DeviceContext,
+    swapchain: IDXGISwapChain1,
+    dcomp_device: IDCompositionDevice,
+    _dcomp_target: IDCompositionTarget,
+    _dcomp_visual: IDCompositionVisual,
+    d2d_factory: ID2D1Factory1,
+    _d2d_device: ID2D1Device,
+    d2d_ctx: ID2D1DeviceContext,
+    dwrite: IDWriteFactory,
+    wic: IWICImagingFactory,
+    brush: ID2D1SolidColorBrush,
+    _stroke_round: ID2D1StrokeStyle,
+    fonts: HashMap<FontKey, IDWriteTextFormat>,
+    ellipsis_trim: HashMap<FontKey, IDWriteInlineObject>,
+    pub font_names: FontNames,
+    width_px: u32,
+    height_px: u32,
+    dpi: f32,
+}
+
+impl Renderer {
+    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> Result<Self, windows::core::Error> {
+        unsafe {
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+
+            let font_names = detect_fonts(&dwrite);
+
+            let (d3d_device, d3d_ctx, swapchain, dcomp_device, dcomp_target, dcomp_visual, d2d_device, d2d_ctx) =
+                create_device_resources(hwnd, &d2d_factory, width_px.max(1), height_px.max(1), dpi)?;
+
+            let rt: ID2D1RenderTarget = d2d_ctx.cast()?;
+            let brush = rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                None,
+            )?;
+
+            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            let stroke_round: ID2D1StrokeStyle = d2d_factory.CreateStrokeStyle(&stroke_props, None)?.into();
+
+            let mut renderer = Self {
+                hwnd,
+                d3d_device,
+                _d3d_ctx: d3d_ctx,
+                swapchain,
+                dcomp_device,
+                _dcomp_target: dcomp_target,
+                _dcomp_visual: dcomp_visual,
+                d2d_factory,
+                _d2d_device: d2d_device,
+                d2d_ctx,
+                dwrite,
+                wic,
+                brush,
+                _stroke_round: stroke_round,
+                fonts: HashMap::new(),
+                ellipsis_trim: HashMap::new(),
+                font_names,
+                width_px: width_px.max(1),
+                height_px: height_px.max(1),
+                dpi,
+            };
+            renderer.init_fonts()?;
+            Ok(renderer)
+        }
+    }
+
+    fn init_fonts(&mut self) -> Result<(), windows::core::Error> {
+        use FontKey::*;
+        let specs = [
+            (Ui105Semi, false, false, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            (Ui11, false, false, 11.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Ui115, false, false, 11.5, DWRITE_FONT_WEIGHT_NORMAL),
+            (Ui12, false, false, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Ui12Medium, false, false, 12.0, DWRITE_FONT_WEIGHT_MEDIUM),
+            (Ui125, false, false, 12.5, DWRITE_FONT_WEIGHT_NORMAL),
+            (Ui125Semi, false, false, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            (Ui13, false, false, 13.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Ui14Semi, false, false, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            (Mono11, true, false, 11.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Mono115, true, false, 11.5, DWRITE_FONT_WEIGHT_NORMAL),
+            (Mono12, true, false, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Mono13, true, false, 12.5, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon10, false, true, 10.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon12, false, true, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon14, false, true, 14.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon16, false, true, 16.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon22, false, true, 22.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon32, false, true, 32.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon44, false, true, 44.0, DWRITE_FONT_WEIGHT_NORMAL),
+        ];
+
+        unsafe {
+            for (key, is_mono, is_icon, size, weight) in specs {
+                let family = if is_icon {
+                    self.font_names.icon.as_ptr()
+                } else if is_mono {
+                    self.font_names.mono.as_ptr()
+                } else {
+                    self.font_names.ui.as_ptr()
+                };
+                let fmt = self.dwrite.CreateTextFormat(
+                    PCWSTR(family),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-us"),
+                )?;
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let ellipsis = self.dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trimming, Some(&ellipsis));
+                self.ellipsis_trim.insert(key, ellipsis);
+                self.fonts.insert(key, fmt);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        self.dpi = dpi;
+        if w == self.width_px && h == self.height_px {
+            unsafe {
+                self.d2d_ctx.SetDpi(dpi, dpi);
+            }
+            return;
+        }
+        self.width_px = w;
+        self.height_px = h;
+        unsafe {
+            self.d2d_ctx.SetTarget(None);
+            if self
+                .swapchain
+                .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())
+                .is_ok()
+            {
+                let _ = bind_swapchain_target(&self.swapchain, &self.d2d_ctx, dpi);
+                let _ = self.dcomp_device.Commit();
+            } else {
+                self.recreate();
+            }
+        }
+    }
+
+    pub fn recreate(&mut self) {
+        if let Ok((d3d_device, d3d_ctx, swapchain, dcomp_device, dcomp_target, dcomp_visual, d2d_device, d2d_ctx)) = create_device_resources(
+            self.hwnd,
+            &self.d2d_factory,
+            self.width_px,
+            self.height_px,
+            self.dpi,
+        ) {
+            self.d3d_device = d3d_device;
+            self._d3d_ctx = d3d_ctx;
+            self.swapchain = swapchain;
+            self.dcomp_device = dcomp_device;
+            self._dcomp_target = dcomp_target;
+            self._dcomp_visual = dcomp_visual;
+            self._d2d_device = d2d_device;
+            self.d2d_ctx = d2d_ctx;
+            unsafe {
+                if let Ok(rt) = self.d2d_ctx.cast::<ID2D1RenderTarget>() {
+                    if let Ok(b) = rt.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                        None,
+                    ) {
+                        self.brush = b;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn begin_draw(&self, clear: Color) {
+        unsafe {
+            self.d2d_ctx.BeginDraw();
+            self.d2d_ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.d2d_ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.d2d_ctx.Clear(Some(&to_d2d_color(clear)));
+        }
+    }
+
+    pub fn set_cleartype(&self, enabled: bool) {
+        unsafe {
+            self.d2d_ctx.SetTextAntialiasMode(if enabled {
+                D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+            } else {
+                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+            });
+        }
+    }
+
+    pub fn end_draw(&mut self) {
+        unsafe {
+            let hr_end = self.d2d_ctx.EndDraw(None, None);
+            let hr_pres = self.swapchain.Present(1, DXGI_PRESENT(0));
+            if hr_end.is_err()
+                || hr_pres == DXGI_ERROR_DEVICE_REMOVED
+                || hr_pres == DXGI_ERROR_DEVICE_RESET
+            {
+                let _ = self.d3d_device.GetDeviceRemovedReason();
+                self.recreate();
+            }
+        }
+    }
+
+    #[inline]
+    fn set_color(&self, color: Color) {
+        unsafe {
+            self.brush.SetColor(&to_d2d_color(color));
+        }
+    }
+
+    pub fn fill_rect(&self, rect: Rect, color: Color) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            self.set_color(color);
+            self.d2d_ctx.FillRectangle(&rect.to_d2d(), &self.brush);
+        }
+    }
+
+    pub fn stroke_rect(&self, rect: Rect, color: Color, width: f32) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            self.set_color(color);
+            let half = width * 0.5;
+            let r = D2D_RECT_F {
+                left: rect.x + half,
+                top: rect.y + half,
+                right: rect.x + rect.w - half,
+                bottom: rect.y + rect.h - half,
+            };
+            self.d2d_ctx.DrawRectangle(&r, &self.brush, width, None);
+        }
+    }
+
+    pub fn fill_rounded_rect(&self, rect: Rect, radius: f32, color: Color) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            self.set_color(color);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect.to_d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.d2d_ctx.FillRoundedRectangle(&rr, &self.brush);
+        }
+    }
+
+    pub fn stroke_rounded_rect(&self, rect: Rect, radius: f32, color: Color, width: f32) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            self.set_color(color);
+            let half = width * 0.5;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.x + half,
+                    top: rect.y + half,
+                    right: rect.x + rect.w - half,
+                    bottom: rect.y + rect.h - half,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.d2d_ctx.DrawRoundedRectangle(&rr, &self.brush, width, None);
+        }
+    }
+
+    pub fn fill_ellipse(&self, cx: f32, cy: f32, rx: f32, ry: f32, color: Color) {
+        if rx <= 0.0 || ry <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            self.set_color(color);
+            let el = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: rx,
+                radiusY: ry,
+            };
+            self.d2d_ctx.FillEllipse(&el, &self.brush);
+        }
+    }
+
+    pub fn stroke_ellipse(&self, cx: f32, cy: f32, rx: f32, ry: f32, color: Color, width: f32) {
+        if rx <= 0.0 || ry <= 0.0 || color.a <= 0.0 || width <= 0.0 {
+            return;
+        }
+        unsafe {
+            self.set_color(color);
+            let el = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: rx,
+                radiusY: ry,
+            };
+            self.d2d_ctx.DrawEllipse(&el, &self.brush, width, None);
+        }
+    }
+
+    pub fn fill_polygon(&self, pts: &[(f32, f32)], color: Color) {
+        if pts.len() < 3 || color.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            let Ok(geom) = self.d2d_factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geom.Open() else {
+                return;
+            };
+            sink.BeginFigure(D2D_POINT_2F { x: pts[0].0, y: pts[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
+            for &(px, py) in &pts[1..] {
+                sink.AddLine(D2D_POINT_2F { x: px, y: py });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.set_color(color);
+                self.d2d_ctx.FillGeometry(&geom, &self.brush, None);
+            }
+        }
+    }
+
+    pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) {
+        unsafe {
+            self.set_color(color);
+            self.d2d_ctx.DrawLine(
+                D2D_POINT_2F { x: x1, y: y1 },
+                D2D_POINT_2F { x: x2, y: y2 },
+                &self.brush,
+                width,
+                None,
+            );
+        }
+    }
+
+    pub fn draw_round_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) {
+        if color.a <= 0.0 || width <= 0.0 {
+            return;
+        }
+        unsafe {
+            self.set_color(color);
+            self.d2d_ctx.DrawLine(
+                D2D_POINT_2F { x: x1, y: y1 },
+                D2D_POINT_2F { x: x2, y: y2 },
+                &self.brush,
+                width,
+                &self._stroke_round,
+            );
+        }
+    }
+
+    pub fn stroke_polyline(&self, pts: &[(f32, f32)], color: Color, width: f32) {
+        if pts.len() < 2 || color.a <= 0.0 || width <= 0.0 {
+            return;
+        }
+        unsafe {
+            let Ok(geom) = self.d2d_factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geom.Open() else {
+                return;
+            };
+            sink.BeginFigure(D2D_POINT_2F { x: pts[0].0, y: pts[0].1 }, D2D1_FIGURE_BEGIN_HOLLOW);
+            for &(px, py) in &pts[1..] {
+                sink.AddLine(D2D_POINT_2F { x: px, y: py });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                self.set_color(color);
+                self.d2d_ctx.DrawGeometry(&geom, &self.brush, width, &self._stroke_round);
+            }
+        }
+    }
+
+    pub fn draw_active_tab_shape(&self, rect: Rect, radius: f32, is_first: bool, color: Color) {
+        unsafe {
+            let Ok(geom) = self.d2d_factory.CreatePathGeometry() else {
+                self.fill_rounded_rect(rect, radius, color);
+                return;
+            };
+            let Ok(sink) = geom.Open() else {
+                return;
+            };
+
+            let x0 = rect.x;
+            let y0 = rect.y;
+            let x1 = rect.x + rect.w;
+            let y1 = rect.y + rect.h;
+            let r = radius.min(rect.w * 0.35).min(rect.h * 0.45);
+            let k = r * 0.55228;
+
+            if is_first {
+                sink.BeginFigure(D2D_POINT_2F { x: x0, y: y1 }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(D2D_POINT_2F { x: x0, y: y0 });
+                sink.AddLine(D2D_POINT_2F { x: x1 - r, y: y0 });
+            } else {
+                sink.BeginFigure(D2D_POINT_2F { x: x0 - r, y: y1 }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F { x: x0 - r + k, y: y1 },
+                    point2: D2D_POINT_2F { x: x0, y: y1 - r + k },
+                    point3: D2D_POINT_2F { x: x0, y: y1 - r },
+                });
+                sink.AddLine(D2D_POINT_2F { x: x0, y: y0 + r });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F { x: x0, y: y0 + r - k },
+                    point2: D2D_POINT_2F { x: x0 + r - k, y: y0 },
+                    point3: D2D_POINT_2F { x: x0 + r, y: y0 },
+                });
+                sink.AddLine(D2D_POINT_2F { x: x1 - r, y: y0 });
+            }
+
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: x1 - r + k, y: y0 },
+                point2: D2D_POINT_2F { x: x1, y: y0 + r - k },
+                point3: D2D_POINT_2F { x: x1, y: y0 + r },
+            });
+            sink.AddLine(D2D_POINT_2F { x: x1, y: y1 - r });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: x1, y: y1 - r + k },
+                point2: D2D_POINT_2F { x: x1 + r - k, y: y1 },
+                point3: D2D_POINT_2F { x: x1 + r, y: y1 },
+            });
+
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            self.set_color(color);
+            self.d2d_ctx.FillGeometry(&geom, &self.brush, None);
+        }
+    }
+
+    pub fn draw_active_tab_border(
+        &self,
+        bar: Rect,
+        rect: Rect,
+        radius: f32,
+        is_first: bool,
+        color: Color,
+        width: f32,
+    ) {
+        if color.a <= 0.0 || width <= 0.0 {
+            return;
+        }
+        unsafe {
+            let Ok(geom) = self.d2d_factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geom.Open() else {
+                return;
+            };
+
+            let by = bar.y + bar.h - 0.5;
+            let ty = rect.y + 0.5;
+            let lx = rect.x + 0.5;
+            let rx = rect.x + rect.w - 0.5;
+            let r = radius.min(rect.w * 0.35).min((by - ty) * 0.45);
+            let k = r * 0.55228;
+            let bar_r = bar.x + bar.w;
+
+            if is_first {
+                sink.BeginFigure(D2D_POINT_2F { x: bar.x, y: ty }, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(D2D_POINT_2F { x: rx - r, y: ty });
+            } else {
+                sink.BeginFigure(D2D_POINT_2F { x: bar.x, y: by }, D2D1_FIGURE_BEGIN_HOLLOW);
+                if lx - r > bar.x {
+                    sink.AddLine(D2D_POINT_2F { x: lx - r, y: by });
+                }
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F { x: lx - r + k, y: by },
+                    point2: D2D_POINT_2F { x: lx, y: by - r + k },
+                    point3: D2D_POINT_2F { x: lx, y: by - r },
+                });
+                sink.AddLine(D2D_POINT_2F { x: lx, y: ty + r });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F { x: lx, y: ty + r - k },
+                    point2: D2D_POINT_2F { x: lx + r - k, y: ty },
+                    point3: D2D_POINT_2F { x: lx + r, y: ty },
+                });
+                sink.AddLine(D2D_POINT_2F { x: rx - r, y: ty });
+            }
+
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: rx - r + k, y: ty },
+                point2: D2D_POINT_2F { x: rx, y: ty + r - k },
+                point3: D2D_POINT_2F { x: rx, y: ty + r },
+            });
+            sink.AddLine(D2D_POINT_2F { x: rx, y: by - r });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: rx, y: by - r + k },
+                point2: D2D_POINT_2F { x: rx + r - k, y: by },
+                point3: D2D_POINT_2F { x: rx + r, y: by },
+            });
+            if bar_r > rx + r {
+                sink.AddLine(D2D_POINT_2F { x: bar_r, y: by });
+            }
+
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                self.set_color(color);
+                self.d2d_ctx.DrawGeometry(&geom, &self.brush, width, None);
+            }
+        }
+    }
+
+    pub fn draw_velum_logo(&self, rect: Rect, color: Color) {
+        let s = (rect.w.min(rect.h)) / 24.0;
+        let ox = rect.x + (rect.w - 24.0 * s) * 0.5;
+        let oy = rect.y + (rect.h - 24.0 * s) * 0.5;
+        let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(ox + x * s, oy + y * s, w * s, h * s);
+
+        self.fill_rounded_rect(r(6.0, 3.0, 12.0, 3.0), 1.5 * s, color.with_alpha(color.a * 0.28));
+        self.fill_rounded_rect(r(4.0, 7.0, 16.0, 3.0), 1.5 * s, color.with_alpha(color.a * 0.58));
+
+        unsafe {
+            let Ok(geom) = self.d2d_factory.CreatePathGeometry() else {
+                self.fill_rounded_rect(r(2.0, 11.0, 20.0, 10.0), 3.0 * s, color);
+                return;
+            };
+            let Ok(sink) = geom.Open() else {
+                return;
+            };
+            sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+
+            let bx = ox + 2.0 * s;
+            let by = oy + 11.0 * s;
+            let bw = 20.0 * s;
+            let bh = 10.0 * s;
+            let tr = 2.0 * s;
+            let br = 4.0 * s;
+            let kt = tr * 0.55228;
+            let kb = br * 0.55228;
+
+            sink.BeginFigure(D2D_POINT_2F { x: bx, y: by + tr }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: bx, y: by + tr - kt },
+                point2: D2D_POINT_2F { x: bx + tr - kt, y: by },
+                point3: D2D_POINT_2F { x: bx + tr, y: by },
+            });
+            sink.AddLine(D2D_POINT_2F { x: bx + bw - tr, y: by });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: bx + bw - tr + kt, y: by },
+                point2: D2D_POINT_2F { x: bx + bw, y: by + tr - kt },
+                point3: D2D_POINT_2F { x: bx + bw, y: by + tr },
+            });
+            sink.AddLine(D2D_POINT_2F { x: bx + bw, y: by + bh - br });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: bx + bw, y: by + bh - br + kb },
+                point2: D2D_POINT_2F { x: bx + bw - br + kb, y: by + bh },
+                point3: D2D_POINT_2F { x: bx + bw - br, y: by + bh },
+            });
+            sink.AddLine(D2D_POINT_2F { x: bx + br, y: by + bh });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: bx + br - kb, y: by + bh },
+                point2: D2D_POINT_2F { x: bx, y: by + bh - br + kb },
+                point3: D2D_POINT_2F { x: bx, y: by + bh - br },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+            let px = ox + 8.0 * s;
+            let py = oy + 15.25 * s;
+            let pw = 8.0 * s;
+            let ph = 1.5 * s;
+            let pr = 0.75 * s;
+            let kp = pr * 0.55228;
+            sink.BeginFigure(D2D_POINT_2F { x: px, y: py + pr }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: px, y: py + pr - kp },
+                point2: D2D_POINT_2F { x: px + pr - kp, y: py },
+                point3: D2D_POINT_2F { x: px + pr, y: py },
+            });
+            sink.AddLine(D2D_POINT_2F { x: px + pw - pr, y: py });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: px + pw - pr + kp, y: py },
+                point2: D2D_POINT_2F { x: px + pw, y: py + pr - kp },
+                point3: D2D_POINT_2F { x: px + pw, y: py + pr },
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: px + pw, y: py + ph - pr + kp },
+                point2: D2D_POINT_2F { x: px + pw - pr + kp, y: py + ph },
+                point3: D2D_POINT_2F { x: px + pw - pr, y: py + ph },
+            });
+            sink.AddLine(D2D_POINT_2F { x: px + pr, y: py + ph });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: px + pr - kp, y: py + ph },
+                point2: D2D_POINT_2F { x: px, y: py + ph - pr + kp },
+                point3: D2D_POINT_2F { x: px, y: py + pr },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+            if sink.Close().is_ok() {
+                self.set_color(color);
+                self.d2d_ctx.FillGeometry(&geom, &self.brush, None);
+            }
+        }
+    }
+
+    pub fn push_clip(&self, rect: Rect) {
+        unsafe {
+            self.d2d_ctx
+                .PushAxisAlignedClip(&rect.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.d2d_ctx.PopAxisAlignedClip();
+        }
+    }
+
+    pub fn draw_text(&self, text: &str, rect: Rect, font: FontKey, color: Color, align: TextAlign) {
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 || color.a <= 0.0 {
+            return;
+        }
+        let Some(fmt) = self.fonts.get(&font) else {
+            return;
+        };
+        unsafe {
+            let d_align = match align {
+                TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            };
+            let _ = fmt.SetTextAlignment(d_align);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            self.set_color(color);
+            self.d2d_ctx.DrawText(
+                &wide,
+                fmt,
+                &rect.to_d2d(),
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    pub fn draw_text_wrapped(&self, text: &str, rect: Rect, font: FontKey, color: Color) {
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let Some(fmt) = self.fonts.get(&font) else {
+            return;
+        };
+        unsafe {
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            self.set_color(color);
+            self.d2d_ctx.DrawText(
+                &wide,
+                fmt,
+                &rect.to_d2d(),
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+
+    pub fn measure_text(&self, text: &str, font: FontKey) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let Some(fmt) = self.fonts.get(&font) else {
+            return 0.0;
+        };
+        unsafe {
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            if let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 64.0) {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    return metrics.widthIncludingTrailingWhitespace;
+                }
+            }
+        }
+        text.len() as f32 * 7.0
+    }
+
+    pub fn create_single_line_layout(&self, text: &str, font: FontKey) -> Option<IDWriteTextLayout> {
+        let fmt = self.fonts.get(&font)?;
+        unsafe {
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            self.dwrite.CreateTextLayout(&wide, fmt, 8192.0, 64.0).ok()
+        }
+    }
+
+    pub fn caret_x_in_layout(layout: &IDWriteTextLayout, utf16_pos: u32) -> f32 {
+        unsafe {
+            let mut x = 0.0;
+            let mut y = 0.0;
+            let mut m = DWRITE_HIT_TEST_METRICS::default();
+            if layout
+                .HitTestTextPosition(utf16_pos, false, &mut x, &mut y, &mut m)
+                .is_ok()
+            {
+                return x;
+            }
+        }
+        0.0
+    }
+
+    pub fn hit_test_layout_x(layout: &IDWriteTextLayout, x: f32) -> u32 {
+        unsafe {
+            let mut trailing = false.into();
+            let mut inside = false.into();
+            let mut m = DWRITE_HIT_TEST_METRICS::default();
+            if layout
+                .HitTestPoint(x.max(0.0), 8.0, &mut trailing, &mut inside, &mut m)
+                .is_ok()
+            {
+                return if trailing.as_bool() {
+                    m.textPosition + m.length
+                } else {
+                    m.textPosition
+                };
+            }
+        }
+        0
+    }
+
+    pub fn draw_bitmap(&self, bmp: &ID2D1Bitmap1, dst: Rect, opacity: f32) {
+        let draw_dst = if dst.w <= 256.0 && dst.h <= 256.0 {
+            let scale = (self.dpi / 96.0).max(1.0);
+            let x0 = (dst.x * scale).round() / scale;
+            let y0 = (dst.y * scale).round() / scale;
+            let x1 = ((dst.x + dst.w) * scale).round() / scale;
+            let y1 = ((dst.y + dst.h) * scale).round() / scale;
+            Rect::new(x0, y0, (x1 - x0).max(1.0 / scale), (y1 - y0).max(1.0 / scale))
+        } else {
+            dst
+        };
+        unsafe {
+            let mode = if draw_dst.w <= 96.0 && draw_dst.h <= 96.0 {
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR
+            } else {
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR
+            };
+            self.d2d_ctx.DrawBitmap(
+                bmp,
+                Some(&draw_dst.to_d2d()),
+                opacity,
+                mode,
+                None,
+                None,
+            );
+        }
+    }
+
+    pub fn load_bitmap_from_path(&self, path: &Path, max_dim: u32) -> Option<ID2D1Bitmap1> {
+        unsafe {
+            let wide = to_wide_null(&path.to_string_lossy());
+            let decoder = self
+                .wic
+                .CreateDecoderFromFilename(
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnLoad,
+                )
+                .ok()?;
+            self.decode_wic_to_d2d(&decoder, max_dim)
+        }
+    }
+
+    pub fn load_bitmap_from_bytes(&self, bytes: &[u8], max_dim: u32) -> Option<ID2D1Bitmap1> {
+        if bytes.is_empty() {
+            return None;
+        }
+        unsafe {
+            let wic_stream = self.wic.CreateStream().ok()?;
+            wic_stream.InitializeFromMemory(bytes).ok()?;
+            let istream: IStream = wic_stream.cast().ok()?;
+            let decoder = self
+                .wic
+                .CreateDecoderFromStream(&istream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+                .ok()?;
+            self.decode_wic_to_d2d(&decoder, max_dim)
+        }
+    }
+
+    unsafe fn decode_wic_to_d2d(&self, decoder: &IWICBitmapDecoder, max_dim: u32) -> Option<ID2D1Bitmap1> {
+        unsafe {
+            let frame = decoder.GetFrame(0).ok()?;
+            let mut src_w = 0u32;
+            let mut src_h = 0u32;
+            frame.GetSize(&mut src_w, &mut src_h).ok()?;
+            if src_w == 0 || src_h == 0 {
+                return None;
+            }
+
+            let source: IWICBitmapSource = if src_w > max_dim || src_h > max_dim {
+                let scale = (max_dim as f32 / src_w as f32).min(max_dim as f32 / src_h as f32);
+                let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
+                let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
+                let scaler = self.wic.CreateBitmapScaler().ok()?;
+                scaler
+                    .Initialize(
+                        &frame,
+                        dst_w,
+                        dst_h,
+                        windows::Win32::Graphics::Imaging::WICBitmapInterpolationModeFant,
+                    )
+                    .ok()?;
+                scaler.cast().ok()?
+            } else {
+                frame.cast().ok()?
+            };
+
+            let converter = self.wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &source,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+
+            self.d2d_ctx.CreateBitmapFromWicBitmap(&converter, None).ok()
+        }
+    }
+
+    pub fn create_bitmap_from_hbitmap(&self, hbmp: HBITMAP) -> Option<ID2D1Bitmap1> {
+        unsafe {
+            let mut bm = BITMAP::default();
+            if GetObjectW(hbmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
+                return None;
+            }
+            let w = bm.bmWidth;
+            let h = bm.bmHeight.abs();
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+            let hdc = CreateCompatibleDC(None);
+            let res = GetDIBits(
+                hdc,
+                hbmp,
+                0,
+                h as u32,
+                Some(pixels.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            let _ = DeleteDC(hdc);
+            if res == 0 {
+                return None;
+            }
+
+            for px in pixels.chunks_exact_mut(4) {
+                let a = px[3] as u16;
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else if a < 255 {
+                    px[0] = ((px[0] as u16 * a) / 255) as u8;
+                    px[1] = ((px[1] as u16 * a) / 255) as u8;
+                    px[2] = ((px[2] as u16 * a) / 255) as u8;
+                }
+            }
+
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            self.d2d_ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w as u32,
+                        height: h as u32,
+                    },
+                    Some(pixels.as_ptr() as *const _),
+                    (w as u32) * 4,
+                    &props,
+                )
+                .ok()
+        }
+    }
+
+    pub fn create_bitmap_from_hicon(&self, hicon: HICON) -> Option<ID2D1Bitmap1> {
+        unsafe {
+            let wic_bmp = self.wic.CreateBitmapFromHICON(hicon).ok()?;
+            let converter = self.wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &wic_bmp,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+
+            let mut w = 0u32;
+            let mut h = 0u32;
+            if converter.GetSize(&mut w, &mut h).is_err() || w == 0 || h == 0 {
+                return None;
+            }
+
+            if w >= 128 && h >= 128 {
+                let stride = w * 4;
+                let mut pixels = vec![0u8; (stride * h) as usize];
+                if converter.CopyPixels(std::ptr::null(), stride, &mut pixels).is_ok() {
+                    let props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        ..Default::default()
+                    };
+                    if let Some((cropped, side)) = crop_jumbo_corner_icon(&pixels, w, h) {
+                        return self
+                            .d2d_ctx
+                            .CreateBitmap(
+                                D2D_SIZE_U { width: side, height: side },
+                                Some(cropped.as_ptr() as *const _),
+                                side * 4,
+                                &props,
+                            )
+                            .ok();
+                    }
+                    return self
+                        .d2d_ctx
+                        .CreateBitmap(
+                            D2D_SIZE_U { width: w, height: h },
+                            Some(pixels.as_ptr() as *const _),
+                            stride,
+                            &props,
+                        )
+                        .ok();
+                }
+            }
+
+            self.d2d_ctx.CreateBitmapFromWicBitmap(&converter, None).ok()
+        }
+    }
+
+    pub fn bitmap_size(bmp: &ID2D1Bitmap1) -> (f32, f32) {
+        unsafe {
+            let sz: D2D_SIZE_F = bmp.GetSize();
+            (sz.width, sz.height)
+        }
+    }
+}
+
+pub(crate) fn crop_jumbo_corner_icon(pixels: &[u8], w: u32, h: u32) -> Option<(Vec<u8>, u32)> {
+    let stride = (w as usize) * 4;
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+
+    for y in 0..h {
+        let row_off = (y as usize) * stride;
+        for x in 0..w {
+            let a = pixels[row_off + (x as usize) * 4 + 3];
+            if a > 4 {
+                found = true;
+                if x < min_x { min_x = x; }
+                if y < min_y { min_y = y; }
+                if x > max_x { max_x = x; }
+                if y > max_y { max_y = y; }
+            }
+        }
+    }
+
+    if !found || min_x >= w / 6 || min_y >= h / 6 || max_x >= w / 2 || max_y >= h / 2 {
+        return None;
+    }
+
+    let cw = max_x - min_x + 1;
+    let ch = max_y - min_y + 1;
+    let side = cw.max(ch);
+    let dst_x0 = (side - cw) / 2;
+    let dst_y0 = (side - ch) / 2;
+    let dst_stride = (side as usize) * 4;
+    let mut out = vec![0u8; dst_stride * (side as usize)];
+
+    for row in 0..ch {
+        let sy = (min_y + row) as usize;
+        let dy = (dst_y0 + row) as usize;
+        let s_off = sy * stride + (min_x as usize) * 4;
+        let d_off = dy * dst_stride + (dst_x0 as usize) * 4;
+        let bytes = (cw as usize) * 4;
+        out[d_off..d_off + bytes].copy_from_slice(&pixels[s_off..s_off + bytes]);
+    }
+    Some((out, side))
+}
+
+fn to_d2d_color(c: Color) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    }
+}
+
+fn detect_fonts(dwrite: &IDWriteFactory) -> FontNames {
+    unsafe {
+        let mut coll: Option<IDWriteFontCollection> = None;
+        let _ = dwrite.GetSystemFontCollection(&mut coll, false);
+        let pick = |candidates: &[&str], fallback: &str| -> Vec<u16> {
+            if let Some(ref c) = coll {
+                for name in candidates {
+                    let wide = to_wide_null(name);
+                    let mut idx = 0u32;
+                    let mut exists = false.into();
+                    if c.FindFamilyName(PCWSTR(wide.as_ptr()), &mut idx, &mut exists).is_ok()
+                        && exists.as_bool()
+                    {
+                        return wide;
+                    }
+                }
+            }
+            to_wide_null(fallback)
+        };
+        FontNames {
+            ui: pick(
+                &["Segoe UI Variable Text", "Inter", "Segoe UI"],
+                "Segoe UI",
+            ),
+            mono: pick(
+                &["Geist Mono", "JetBrains Mono", "Cascadia Mono", "Consolas"],
+                "Consolas",
+            ),
+            icon: pick(&["Segoe Fluent Icons", "Segoe MDL2 Assets"], "Segoe MDL2 Assets"),
+        }
+    }
+}
+
+fn create_device_resources(
+    hwnd: HWND,
+    d2d_factory: &ID2D1Factory1,
+    width_px: u32,
+    height_px: u32,
+    dpi: f32,
+) -> Result<
+    (
+        ID3D11Device,
+        ID3D11DeviceContext,
+        IDXGISwapChain1,
+        IDCompositionDevice,
+        IDCompositionTarget,
+        IDCompositionVisual,
+        ID2D1Device,
+        ID2D1DeviceContext,
+    ),
+    windows::core::Error,
+> {
+    unsafe {
+        let mut d3d_device: Option<ID3D11Device> = None;
+        let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
+        let feature_levels = [D3D_FEATURE_LEVEL_11_0];
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&feature_levels),
+            D3D11_SDK_VERSION,
+            Some(&mut d3d_device),
+            None,
+            Some(&mut d3d_ctx),
+        )?;
+        let d3d_device = d3d_device.unwrap();
+        let d3d_ctx = d3d_ctx.unwrap();
+
+        let dxgi_device: IDXGIDevice = d3d_device.cast()?;
+        let adapter = dxgi_device.GetAdapter()?;
+        let factory: IDXGIFactory2 = adapter.GetParent()?;
+
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width_px,
+            Height: height_px,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ..Default::default()
+        };
+
+        let swapchain = factory.CreateSwapChainForComposition(&d3d_device, &desc, None)?;
+        let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+        let dcomp_target = dcomp_device.CreateTargetForHwnd(hwnd, true)?;
+        let dcomp_visual = dcomp_device.CreateVisual()?;
+        dcomp_visual.SetContent(&swapchain)?;
+        dcomp_target.SetRoot(&dcomp_visual)?;
+        dcomp_device.Commit()?;
+
+        let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
+        let d2d_ctx = d2d_device.CreateDeviceContext(
+            windows::Win32::Graphics::Direct2D::D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+        )?;
+        bind_swapchain_target(&swapchain, &d2d_ctx, dpi)?;
+
+        Ok((
+            d3d_device,
+            d3d_ctx,
+            swapchain,
+            dcomp_device,
+            dcomp_target,
+            dcomp_visual,
+            d2d_device,
+            d2d_ctx,
+        ))
+    }
+}
+
+fn bind_swapchain_target(
+    swapchain: &IDXGISwapChain1,
+    d2d_ctx: &ID2D1DeviceContext,
+    dpi: f32,
+) -> Result<(), windows::core::Error> {
+    unsafe {
+        let surface: IDXGISurface = swapchain.GetBuffer(0)?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let target: ID2D1Bitmap1 = d2d_ctx.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+        d2d_ctx.SetTarget(&target);
+        d2d_ctx.SetDpi(dpi, dpi);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_rgba(w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let off = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                buf[off] = 10;
+                buf[off + 1] = 20;
+                buf[off + 2] = 30;
+                buf[off + 3] = 255;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn crop_jumbo_corner_icon_preserves_full_dpi_scaled_legacy_icons() {
+        let px125 = make_rgba(256, 256, 0, 0, 59, 59);
+        let (c125, s125) = crop_jumbo_corner_icon(&px125, 256, 256).expect("should crop 60x60");
+        assert_eq!(s125, 60);
+        assert_eq!(c125[((59 * 60 + 59) * 4) + 3], 255);
+
+        let px150 = make_rgba(256, 256, 0, 0, 71, 71);
+        let (_, s150) = crop_jumbo_corner_icon(&px150, 256, 256).expect("should crop 72x72");
+        assert_eq!(s150, 72);
+
+        let full = make_rgba(256, 256, 24, 16, 231, 239);
+        assert!(crop_jumbo_corner_icon(&full, 256, 256).is_none());
+
+        let centered_small = make_rgba(256, 256, 98, 98, 157, 157);
+        assert!(crop_jumbo_corner_icon(&centered_small, 256, 256).is_none());
+    }
+}

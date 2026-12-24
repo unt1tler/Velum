@@ -1,0 +1,968 @@
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMSBT_TABBEDWINDOW, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
+};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_CONTROL, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, DROPFILES, HDROP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, CS_DBLCLKS, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HICON, IMAGE_ICON, IsZoomed,
+    LR_SHARED, LoadCursorW, LoadImageW, NCCALCSIZE_PARAMS, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SetTimer,
+    KillTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, TranslateMessage, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NCRBUTTONDOWN, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
+    WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IDC_SIZEWE, IDC_SIZENS, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, MSG, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT,
+};
+use windows::core::{PCWSTR, w};
+
+pub const WM_VELUM_WAKE: u32 = WM_APP + 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_ANIM_ID: usize = 1;
+const CF_UNICODETEXT_U32: u32 = 13;
+const CF_HDROP_U32: u32 = 15;
+
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn post_wake() {
+    let raw = MAIN_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_VELUM_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Modifiers {
+    pub fn current() -> Self {
+        unsafe {
+            Self {
+                ctrl: (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0,
+                shift: (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0,
+                alt: (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+    Arrow,
+    Pointer,
+    Text,
+    ResizeEW,
+    ResizeNS,
+}
+
+#[derive(Clone, Debug)]
+pub enum PlatformEvent {
+    Resize { width: u32, height: u32, dpi: f32 },
+    DpiChanged { dpi: f32 },
+    Paint,
+    Wake,
+    AnimTick,
+    MouseMove { x: f32, y: f32, mods: Modifiers },
+    MouseLeave,
+    NonClientClick,
+    MouseDown { x: f32, y: f32, button: MouseButton, mods: Modifiers },
+    MouseDoubleClick { x: f32, y: f32, button: MouseButton, mods: Modifiers },
+    MouseUp { x: f32, y: f32, button: MouseButton, mods: Modifiers },
+    MouseWheel { x: f32, y: f32, delta_y: f32, delta_x: f32, mods: Modifiers },
+    KeyDown { vk: u16, mods: Modifiers },
+    Char { ch: char, mods: Modifiers },
+    DropFiles { x: f32, y: f32, paths: Vec<PathBuf> },
+    SystemThemeChanged { is_light: bool },
+    DeviceChange,
+}
+
+pub trait WindowHandler {
+    fn on_event(&mut self, window: &Window, event: PlatformEvent);
+    fn is_caption_area(&self, x: f32, y: f32) -> bool;
+    fn cursor_at(&self, x: f32, y: f32) -> CursorKind;
+    fn wants_animation(&self) -> bool;
+}
+
+pub struct Window {
+    pub hwnd: HWND,
+    pub dpi: f32,
+}
+
+impl Window {
+    pub fn client_size_px(&self) -> (u32, u32) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32)
+    }
+
+    pub fn client_size_dip(&self) -> (f32, f32) {
+        let (w, h) = self.client_size_px();
+        let scale = self.dpi / 96.0;
+        (w as f32 / scale, h as f32 / scale)
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.dpi / 96.0
+    }
+
+    pub fn is_maximized(&self) -> bool {
+        unsafe { IsZoomed(self.hwnd).as_bool() }
+    }
+
+    pub fn minimize(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+        }
+    }
+
+    pub fn toggle_maximize(&self) {
+        unsafe {
+            if IsZoomed(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+
+    pub fn close(&self) {
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    pub fn set_capture(&self) {
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+    }
+
+    pub fn release_capture(&self) {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+
+    pub fn request_paint(&self) {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn set_mica_dark_mode(&self, dark: bool) {
+        unsafe {
+            let val: i32 = if dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &val as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let backdrop = DWMSBT_TABBEDWINDOW;
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const _ as *const _,
+                std::mem::size_of_val(&backdrop) as u32,
+            );
+        }
+    }
+
+    pub fn window_rect_px(&self) -> RECT {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut rc);
+        }
+        rc
+    }
+
+    pub fn set_bounds_px(&self, rc: RECT, topmost: Option<bool>) {
+        let insert_after = match topmost {
+            Some(true) => Some(HWND_TOPMOST),
+            Some(false) => Some(HWND_NOTOPMOST),
+            None => None,
+        };
+        let mut flags = SWP_NOACTIVATE;
+        if insert_after.is_none() {
+            flags |= SWP_NOZORDER;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                insert_after,
+                rc.left,
+                rc.top,
+                (rc.right - rc.left).max(320),
+                (rc.bottom - rc.top).max(240),
+                flags,
+            );
+        }
+    }
+
+    pub fn monitor_rect_px(&self) -> RECT {
+        unsafe {
+            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                return mi.rcMonitor;
+            }
+        }
+        self.window_rect_px()
+    }
+}
+
+pub fn is_windows_light_theme() -> bool {
+    unsafe {
+        let mut val: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let res = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut size),
+        );
+        res.is_ok() && val != 0
+    }
+}
+
+struct WindowState<H: WindowHandler> {
+    handler: H,
+    dpi: f32,
+    anim_running: bool,
+    current_cursor: CursorKind,
+    tracking_leave: bool,
+}
+
+pub fn run_app<H: WindowHandler + 'static>(
+    title: &str,
+    width: i32,
+    height: i32,
+    init_handler: impl FnOnce(&Window) -> H,
+) {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let hinstance = GetModuleHandleW(None).unwrap();
+        let class_name = w!("VelumMainWindowClass");
+
+        let icon_big = LoadImageW(
+            Some(hinstance.into()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_SHARED,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default();
+        let icon_sm = LoadImageW(
+            Some(hinstance.into()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default();
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wnd_proc::<H>),
+            hInstance: hinstance.into(),
+            hIcon: icon_big,
+            hIconSm: icon_sm,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let title_w = to_wide_null(title);
+        let hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            class_name,
+            PCWSTR(title_w.as_ptr()),
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+            120,
+            80,
+            width,
+            height,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("Failed to create Velum window");
+
+        MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+
+        let dark: i32 = if is_windows_light_theme() { 0 } else { 1 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let backdrop = DWMSBT_TABBEDWINDOW;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as *const _,
+            std::mem::size_of_val(&backdrop) as u32,
+        );
+
+        DragAcceptFiles(hwnd, true);
+
+        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+        let win = Window { hwnd, dpi };
+        let handler = init_handler(&win);
+
+        let state = Box::new(WindowState {
+            handler,
+            dpi,
+            anim_running: false,
+            current_cursor: CursorKind::Arrow,
+            tracking_leave: false,
+        });
+        SetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA, Box::into_raw(state) as isize);
+
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+            as *mut WindowState<H>;
+        if !ptr.is_null() {
+            SetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+        }
+
+        MAIN_HWND.store(0, Ordering::Relaxed);
+        CoUninitialize();
+    }
+}
+
+unsafe extern "system" fn wnd_proc<H: WindowHandler>(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_CREATE {
+            return LRESULT(0);
+        }
+
+        if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+            let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+            if IsZoomed(hwnd).as_bool() {
+                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    params.rgrc[0] = mi.rcWork;
+                }
+            }
+            return LRESULT(0);
+        }
+
+        if msg == WM_GETMINMAXINFO {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = 400;
+            mmi.ptMinTrackSize.y = 340;
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+            }
+            return LRESULT(0);
+        }
+
+        if msg == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
+
+        if msg == WM_NCPAINT {
+            return LRESULT(0);
+        }
+
+        if msg == WM_NCACTIVATE {
+            return LRESULT(1);
+        }
+
+        let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+            as *mut WindowState<H>;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let state = &mut *ptr;
+        let win = Window { hwnd, dpi: state.dpi };
+        let scale = state.dpi / 96.0;
+
+        let sync_anim_timer = |state: &mut WindowState<H>| {
+            let want = state.handler.wants_animation();
+            if want && !state.anim_running {
+                SetTimer(Some(hwnd), TIMER_ANIM_ID, 8, None);
+                state.anim_running = true;
+            } else if !want && state.anim_running {
+                let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
+                state.anim_running = false;
+            }
+        };
+
+        match msg {
+            WM_NCHITTEST => {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let border = (6.0 * scale).round() as i32;
+
+                if !IsZoomed(hwnd).as_bool() {
+                    let left = pt.x < border;
+                    let right = pt.x >= rc.right - border;
+                    let top = pt.y < border;
+                    let bottom = pt.y >= rc.bottom - border;
+                    if top && left {
+                        return LRESULT(HTTOPLEFT as isize);
+                    }
+                    if top && right {
+                        return LRESULT(HTTOPRIGHT as isize);
+                    }
+                    if bottom && left {
+                        return LRESULT(HTBOTTOMLEFT as isize);
+                    }
+                    if bottom && right {
+                        return LRESULT(HTBOTTOMRIGHT as isize);
+                    }
+                    if left {
+                        return LRESULT(HTLEFT as isize);
+                    }
+                    if right {
+                        return LRESULT(HTRIGHT as isize);
+                    }
+                    if top {
+                        return LRESULT(HTTOP as isize);
+                    }
+                    if bottom {
+                        return LRESULT(HTBOTTOM as isize);
+                    }
+                }
+
+                let dx = pt.x as f32 / scale;
+                let dy = pt.y as f32 / scale;
+                if state.handler.is_caption_area(dx, dy) {
+                    return LRESULT(HTCAPTION as isize);
+                }
+                return LRESULT(HTCLIENT as isize);
+            }
+            WM_NCLBUTTONDBLCLK => {
+                if wparam.0 as u32 == HTCAPTION {
+                    win.toggle_maximize();
+                    return LRESULT(0);
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => {
+                state.handler.on_event(&win, PlatformEvent::NonClientClick);
+                sync_anim_timer(state);
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            WM_SETCURSOR => {
+                if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                        let kind = state.handler.cursor_at(pt.x as f32 / scale, pt.y as f32 / scale);
+                        state.current_cursor = kind;
+                        let idc = match kind {
+                            CursorKind::Arrow => IDC_ARROW,
+                            CursorKind::Pointer => IDC_HAND,
+                            CursorKind::Text => IDC_IBEAM,
+                            CursorKind::ResizeEW => IDC_SIZEWE,
+                            CursorKind::ResizeNS => IDC_SIZENS,
+                        };
+                        if let Ok(h) = LoadCursorW(None, idc) {
+                            windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(h));
+                        }
+                        return LRESULT(1);
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as f32;
+                state.dpi = new_dpi.max(96.0);
+                let rect = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let w = Window { hwnd, dpi: state.dpi };
+                state.handler.on_event(&w, PlatformEvent::DpiChanged { dpi: state.dpi });
+                return LRESULT(0);
+            }
+            WM_SETTINGCHANGE => {
+                let is_light = is_windows_light_theme();
+                win.set_mica_dark_mode(!is_light);
+                state.handler.on_event(&win, PlatformEvent::SystemThemeChanged { is_light });
+                return LRESULT(0);
+            }
+            WM_SIZE => {
+                let (w, h) = win.client_size_px();
+                state.handler.on_event(&win, PlatformEvent::Resize { width: w, height: h, dpi: state.dpi });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_PAINT => {
+                let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+                let _ = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+                state.handler.on_event(&win, PlatformEvent::Paint);
+                let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_TIMER => {
+                if wparam.0 == TIMER_ANIM_ID {
+                    state.handler.on_event(&win, PlatformEvent::AnimTick);
+                    sync_anim_timer(state);
+                }
+                return LRESULT(0);
+            }
+            WM_VELUM_WAKE => {
+                state.handler.on_event(&win, PlatformEvent::Wake);
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                if !state.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        state.tracking_leave = true;
+                    }
+                }
+                let (x, y) = unpack_pos(lparam, scale);
+                state.handler.on_event(&win, PlatformEvent::MouseMove { x, y, mods: Modifiers::current() });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                state.tracking_leave = false;
+                state.handler.on_event(&win, PlatformEvent::MouseLeave);
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = unpack_pos(lparam, scale);
+                state.handler.on_event(&win, PlatformEvent::MouseDown { x, y, button: MouseButton::Left, mods: Modifiers::current() });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = unpack_pos(lparam, scale);
+                state.handler.on_event(&win, PlatformEvent::MouseDoubleClick { x, y, button: MouseButton::Left, mods: Modifiers::current() });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = unpack_pos(lparam, scale);
+                state.handler.on_event(&win, PlatformEvent::MouseUp { x, y, button: MouseButton::Left, mods: Modifiers::current() });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_RBUTTONDOWN => {
+                let (x, y) = unpack_pos(lparam, scale);
+                state.handler.on_event(&win, PlatformEvent::MouseDown { x, y, button: MouseButton::Right, mods: Modifiers::current() });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = unpack_pos(lparam, scale);
+                state.handler.on_event(&win, PlatformEvent::MouseUp { x, y, button: MouseButton::Right, mods: Modifiers::current() });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_MBUTTONDOWN => {
+                let (x, y) = unpack_pos(lparam, scale);
+                state.handler.on_event(&win, PlatformEvent::MouseDown { x, y, button: MouseButton::Middle, mods: Modifiers::current() });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_XBUTTONDOWN => {
+                let (x, y) = unpack_pos(lparam, scale);
+                let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                let button = if xbtn == 1 { MouseButton::X1 } else { MouseButton::X2 };
+                state.handler.on_event(&win, PlatformEvent::MouseDown { x, y, button, mods: Modifiers::current() });
+                sync_anim_timer(state);
+                return LRESULT(1);
+            }
+            WM_MOUSEWHEEL => {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let raw_delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let mods = Modifiers::current();
+                let (dx, dy) = if mods.shift {
+                    (raw_delta / 120.0, 0.0)
+                } else {
+                    (0.0, raw_delta / 120.0)
+                };
+                state.handler.on_event(&win, PlatformEvent::MouseWheel {
+                    x: pt.x as f32 / scale,
+                    y: pt.y as f32 / scale,
+                    delta_y: dy,
+                    delta_x: dx,
+                    mods,
+                });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_MOUSEHWHEEL => {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let raw_delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                state.handler.on_event(&win, PlatformEvent::MouseWheel {
+                    x: pt.x as f32 / scale,
+                    y: pt.y as f32 / scale,
+                    delta_y: 0.0,
+                    delta_x: -(raw_delta / 120.0),
+                    mods: Modifiers::current(),
+                });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = (wparam.0 & 0xFFFF) as u16;
+                let mods = Modifiers::current();
+                if msg == WM_SYSKEYDOWN && mods.alt && !mods.ctrl && !mods.shift && vk == 0x73 {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                state.handler.on_event(&win, PlatformEvent::KeyDown { vk, mods });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_KEYUP => {
+                return LRESULT(0);
+            }
+            WM_CHAR => {
+                let code = (wparam.0 & 0xFFFF) as u32;
+                if let Some(ch) = char::from_u32(code) {
+                    state.handler.on_event(&win, PlatformEvent::Char { ch, mods: Modifiers::current() });
+                    sync_anim_timer(state);
+                }
+                return LRESULT(0);
+            }
+            WM_DROPFILES => {
+                let hdrop = HDROP(wparam.0 as *mut _);
+                let mut pt = POINT::default();
+                let _ = windows::Win32::UI::Shell::DragQueryPoint(hdrop, &mut pt);
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                let mut paths = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, None);
+                    if len > 0 {
+                        let mut buf = vec![0u16; (len + 1) as usize];
+                        DragQueryFileW(hdrop, i, Some(&mut buf));
+                        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..end])));
+                    }
+                }
+                DragFinish(hdrop);
+                state.handler.on_event(&win, PlatformEvent::DropFiles {
+                    x: pt.x as f32 / scale,
+                    y: pt.y as f32 / scale,
+                    paths,
+                });
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            0x0219 => {
+                if matches!(wparam.0, 0x8000 | 0x8004 | 0x0007) {
+                    state.handler.on_event(&win, PlatformEvent::DeviceChange);
+                    sync_anim_timer(state);
+                }
+                return LRESULT(1);
+            }
+            WM_CLOSE => {
+                windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd).ok();
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+fn unpack_pos(lparam: LPARAM, scale: f32) -> (f32, f32) {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    (x / scale, y / scale)
+}
+
+pub fn set_clipboard_text(text: &str) {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let wide = to_wide_null(text);
+        let bytes = wide.len() * 2;
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(CF_UNICODETEXT_U32, Some(HANDLE(hmem.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+pub fn get_clipboard_text() -> Option<String> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT_U32).is_err() {
+            return None;
+        }
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT_U32) {
+            let hmem = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                out = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(hmem);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+pub fn set_clipboard_files(paths: &[PathBuf], is_cut: bool) {
+    if paths.is_empty() {
+        return;
+    }
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+
+        let mut wide_list: Vec<u16> = Vec::new();
+        for p in paths {
+            wide_list.extend(p.as_os_str().encode_wide());
+            wide_list.push(0);
+        }
+        wide_list.push(0);
+
+        let header_size = std::mem::size_of::<DROPFILES>();
+        let total_bytes = header_size + wide_list.len() * 2;
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) {
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if !ptr.is_null() {
+                let df = ptr as *mut DROPFILES;
+                (*df).pFiles = header_size as u32;
+                (*df).fWide = true.into();
+                std::ptr::copy_nonoverlapping(
+                    wide_list.as_ptr() as *const u8,
+                    ptr.add(header_size),
+                    wide_list.len() * 2,
+                );
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(CF_HDROP_U32, Some(HANDLE(hmem.0)));
+            }
+        }
+
+        let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if fmt != 0 {
+            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4) {
+                let ptr = GlobalLock(hmem) as *mut u32;
+                if !ptr.is_null() {
+                    *ptr = if is_cut { 2 } else { 1 };
+                    let _ = GlobalUnlock(hmem);
+                    let _ = SetClipboardData(fmt, Some(HANDLE(hmem.0)));
+                }
+            }
+        }
+
+        let _ = CloseClipboard();
+    }
+}
+
+pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP_U32).is_err() {
+            return None;
+        }
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+
+        let mut is_cut = false;
+        let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if fmt != 0 && IsClipboardFormatAvailable(fmt).is_ok() {
+            if let Ok(handle) = GetClipboardData(fmt) {
+                let hmem = HGLOBAL(handle.0);
+                let ptr = GlobalLock(hmem) as *const u32;
+                if !ptr.is_null() {
+                    is_cut = (*ptr & 2) != 0;
+                    let _ = GlobalUnlock(hmem);
+                }
+            }
+        }
+
+        let mut paths = Vec::new();
+        if let Ok(handle) = GetClipboardData(CF_HDROP_U32) {
+            let hdrop = HDROP(handle.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    DragQueryFileW(hdrop, i, Some(&mut buf));
+                    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..end])));
+                }
+            }
+        }
+
+        let _ = CloseClipboard();
+        if paths.is_empty() {
+            None
+        } else {
+            Some((paths, is_cut))
+        }
+    }
+}
