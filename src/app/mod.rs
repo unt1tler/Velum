@@ -875,14 +875,15 @@ impl VelumApp {
     }
 
     pub(crate) fn cloud_drive_for_path(&self, path: &Path) -> Option<(usize, &crate::fs::CloudDriveInfo)> {
+        let p_str = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let p_trim = p_str.trim_end_matches('\\');
         self.places.cloud_drives.iter().enumerate().find(|(_, info)| {
             if info.path.as_os_str().is_empty() {
                 return false;
             }
-            let p_str = path.to_string_lossy().to_ascii_lowercase();
-            let r_str = info.path.to_string_lossy().to_ascii_lowercase();
-            let r_trim = r_str.trim_end_matches(['\\', '/']);
-            p_str == r_trim || p_str.starts_with(&format!("{r_trim}\\"))
+            let r_str = info.path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            let r_trim = r_str.trim_end_matches('\\');
+            p_trim == r_trim || p_trim.starts_with(&format!("{r_trim}\\"))
         })
     }
 
@@ -943,8 +944,14 @@ impl VelumApp {
 
     fn launch_cloud_client(&mut self, name: String, provider: crate::fs::CloudProvider, exe: PathBuf) {
         let mut cmd = std::process::Command::new(&exe);
-        if provider == crate::fs::CloudProvider::GoogleDrive {
-            cmd.arg("--startup_mode");
+        match provider {
+            crate::fs::CloudProvider::GoogleDrive => {
+                cmd.arg("--startup_mode");
+            }
+            crate::fs::CloudProvider::OneDrive => {
+                cmd.arg("/background");
+            }
+            _ => {}
         }
         match cmd.spawn() {
             Ok(_) => {

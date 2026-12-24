@@ -166,8 +166,18 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
             if y > rect.y + rect.h - 6.0 {
                 break;
             }
-            let drive_storage = if !collapsed && app.settings.show_sidebar_drive_storage && !item.id.starts_with("cloud-") {
-                if let SidebarTarget::Path(ref p) = item.target {
+            let drive_storage = if !collapsed && app.settings.show_sidebar_drive_storage {
+                if item.id.starts_with("cloud-") {
+                    item.id
+                        .strip_prefix("cloud-")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .and_then(|i| app.places.cloud_drives.get(i))
+                        .and_then(|c| {
+                            let used = c.quota_used_bytes?;
+                            let total = c.quota_total_bytes?;
+                            (total > 0).then_some((total.saturating_sub(used), total))
+                        })
+                } else if let SidebarTarget::Path(ref p) = item.target {
                     app.places
                         .drives
                         .iter()
@@ -295,13 +305,20 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
                     };
                     gfx.fill_rounded_rect(Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h), 2.0, fill_col);
                     let fmt_cap = |b: u64| -> String {
+                        let tb = b as f64 / 1_099_511_627_776.0;
                         let gb = b as f64 / 1_073_741_824.0;
-                        if gb >= 1000.0 {
-                            format!("{:.1} TB", gb / 1024.0)
-                        } else if gb >= 10.0 {
+                        if tb >= 1.0 {
+                            if (tb - tb.round()).abs() < 0.05 {
+                                format!("{:.0} TB", tb.round())
+                            } else {
+                                format!("{:.1} TB", tb)
+                            }
+                        } else if gb >= 100.0 {
                             format!("{:.0} GB", gb)
-                        } else {
+                        } else if gb >= 1.0 {
                             format!("{:.1} GB", gb)
+                        } else {
+                            format_size(b)
                         }
                     };
                     let cap_txt = format!("{} / {}", fmt_cap(used_b), fmt_cap(total_b));
@@ -2701,13 +2718,13 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
                     let cloud_info = app
                         .cloud_drive_for_path(&d.path)
-                        .map(|(_, c)| (c.name.clone(), c.is_virtual_drive));
-                    let is_virtual_cloud = cloud_info.as_ref().is_some_and(|(_, v)| *v)
+                        .map(|(_, c)| (c.name.clone(), c.is_virtual_drive, c.account_label.clone(), c.quota_used_bytes, c.quota_total_bytes));
+                    let is_virtual_cloud = cloud_info.as_ref().is_some_and(|(_, v, _, _, _)| *v)
                         || d.label.to_ascii_lowercase().starts_with("google drive");
                     let display_label = if is_virtual_cloud {
                         cloud_info
                             .as_ref()
-                            .map(|(n, _)| n.as_str())
+                            .map(|(n, _, _, _, _)| n.as_str())
                             .unwrap_or(&d.label)
                             .split(" (")
                             .next()
@@ -2720,7 +2737,7 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                     };
 
                     let icon_box = Rect::new(card.x + 10.0, card.y + 12.0, 38.0, 38.0);
-                    if let Some((ref cname, _)) = cloud_info {
+                    if let Some((ref cname, _, _, _, _)) = cloud_info {
                         let logo_box = Rect::new(card.x + 13.0, card.y + 15.0, 32.0, 32.0);
                         draw_cloud_provider_logo(app, gfx, logo_box, cname, pal.is_dark);
                     } else if d.label.to_ascii_lowercase().starts_with("google drive") {
@@ -2738,22 +2755,70 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                     let tx = card.x + 58.0;
                     let tw = (card.w - 70.0).max(60.0);
                     if is_virtual_cloud {
-                        let my_drive = d.path.join("My Drive");
-                        let usage_txt = app
-                            .folder_sizes
-                            .get(&my_drive)
-                            .or_else(|| app.folder_sizes.get(&d.path))
-                            .map(|&(bytes, approx)| {
-                                let fmt = format_size(bytes);
-                                if approx {
-                                    format!("{fmt}+ used")
-                                } else {
-                                    format!("{fmt} used")
+                        let email_opt = cloud_info.as_ref().and_then(|(_, _, e, _, _)| e.as_deref());
+                        let quota = cloud_info.as_ref().and_then(|(_, _, _, u, t)| u.zip(*t)).filter(|&(_, t)| t > 0);
+                        let draw_title_and_email = |y_top: f32| {
+                            let lbl_w = gfx.measure_text(&display_label, FontKey::Ui125);
+                            gfx.draw_text(&display_label, Rect::new(tx, y_top, tw, 18.0), FontKey::Ui125, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Left);
+                            if let Some(acct) = email_opt {
+                                let ex = tx + lbl_w + 8.0;
+                                let ew = tw - lbl_w - 8.0;
+                                if ew > 40.0 {
+                                    gfx.draw_text(acct, Rect::new(ex, y_top + 1.0, ew, 16.0), FontKey::Ui11, pal.text_dim, TextAlign::Left);
                                 }
-                            })
-                            .unwrap_or_else(|| "Cloud storage".to_string());
-                        gfx.draw_text(&display_label, Rect::new(tx, card.y + 12.0, tw, 18.0), FontKey::Ui125, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Left);
-                        gfx.draw_text(&usage_txt, Rect::new(tx, card.y + 32.0, tw, 16.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
+                            }
+                        };
+                        if let Some((used_b, total_b)) = quota {
+                            draw_title_and_email(card.y + 8.0);
+                            let bar_w = tw.min(205.0);
+                            let bar_r = Rect::new(tx, card.y + 28.0, bar_w, 8.0);
+                            let track_col = if pal.is_dark {
+                                Color::rgba(255, 255, 255, 0.14)
+                            } else {
+                                Color::rgba(0, 0, 0, 0.11)
+                            };
+                            gfx.fill_rounded_rect(bar_r, 3.0, track_col);
+                            let used_ratio = (used_b as f64 / total_b as f64).clamp(0.0, 1.0) as f32;
+                            let fill_w = (bar_r.w * used_ratio).max(if used_ratio > 0.0 { 3.0 } else { 0.0 });
+                            let fill_col = if used_ratio >= 0.90 {
+                                Color::rgb(0xd1, 0x34, 0x38)
+                            } else {
+                                Color::rgb(0x00, 0x78, 0xd4)
+                            };
+                            gfx.fill_rounded_rect(Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h), 3.0, fill_col);
+                            let fmt_q = |b: u64| -> String {
+                                let tb = b as f64 / 1_099_511_627_776.0;
+                                let gb = b as f64 / 1_073_741_824.0;
+                                if tb >= 1.0 {
+                                    if (tb - tb.round()).abs() < 0.05 {
+                                        format!("{:.0} TB", tb.round())
+                                    } else {
+                                        format!("{:.1} TB", tb)
+                                    }
+                                } else if gb >= 100.0 {
+                                    format!("{:.0} GB", gb)
+                                } else if gb >= 1.0 {
+                                    format!("{:.1} GB", gb)
+                                } else {
+                                    format_size(b)
+                                }
+                            };
+                            let cap_str = format!("{} used of {}", fmt_q(used_b), fmt_q(total_b));
+                            gfx.draw_text(&cap_str, Rect::new(tx, card.y + 40.0, tw, 16.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
+                        } else {
+                            draw_title_and_email(card.y + 12.0);
+                            let my_drive = d.path.join("My Drive");
+                            let usage_txt = app
+                                .folder_sizes
+                                .get(&my_drive)
+                                .or_else(|| app.folder_sizes.get(&d.path))
+                                .map(|&(bytes, approx)| {
+                                    let fmt = format_size(bytes);
+                                    if approx { format!("{fmt}+ used") } else { format!("{fmt} used") }
+                                })
+                                .unwrap_or_else(|| "Cloud storage".to_string());
+                            gfx.draw_text(&usage_txt, Rect::new(tx, card.y + 32.0, tw, 16.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
+                        }
                     } else {
                         gfx.draw_text(&display_label, Rect::new(tx, card.y + 8.0, tw, 18.0), FontKey::Ui125, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Left);
 
@@ -6148,7 +6213,7 @@ fn cloud_logo_key(name: &str, is_dark: bool) -> Option<&'static str> {
         Some("cloud_logo:dropbox")
     } else if low.contains("proton") {
         Some("cloud_logo:proton")
-    } else if low.contains("box") {
+    } else if low == "box" || low.starts_with("box ") {
         Some("cloud_logo:box")
     } else if low.contains("mega") {
         Some("cloud_logo:mega")

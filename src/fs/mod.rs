@@ -38,9 +38,10 @@ use windows::Win32::System::Com::{
     STGM,
 };
 use windows::Win32::System::IO::GetOverlappedResult;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey,
-    RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW,
 };
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
@@ -280,6 +281,8 @@ pub struct CloudDriveInfo {
     pub is_sync_root: bool,
     pub is_virtual_drive: bool,
     pub launch_exe: Option<PathBuf>,
+    pub quota_used_bytes: Option<u64>,
+    pub quota_total_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1625,8 +1628,36 @@ fn is_google_drive_installed() -> bool {
     false
 }
 
+fn parse_ver_key(name: &str) -> Vec<u32> {
+    name.split('.')
+        .map(|s| s.parse::<u32>().unwrap_or(0))
+        .collect()
+}
+
+fn norm_cloud_path(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn encode_sqlite_uri_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ' ' => out.push_str("%20"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            _ => out.push(ch),
+        }
+    }
+    format!("file:///{out}?mode=ro&immutable=1")
+}
+
 fn discover_google_drive_exe() -> Option<PathBuf> {
-    let mut best: Option<(String, PathBuf)> = None;
+    let mut best: Option<(Vec<u32>, PathBuf)> = None;
     for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
         let Some(base) = std::env::var_os(env_key) else {
             continue;
@@ -1642,7 +1673,7 @@ fn discover_google_drive_exe() -> Option<PathBuf> {
             }
             let exe = p.join("GoogleDriveFS.exe");
             if exe.is_file() {
-                let ver = entry.file_name().to_string_lossy().to_string();
+                let ver = parse_ver_key(&entry.file_name().to_string_lossy());
                 if best.as_ref().is_none_or(|(b, _)| ver > *b) {
                     best = Some((ver, exe));
                 }
@@ -1650,10 +1681,302 @@ fn discover_google_drive_exe() -> Option<PathBuf> {
         }
         let direct = stream_dir.join("GoogleDriveFS.exe");
         if best.is_none() && direct.is_file() {
-            best = Some((String::new(), direct));
+            best = Some((Vec::new(), direct));
         }
     }
     best.map(|(_, p)| p)
+}
+
+fn discover_proton_drive_exe() -> Option<PathBuf> {
+    let candidates = [
+        std::env::var_os("ProgramFiles").map(|b| PathBuf::from(b).join("Proton").join("Drive").join("ProtonDrive.exe")),
+        std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("Programs").join("Proton").join("Drive").join("ProtonDrive.exe")),
+        std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("Proton").join("Proton Drive").join("ProtonDrive.exe")),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+fn is_proton_drive_configured() -> bool {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return false;
+    };
+    let p = PathBuf::from(local).join("Proton").join("Proton Drive");
+    p.is_dir() && dir_has_real_entries(&p)
+}
+
+fn discover_proton_drive_roots(home: &Path) -> Vec<(PathBuf, Option<String>)> {
+    let mut out = Vec::new();
+    for rel in ["Proton Drive", "ProtonDrive"] {
+        let base = home.join(rel);
+        if !base.is_dir() {
+            continue;
+        }
+        let mut sub_accounts = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&base) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !name.starts_with('.') && name != "desktop.ini" {
+                        if p.join("My files").is_dir() || p.join("Other computers").is_dir() {
+                            sub_accounts.push((p, Some(name)));
+                        }
+                    }
+                }
+            }
+        }
+        if !sub_accounts.is_empty() {
+            out.extend(sub_accounts);
+        } else if dir_has_real_entries(&base) {
+            out.push((base, None));
+        }
+    }
+    out
+}
+
+fn read_varint(buf: &[u8], mut i: usize) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while i < buf.len() {
+        let b = buf[i];
+        i += 1;
+        val |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some((val, i));
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_driveway_account_pb(buf: &[u8]) -> (Option<String>, Option<u64>, Option<u64>) {
+    let mut email = None;
+    let mut total = None;
+    let mut used = None;
+    let mut i = 0usize;
+    while i < buf.len() {
+        let Some((tag, ni)) = read_varint(buf, i) else { break };
+        i = ni;
+        let field = tag >> 3;
+        let wt = tag & 7;
+        match wt {
+            0 => {
+                let Some((_, n2)) = read_varint(buf, i) else { break };
+                i = n2;
+            }
+            2 => {
+                let Some((len, n2)) = read_varint(buf, i) else { break };
+                let end = n2.saturating_add(len as usize);
+                if end > buf.len() {
+                    break;
+                }
+                let sub = &buf[n2..end];
+                i = end;
+                if field == 2 {
+                    let mut j = 0usize;
+                    while j < sub.len() {
+                        let Some((t2, nj)) = read_varint(sub, j) else { break };
+                        j = nj;
+                        let f2 = t2 >> 3;
+                        match t2 & 7 {
+                            0 => {
+                                let Some((_, n3)) = read_varint(sub, j) else { break };
+                                j = n3;
+                            }
+                            2 => {
+                                let Some((l2, n3)) = read_varint(sub, j) else { break };
+                                let e2 = n3.saturating_add(l2 as usize);
+                                if e2 > sub.len() {
+                                    break;
+                                }
+                                let sub2 = &sub[n3..e2];
+                                j = e2;
+                                if f2 == 1 {
+                                    let mut k = 0usize;
+                                    while k < sub2.len() {
+                                        let Some((t3, nk)) = read_varint(sub2, k) else { break };
+                                        k = nk;
+                                        match t3 & 7 {
+                                            0 => {
+                                                let Some((_, n4)) = read_varint(sub2, k) else { break };
+                                                k = n4;
+                                            }
+                                            2 => {
+                                                let Some((l3, n4)) = read_varint(sub2, k) else { break };
+                                                let e3 = n4.saturating_add(l3 as usize);
+                                                if e3 > sub2.len() {
+                                                    break;
+                                                }
+                                                let bytes = &sub2[n4..e3];
+                                                k = e3;
+                                                if (t3 >> 3) == 8 {
+                                                    if let Ok(s) = std::str::from_utf8(bytes) {
+                                                        if s.contains('@') && !s.is_empty() {
+                                                            email = Some(s.to_string());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            1 => k = k.saturating_add(8),
+                                            5 => k = k.saturating_add(4),
+                                            _ => break,
+                                        }
+                                    }
+                                } else if f2 == 3 {
+                                    let mut k = 0usize;
+                                    while k < sub2.len() {
+                                        let Some((t3, nk)) = read_varint(sub2, k) else { break };
+                                        k = nk;
+                                        match t3 & 7 {
+                                            0 => {
+                                                let Some((_, n4)) = read_varint(sub2, k) else { break };
+                                                k = n4;
+                                            }
+                                            2 => {
+                                                let Some((l3, n4)) = read_varint(sub2, k) else { break };
+                                                let e3 = n4.saturating_add(l3 as usize);
+                                                if e3 > sub2.len() {
+                                                    break;
+                                                }
+                                                let qsub = &sub2[n4..e3];
+                                                k = e3;
+                                                if (t3 >> 3) == 1 {
+                                                    let mut m = 0usize;
+                                                    while m < qsub.len() {
+                                                        let Some((t4, nm)) = read_varint(qsub, m) else { break };
+                                                        m = nm;
+                                                        match t4 & 7 {
+                                                            0 => {
+                                                                let Some((val, n5)) = read_varint(qsub, m) else { break };
+                                                                m = n5;
+                                                                if (t4 >> 3) == 1 && val > 0 {
+                                                                    total = Some(val);
+                                                                } else if (t4 >> 3) == 3 {
+                                                                    used = Some(val);
+                                                                }
+                                                            }
+                                                            2 => {
+                                                                let Some((l4, n5)) = read_varint(qsub, m) else { break };
+                                                                m = n5.saturating_add(l4 as usize);
+                                                            }
+                                                            1 => m = m.saturating_add(8),
+                                                            5 => m = m.saturating_add(4),
+                                                            _ => break,
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            1 => k = k.saturating_add(8),
+                                            5 => k = k.saturating_add(4),
+                                            _ => break,
+                                        }
+                                    }
+                                }
+                            }
+                            1 => j = j.saturating_add(8),
+                            5 => j = j.saturating_add(4),
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            1 => i = i.saturating_add(8),
+            5 => i = i.saturating_add(4),
+            _ => break,
+        }
+    }
+    (email, used, total)
+}
+
+fn read_google_drive_metadata_db() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let drivefs_dir = PathBuf::from(local).join("Google").join("DriveFS");
+    if let Some(tok) = reg_read_sz(HKEY_CURRENT_USER, "Software\\Google\\DriveFS", w!("CurrentAccountToken")) {
+        let p = drivefs_dir.join(tok).join("metadata_sqlite_db");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let rd = std::fs::read_dir(&drivefs_dir).ok()?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.len() >= 10 && name.bytes().all(|b| b.is_ascii_digit()) {
+            let p = entry.path().join("metadata_sqlite_db");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn read_google_drive_account_meta() -> (Option<String>, Option<u64>, Option<u64>) {
+    let Some(db_path) = read_google_drive_metadata_db() else {
+        return (None, None, None);
+    };
+    type OpenV2 = unsafe extern "C" fn(*const std::ffi::c_char, *mut *mut std::ffi::c_void, i32, *const std::ffi::c_char) -> i32;
+    type PrepareV2 = unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, i32, *mut *mut std::ffi::c_void, *mut *const std::ffi::c_char) -> i32;
+    type Step = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
+    type ColBlob = unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> *const u8;
+    type ColBytes = unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> i32;
+    type Finalize = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
+    type Close = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
+
+    unsafe {
+        let Ok(lib) = LoadLibraryW(w!("winsqlite3.dll")) else {
+            return (None, None, None);
+        };
+        let (Some(p_open), Some(p_prep), Some(p_step), Some(p_blob), Some(p_bytes), Some(p_fin), Some(p_close)) = (
+            GetProcAddress(lib, windows::core::s!("sqlite3_open_v2")),
+            GetProcAddress(lib, windows::core::s!("sqlite3_prepare_v2")),
+            GetProcAddress(lib, windows::core::s!("sqlite3_step")),
+            GetProcAddress(lib, windows::core::s!("sqlite3_column_blob")),
+            GetProcAddress(lib, windows::core::s!("sqlite3_column_bytes")),
+            GetProcAddress(lib, windows::core::s!("sqlite3_finalize")),
+            GetProcAddress(lib, windows::core::s!("sqlite3_close")),
+        ) else {
+            return (None, None, None);
+        };
+        let open_v2: OpenV2 = std::mem::transmute(p_open);
+        let prepare_v2: PrepareV2 = std::mem::transmute(p_prep);
+        let step: Step = std::mem::transmute(p_step);
+        let col_blob: ColBlob = std::mem::transmute(p_blob);
+        let col_bytes: ColBytes = std::mem::transmute(p_bytes);
+        let finalize: Finalize = std::mem::transmute(p_fin);
+        let close: Close = std::mem::transmute(p_close);
+
+        let uri = encode_sqlite_uri_path(&db_path);
+        let Ok(c_uri) = std::ffi::CString::new(uri) else {
+            return (None, None, None);
+        };
+        let mut db: *mut std::ffi::c_void = std::ptr::null_mut();
+        if open_v2(c_uri.as_ptr(), &mut db, 0x0000_0001 | 0x0000_0040, std::ptr::null()) != 0 || db.is_null() {
+            if !db.is_null() {
+                let _ = close(db);
+            }
+            return (None, None, None);
+        }
+
+        let sql = std::ffi::CString::new("SELECT value FROM properties WHERE property='driveway_account'").unwrap();
+        let mut stmt: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut out = (None, None, None);
+        if prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0 && !stmt.is_null() {
+            if step(stmt) == 100 {
+                let ptr = col_blob(stmt, 0);
+                let len = col_bytes(stmt, 0);
+                if !ptr.is_null() && len > 0 {
+                    let slice = std::slice::from_raw_parts(ptr, len as usize);
+                    out = parse_driveway_account_pb(slice);
+                }
+            }
+            let _ = finalize(stmt);
+        }
+        let _ = close(db);
+        out
+    }
 }
 
 fn is_google_drive_account_configured() -> bool {
@@ -1711,17 +2034,28 @@ pub fn discover_cloud_drives(home: &Path, drives: &[DriveInfo]) -> Vec<CloudDriv
             return;
         }
         if info.launch_exe.is_some()
+            && info.path.as_os_str().is_empty()
             && list.iter().any(|e| e.provider == info.provider)
         {
             return;
         }
         if !info.path.as_os_str().is_empty() {
-            if let Some(existing) = list.iter_mut().find(|e| e.path.eq_ignore_ascii_case(&info.path)) {
+            let key = norm_cloud_path(&info.path);
+            if let Some(existing) = list.iter_mut().find(|e| norm_cloud_path(&e.path) == key) {
                 if existing.account_label.is_none() && info.account_label.is_some() {
                     existing.account_label = info.account_label;
                 }
                 if existing.icon_spec.is_none() && info.icon_spec.is_some() {
                     existing.icon_spec = info.icon_spec;
+                }
+                if existing.quota_used_bytes.is_none() && info.quota_used_bytes.is_some() {
+                    existing.quota_used_bytes = info.quota_used_bytes;
+                }
+                if existing.quota_total_bytes.is_none() && info.quota_total_bytes.is_some() {
+                    existing.quota_total_bytes = info.quota_total_bytes;
+                }
+                if existing.launch_exe.is_none() && info.launch_exe.is_some() {
+                    existing.launch_exe = info.launch_exe;
                 }
                 existing.is_sync_root |= info.is_sync_root;
                 existing.is_virtual_drive |= info.is_virtual_drive;
@@ -1733,6 +2067,11 @@ pub fn discover_cloud_drives(home: &Path, drives: &[DriveInfo]) -> Vec<CloudDriv
 
     let onedrive_installed = is_onedrive_installed();
     let gdrive_installed = is_google_drive_installed();
+    let gdrive_meta = if gdrive_installed {
+        read_google_drive_account_meta()
+    } else {
+        (None, None, None)
+    };
     let dropbox_installed = is_dropbox_installed();
 
     let od_accounts = discover_onedrive_registry_folders();
@@ -1759,6 +2098,8 @@ pub fn discover_cloud_drives(home: &Path, drives: &[DriveInfo]) -> Vec<CloudDriv
                         is_sync_root: true,
                         is_virtual_drive: false,
                         launch_exe: None,
+                        quota_used_bytes: None,
+                        quota_total_bytes: None,
                     },
                 );
             }
@@ -1779,11 +2120,13 @@ pub fn discover_cloud_drives(home: &Path, drives: &[DriveInfo]) -> Vec<CloudDriv
                 name: "Google Drive".to_string(),
                 provider: CloudProvider::GoogleDrive,
                 path: p,
-                account_label: None,
+                account_label: gdrive_meta.0.clone(),
                 icon_spec: None,
                 is_sync_root: true,
                 is_virtual_drive: true,
                 launch_exe: None,
+                quota_used_bytes: gdrive_meta.1,
+                quota_total_bytes: gdrive_meta.2,
             },
         );
     }
@@ -1793,18 +2136,31 @@ pub fn discover_cloud_drives(home: &Path, drives: &[DriveInfo]) -> Vec<CloudDriv
             if let Some(base) = std::env::var_os(base_env) {
                 let info_p = PathBuf::from(base).join("Dropbox").join("info.json");
                 if let Ok(text) = std::fs::read_to_string(info_p) {
-                    for p in parse_dropbox_info_paths(&text) {
+                    for (p, acct_tag) in parse_dropbox_info_entries(&text) {
+                        let name = match acct_tag.as_deref() {
+                            Some("business") => "Dropbox Business".to_string(),
+                            Some("personal") => "Dropbox".to_string(),
+                            _ => "Dropbox".to_string(),
+                        };
                         push_unique(
                             &mut cloud_drives,
                             CloudDriveInfo {
-                                name: "Dropbox".to_string(),
+                                name,
                                 provider: CloudProvider::Dropbox,
                                 path: p,
-                                account_label: None,
+                                account_label: acct_tag.map(|t| {
+                                    let mut c = t.chars();
+                                    match c.next() {
+                                        Some(first) => first.to_ascii_uppercase().to_string() + c.as_str(),
+                                        None => t,
+                                    }
+                                }),
                                 icon_spec: None,
                                 is_sync_root: true,
                                 is_virtual_drive: false,
                                 launch_exe: None,
+                                quota_used_bytes: None,
+                                quota_total_bytes: None,
                             },
                         );
                     }
@@ -1832,6 +2188,8 @@ pub fn discover_cloud_drives(home: &Path, drives: &[DriveInfo]) -> Vec<CloudDriv
                             is_sync_root: false,
                             is_virtual_drive: false,
                             launch_exe: None,
+                            quota_used_bytes: None,
+                            quota_total_bytes: None,
                         },
                     );
                 }
@@ -1890,6 +2248,8 @@ pub fn discover_cloud_drives(home: &Path, drives: &[DriveInfo]) -> Vec<CloudDriv
                     is_sync_root: false,
                     is_virtual_drive: false,
                     launch_exe: None,
+                    quota_used_bytes: None,
+                    quota_total_bytes: None,
                 },
             );
         }
@@ -1909,20 +2269,46 @@ pub fn discover_cloud_drives(home: &Path, drives: &[DriveInfo]) -> Vec<CloudDriv
             None
         };
         if let Some((name, provider)) = matched {
+            let (acct, qused, qtotal) = if provider == CloudProvider::GoogleDrive {
+                (gdrive_meta.0.clone(), gdrive_meta.1, gdrive_meta.2)
+            } else {
+                (None, None, None)
+            };
             push_unique(
                 &mut cloud_drives,
                 CloudDriveInfo {
                     name: name.to_string(),
                     provider,
                     path: d.path.clone(),
-                    account_label: None,
+                    account_label: acct,
                     icon_spec: None,
                     is_sync_root: false,
                     is_virtual_drive: true,
                     launch_exe: None,
+                    quota_used_bytes: qused,
+                    quota_total_bytes: qtotal,
                 },
             );
         }
+    }
+
+    let proton_exe = discover_proton_drive_exe();
+    for (p, acct) in discover_proton_drive_roots(home) {
+        push_unique(
+            &mut cloud_drives,
+            CloudDriveInfo {
+                name: "Proton Drive".to_string(),
+                provider: CloudProvider::ProtonDrive,
+                path: p,
+                account_label: acct,
+                icon_spec: None,
+                is_sync_root: true,
+                is_virtual_drive: false,
+                launch_exe: proton_exe.clone(),
+                quota_used_bytes: None,
+                quota_total_bytes: None,
+            },
+        );
     }
 
     if !cloud_drives.iter().any(|c| c.provider == CloudProvider::GoogleDrive)
@@ -1935,11 +2321,38 @@ pub fn discover_cloud_drives(home: &Path, drives: &[DriveInfo]) -> Vec<CloudDriv
                     name: "Google Drive".to_string(),
                     provider: CloudProvider::GoogleDrive,
                     path: PathBuf::new(),
-                    account_label: Some("Not running · Click to start".to_string()),
+                    account_label: gdrive_meta
+                        .0
+                        .clone()
+                        .or_else(|| Some("Not running · Click to start".to_string())),
                     icon_spec: None,
                     is_sync_root: true,
                     is_virtual_drive: true,
                     launch_exe: Some(exe),
+                    quota_used_bytes: gdrive_meta.1,
+                    quota_total_bytes: gdrive_meta.2,
+                },
+            );
+        }
+    }
+
+    if !cloud_drives.iter().any(|c| c.provider == CloudProvider::ProtonDrive)
+        && is_proton_drive_configured()
+    {
+        if let Some(exe) = proton_exe {
+            push_unique(
+                &mut cloud_drives,
+                CloudDriveInfo {
+                    name: "Proton Drive".to_string(),
+                    provider: CloudProvider::ProtonDrive,
+                    path: PathBuf::new(),
+                    account_label: Some("Not running · Click to start".to_string()),
+                    icon_spec: None,
+                    is_sync_root: true,
+                    is_virtual_drive: false,
+                    launch_exe: Some(exe),
+                    quota_used_bytes: None,
+                    quota_total_bytes: None,
                 },
             );
         }
@@ -1958,24 +2371,59 @@ impl PathEqAscii for PathBuf {
     }
 }
 
-pub fn parse_dropbox_info_paths(json_text: &str) -> Vec<PathBuf> {
+pub fn parse_dropbox_info_entries(json_text: &str) -> Vec<(PathBuf, Option<String>)> {
     let mut out = Vec::new();
     let mut rest = json_text;
+    let mut pos = 0usize;
     while let Some(idx) = rest.find("\"path\"") {
+        let abs = pos + idx;
+        let prefix = &json_text[..abs];
+        let tag = match (prefix.rfind("\"personal\""), prefix.rfind("\"business\"")) {
+            (Some(p), Some(b)) => {
+                if p > b { Some("personal".to_string()) } else { Some("business".to_string()) }
+            }
+            (Some(_), None) => Some("personal".to_string()),
+            (None, Some(_)) => Some("business".to_string()),
+            (None, None) => None,
+        };
         rest = &rest[idx + 6..];
+        pos += idx + 6;
         let Some(colon) = rest.find(':') else { break };
-        rest = rest[colon + 1..].trim_start();
+        let after_colon = rest[colon + 1..].trim_start();
+        let skipped = rest.len() - after_colon.len();
+        rest = after_colon;
+        pos += skipped;
         if let Some(after_q) = rest.strip_prefix('"') {
+            pos += 1;
             let mut raw = String::new();
-            let mut escaped = false;
-            let mut consumed = 0;
-            for ch in after_q.chars() {
-                consumed += ch.len_utf8();
-                if escaped {
-                    raw.push(ch);
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
+            let mut chars = after_q.char_indices().peekable();
+            let mut consumed = 0usize;
+            while let Some((ci, ch)) = chars.next() {
+                consumed = ci + ch.len_utf8();
+                if ch == '\\' {
+                    if let Some((_, esc)) = chars.next() {
+                        consumed += esc.len_utf8();
+                        match esc {
+                            '\\' => raw.push('\\'),
+                            '/' => raw.push('/'),
+                            '"' => raw.push('"'),
+                            'u' => {
+                                let mut hex = String::with_capacity(4);
+                                for _ in 0..4 {
+                                    if let Some((_, hc)) = chars.next() {
+                                        consumed += hc.len_utf8();
+                                        hex.push(hc);
+                                    }
+                                }
+                                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                                    if let Some(dc) = char::from_u32(code) {
+                                        raw.push(dc);
+                                    }
+                                }
+                            }
+                            other => raw.push(other),
+                        }
+                    }
                 } else if ch == '"' {
                     break;
                 } else {
@@ -1983,12 +2431,20 @@ pub fn parse_dropbox_info_paths(json_text: &str) -> Vec<PathBuf> {
                 }
             }
             if !raw.is_empty() {
-                out.push(PathBuf::from(raw));
+                out.push((PathBuf::from(raw.replace('/', "\\")), tag));
             }
             rest = &after_q[consumed..];
+            pos += consumed;
         }
     }
     out
+}
+
+pub fn parse_dropbox_info_paths(json_text: &str) -> Vec<PathBuf> {
+    parse_dropbox_info_entries(json_text)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
 }
 
 pub fn parse_sync_cfg_local_paths(cfg_text: &str) -> Vec<PathBuf> {
@@ -1996,8 +2452,9 @@ pub fn parse_sync_cfg_local_paths(cfg_text: &str) -> Vec<PathBuf> {
         .lines()
         .filter_map(|line| {
             let (k, v) = line.split_once('=')?;
-            if k.trim().eq_ignore_ascii_case("localPath") {
-                let cleaned = v.trim().trim_matches('"');
+            let kl = k.trim().to_ascii_lowercase();
+            if kl == "localpath" || kl.ends_with("\\localpath") || kl.ends_with("/localpath") {
+                let cleaned = v.trim().trim_matches('"').replace('/', "\\");
                 if !cleaned.is_empty() {
                     return Some(PathBuf::from(cleaned));
                 }
@@ -2018,7 +2475,13 @@ fn friendly_sync_provider(raw_id: &str) -> String {
         "iCloud".into()
     } else if lower.contains("dropbox") {
         "Dropbox".into()
-    } else if lower.contains("box") {
+    } else if lower == "box"
+        || lower.starts_with("box ")
+        || lower.starts_with("box_")
+        || lower.starts_with("box.")
+        || lower.contains("boxdrive")
+        || lower.contains("boxsync")
+    {
         "Box".into()
     } else if lower.contains("proton") {
         "Proton Drive".into()
@@ -2048,7 +2511,7 @@ fn reg_read_sz(root: HKEY, subkey: &str, value_name: PCWSTR) -> Option<String> {
             root,
             PCWSTR(sub_w.as_ptr()),
             value_name,
-            RRF_RT_REG_SZ,
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
             None,
             Some(buf.as_mut_ptr() as *mut _),
             Some(&mut bytes),
@@ -2144,6 +2607,8 @@ fn discover_sync_root_manager() -> Vec<CloudDriveInfo> {
                                     is_sync_root: true,
                                     is_virtual_drive: false,
                                     launch_exe: None,
+                                    quota_used_bytes: None,
+                                    quota_total_bytes: None,
                                 });
                             }
                         }
@@ -2181,7 +2646,9 @@ fn discover_google_drive_mount() -> Vec<PathBuf> {
 
 fn discover_onedrive_registry_folders() -> Vec<CloudDriveInfo> {
     let mut out = Vec::new();
-    let od_installed = is_onedrive_installed();
+    if !is_onedrive_installed() {
+        return out;
+    }
     unsafe {
         let mut h_accounts = HKEY::default();
         if RegOpenKeyExW(
@@ -2219,11 +2686,7 @@ fn discover_onedrive_registry_folders() -> Vec<CloudDriveInfo> {
                 continue;
             };
             let user_email = reg_read_sz(HKEY_CURRENT_USER, &sub_path, w!("UserEmail"));
-            let cid = reg_read_sz(HKEY_CURRENT_USER, &sub_path, w!("cid"));
             let display_raw = reg_read_sz(HKEY_CURRENT_USER, &sub_path, w!("DisplayName"));
-            if !od_installed && user_email.is_none() && cid.is_none() {
-                continue;
-            }
             let p = PathBuf::from(&folder_str);
             if p.is_dir() {
                 let label = if let Some(dn) = display_raw.filter(|s| !s.eq_ignore_ascii_case("Personal")) {
@@ -2243,6 +2706,8 @@ fn discover_onedrive_registry_folders() -> Vec<CloudDriveInfo> {
                     is_sync_root: true,
                     is_virtual_drive: false,
                     launch_exe: None,
+                    quota_used_bytes: None,
+                    quota_total_bytes: None,
                 });
             }
         }
@@ -3495,5 +3960,75 @@ mod tests {
         assert_eq!(CloudProvider::from_name("iCloud Drive"), CloudProvider::ICloud);
         assert_eq!(CloudProvider::from_name("Dropbox"), CloudProvider::Dropbox);
         assert_eq!(CloudProvider::from_name("Proton Drive"), CloudProvider::ProtonDrive);
+    }
+
+    #[test]
+    fn parse_driveway_account_pb_extracts_email_and_quota() {
+        let enc_varint = |mut v: u64, out: &mut Vec<u8>| {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        };
+        let wrap_msg = |field: u64, body: &[u8], out: &mut Vec<u8>| {
+            enc_varint((field << 3) | 2, out);
+            enc_varint(body.len() as u64, out);
+            out.extend_from_slice(body);
+        };
+        let mut user = Vec::new();
+        wrap_msg(8, b"test@gmail.com", &mut user);
+        let mut qinner = Vec::new();
+        enc_varint((1 << 3) | 0, &mut qinner);
+        enc_varint(5_497_558_138_880, &mut qinner);
+        enc_varint((3 << 3) | 0, &mut qinner);
+        enc_varint(29_345_875_854, &mut qinner);
+        let mut qouter = Vec::new();
+        wrap_msg(1, &qinner, &mut qouter);
+        let mut f2 = Vec::new();
+        wrap_msg(1, &user, &mut f2);
+        wrap_msg(3, &qouter, &mut f2);
+        let mut root = Vec::new();
+        wrap_msg(2, &f2, &mut root);
+
+        let (email, used, total) = parse_driveway_account_pb(&root);
+        assert_eq!(email.as_deref(), Some("test@gmail.com"));
+        assert_eq!(used, Some(29_345_875_854));
+        assert_eq!(total, Some(5_497_558_138_880));
+    }
+
+    #[test]
+    fn cloud_config_parsers_and_edge_cases() {
+        let dropbox_json = r#"{"personal":{"path":"C:\\Users\\Alice\\Dropbox"},"business":{"path":"D:/Work\u0020Box/Dropbox"}}"#;
+        let entries = parse_dropbox_info_entries(dropbox_json);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], (PathBuf::from(r"C:\Users\Alice\Dropbox"), Some("personal".to_string())));
+        assert_eq!(entries[1], (PathBuf::from(r"D:\Work Box\Dropbox"), Some("business".to_string())));
+
+        let nc_cfg = "[Accounts]\n0\\Folders\\1\\localPath=C:/Users/Alice/Nextcloud/\nlocalPath=\"D:\\ownCloud\"\n";
+        let nc = parse_sync_cfg_local_paths(nc_cfg);
+        assert_eq!(nc, vec![PathBuf::from(r"C:\Users\Alice\Nextcloud\"), PathBuf::from(r"D:\ownCloud")]);
+
+        assert_eq!(friendly_sync_provider("Box!S-1-5-21"), "Box");
+        assert_eq!(friendly_sync_provider("XboxGames"), "XboxGames");
+        assert_eq!(friendly_sync_provider("Sandbox!1"), "Sandbox");
+        assert_eq!(friendly_sync_provider("ProtonDrive!S-1-5-21"), "Proton Drive");
+        assert_eq!(friendly_sync_provider("iCloudDrive!S-1-5-21"), "iCloud");
+
+        assert!(parse_ver_key("135.0.1.0") > parse_ver_key("99.0.0.0"));
+        assert_eq!(
+            norm_cloud_path(Path::new("C:/Users/Alice/OneDrive/")),
+            norm_cloud_path(Path::new(r"C:\Users\Alice\OneDrive"))
+        );
+        assert_eq!(
+            encode_sqlite_uri_path(Path::new(r"C:\Users\John Doe\a#b%c.db")),
+            "file:///C:/Users/John%20Doe/a%23b%25c.db?mode=ro&immutable=1"
+        );
     }
 }
