@@ -1,0 +1,5748 @@
+pub mod render;
+pub mod state;
+pub mod text_input;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, DeleteObject, HBITMAP};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+
+use crate::fs::ops::{self, UndoAction};
+use crate::fs::search::{matches_filters, now_unix_secs, parse_query};
+use crate::fs::shell_verbs::{ShellVerb, ShellVerbEngine};
+use crate::fs::{
+    FileEntry, FileKind, FileTag, FsEngine, FsEvent, IconPayload, IconRequest, KnownPlaces,
+    StockKind, discover_places, scan_directory_with_tags,
+};
+use crate::ftp::{FtpCommand, FtpEngine, FtpEvent, FtpLocation, parse_ftp_url};
+use crate::gfx::{FontKey, Renderer};
+use crate::git::{GitCommand, GitEngine, GitEvent};
+use crate::layout::{ShellLayout, ShellLayoutEngine};
+use crate::platform::{self, CursorKind, Modifiers, MouseButton, PlatformEvent, Window, WindowHandler};
+use crate::theme;
+
+use self::state::*;
+use self::text_input::TextInput;
+
+pub struct VelumApp {
+    pub hwnd: HWND,
+    pub gfx: Option<Renderer>,
+    pub layout_engine: ShellLayoutEngine,
+    pub layout: ShellLayout,
+    pub fs: FsEngine,
+    pub shell_verbs: ShellVerbEngine,
+    pub shell_new_items: Vec<crate::fs::shell_new::ShellNewItem>,
+    pub git: GitEngine,
+    pub ftp: FtpEngine,
+    pub places: KnownPlaces,
+    pub sidebar_groups: Vec<(&'static str, Vec<SidebarItem>)>,
+    pub active_nav: String,
+    pub sidebar_collapsed: bool,
+    pub sidebar_w: f32,
+    pub sidebar_target_w: f32,
+    pub tabs: Vec<TabState>,
+    pub active_tab_id: u64,
+    next_tab_id: u64,
+    pub panes: Vec<PaneState>,
+    pub active_pane_idx: usize,
+    pub dual_pane: bool,
+    pub split_vertical: bool,
+    pub split_ratio: f32,
+    pub resizing_split: bool,
+    pub preview_open: bool,
+    pub show_hidden: bool,
+    pub show_extensions: bool,
+    pub show_file_sizes: bool,
+    pub show_folder_sizes: bool,
+    pub show_tags: bool,
+    pub is_maximized: bool,
+    pub is_fullscreen: bool,
+    pub is_compact_overlay: bool,
+    pub saved_win_rect: Option<RECT>,
+    pub settings: theme::AppSettings,
+    pub git_branch_tab_remotes: bool,
+    pub palette: theme::Palette,
+    pub focus: FocusField,
+    pub path_input: TextInput,
+    pub search_input: TextInput,
+    pub inline_rename: Option<InlineRenameState>,
+    pub batch_rename: Option<BatchRenameState>,
+    pub active_menu: Option<ActiveMenu>,
+    pub active_modal: Option<ActiveModal>,
+    pub preview: PreviewCache,
+    pub icon_cache: HashMap<String, ID2D1Bitmap1>,
+    pub(crate) requested_icons: HashSet<String>,
+    pending_icon_uploads: VecDeque<(String, IconPayload)>,
+    last_verb_catalog_len: usize,
+    pub dir_non_empty: HashMap<PathBuf, bool>,
+    pub(crate) probed_dirs: HashSet<PathBuf>,
+    pub folder_sizes: HashMap<PathBuf, (u64, bool)>,
+    pub undo_stack: Vec<UndoAction>,
+    pub marquee: Option<MarqueeState>,
+    pub file_drag: Option<FileDragState>,
+    pub pending_reselect: Option<(usize, usize)>,
+    pub pending_cloud_open: Option<(crate::fs::CloudProvider, Instant, Instant)>,
+    pub tab_drag: Option<TabDragState>,
+    pub toast: Option<ToastState>,
+    pub hits: Vec<HitRegion>,
+    pub mouse_x: f32,
+    pub mouse_y: f32,
+    pub anchor_new: crate::gfx::Rect,
+    pub anchor_sort: crate::gfx::Rect,
+    pub anchor_view: crate::gfx::Rect,
+    pub anchor_split: crate::gfx::Rect,
+    pub anchor_more: crate::gfx::Rect,
+    pub anchor_git_branch: crate::gfx::Rect,
+    typeahead_buf: String,
+    typeahead_at: Instant,
+    last_anim: Instant,
+}
+
+impl VelumApp {
+    pub fn new(win: &Window) -> Self {
+        let (w_px, h_px) = win.client_size_px();
+        let (w_dip, h_dip) = win.client_size_dip();
+        let gfx = Renderer::new(win.hwnd, w_px, h_px, win.dpi).expect("Direct2D initialization failed");
+
+        let places = discover_places();
+        let cli_dir = std::env::args_os()
+            .nth(1)
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        let start_dir = cli_dir.unwrap_or_else(|| {
+            if places.downloads.is_dir() {
+                places.downloads.clone()
+            } else {
+                places.home.clone()
+            }
+        });
+        let docs_dir = if places.documents.is_dir() {
+            places.documents.clone()
+        } else {
+            places.home.clone()
+        };
+
+        let settings = theme::AppSettings::load();
+        let sidebar_groups = build_sidebar_groups(&places, &settings);
+        let fs = FsEngine::start();
+        let shell_verbs = ShellVerbEngine::new();
+        let shell_new_items = crate::fs::shell_new::discover_shell_new_items();
+        let git = GitEngine::start();
+        let ftp = FtpEngine::start();
+
+        let mut layout_engine = ShellLayoutEngine::new();
+        let layout = layout_engine.compute(w_dip, h_dip, theme::SIDEBAR_WIDTH_OPEN, false, true, 0.5, false);
+
+        let tabs = vec![
+            TabState {
+                id: 1,
+                title: dir_title(&start_dir),
+                dir: start_dir.clone(),
+                active_tag_view: None,
+                is_home_view: false,
+                is_recycle_view: false,
+                is_network_view: false,
+                is_cloud_view: false,
+                ftp: None,
+                back: Vec::new(),
+                forward: Vec::new(),
+            },
+            TabState {
+                id: 2,
+                title: dir_title(&docs_dir),
+                dir: docs_dir.clone(),
+                active_tag_view: None,
+                is_home_view: false,
+                is_recycle_view: false,
+                is_network_view: false,
+                is_cloud_view: false,
+                ftp: None,
+                back: Vec::new(),
+                forward: Vec::new(),
+            },
+        ];
+
+        let panes = vec![
+            PaneState::new(0, start_dir.clone()),
+            PaneState::new(1, docs_dir),
+        ];
+
+        let base_palette = if platform::is_windows_light_theme() {
+            theme::Palette::light_mica()
+        } else {
+            theme::Palette::dark_mica()
+        };
+
+        let mut app = Self {
+            hwnd: win.hwnd,
+            gfx: Some(gfx),
+            layout_engine,
+            layout,
+            fs,
+            shell_verbs,
+            shell_new_items,
+            git,
+            ftp,
+            places,
+            sidebar_groups,
+            active_nav: "downloads".into(),
+            sidebar_collapsed: false,
+            sidebar_w: theme::SIDEBAR_WIDTH_OPEN,
+            sidebar_target_w: theme::SIDEBAR_WIDTH_OPEN,
+            tabs,
+            active_tab_id: 1,
+            next_tab_id: 3,
+            panes,
+            active_pane_idx: 0,
+            dual_pane: false,
+            split_vertical: true,
+            split_ratio: 0.5,
+            resizing_split: false,
+            preview_open: false,
+            show_hidden: settings.show_hidden,
+            show_extensions: settings.show_extensions,
+            show_file_sizes: settings.show_file_sizes,
+            show_folder_sizes: settings.show_folder_sizes,
+            show_tags: settings.show_tags,
+            is_maximized: win.is_maximized(),
+            is_fullscreen: false,
+            is_compact_overlay: false,
+            saved_win_rect: None,
+            palette: base_palette.with_selection_accent(settings.selection_accent),
+            settings,
+            git_branch_tab_remotes: false,
+            focus: FocusField::Pane(0),
+            path_input: TextInput::new("Enter path..."),
+            search_input: TextInput::new("Search files"),
+            inline_rename: None,
+            batch_rename: None,
+            active_menu: None,
+            active_modal: None,
+            preview: PreviewCache {
+                gen_id: 0,
+                path: None,
+                data: None,
+                image_bmp: None,
+                pdf_pages: HashMap::new(),
+                pdf_requested: HashSet::new(),
+                pdf_scroll_y: 0.0,
+                sha256: HashMap::new(),
+            },
+            icon_cache: HashMap::new(),
+            requested_icons: HashSet::new(),
+            pending_icon_uploads: VecDeque::new(),
+            last_verb_catalog_len: 0,
+            dir_non_empty: HashMap::new(),
+            probed_dirs: HashSet::new(),
+            folder_sizes: HashMap::new(),
+            undo_stack: Vec::new(),
+            marquee: None,
+            file_drag: None,
+            pending_reselect: None,
+            pending_cloud_open: None,
+            tab_drag: None,
+            toast: None,
+            hits: Vec::with_capacity(256),
+            mouse_x: -1.0,
+            mouse_y: -1.0,
+            anchor_new: Default::default(),
+            anchor_sort: Default::default(),
+            anchor_view: Default::default(),
+            anchor_split: Default::default(),
+            anchor_more: Default::default(),
+            anchor_git_branch: Default::default(),
+            typeahead_buf: String::new(),
+            typeahead_at: Instant::now(),
+            last_anim: Instant::now(),
+        };
+
+        app.preload_shell_icons();
+        app.request_cloud_usage(false);
+        app.sync_sidebar_highlight(&start_dir);
+        app.apply_dir_sort_defaults(0, &start_dir, true);
+        app.load_pane_dir(0, start_dir, false);
+        if app.settings.open_tabs_in_dual_pane {
+            app.dual_pane = true;
+            app.load_home_view(1, false);
+            app.relayout(win);
+        }
+        app
+    }
+
+    fn preload_shell_icons(&mut self) {
+        self.request_icon_key("__folder_sm__", IconRequest::Folder { key: "__folder_sm__".into(), size_px: 48, stuffed: false });
+        self.request_icon_key("__folder_jumbo__", IconRequest::Folder { key: "__folder_jumbo__".into(), size_px: 256, stuffed: false });
+        self.request_icon_key("__folder_full_sm__", IconRequest::Folder { key: "__folder_full_sm__".into(), size_px: 48, stuffed: true });
+        self.request_icon_key("__folder_full_jumbo__", IconRequest::Folder { key: "__folder_full_jumbo__".into(), size_px: 256, stuffed: true });
+        self.request_icon_key("stock:network", IconRequest::Stock { key: "stock:network".into(), kind: StockKind::Network });
+        self.request_icon_key("stock:onedrive", IconRequest::Stock { key: "stock:onedrive".into(), kind: StockKind::OneDrive });
+        self.request_icon_key("stock:drive", IconRequest::Stock { key: "stock:drive".into(), kind: StockKind::Drive });
+
+        for ext in ["txt", "ps1", "md", "zip"] {
+            let key = format!("ext_lg:{ext}");
+            self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext: ext.into(), size_px: 256 });
+        }
+        self.request_icon_key(
+            "ext_lg:lnk",
+            IconRequest::IconResource {
+                key: "ext_lg:lnk".into(),
+                spec: r"C:\Windows\System32\shell32.dll,-16769".into(),
+            },
+        );
+        let sn_exts: Vec<String> = self
+            .shell_new_items
+            .iter()
+            .filter(|i| i.ext != "lnk")
+            .map(|i| i.ext.clone())
+            .collect();
+        for ext in sn_exts {
+            let key = format!("ext_lg:{ext}");
+            self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext, size_px: 256 });
+        }
+        let explorer_exe = PathBuf::from(r"C:\Windows\explorer.exe");
+        if explorer_exe.is_file() {
+            self.request_icon_key("app:explorer", IconRequest::PathIconOnly { key: "app:explorer".into(), path: explorer_exe, size_px: 256 });
+        }
+        let ps_exe = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        if ps_exe.is_file() {
+            self.request_icon_key("app:powershell", IconRequest::PathIconOnly { key: "app:powershell".into(), path: ps_exe, size_px: 256 });
+        }
+
+        let items: Vec<(String, SidebarTarget)> = self
+            .sidebar_groups
+            .iter()
+            .flat_map(|(_, grp)| grp.iter().map(|i| (i.id.clone(), i.target.clone())))
+            .collect();
+        for (id, target) in items {
+            let key = format!("nav:{id}");
+            if id == "home" {
+                self.request_icon_key(
+                    &key,
+                    IconRequest::ShellUri {
+                        key: key.clone(),
+                        uri: "shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}".into(),
+                        size_px: 256,
+                    },
+                );
+                continue;
+            }
+            if matches!(target, SidebarTarget::CloudRoot) {
+                continue;
+            }
+            match target {
+                SidebarTarget::Path(p) => {
+                    if let Some(cloud_info) = id.starts_with("cloud-").then(|| {
+                        id.strip_prefix("cloud-")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .and_then(|i| self.places.cloud_drives.get(i))
+                    }).flatten() {
+                        if cloud_info.provider == crate::fs::CloudProvider::OneDrive
+                            && crate::fs::has_broken_desktop_ini_icon(&p)
+                        {
+                            self.request_icon_key(&key, IconRequest::Stock { key: key.clone(), kind: StockKind::OneDrive });
+                            continue;
+                        }
+                        if let Some(spec) = cloud_info.icon_spec.clone() {
+                            self.request_icon_key(&key, IconRequest::IconResource { key: key.clone(), spec });
+                            continue;
+                        }
+                        if crate::fs::has_broken_desktop_ini_icon(&p) {
+                            continue;
+                        }
+                    }
+                    self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path: p, size_px: 256 });
+                }
+                SidebarTarget::RecycleBin => {
+                    self.request_icon_key(&key, IconRequest::RecycleBin { key: key.clone() });
+                }
+                SidebarTarget::Network => {
+                    self.request_icon_key(&key, IconRequest::Stock { key: key.clone(), kind: StockKind::Network });
+                }
+                SidebarTarget::Home | SidebarTarget::CloudRoot | SidebarTarget::LaunchCloud { .. } | SidebarTarget::Tag(_) => {}
+            }
+        }
+
+        if let Some(ref gfx) = self.gfx {
+            const CLOUD_LOGOS: &[(&str, &[u8])] = &[
+                ("cloud_logo:onedrive", include_bytes!("../../assets/cloud/onedrive.png")),
+                ("cloud_logo:gdrive", include_bytes!("../../assets/cloud/gdrive.png")),
+                ("cloud_logo:icloud", include_bytes!("../../assets/cloud/icloud.png")),
+                ("cloud_logo:dropbox", include_bytes!("../../assets/cloud/dropbox.png")),
+                ("cloud_logo:proton", include_bytes!("../../assets/cloud/proton.png")),
+                ("cloud_logo:box", include_bytes!("../../assets/cloud/box.png")),
+                ("cloud_logo:mega", include_bytes!("../../assets/cloud/mega.png")),
+                ("cloud_logo:nextcloud", include_bytes!("../../assets/cloud/nextcloud.png")),
+                ("cloud_logo:pcloud", include_bytes!("../../assets/cloud/pcloud.png")),
+                ("cloud_logo:owncloud_light", include_bytes!("../../assets/cloud/owncloud_light.png")),
+                ("cloud_logo:owncloud_dark", include_bytes!("../../assets/cloud/owncloud_dark.png")),
+                ("cloud_logo:synology", include_bytes!("../../assets/cloud/synology.png")),
+                ("cloud_logo:kdrive", include_bytes!("../../assets/cloud/kdrive.png")),
+                ("cloud_logo:lucidlink", include_bytes!("../../assets/cloud/lucidlink.png")),
+                ("cloud_logo:jottacloud", include_bytes!("../../assets/cloud/jottacloud.png")),
+                ("cloud_logo:sync", include_bytes!("../../assets/cloud/sync.png")),
+                ("cloud_logo:magentacloud", include_bytes!("../../assets/cloud/magentacloud.png")),
+                ("cloud_logo:yandex", include_bytes!("../../assets/cloud/yandex.png")),
+                ("cloud_logo:seadrive", include_bytes!("../../assets/cloud/seadrive.png")),
+                ("cloud_logo:nutstore", include_bytes!("../../assets/cloud/nutstore.png")),
+                ("cloud_logo:oxdrive", include_bytes!("../../assets/cloud/oxdrive.png")),
+            ];
+            for &(key, bytes) in CLOUD_LOGOS {
+                if !self.icon_cache.contains_key(key) {
+                    if let Some(bmp) = gfx.load_bitmap_from_bytes(bytes, 96) {
+                        self.icon_cache.insert(key.into(), bmp);
+                    }
+                }
+            }
+        }
+
+        let qa_dirs = [
+            ("qa:desktop", self.places.desktop.clone()),
+            ("qa:downloads", self.places.downloads.clone()),
+            ("qa:documents", self.places.documents.clone()),
+            ("qa:pictures", self.places.pictures.clone()),
+            ("qa:music", self.places.music.clone()),
+            ("qa:videos", self.places.videos.clone()),
+        ];
+        for (key, path) in qa_dirs {
+            if path.is_dir() {
+                self.request_icon_key(key, IconRequest::PathIconOnly { key: key.into(), path, size_px: 256 });
+            }
+        }
+        if let Some(ref repos) = self.places.repos.clone() {
+            if repos.is_dir() {
+                self.request_icon_key("qa:repos", IconRequest::PathIconOnly { key: "qa:repos".into(), path: repos.clone(), size_px: 256 });
+            }
+        }
+        let drive_paths: Vec<(String, PathBuf)> = self
+            .places
+            .drives
+            .iter()
+            .map(|d| (format!("drive:{}", d.id), d.path.clone()))
+            .collect();
+        for (key, path) in drive_paths {
+            self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path, size_px: 256 });
+        }
+    }
+
+    pub(crate) fn queue_entry_icon(&mut self, entry: &FileEntry, size_px: i32) {
+        if self.settings.icon_style == theme::IconStyle::Minimal {
+            return;
+        }
+        if entry.is_dir {
+            let (fkey, full_key, req_px) = if size_px >= 64 {
+                ("__folder_jumbo__", "__folder_full_jumbo__", 256)
+            } else {
+                ("__folder_sm__", "__folder_full_sm__", 48)
+            };
+            self.request_icon_key(fkey, IconRequest::Folder { key: fkey.into(), size_px: req_px, stuffed: false });
+            self.request_icon_key(full_key, IconRequest::Folder { key: full_key.into(), size_px: req_px, stuffed: true });
+
+            if self.probed_dirs.insert(entry.path.clone()) {
+                self.fs.request_icon_req(IconRequest::DirProbeBatch {
+                    paths: vec![entry.path.clone()],
+                });
+            }
+
+            let path_str = entry.path.to_string_lossy();
+            let probe_key = format!("dirchk:{size_px}:{path_str}");
+            if self.requested_icons.insert(probe_key) {
+                let is_known_special = entry.path == self.places.desktop
+                    || entry.path == self.places.downloads
+                    || entry.path == self.places.documents
+                    || entry.path == self.places.pictures
+                    || entry.path == self.places.music
+                    || entry.path == self.places.videos;
+                if is_known_special {
+                    let tkey = format!("thumb:256:{path_str}");
+                    self.request_icon_key(
+                        &tkey,
+                        IconRequest::Path {
+                            key: tkey.clone(),
+                            path: entry.path.clone(),
+                            size_px: 256,
+                        },
+                    );
+                }
+            }
+        } else {
+            let ext_key = format!("ext_lg:{}", entry.ext);
+            self.request_icon_key(
+                &ext_key,
+                IconRequest::Ext {
+                    key: ext_key.clone(),
+                    ext: entry.ext.clone(),
+                    size_px: 256,
+                },
+            );
+
+            let ext_low = entry.ext.as_str();
+            let is_app_icon = matches!(entry.kind, FileKind::App)
+                || matches!(ext_low, "exe" | "lnk" | "url" | "ico" | "cur" | "msi" | "appx" | "msix");
+            let is_media_thumb = self.settings.show_thumbnails
+                && (matches!(entry.kind, FileKind::Image | FileKind::Video | FileKind::Pdf)
+                    || matches!(ext_low, "svg" | "webp" | "avif" | "heic" | "psd"));
+            let is_online_only = entry.cloud_state == crate::fs::CloudSyncState::OnlineOnly;
+            if !is_online_only && (is_app_icon || (size_px >= 64 && is_media_thumb)) {
+                let tkey = format!("thumb:256:{}", entry.path.to_string_lossy());
+                self.request_icon_key(
+                    &tkey,
+                    IconRequest::Path {
+                        key: tkey.clone(),
+                        path: entry.path.clone(),
+                        size_px: 256,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn request_icon_key(&mut self, key: &str, req: IconRequest) {
+        if self.requested_icons.insert(key.to_string()) {
+            self.fs.request_icon_req(req);
+        }
+    }
+
+    pub(crate) fn toggle_file_sizes(&mut self) {
+        self.show_file_sizes = !self.show_file_sizes;
+        self.settings.show_file_sizes = self.show_file_sizes;
+        self.settings.save();
+        if self.show_file_sizes && self.show_folder_sizes {
+            self.apply_filter_and_sort(self.active_pane_idx);
+        }
+    }
+
+    pub(crate) fn toggle_mica_theme(&mut self, win: &Window) {
+        let base = if self.palette.is_dark {
+            theme::Palette::light_mica()
+        } else {
+            theme::Palette::dark_mica()
+        };
+        self.palette = base.with_selection_accent(self.settings.selection_accent);
+        win.set_mica_dark_mode(self.palette.is_dark);
+        self.show_toast(if self.palette.is_dark {
+            "Dark Mica"
+        } else {
+            "Light Mica"
+        });
+    }
+
+    pub(crate) fn apply_selection_accent(&mut self, accent: theme::SelectionAccent) {
+        self.settings.selection_accent = accent;
+        self.settings.save();
+        let base = if self.palette.is_dark {
+            theme::Palette::dark_mica()
+        } else {
+            theme::Palette::light_mica()
+        };
+        self.palette = base.with_selection_accent(accent);
+    }
+
+    pub(crate) fn open_settings_modal(&mut self) {
+        let hex = self.settings.selection_accent.to_hex();
+        let mut custom_hex_input = TextInput::new("#FFFFFF");
+        custom_hex_input.set_text(hex, false);
+        self.active_menu = None;
+        self.active_modal = Some(ActiveModal::Settings { custom_hex_input });
+        self.focus = FocusField::Modal;
+    }
+
+    pub(crate) fn toggle_dual_pane(&mut self, win: &Window) {
+        if self.dual_pane {
+            self.close_split_pane(self.active_pane_idx, win);
+        } else {
+            self.open_split_pane(win, self.split_vertical);
+        }
+    }
+
+    pub(crate) fn open_split_pane(&mut self, win: &Window, vertical: bool) {
+        self.split_vertical = vertical;
+        if !self.dual_pane {
+            self.dual_pane = true;
+            if self.panes[1].raw_entries.is_empty()
+                && !self.panes[1].is_home_view
+                && !self.panes[1].is_recycle_view
+                && !self.panes[1].is_network_view
+            {
+                self.load_home_view(1, false);
+            }
+            self.active_pane_idx = 1;
+            self.focus = FocusField::Pane(1);
+        }
+        self.relayout(win);
+    }
+
+    pub(crate) fn close_split_pane(&mut self, pid: usize, win: &Window) {
+        if !self.dual_pane {
+            return;
+        }
+        if pid == 0 {
+            let p1_home = self.panes[1].is_home_view;
+            let p1_recycle = self.panes[1].is_recycle_view;
+            let p1_network = self.panes[1].is_network_view;
+            let p1_net_cont = self.panes[1].network_container.clone();
+            let p1_dir = self.panes[1].dir.clone();
+            self.panes[0].view_mode = self.panes[1].view_mode;
+            self.panes[0].sort_by = self.panes[1].sort_by;
+            self.panes[0].sort_asc = self.panes[1].sort_asc;
+            self.panes[0].git_mode = self.panes[1].git_mode;
+            if p1_home {
+                self.load_home_view(0, false);
+            } else if p1_recycle {
+                self.load_recycle_bin_view(0, false);
+            } else if p1_network {
+                self.load_network_view(0, p1_net_cont);
+            } else {
+                self.navigate_to(0, p1_dir, false);
+            }
+        }
+        self.dual_pane = false;
+        self.active_pane_idx = 0;
+        self.focus = FocusField::Pane(0);
+        self.relayout(win);
+    }
+
+    pub(crate) fn swap_split_panes(&mut self) {
+        if !self.dual_pane {
+            return;
+        }
+        self.panes.swap(0, 1);
+        self.panes[0].id = 0;
+        self.panes[1].id = 1;
+        self.active_pane_idx = 1 - self.active_pane_idx;
+        self.focus = FocusField::Pane(self.active_pane_idx);
+        let p0_dir = self.panes[0].dir.clone();
+        let p0_home = self.panes[0].is_home_view;
+        let p0_recycle = self.panes[0].is_recycle_view;
+        let p0_network = self.panes[0].is_network_view;
+        let p0_tag = self.panes[0].active_tag_view;
+        if let Some(tab) = self.active_tab_mut() {
+            tab.dir = p0_dir.clone();
+            tab.is_home_view = p0_home;
+            tab.is_recycle_view = p0_recycle;
+            tab.is_network_view = p0_network;
+            tab.active_tag_view = p0_tag;
+            tab.title = if p0_home {
+                "Home".into()
+            } else if p0_recycle {
+                "Recycle Bin".into()
+            } else if p0_network {
+                "Network".into()
+            } else {
+                dir_title(&p0_dir)
+            };
+        }
+        self.sync_sidebar_highlight(&p0_dir);
+    }
+
+    pub(crate) fn open_folder_in_new_pane(&mut self, dir: PathBuf, win: &Window) {
+        let target_pane = if self.dual_pane { 1 - self.active_pane_idx } else { 1 };
+        self.dual_pane = true;
+        self.active_pane_idx = target_pane;
+        self.focus = FocusField::Pane(target_pane);
+        self.relayout(win);
+        self.navigate_to(target_pane, dir, true);
+    }
+
+    pub(crate) fn open_path_in_new_tab(&mut self, dir: PathBuf) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(TabState {
+            id,
+            title: dir_title(&dir),
+            dir: dir.clone(),
+            active_tag_view: None,
+            is_home_view: false,
+            is_recycle_view: false,
+            is_network_view: false,
+            is_cloud_view: false,
+            ftp: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+        });
+        self.active_tab_id = id;
+        self.navigate_to(0, dir, false);
+    }
+
+    pub(crate) fn ensure_verb_icons(&mut self, verbs: &[ShellVerb]) {
+        for v in verbs {
+            if let Some(ref spec) = v.icon_spec {
+                self.request_icon_key(
+                    &v.icon_key,
+                    IconRequest::IconResource {
+                        key: v.icon_key.clone(),
+                        spec: spec.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn tab_drop_zone(&self, x: f32, y: f32) -> Option<DropSplitSide> {
+        let ws = self.layout.workspace;
+        if !ws.contains(x, y) || ws.w < 100.0 || ws.h < 100.0 {
+            return None;
+        }
+        let nx = (x - ws.x) / ws.w;
+        let ny = (y - ws.y) / ws.h;
+        if ny < 0.25 {
+            Some(DropSplitSide::Top)
+        } else if ny > 0.75 {
+            Some(DropSplitSide::Bottom)
+        } else if nx < 0.5 {
+            Some(DropSplitSide::Left)
+        } else {
+            Some(DropSplitSide::Right)
+        }
+    }
+
+    pub(crate) fn drag_drop_destination(&self, x: f32, y: f32) -> Option<(usize, PathBuf)> {
+        let drag = self.file_drag.as_ref().filter(|d| d.active)?;
+        if let Some(hit) = self.hit_test(x, y) {
+            match &hit.action {
+                HitAction::FileRow { pane_id, idx } => {
+                    let pane = &self.panes[*pane_id];
+                    if let Some(entry) = pane.visible_entries.get(*idx) {
+                        if entry.is_dir && !drag.paths.contains(&entry.path) {
+                            return Some((*pane_id, entry.path.clone()));
+                        }
+                    }
+                    if *pane_id != drag.src_pane
+                        && !pane.is_home_view
+                        && !pane.is_recycle_view
+                        && !pane.is_network_view
+                    {
+                        return Some((*pane_id, pane.dir.clone()));
+                    }
+                }
+                HitAction::PaneBackground(pane_id) | HitAction::SplitPaneActivate(pane_id) => {
+                    if *pane_id != drag.src_pane {
+                        let pane = &self.panes[*pane_id];
+                        if !pane.is_home_view && !pane.is_recycle_view && !pane.is_network_view {
+                            return Some((*pane_id, pane.dir.clone()));
+                        }
+                    }
+                }
+                HitAction::HomeItem { pane_id, path } => {
+                    if path.is_dir() && !drag.paths.contains(path) {
+                        return Some((*pane_id, path.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn active_tab(&self) -> Option<&TabState> {
+        self.tabs.iter().find(|t| t.id == self.active_tab_id)
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut TabState> {
+        let id = self.active_tab_id;
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn active_pane(&self) -> &PaneState {
+        &self.panes[self.active_pane_idx]
+    }
+
+    pub fn active_pane_mut(&mut self) -> &mut PaneState {
+        &mut self.panes[self.active_pane_idx]
+    }
+
+    pub fn active_breadcrumb_segments(&self) -> Vec<(String, PathBuf)> {
+        let pane = self.active_pane();
+        let dir = &pane.dir;
+        if pane.is_home_view {
+            return vec![("Home".into(), self.places.home.clone())];
+        }
+        if pane.is_recycle_view {
+            return vec![("Recycle Bin".into(), self.places.home.clone())];
+        }
+        if pane.is_cloud_view {
+            return vec![("Cloud Drives".into(), self.places.home.clone())];
+        }
+        if let Some(ref ftp) = pane.ftp {
+            return ftp
+                .breadcrumb_segments()
+                .into_iter()
+                .map(|(lbl, rem)| (lbl, PathBuf::from(rem)))
+                .collect();
+        }
+        if pane.is_network_view {
+            let mut segs = vec![("Network".into(), dir.clone())];
+            if let Some(ref c) = pane.network_container {
+                segs.push((c.trim_start_matches('\\').to_string(), PathBuf::from(c)));
+            }
+            return segs;
+        }
+        if let Some(tag) = pane.active_tag_view {
+            return vec![("Tags".into(), dir.clone()), (tag.name().into(), dir.clone())];
+        }
+        let mut segs = Vec::new();
+        let mut accum = PathBuf::new();
+        for comp in dir.components() {
+            use std::path::Component;
+            match comp {
+                Component::Prefix(p) => {
+                    let s = p.as_os_str().to_string_lossy().to_string();
+                    accum.push(comp);
+                    let label = self
+                        .places
+                        .drives
+                        .iter()
+                        .find(|d| d.path.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(&s))
+                        .map(|d| d.label.clone())
+                        .unwrap_or(s);
+                    segs.push((label, accum.clone()));
+                }
+                Component::RootDir => {
+                    accum.push(comp);
+                    if let Some(last) = segs.last_mut() {
+                        last.1 = accum.clone();
+                    }
+                }
+                Component::Normal(n) => {
+                    accum.push(n);
+                    segs.push((n.to_string_lossy().to_string(), accum.clone()));
+                }
+                _ => {}
+            }
+        }
+        if segs.is_empty() {
+            segs.push((dir.to_string_lossy().to_string(), dir.clone()));
+        }
+        segs
+    }
+
+    pub(crate) fn toggle_fullscreen(&mut self, win: &Window) {
+        if self.is_compact_overlay {
+            self.set_compact_overlay(win, false);
+        }
+        self.is_fullscreen = !self.is_fullscreen;
+        if self.is_fullscreen {
+            self.saved_win_rect = Some(win.window_rect_px());
+            win.set_bounds_px(win.monitor_rect_px(), Some(true));
+        } else {
+            let restore = self.saved_win_rect.take().unwrap_or(RECT {
+                left: 120,
+                top: 80,
+                right: 1340,
+                bottom: 840,
+            });
+            win.set_bounds_px(restore, Some(false));
+        }
+    }
+
+    pub(crate) fn set_compact_overlay(&mut self, win: &Window, enable: bool) {
+        if self.is_fullscreen && enable {
+            self.toggle_fullscreen(win);
+        }
+        if self.is_compact_overlay == enable {
+            return;
+        }
+        self.is_compact_overlay = enable;
+        if enable {
+            self.saved_win_rect = Some(win.window_rect_px());
+            let mon = win.monitor_rect_px();
+            let scale = win.scale();
+            let cw = (540.0 * scale) as i32;
+            let ch = (420.0 * scale) as i32;
+            let rc = RECT {
+                left: (mon.right - cw - 24).max(mon.left),
+                top: (mon.bottom - ch - 64).max(mon.top),
+                right: (mon.right - 24).min(mon.right),
+                bottom: (mon.bottom - 64).min(mon.bottom),
+            };
+            win.set_bounds_px(rc, Some(true));
+            self.show_toast("Compact overlay on");
+        } else {
+            let restore = self.saved_win_rect.take().unwrap_or(RECT {
+                left: 120,
+                top: 80,
+                right: 1340,
+                bottom: 840,
+            });
+            win.set_bounds_px(restore, Some(false));
+            self.show_toast("Compact overlay off");
+        }
+    }
+
+    pub(crate) fn cloud_drive_for_path(&self, path: &Path) -> Option<(usize, &crate::fs::CloudDriveInfo)> {
+        self.places.cloud_drives.iter().enumerate().find(|(_, info)| {
+            if info.path.as_os_str().is_empty() {
+                return false;
+            }
+            let p_str = path.to_string_lossy().to_ascii_lowercase();
+            let r_str = info.path.to_string_lossy().to_ascii_lowercase();
+            let r_trim = r_str.trim_end_matches(['\\', '/']);
+            p_str == r_trim || p_str.starts_with(&format!("{r_trim}\\"))
+        })
+    }
+
+    pub(crate) fn refresh_cloud_drives(&mut self) {
+        self.places.drives = crate::fs::enumerate_drives();
+        self.places.cloud_drives = crate::fs::discover_cloud_drives(&self.places.home, &self.places.drives);
+        self.sidebar_groups = build_sidebar_groups(&self.places, &self.settings);
+        for pane in &mut self.panes {
+            if pane.is_home_view {
+                pane.home_drives = self.places.drives.clone();
+            }
+        }
+        let cloud_items: Vec<(usize, crate::fs::CloudDriveInfo)> = self
+            .places
+            .cloud_drives
+            .iter()
+            .cloned()
+            .enumerate()
+            .collect();
+        for (idx, info) in cloud_items {
+            if info.path.as_os_str().is_empty() {
+                continue;
+            }
+            let key = format!("nav:cloud-{idx}");
+            self.requested_icons.remove(&key);
+            if info.provider == crate::fs::CloudProvider::OneDrive
+                && crate::fs::has_broken_desktop_ini_icon(&info.path)
+            {
+                self.request_icon_key(&key, IconRequest::Stock { key: key.clone(), kind: StockKind::OneDrive });
+            } else if let Some(spec) = info.icon_spec {
+                self.request_icon_key(&key, IconRequest::IconResource { key: key.clone(), spec });
+            } else if !crate::fs::has_broken_desktop_ini_icon(&info.path) {
+                self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path: info.path, size_px: 256 });
+            }
+        }
+        self.request_cloud_usage(false);
+    }
+
+    pub(crate) fn request_cloud_usage(&mut self, force: bool) {
+        let mut pending = Vec::new();
+        for info in &self.places.cloud_drives {
+            if !info.is_virtual_drive || !info.path.is_dir() {
+                continue;
+            }
+            let my_drive = info.path.join("My Drive");
+            let scan_root = if my_drive.is_dir() { my_drive } else { info.path.clone() };
+            if force {
+                self.folder_sizes.remove(&scan_root);
+            }
+            if !self.folder_sizes.contains_key(&scan_root) {
+                pending.push(scan_root);
+            }
+        }
+        if !pending.is_empty() {
+            self.fs.request_folder_sizes(pending);
+        }
+    }
+
+    fn launch_cloud_client(&mut self, name: String, provider: crate::fs::CloudProvider, exe: PathBuf) {
+        let mut cmd = std::process::Command::new(&exe);
+        if provider == crate::fs::CloudProvider::GoogleDrive {
+            cmd.arg("--startup_mode");
+        }
+        match cmd.spawn() {
+            Ok(_) => {
+                let now = Instant::now();
+                self.pending_cloud_open = Some((provider, now + std::time::Duration::from_secs(25), now));
+                self.show_toast(format!("Starting {name}..."));
+            }
+            Err(_) => {
+                self.show_toast(format!("Could not start {name}"));
+            }
+        }
+    }
+
+    fn check_pending_cloud_open(&mut self) {
+        let Some((provider, expires, _)) = self.pending_cloud_open else {
+            return;
+        };
+        if let Some(mounted_path) = self
+            .places
+            .cloud_drives
+            .iter()
+            .find(|c| c.provider == provider && c.path.is_dir())
+            .map(|c| c.path.clone())
+        {
+            self.pending_cloud_open = None;
+            let idx = self.active_pane_idx;
+            self.navigate_to(idx, mounted_path, true);
+        } else if Instant::now() >= expires {
+            self.pending_cloud_open = None;
+        }
+    }
+
+    pub(crate) fn load_cloud_view(&mut self, pane_idx: usize, push_history: bool) {
+        let was_cloud = self.panes[pane_idx].is_cloud_view;
+        let old_dir = self.panes[pane_idx].dir.clone();
+        if push_history && !was_cloud {
+            if pane_idx == 0 {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.back.push(old_dir);
+                    tab.forward.clear();
+                }
+            } else {
+                self.panes[pane_idx].back.push(old_dir);
+                self.panes[pane_idx].forward.clear();
+            }
+        }
+        self.refresh_cloud_drives();
+        let pane = &mut self.panes[pane_idx];
+        pane.is_cloud_view = true;
+        pane.is_home_view = false;
+        pane.is_recycle_view = false;
+        pane.is_network_view = false;
+        pane.ftp = None;
+        pane.active_tag_view = None;
+        pane.is_search_mode = false;
+        pane.loading = false;
+        pane.scroll_y = 0.0;
+        pane.target_scroll_y = 0.0;
+        pane.raw_entries.clear();
+        pane.visible_entries.clear();
+        pane.selected.clear();
+        pane.primary_selected = None;
+        pane.git = None;
+        self.active_nav = "cloud".into();
+        if pane_idx == 0 {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.is_cloud_view = true;
+                tab.is_home_view = false;
+                tab.is_recycle_view = false;
+                tab.is_network_view = false;
+                tab.ftp = None;
+                tab.active_tag_view = None;
+                tab.title = "Cloud Drives".into();
+            }
+        }
+    }
+
+    pub(crate) fn navigate_ftp(&mut self, pane_idx: usize, loc: FtpLocation, push_history: bool) {
+        self.record_saved_network(&loc.display_url());
+        let old_dir = self.panes[pane_idx].dir.clone();
+        if push_history && self.panes[pane_idx].ftp.as_ref() != Some(&loc) {
+            if pane_idx == 0 {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.back.push(old_dir);
+                    tab.forward.clear();
+                }
+            } else {
+                self.panes[pane_idx].back.push(old_dir);
+                self.panes[pane_idx].forward.clear();
+            }
+        }
+        let gen_id = self.ftp.request_dir(pane_idx, loc.clone());
+        let pane = &mut self.panes[pane_idx];
+        pane.ftp = Some(loc.clone());
+        pane.ftp_gen = gen_id;
+        pane.is_home_view = false;
+        pane.is_recycle_view = false;
+        pane.is_network_view = false;
+        pane.is_cloud_view = false;
+        pane.active_tag_view = None;
+        pane.is_search_mode = false;
+        pane.loading = true;
+        pane.raw_entries.clear();
+        pane.visible_entries.clear();
+        pane.selected.clear();
+        pane.primary_selected = None;
+        pane.git = None;
+        if pane_idx == 0 {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.ftp = Some(loc.clone());
+                tab.title = loc.authority();
+                tab.is_home_view = false;
+                tab.is_recycle_view = false;
+                tab.is_network_view = false;
+                tab.is_cloud_view = false;
+                tab.active_tag_view = None;
+            }
+        }
+        self.active_nav.clear();
+    }
+
+    pub(crate) fn open_ftp_connect_modal(&mut self) {
+        let mut url_input = TextInput::new("ftp://server:21 or ftps://server:990");
+        url_input.focus(false);
+        self.active_menu = None;
+        self.active_modal = Some(ActiveModal::FtpConnect { url_input });
+        self.focus = FocusField::Modal;
+    }
+
+    fn filtered_palette_indices(&self) -> Vec<usize> {
+        let query = match self.active_modal {
+            Some(ActiveModal::CommandPalette { ref input, .. }) => input.text.trim(),
+            _ => "",
+        };
+        filter_palette(query)
+    }
+
+    fn render_frame(&mut self) {
+        if let Some(mut gfx) = self.gfx.take() {
+            let layout = self.layout;
+            render::render_app(self, &mut gfx, &layout);
+            self.gfx = Some(gfx);
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        let message = msg.into();
+        let kind = ToastKind::classify(&message);
+        let now = Instant::now();
+        self.toast = Some(ToastState {
+            message,
+            kind,
+            created_at: now,
+            expires_at: now + Duration::from_millis(2600),
+        });
+    }
+
+    fn relayout(&mut self, win: &Window) {
+        let (w_dip, h_dip) = win.client_size_dip();
+        self.layout = self.layout_engine.compute(
+            w_dip,
+            h_dip,
+            self.sidebar_w,
+            self.dual_pane,
+            self.split_vertical,
+            self.split_ratio,
+            self.preview_open,
+        );
+    }
+
+    fn navigate_to(&mut self, pane_idx: usize, dir: PathBuf, push_history: bool) {
+        self.batch_rename = None;
+        if !dir.is_dir() {
+            self.show_toast("Directory does not exist");
+            return;
+        }
+        let was_home = self.panes[pane_idx].is_home_view;
+        let was_recycle = self.panes[pane_idx].is_recycle_view;
+        let old_dir = if was_home {
+            PathBuf::from("velum://home")
+        } else if was_recycle {
+            PathBuf::from("velum://recycle")
+        } else {
+            self.panes[pane_idx].dir.clone()
+        };
+        if push_history && (was_home || was_recycle || old_dir != dir) {
+            if pane_idx == 0 {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.back.push(old_dir);
+                    tab.forward.clear();
+                }
+            } else {
+                self.panes[pane_idx].back.push(old_dir);
+                self.panes[pane_idx].forward.clear();
+            }
+        }
+        if pane_idx == 0 {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.dir = dir.clone();
+                tab.title = dir_title(&dir);
+                tab.active_tag_view = None;
+                tab.is_home_view = false;
+                tab.is_recycle_view = false;
+                tab.is_network_view = false;
+                tab.is_cloud_view = false;
+                tab.ftp = None;
+            }
+        }
+        self.sync_sidebar_highlight(&dir);
+        self.search_input.set_text("", false);
+        self.panes[pane_idx].is_search_mode = false;
+        self.panes[pane_idx].active_tag_view = None;
+        self.panes[pane_idx].is_home_view = false;
+        self.panes[pane_idx].is_recycle_view = false;
+        self.panes[pane_idx].home_selected = None;
+        self.panes[pane_idx].is_network_view = false;
+        self.panes[pane_idx].is_cloud_view = false;
+        self.panes[pane_idx].ftp = None;
+        self.panes[pane_idx].network_container = None;
+        self.load_pane_dir(pane_idx, dir, true);
+    }
+
+    fn load_home_view(&mut self, pane_idx: usize, push_history: bool) {
+        let was_home = self.panes[pane_idx].is_home_view;
+        let old_dir = if self.panes[pane_idx].is_recycle_view {
+            PathBuf::from("velum://recycle")
+        } else {
+            self.panes[pane_idx].dir.clone()
+        };
+        if push_history && !was_home {
+            if pane_idx == 0 {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.back.push(old_dir);
+                    tab.forward.clear();
+                }
+            } else {
+                self.panes[pane_idx].back.push(old_dir);
+                self.panes[pane_idx].forward.clear();
+            }
+        }
+        let gen_id = self.fs.request_home(pane_idx, self.places.clone());
+        let drives_snapshot = self.places.drives.clone();
+        let home_dir = self.places.home.clone();
+        let pane = &mut self.panes[pane_idx];
+        pane.dir = home_dir.clone();
+        pane.is_home_view = true;
+        pane.is_recycle_view = false;
+        pane.is_cloud_view = false;
+        pane.ftp = None;
+        pane.home_drives = drives_snapshot;
+        pane.home_selected = None;
+        pane.is_network_view = false;
+        pane.network_container = None;
+        pane.active_tag_view = None;
+        pane.is_search_mode = false;
+        pane.scan_gen = gen_id;
+        pane.loading = true;
+        pane.scroll_y = 0.0;
+        pane.target_scroll_y = 0.0;
+        pane.raw_entries.clear();
+        pane.visible_entries.clear();
+        pane.selected.clear();
+        pane.primary_selected = None;
+        pane.git = None;
+        self.search_input.set_text("", false);
+        self.active_nav = "home".into();
+        if pane_idx == 0 {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.dir = home_dir;
+                tab.is_home_view = true;
+                tab.is_recycle_view = false;
+                tab.is_cloud_view = false;
+                tab.is_network_view = false;
+                tab.ftp = None;
+                tab.active_tag_view = None;
+                tab.title = "Home".into();
+            }
+        }
+    }
+
+    fn load_recycle_bin_view(&mut self, pane_idx: usize, push_history: bool) {
+        let was_recycle = self.panes[pane_idx].is_recycle_view;
+        let old_dir = if self.panes[pane_idx].is_home_view {
+            PathBuf::from("velum://home")
+        } else {
+            self.panes[pane_idx].dir.clone()
+        };
+        if push_history && !was_recycle {
+            if pane_idx == 0 {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.back.push(old_dir);
+                    tab.forward.clear();
+                }
+            } else {
+                self.panes[pane_idx].back.push(old_dir);
+                self.panes[pane_idx].forward.clear();
+            }
+        }
+        let gen_id = self.fs.request_recycle_bin(pane_idx);
+        let pane = &mut self.panes[pane_idx];
+        pane.is_recycle_view = true;
+        pane.is_home_view = false;
+        pane.home_selected = None;
+        pane.is_network_view = false;
+        pane.network_container = None;
+        pane.active_tag_view = None;
+        pane.is_search_mode = false;
+        pane.scan_gen = gen_id;
+        pane.loading = true;
+        pane.scroll_y = 0.0;
+        pane.target_scroll_y = 0.0;
+        pane.raw_entries.clear();
+        pane.visible_entries.clear();
+        pane.selected.clear();
+        pane.primary_selected = None;
+        pane.git = None;
+        self.search_input.set_text("", false);
+        self.active_nav = "trash".into();
+        if pane_idx == 0 {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.is_recycle_view = true;
+                tab.is_home_view = false;
+                tab.is_network_view = false;
+                tab.active_tag_view = None;
+                tab.title = "Recycle Bin".into();
+            }
+        }
+    }
+
+    fn load_network_view(&mut self, pane_idx: usize, container: Option<String>) {
+        let gen_id = self.fs.request_network(pane_idx, container.clone());
+        let pane = &mut self.panes[pane_idx];
+        pane.is_home_view = false;
+        pane.is_recycle_view = false;
+        pane.is_cloud_view = false;
+        pane.ftp = None;
+        pane.home_selected = None;
+        pane.is_network_view = true;
+        pane.network_container = container.clone();
+        pane.active_tag_view = None;
+        pane.is_search_mode = false;
+        pane.scan_gen = gen_id;
+        pane.loading = true;
+        pane.scroll_y = 0.0;
+        pane.target_scroll_y = 0.0;
+        pane.raw_entries.clear();
+        pane.visible_entries.clear();
+        pane.selected.clear();
+        pane.primary_selected = None;
+        pane.git = None;
+        if pane_idx == 0 {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.is_home_view = false;
+                tab.is_recycle_view = false;
+                tab.is_cloud_view = false;
+                tab.is_network_view = true;
+                tab.ftp = None;
+                tab.active_tag_view = None;
+                tab.title = container
+                    .as_deref()
+                    .map(|c| c.trim_start_matches('\\').to_string())
+                    .unwrap_or_else(|| "Network".into());
+            }
+        }
+    }
+
+    fn is_downloads_dir(&self, dir: &Path) -> bool {
+        dir.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(
+                self.places
+                    .downloads
+                    .to_string_lossy()
+                    .trim_end_matches(['\\', '/']),
+            )
+    }
+
+    fn apply_dir_sort_defaults(&mut self, pane_idx: usize, dir: &Path, force: bool) {
+        let now_dl = self.is_downloads_dir(dir);
+        let was_dl = self.is_downloads_dir(&self.panes[pane_idx].dir);
+        if force || now_dl != was_dl {
+            let pane = &mut self.panes[pane_idx];
+            if now_dl {
+                pane.sort_by = SortBy::Modified;
+                pane.sort_asc = false;
+                pane.group_by = GroupBy::Date;
+                pane.collapsed_groups.clear();
+            } else if was_dl {
+                pane.sort_by = SortBy::Name;
+                pane.sort_asc = true;
+                pane.group_by = GroupBy::None;
+                pane.collapsed_groups.clear();
+            }
+        }
+    }
+
+    fn load_pane_dir(&mut self, pane_idx: usize, dir: PathBuf, reset_scroll: bool) {
+        self.apply_dir_sort_defaults(pane_idx, &dir, false);
+        let gen_id = self.fs.request_dir(pane_idx, dir.clone(), self.show_hidden);
+        let pane = &mut self.panes[pane_idx];
+        pane.dir = dir.clone();
+        pane.scan_gen = gen_id;
+        pane.loading = true;
+        if reset_scroll {
+            pane.scroll_y = 0.0;
+            pane.target_scroll_y = 0.0;
+            pane.raw_entries.clear();
+        pane.visible_entries.clear();
+        pane.selected.clear();
+            pane.primary_selected = None;
+            pane.anchor_idx = None;
+        }
+        if pane.view_mode == ViewMode::Columns {
+            self.rebuild_miller_columns(pane_idx);
+        }
+        let g_gen = self.git.inspect_dir(pane_idx, dir, Vec::new());
+        self.panes[pane_idx].git_gen = g_gen;
+    }
+
+    fn rebuild_miller_columns(&mut self, pane_idx: usize) {
+        let dir = self.panes[pane_idx].dir.clone();
+        let show_hidden = self.show_hidden;
+        let tags = &self.fs.tags;
+        let mut chain: Vec<PathBuf> = Vec::new();
+        let mut cur = Some(dir.as_path());
+        while let Some(d) = cur {
+            chain.push(d.to_path_buf());
+            if chain.len() >= 5 {
+                break;
+            }
+            cur = d.parent();
+        }
+        chain.reverse();
+
+        let mut cols = Vec::new();
+        let pane_sort_by = self.panes[pane_idx].sort_by;
+        let pane_sort_asc = self.panes[pane_idx].sort_asc;
+        let pane_group_by = self.panes[pane_idx].group_by;
+        for (i, cdir) in chain.iter().enumerate() {
+            let mut entries = scan_directory_with_tags(cdir, show_hidden, tags);
+            if i + 1 == chain.len() {
+                sort_entries_with_group(&mut entries, pane_sort_by, pane_sort_asc, pane_group_by);
+            } else {
+                sort_entries(&mut entries, SortBy::Name, true);
+            }
+            let next_target = chain.get(i + 1);
+            let selected = next_target.and_then(|nt| entries.iter().position(|e| &e.path == nt));
+            cols.push(MillerColumn {
+                dir: cdir.clone(),
+                entries,
+                selected,
+                scroll_y: 0.0,
+            });
+        }
+        let col_count = cols.len();
+        let pane = &mut self.panes[pane_idx];
+        pane.miller_cols = cols;
+        pane.miller_active_col = col_count.saturating_sub(1);
+        let pane_w = if pane_idx == 0 {
+            self.layout.pane_primary.w
+        } else {
+            self.layout.pane_secondary.map(|r| r.w).unwrap_or(self.layout.pane_primary.w)
+        };
+        let total_w = col_count as f32 * theme::MILLER_COL_WIDTH;
+        pane.miller_target_scroll_x = (total_w - pane_w).max(0.0);
+    }
+
+    fn sync_sidebar_highlight(&mut self, dir: &Path) {
+        for (_, items) in &self.sidebar_groups {
+            for item in items {
+                if let SidebarTarget::Path(ref p) = item.target {
+                    if p == dir {
+                        self.active_nav = item.id.clone();
+                        return;
+                    }
+                }
+            }
+        }
+        self.active_nav.clear();
+    }
+
+    fn apply_filter_and_sort(&mut self, pane_idx: usize) {
+        let query_str = self.search_input.text.trim().to_string();
+        let pane = &mut self.panes[pane_idx];
+        if query_str.is_empty() {
+            pane.is_search_mode = false;
+            pane.visible_entries = pane.raw_entries.clone();
+            sort_entries_with_group(&mut pane.visible_entries, pane.sort_by, pane.sort_asc, pane.group_by);
+            if pane.view_mode == ViewMode::Columns {
+                if let Some(last_col) = pane.miller_cols.last_mut() {
+                    if last_col.dir == pane.dir {
+                        sort_entries_with_group(&mut last_col.entries, pane.sort_by, pane.sort_asc, pane.group_by);
+                    }
+                }
+            }
+        } else {
+            let parsed = parse_query(&query_str);
+            let now = now_unix_secs();
+            let mut matcher = Matcher::new(Config::DEFAULT);
+            let pat = if parsed.text.is_empty() {
+                None
+            } else {
+                Some(Pattern::parse(
+                    parsed.text.trim(),
+                    CaseMatching::Ignore,
+                    Normalization::Smart,
+                ))
+            };
+            let mut buf = Vec::new();
+            let mut filtered: Vec<FileEntry> = pane
+                .raw_entries
+                .iter()
+                .filter(|e| {
+                    if !matches_filters(&e.name, e.is_dir, e.size, e.modified_unix, e.tag, &parsed, now) {
+                        return false;
+                    }
+                    if let Some(ref p) = pat {
+                        let hay = Utf32Str::new(&e.name, &mut buf);
+                        if p.score(hay, &mut matcher).is_none() {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .cloned()
+                .collect();
+            sort_entries_with_group(&mut filtered, pane.sort_by, pane.sort_asc, GroupBy::None);
+            pane.visible_entries = filtered;
+
+            if parsed.has_filters() || query_str.len() >= 2 {
+                pane.is_search_mode = true;
+                let sg = self.fs.request_search(pane_idx, pane.dir.clone(), query_str);
+                pane.search_gen = sg;
+            }
+        }
+
+        let (icon_px, entries_to_queue): (i32, Vec<FileEntry>) = {
+            let pane = &self.panes[pane_idx];
+            (pane.view_mode.icon_px(), pane.visible_entries.iter().take(120).cloned().collect())
+        };
+        let mut to_probe = Vec::new();
+        for e in &entries_to_queue {
+            if e.is_dir && self.probed_dirs.insert(e.path.clone()) {
+                to_probe.push(e.path.clone());
+            }
+            self.queue_entry_icon(e, icon_px);
+        }
+        if !to_probe.is_empty() {
+            self.fs.request_icon_req(IconRequest::DirProbeBatch { paths: to_probe });
+        }
+
+        if self.show_file_sizes && self.show_folder_sizes {
+            let pending: Vec<PathBuf> = self.panes[pane_idx]
+                .visible_entries
+                .iter()
+                .filter(|e| e.is_dir && !self.folder_sizes.contains_key(&e.path))
+                .take(80)
+                .map(|e| e.path.clone())
+                .collect();
+            if !pending.is_empty() {
+                self.fs.request_folder_sizes(pending);
+            }
+        }
+    }
+
+    fn refresh_active_pane(&mut self) {
+        let idx = self.active_pane_idx;
+        if let Some(loc) = self.panes[idx].ftp.clone() {
+            self.navigate_ftp(idx, loc, false);
+        } else if self.panes[idx].is_home_view {
+            self.load_home_view(idx, false);
+        } else if self.panes[idx].is_recycle_view {
+            self.load_recycle_bin_view(idx, false);
+        } else if self.panes[idx].is_cloud_view {
+            self.load_cloud_view(idx, false);
+        } else if self.panes[idx].is_network_view {
+            let cont = self.panes[idx].network_container.clone();
+            self.load_network_view(idx, cont);
+        } else if let Some(tag) = self.panes[idx].active_tag_view {
+            self.load_tag_view(tag);
+        } else {
+            let dir = self.panes[idx].dir.clone();
+            self.dir_non_empty.retain(|p, _| p.parent() != Some(dir.as_path()));
+            self.probed_dirs.retain(|p| p.parent() != Some(dir.as_path()));
+            self.load_pane_dir(idx, dir, false);
+        }
+    }
+
+    fn load_tag_view(&mut self, tag: FileTag) {
+        let paths = self.fs.tags.tagged_paths(tag);
+        let mut entries = Vec::new();
+        let now = now_unix_secs();
+        for p in paths {
+            if let Ok(meta) = std::fs::metadata(&p) {
+                let is_dir = meta.is_dir();
+                let size = if is_dir { 0 } else { meta.len() };
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                let ext = p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                let kind = if is_dir { crate::fs::FileKind::Folder } else { crate::fs::classify_extension(&name) };
+                let cloud_state = crate::fs::file_cloud_state(&p);
+                entries.push(FileEntry {
+                    display_rel: p.to_string_lossy().to_string(),
+                    name,
+                    path: p,
+                    is_dir,
+                    is_hidden: false,
+                    is_reparse: false,
+                    size,
+                    modified_unix: now,
+                    modified_label: "Tagged".into(),
+                    size_label: if is_dir { String::new() } else { crate::fs::format_size(size) },
+                    kind,
+                    ext,
+                    tag: Some(tag),
+                    cloud_state,
+                });
+            }
+        }
+        let idx = self.active_pane_idx;
+        let pane = &mut self.panes[idx];
+        pane.is_home_view = false;
+        pane.is_recycle_view = false;
+        pane.is_cloud_view = false;
+        pane.ftp = None;
+        pane.home_selected = None;
+        pane.is_network_view = false;
+        pane.active_tag_view = Some(tag);
+        pane.raw_entries = entries;
+        pane.loading = false;
+        pane.selected.clear();
+        pane.primary_selected = None;
+        self.apply_filter_and_sort(idx);
+        if idx == 0 {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.title = format!("Tag: {}", tag.name());
+                tab.is_home_view = false;
+                tab.is_recycle_view = false;
+                tab.is_cloud_view = false;
+                tab.is_network_view = false;
+                tab.ftp = None;
+                tab.active_tag_view = Some(tag);
+            }
+        }
+    }
+
+    fn trigger_preview_for_selection(&mut self) {
+        if !self.preview_open {
+            return;
+        }
+        let Some(sel) = self.active_pane().primary_selected.clone() else {
+            self.preview.path = None;
+            self.preview.data = None;
+            return;
+        };
+        if self.preview.path.as_ref() == Some(&sel) && self.preview.data.is_some() {
+            return;
+        }
+        let entry = self
+            .active_pane()
+            .visible_entries
+            .iter()
+            .find(|e| e.path == sel)
+            .cloned();
+        if let Some(e) = entry {
+            if self.preview.path.as_ref() != Some(&e.path) {
+                self.preview.pdf_pages.clear();
+                self.preview.pdf_requested.clear();
+                self.preview.pdf_scroll_y = 0.0;
+            }
+            self.preview.path = Some(e.path.clone());
+            self.preview.data = None;
+            if e.cloud_state == crate::fs::CloudSyncState::OnlineOnly {
+                self.preview.data = Some(crate::fs::QuickPreviewData::CloudOnlineOnly {
+                    path: e.path.clone(),
+                    size_bytes: e.size,
+                    kind: e.kind,
+                });
+                return;
+            }
+            let gen_id = self.fs.request_preview(e.path.clone(), e.is_dir, e.kind);
+            self.preview.gen_id = gen_id;
+            if e.kind == crate::fs::FileKind::Image {
+                if self.preview.image_bmp.as_ref().map(|(p, _)| p) != Some(&e.path) {
+                    if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&e.path, 512)) {
+                        self.preview.image_bmp = Some((e.path, bmp));
+                    }
+                }
+            }
+        }
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        let pane = self.active_pane();
+        let mut out: Vec<PathBuf> = pane
+            .visible_entries
+            .iter()
+            .filter(|e| pane.selected.contains(&e.path))
+            .map(|e| e.path.clone())
+            .collect();
+        if out.is_empty() {
+            if let Some(ref p) = pane.primary_selected {
+                out.push(p.clone());
+            }
+        }
+        out
+    }
+
+    fn select_index(&mut self, pane_idx: usize, idx: usize, mods: Modifiers) {
+        let len = self.panes[pane_idx].visible_entries.len();
+        if idx >= len {
+            return;
+        }
+        let path = self.panes[pane_idx].visible_entries[idx].path.clone();
+        let pane = &mut self.panes[pane_idx];
+        if mods.shift {
+            let anchor = pane.anchor_idx.unwrap_or(idx);
+            let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
+            if !mods.ctrl {
+                pane.selected.clear();
+            }
+            for i in lo..=hi {
+                pane.selected.insert(pane.visible_entries[i].path.clone());
+            }
+            pane.primary_selected = Some(path);
+        } else if mods.ctrl {
+            if pane.selected.contains(&path) {
+                pane.selected.remove(&path);
+            } else {
+                pane.selected.insert(path.clone());
+            }
+            pane.primary_selected = Some(path);
+            pane.anchor_idx = Some(idx);
+        } else {
+            pane.selected.clear();
+            pane.selected.insert(path.clone());
+            pane.primary_selected = Some(path);
+            pane.anchor_idx = Some(idx);
+        }
+        self.ensure_index_visible(pane_idx, idx);
+        self.trigger_preview_for_selection();
+    }
+
+    fn ensure_index_visible(&mut self, pane_idx: usize, idx: usize) {
+        let pane = &mut self.panes[pane_idx];
+        if pane.is_home_view
+            || pane.is_cloud_view
+            || (pane.is_network_view && pane.network_container.is_none())
+        {
+            return;
+        }
+        if matches!(pane.view_mode, ViewMode::List | ViewMode::Details | ViewMode::Content) {
+            let is_content = pane.view_mode == ViewMode::Content;
+            let row_h = if is_content { 54.0 } else { self.settings.row_density.list_row_height() };
+            let rect = if pane_idx == 0 {
+                self.layout.pane_primary
+            } else {
+                self.layout.pane_secondary.unwrap_or(self.layout.pane_primary)
+            };
+            let header_h = if is_content { 0.0 } else { theme::LIST_HEADER_HEIGHT };
+            let body_h = (rect.h - header_h).max(row_h);
+            let (row_top, row_bot) = if pane.group_by == GroupBy::Date && !pane.is_search_mode {
+                let now_ymd = current_local_ymd();
+                let mut y = 6.0f32;
+                let mut last_grp: Option<DateGroup> = None;
+                let mut found = None;
+                for (i, e) in pane.visible_entries.iter().enumerate() {
+                    let g = entry_date_group(e.modified_unix, now_ymd);
+                    if last_grp != Some(g) {
+                        if last_grp.is_some() {
+                            y += 6.0;
+                        }
+                        y += 28.0;
+                        last_grp = Some(g);
+                    }
+                    let collapsed = pane.collapsed_groups.contains(&g);
+                    if i == idx {
+                        if !collapsed {
+                            found = Some((y, y + row_h));
+                        }
+                        break;
+                    }
+                    if !collapsed {
+                        y += row_h;
+                    }
+                }
+                match found {
+                    Some(bounds) => bounds,
+                    None => return,
+                }
+            } else {
+                let base = if is_content { 6.0 } else { 0.0 };
+                let top = base + idx as f32 * row_h;
+                (top, top + row_h)
+            };
+            if row_top < pane.target_scroll_y {
+                pane.target_scroll_y = row_top;
+            } else if row_bot > pane.target_scroll_y + body_h {
+                pane.target_scroll_y = (row_bot - body_h).max(0.0);
+            }
+        }
+    }
+
+    fn open_selected(&mut self) {
+        let pane_idx = self.active_pane_idx;
+        if self.panes[pane_idx].is_home_view {
+            if let Some(p) = self.panes[pane_idx].home_selected.clone() {
+                self.navigate_to(pane_idx, p, true);
+                return;
+            }
+        }
+        if self.panes[pane_idx].is_recycle_view {
+            self.show_toast("Right-click or click Restore to recover item");
+            return;
+        }
+        if let Some(mut loc) = self.panes[pane_idx].ftp.clone() {
+            let Some(sel_path) = self.panes[pane_idx].primary_selected.clone() else {
+                return;
+            };
+            let Some(entry) = self.panes[pane_idx]
+                .visible_entries
+                .iter()
+                .find(|e| e.path == sel_path)
+                .cloned()
+            else {
+                return;
+            };
+            if entry.is_dir {
+                loc.remote_path = loc.entry_remote_path(&entry.name);
+                self.navigate_ftp(pane_idx, loc, true);
+            } else {
+                let dest_dir = std::env::temp_dir().join("Velum").join("ftp").join(&loc.host);
+                let _ = self.ftp.tx.send(FtpCommand::Download {
+                    loc,
+                    remote_name: entry.name.clone(),
+                    dest_dir,
+                    open_after: true,
+                });
+                self.show_toast(format!("Opening {}...", entry.name));
+            }
+            return;
+        }
+        let is_net = self.panes[pane_idx].is_network_view;
+        let Some(path) = self.panes[pane_idx].primary_selected.clone() else {
+            return;
+        };
+        if is_net {
+            let s = path.to_string_lossy().to_string();
+            let trimmed = s.trim_start_matches('\\');
+            if !trimmed.contains('\\') && s.starts_with("\\\\") {
+                self.load_network_view(pane_idx, Some(s));
+            } else if path.is_dir() {
+                self.navigate_to(pane_idx, path, true);
+            } else {
+                let _ = crate::fs::connect_network_share(&s, None);
+                if path.is_dir() {
+                    self.navigate_to(pane_idx, path, true);
+                } else {
+                    self.show_toast("Cannot reach network share");
+                }
+            }
+            return;
+        }
+        if path.is_dir() {
+            self.navigate_to(pane_idx, path, true);
+        } else if let Err(e) = ops::open_item(&path) {
+            self.show_toast(format!("Failed to open: {e}"));
+        }
+    }
+
+    fn navigate_back(&mut self) {
+        let cur_pane = self.active_pane_idx;
+        let cur_is_home = self.panes[cur_pane].is_home_view;
+        let cur_is_recycle = self.panes[cur_pane].is_recycle_view;
+        let cur_dir_fallback = self.panes[cur_pane].dir.clone();
+        let popped = if cur_pane == 0 {
+            self.active_tab_mut().and_then(|tab| {
+                let prev = tab.back.pop()?;
+                let cur = if cur_is_home {
+                    PathBuf::from("velum://home")
+                } else if cur_is_recycle {
+                    PathBuf::from("velum://recycle")
+                } else {
+                    tab.dir.clone()
+                };
+                tab.forward.push(cur);
+                Some(prev)
+            })
+        } else {
+            let pane = &mut self.panes[cur_pane];
+            pane.back.pop().map(|prev| {
+                let cur = if cur_is_home {
+                    PathBuf::from("velum://home")
+                } else if cur_is_recycle {
+                    PathBuf::from("velum://recycle")
+                } else {
+                    cur_dir_fallback
+                };
+                pane.forward.push(cur);
+                prev
+            })
+        };
+        if let Some(prev) = popped {
+            if prev == std::path::Path::new("velum://home") {
+                self.load_home_view(cur_pane, false);
+            } else if prev == std::path::Path::new("velum://recycle") {
+                self.load_recycle_bin_view(cur_pane, false);
+            } else {
+                self.navigate_to(cur_pane, prev, false);
+            }
+            return;
+        }
+        if self.active_pane().is_home_view || self.active_pane().is_recycle_view || self.active_pane().is_network_view {
+            return;
+        }
+        if let Some(parent) = self.active_pane().dir.parent().map(|p| p.to_path_buf()) {
+            self.navigate_to(cur_pane, parent, true);
+        }
+    }
+
+    fn navigate_forward(&mut self) {
+        let cur_pane = self.active_pane_idx;
+        let cur_is_home = self.panes[cur_pane].is_home_view;
+        let cur_is_recycle = self.panes[cur_pane].is_recycle_view;
+        let cur_dir_fallback = self.panes[cur_pane].dir.clone();
+        let popped = if cur_pane == 0 {
+            self.active_tab_mut().and_then(|tab| {
+                let next = tab.forward.pop()?;
+                let cur = if cur_is_home {
+                    PathBuf::from("velum://home")
+                } else if cur_is_recycle {
+                    PathBuf::from("velum://recycle")
+                } else {
+                    tab.dir.clone()
+                };
+                tab.back.push(cur);
+                Some(next)
+            })
+        } else {
+            let pane = &mut self.panes[cur_pane];
+            pane.forward.pop().map(|next| {
+                let cur = if cur_is_home {
+                    PathBuf::from("velum://home")
+                } else if cur_is_recycle {
+                    PathBuf::from("velum://recycle")
+                } else {
+                    cur_dir_fallback
+                };
+                pane.back.push(cur);
+                next
+            })
+        };
+        if let Some(next) = popped {
+            if next == std::path::Path::new("velum://home") {
+                self.load_home_view(cur_pane, false);
+            } else if next == std::path::Path::new("velum://recycle") {
+                self.load_recycle_bin_view(cur_pane, false);
+            } else {
+                self.navigate_to(cur_pane, next, false);
+            }
+        }
+    }
+
+    fn copy_selected_to_clipboard(&mut self, is_cut: bool) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            self.show_toast("Select an item first");
+            return;
+        }
+        platform::set_clipboard_files(&paths, is_cut);
+        let verb = if is_cut { "Cut" } else { "Copied" };
+        self.show_toast(format!("{verb} {} item(s)", paths.len()));
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        let Some((sources, is_cut)) = platform::get_clipboard_files() else {
+            self.show_toast("Clipboard has no files");
+            return;
+        };
+        let idx = self.active_pane_idx;
+        if let Some(loc) = self.panes[idx].ftp.clone() {
+            let _ = self.ftp.tx.send(FtpCommand::Upload {
+                pane_id: idx,
+                loc,
+                local_files: sources,
+            });
+            self.show_toast("Uploading file(s)...");
+            return;
+        }
+        let dest = self.active_pane().dir.clone();
+        let res = if is_cut {
+            ops::move_items(&sources, &dest).map(|pairs| {
+                self.undo_stack.push(UndoAction::Move { items: pairs });
+            })
+        } else {
+            ops::copy_items(&sources, &dest)
+        };
+        match res {
+            Ok(()) => {
+                self.show_toast(format!("{} {} item(s)", if is_cut { "Moved" } else { "Pasted" }, sources.len()));
+                self.refresh_active_pane();
+            }
+            Err(e) => self.show_toast(format!("Paste failed: {e}")),
+        }
+    }
+
+    fn delete_selected(&mut self, permanent: bool) {
+        let idx = self.active_pane_idx;
+        if let Some(loc) = self.panes[idx].ftp.clone() {
+            let sel: Vec<(String, bool)> = self.panes[idx]
+                .visible_entries
+                .iter()
+                .filter(|e| self.panes[idx].selected.contains(&e.path))
+                .map(|e| (e.name.clone(), e.is_dir))
+                .collect();
+            for (name, is_dir) in sel {
+                let _ = self.ftp.tx.send(FtpCommand::Delete {
+                    pane_id: idx,
+                    loc: loc.clone(),
+                    name,
+                    is_dir,
+                });
+            }
+            return;
+        }
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        if self.active_pane().is_recycle_view {
+            match ops::delete_recycle_items(self.hwnd, &paths) {
+                Ok(n) => {
+                    self.show_toast(format!("Permanently deleted {n} item(s)"));
+                    self.refresh_active_pane();
+                }
+                Err(e) => self.show_toast(format!("Delete failed: {e}")),
+            }
+            return;
+        }
+        match ops::delete_items(&paths, permanent) {
+            Ok(()) => {
+                self.show_toast(if permanent {
+                    format!("Permanently deleted {} item(s)", paths.len())
+                } else {
+                    format!("Moved {} item(s) to Recycle Bin", paths.len())
+                });
+                if !permanent {
+                    self.fs.request_icon_req(IconRequest::RecycleBin { key: "nav:trash".into() });
+                }
+                self.refresh_active_pane();
+            }
+            Err(e) => self.show_toast(format!("Delete failed: {e}")),
+        }
+    }
+
+    fn begin_rename(&mut self) {
+        let paths = self.selected_paths();
+        if paths.len() > 1 {
+            self.open_batch_rename(paths);
+            return;
+        }
+        let Some(target) = paths.into_iter().next() else {
+            return;
+        };
+        let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let mut inp = TextInput::new("");
+        let stem_end = if !target.is_dir() {
+            name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len())
+        } else {
+            name.len()
+        };
+        inp.set_text(name, false);
+        inp.focused = true;
+        inp.anchor = Some(0);
+        inp.cursor = stem_end;
+        self.inline_rename = Some(InlineRenameState {
+            pane_id: self.active_pane_idx,
+            path: target,
+            input: inp,
+        });
+        self.focus = FocusField::InlineRename;
+    }
+
+    fn commit_inline_rename(&mut self) {
+        let Some(ir) = self.inline_rename.take() else {
+            return;
+        };
+        self.focus = FocusField::Pane(self.active_pane_idx);
+        let new_name = ir.input.text.trim().to_string();
+        let orig_name = ir.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if new_name.is_empty() || new_name == orig_name {
+            return;
+        }
+        if let Some(loc) = self.panes[ir.pane_id].ftp.clone() {
+            let _ = self.ftp.tx.send(FtpCommand::Rename {
+                pane_id: ir.pane_id,
+                loc,
+                old_name: orig_name.to_string(),
+                new_name,
+            });
+            return;
+        }
+        match ops::rename_item(&ir.path, &new_name) {
+            Ok(new_path) => {
+                self.undo_stack.push(UndoAction::Rename {
+                    from: ir.path,
+                    to: new_path.clone(),
+                });
+                self.panes[ir.pane_id].selected.clear();
+                self.panes[ir.pane_id].selected.insert(new_path.clone());
+                self.panes[ir.pane_id].primary_selected = Some(new_path);
+                self.refresh_active_pane();
+            }
+            Err(e) => self.show_toast(format!("Rename failed: {e}")),
+        }
+    }
+
+    fn create_new_item(&mut self, is_dir: bool, base: &str, ext: &str, initial: &str) {
+        let idx = self.active_pane_idx;
+        if let Some(loc) = self.panes[idx].ftp.clone() {
+            if is_dir {
+                let _ = self.ftp.tx.send(FtpCommand::CreateDir {
+                    pane_id: idx,
+                    loc,
+                    name: base.to_string(),
+                });
+            } else {
+                self.show_toast("Paste local files to upload to FTP");
+            }
+            return;
+        }
+        let dir = self.active_pane().dir.clone();
+        let res = if is_dir {
+            ops::create_folder(&dir, base)
+        } else {
+            ops::create_empty_file(&dir, base, ext, initial)
+        };
+        match res {
+            Ok(created) => {
+                self.undo_stack.push(UndoAction::Create {
+                    path: created.clone(),
+                });
+                let idx = self.active_pane_idx;
+                let entries = scan_directory_with_tags(&dir, self.show_hidden, &self.fs.tags);
+                self.panes[idx].raw_entries = entries;
+                self.panes[idx].selected.clear();
+                self.panes[idx].selected.insert(created.clone());
+                self.panes[idx].primary_selected = Some(created);
+                self.apply_filter_and_sort(idx);
+                self.begin_rename();
+            }
+            Err(e) => self.show_toast(format!("Create failed: {e}")),
+        }
+    }
+
+    fn undo_last(&mut self) {
+        let Some(act) = self.undo_stack.pop() else {
+            self.show_toast("Nothing to undo");
+            return;
+        };
+        match act {
+            UndoAction::Rename { from, to } => {
+                if let Some(orig_name) = from.file_name().and_then(|s| s.to_str()) {
+                    match ops::rename_item(&to, orig_name) {
+                        Ok(_) => {
+                            self.show_toast("Undid rename");
+                            self.refresh_active_pane();
+                        }
+                        Err(e) => self.show_toast(format!("Undo failed: {e}")),
+                    }
+                }
+            }
+            UndoAction::BatchRename { pairs } => {
+                let rev: Vec<(PathBuf, String)> = pairs
+                    .into_iter()
+                    .filter_map(|(orig, renamed)| {
+                        orig.file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|name| (renamed, name.to_string()))
+                    })
+                    .collect();
+                match ops::rename_batch(&rev) {
+                    Ok(done) => {
+                        self.show_toast(format!("Undid batch rename ({} item(s))", done.len()));
+                        self.refresh_active_pane();
+                    }
+                    Err(e) => self.show_toast(format!("Undo failed: {e}")),
+                }
+            }
+            UndoAction::Create { path } => {
+                let _ = ops::delete_items(&[path], false);
+                self.show_toast("Undid create");
+                self.refresh_active_pane();
+            }
+            UndoAction::Move { items } => {
+                let mut ok = 0usize;
+                for (orig, moved) in items {
+                    if let Some(parent) = orig.parent() {
+                        if ops::move_items(&[moved], parent).is_ok() {
+                            ok += 1;
+                        }
+                    }
+                }
+                self.show_toast(format!("Undid move ({ok} item(s))"));
+                self.refresh_active_pane();
+            }
+        }
+    }
+
+    fn smart_extract_selected(&mut self) {
+        let Some(path) = self.active_pane().primary_selected.clone() else {
+            self.show_toast("Select an archive first");
+            return;
+        };
+        match ops::smart_extract(&path) {
+            Ok(out_dir) => {
+                self.show_toast(format!(
+                    "Extracted to {}",
+                    out_dir.file_name().and_then(|s| s.to_str()).unwrap_or("folder")
+                ));
+                self.refresh_active_pane();
+            }
+            Err(e) => self.show_toast(format!("Extract failed: {e}")),
+        }
+    }
+
+    fn open_command_palette(&mut self) {
+        self.open_command_palette_with("");
+    }
+
+    fn open_command_palette_with(&mut self, initial: &str) {
+        let mut input = TextInput::new("Find features and commands...");
+        if !initial.is_empty() {
+            input.set_text(initial, false);
+        }
+        input.focus(false);
+        self.active_menu = None;
+        self.active_modal = Some(ActiveModal::CommandPalette {
+            input,
+            selected_idx: 0,
+            scroll_offset: 0,
+        });
+        self.focus = FocusField::Modal;
+    }
+
+    fn rebuild_sidebar(&mut self) {
+        self.sidebar_groups = build_sidebar_groups(&self.places, &self.settings);
+        self.preload_shell_icons();
+    }
+
+    fn record_saved_network(&mut self, entry: &str) {
+        let trimmed = entry.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.settings.saved_network_locations.retain(|s| !s.eq_ignore_ascii_case(&trimmed));
+        self.settings.saved_network_locations.insert(0, trimmed);
+        self.settings.saved_network_locations.truncate(12);
+        self.settings.save();
+    }
+
+    pub(crate) fn open_network_connect_modal(&mut self) {
+        let mut unc_input = TextInput::new(r"\\server\share");
+        unc_input.focus(false);
+        let drive_letters = crate::fs::available_drive_letters();
+        self.active_menu = None;
+        self.active_modal = Some(ActiveModal::NetworkConnect {
+            unc_input,
+            drive_letters,
+            drive_idx: 0,
+        });
+        self.focus = FocusField::Modal;
+    }
+
+    fn connect_and_navigate_unc(&mut self, raw: &str, drive_letter: Option<&str>) {
+        let clean = raw.trim();
+        let p = PathBuf::from(clean);
+        if p.is_dir() && drive_letter.is_none() {
+            self.record_saved_network(clean);
+            let idx = self.active_pane_idx;
+            self.navigate_to(idx, p, true);
+            return;
+        }
+        let trimmed = clean.trim_start_matches('\\');
+        if !trimmed.contains('\\') && drive_letter.is_none() {
+            self.load_network_view(self.active_pane_idx, Some(clean.to_string()));
+            return;
+        }
+        match crate::fs::connect_network_share(clean, drive_letter) {
+            Ok(mapped_root) => {
+                self.record_saved_network(clean);
+                if mapped_root.is_some() {
+                    self.places.drives = crate::fs::enumerate_drives();
+                    self.rebuild_sidebar();
+                }
+                let dest = mapped_root.unwrap_or(p);
+                let idx = self.active_pane_idx;
+                self.navigate_to(idx, dest, true);
+            }
+            Err(e) => self.show_toast(format!("Network error: {e}")),
+        }
+    }
+
+    fn open_batch_rename(&mut self, targets: Vec<PathBuf>) {
+        if targets.is_empty() {
+            return;
+        }
+        let pane_idx = self.active_pane_idx;
+        let visible = &self.panes[pane_idx].visible_entries;
+        let mut ordered: Vec<(usize, BatchTarget)> = Vec::with_capacity(targets.len());
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+
+        for (fallback_idx, p) in targets.into_iter().enumerate() {
+            if let Some((vis_idx, entry)) = visible.iter().enumerate().find(|(_, e)| e.path == p) {
+                ordered.push((
+                    vis_idx,
+                    BatchTarget {
+                        path: p,
+                        orig_name: entry.name.clone(),
+                        is_dir: entry.is_dir,
+                        modified_unix: entry.modified_unix,
+                        unique_id: String::new(),
+                    },
+                ));
+            } else {
+                let orig_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                let is_dir = p.is_dir();
+                ordered.push((
+                    visible.len() + fallback_idx,
+                    BatchTarget {
+                        path: p,
+                        orig_name,
+                        is_dir,
+                        modified_unix: 0,
+                        unique_id: String::new(),
+                    },
+                ));
+            }
+        }
+        ordered.sort_by_key(|(vis_idx, _)| *vis_idx);
+        let mut batch_targets: Vec<BatchTarget> = ordered.into_iter().map(|(_, t)| t).collect();
+        assign_batch_unique_ids(&mut batch_targets, seed);
+
+        let mut pattern_input = TextInput::new("Pattern: e.g. {n} - Wallpaper, {date}, {id}");
+        pattern_input.set_text("{name}", true);
+        pattern_input.focus(true);
+
+        self.active_menu = None;
+        self.active_modal = None;
+        self.inline_rename = None;
+        self.batch_rename = Some(BatchRenameState {
+            pane_id: pane_idx,
+            targets: batch_targets,
+            pattern_mode: true,
+            pattern_input,
+            find_input: TextInput::new("Find..."),
+            replace_input: TextInput::new("Replace with..."),
+            active_field: 0,
+            sequential: false,
+            preserve_ext: true,
+            ignore_case: true,
+            case_mode: BatchCaseMode::AsIs,
+            id_seed: seed,
+        });
+        self.focus = FocusField::BatchRename;
+    }
+
+    fn execute_palette_cmd(&mut self, cmd: PaletteCmd, win: &Window) {
+        self.active_modal = None;
+        self.focus = FocusField::Pane(self.active_pane_idx);
+        match cmd {
+            PaletteCmd::NewFolder => self.create_new_item(true, "New folder", "", ""),
+            PaletteCmd::NewTextFile => self.create_new_item(false, "New Text Document", "txt", ""),
+            PaletteCmd::NewMarkdownFile => self.create_new_item(false, "README", "md", "# Title\n"),
+            PaletteCmd::NewPowerShellFile => self.create_new_item(false, "script", "ps1", "# PowerShell Script\n"),
+            PaletteCmd::ToggleViewList => self.set_view_mode(ViewMode::List),
+            PaletteCmd::ToggleViewDetails => self.set_view_mode(ViewMode::Details),
+            PaletteCmd::ToggleViewExtraLarge => self.set_view_mode(ViewMode::ExtraLargeIcons),
+            PaletteCmd::ToggleViewLarge => self.set_view_mode(ViewMode::LargeIcons),
+            PaletteCmd::ToggleViewMedium => self.set_view_mode(ViewMode::MediumIcons),
+            PaletteCmd::ToggleViewSmall => self.set_view_mode(ViewMode::SmallIcons),
+            PaletteCmd::ToggleViewTiles => self.set_view_mode(ViewMode::Tiles),
+            PaletteCmd::ToggleViewContent => self.set_view_mode(ViewMode::Content),
+            PaletteCmd::ToggleViewColumns => self.set_view_mode(ViewMode::Columns),
+            PaletteCmd::ToggleDualPane => self.toggle_dual_pane(win),
+            PaletteCmd::SplitVertically => self.open_split_pane(win, true),
+            PaletteCmd::SplitHorizontally => self.open_split_pane(win, false),
+            PaletteCmd::SwapPanes => self.swap_split_panes(),
+            PaletteCmd::CloseActivePane => self.close_split_pane(self.active_pane_idx, win),
+            PaletteCmd::TogglePreview => {
+                self.preview_open = !self.preview_open;
+                self.relayout(win);
+                self.trigger_preview_for_selection();
+            }
+            PaletteCmd::ToggleTheme => self.toggle_mica_theme(win),
+            PaletteCmd::ToggleSidebar => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+                self.sidebar_target_w = if self.sidebar_collapsed {
+                    theme::SIDEBAR_WIDTH_COLLAPSED
+                } else {
+                    theme::SIDEBAR_WIDTH_OPEN
+                };
+            }
+            PaletteCmd::ToggleFullScreen => self.toggle_fullscreen(win),
+            PaletteCmd::ToggleCompactOverlay => self.set_compact_overlay(win, !self.is_compact_overlay),
+            PaletteCmd::EnterCompactOverlay => self.set_compact_overlay(win, true),
+            PaletteCmd::ExitCompactOverlay => self.set_compact_overlay(win, false),
+            PaletteCmd::ToggleHiddenFiles => {
+                self.show_hidden = !self.show_hidden;
+                self.settings.show_hidden = self.show_hidden;
+                self.settings.save();
+                self.refresh_active_pane();
+            }
+            PaletteCmd::ToggleExtensions => {
+                self.show_extensions = !self.show_extensions;
+                self.settings.show_extensions = self.show_extensions;
+                self.settings.save();
+            }
+            PaletteCmd::ToggleFileSizes => {
+                self.toggle_file_sizes();
+            }
+            PaletteCmd::ToggleFolderSizes => {
+                self.show_folder_sizes = !self.show_folder_sizes;
+                self.settings.show_folder_sizes = self.show_folder_sizes;
+                self.settings.save();
+                if self.show_file_sizes && self.show_folder_sizes {
+                    self.apply_filter_and_sort(self.active_pane_idx);
+                }
+            }
+            PaletteCmd::ToggleTags => {
+                self.show_tags = !self.show_tags;
+                self.settings.show_tags = self.show_tags;
+                self.settings.save();
+            }
+            PaletteCmd::ToggleThumbnails => {
+                self.settings.show_thumbnails = !self.settings.show_thumbnails;
+                self.settings.save();
+                self.apply_filter_and_sort(self.active_pane_idx);
+            }
+            PaletteCmd::ToggleIconStyle => {
+                self.settings.icon_style = match self.settings.icon_style {
+                    theme::IconStyle::Windows => theme::IconStyle::Minimal,
+                    theme::IconStyle::Minimal => theme::IconStyle::Windows,
+                };
+                self.settings.save();
+                self.apply_filter_and_sort(self.active_pane_idx);
+            }
+            PaletteCmd::OpenSettings => self.open_settings_modal(),
+            PaletteCmd::OpenSettingsFile => {
+                let p = std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("Velum")
+                    .join("settings.ini");
+                if !p.exists() {
+                    self.settings.save();
+                }
+                let _ = ops::open_item(&p);
+            }
+            PaletteCmd::OpenHelpDocs => ops::open_url("https://files.community/docs"),
+            PaletteCmd::NewTab => self.handle_hit_action(HitAction::TabNew, win, Modifiers::default(), MouseButton::Left),
+            PaletteCmd::CloseTab => {
+                let id = self.active_tab_id;
+                self.handle_hit_action(HitAction::TabClose(id), win, Modifiers::default(), MouseButton::Left);
+            }
+            PaletteCmd::RefreshDir => self.refresh_active_pane(),
+            PaletteCmd::GoParentFolder => {
+                let idx = self.active_pane_idx;
+                if let Some(mut loc) = self.panes[idx].ftp.clone() {
+                    if let Some(parent) = loc.parent_remote() {
+                        loc.remote_path = parent;
+                        self.navigate_ftp(idx, loc, true);
+                    }
+                } else if let Some(parent) = self.panes[idx].dir.parent().map(|p| p.to_path_buf()) {
+                    self.navigate_to(idx, parent, true);
+                }
+            }
+            PaletteCmd::GoBack => self.navigate_back(),
+            PaletteCmd::GoForward => self.navigate_forward(),
+            PaletteCmd::EditPath => {
+                let s = self
+                    .active_pane()
+                    .ftp
+                    .as_ref()
+                    .map(|f| f.display_url())
+                    .unwrap_or_else(|| self.active_pane().dir.to_string_lossy().to_string());
+                self.path_input.set_text(s, true);
+                self.path_input.focus(true);
+                self.focus = FocusField::PathInput;
+            }
+            PaletteCmd::SearchFolder => {
+                self.focus = FocusField::SearchInput;
+                self.search_input.focus(true);
+            }
+            PaletteCmd::ConnectNetwork => self.open_network_connect_modal(),
+            PaletteCmd::ConnectFtp => self.open_ftp_connect_modal(),
+            PaletteCmd::OpenTerminal => ops::open_terminal_at(&self.active_pane().dir),
+            PaletteCmd::OpenSelected => self.open_selected(),
+            PaletteCmd::OpenSelectedWith => {
+                if let Some(p) = self.active_pane().primary_selected.clone() {
+                    ops::open_with_dialog(&p);
+                }
+            }
+            PaletteCmd::OpenInNewPane => {
+                if let Some(dir) = self.active_pane().primary_selected.as_ref().filter(|p| p.is_dir()).cloned() {
+                    self.open_folder_in_new_pane(dir, win);
+                } else {
+                    self.show_toast("Select a folder first");
+                }
+            }
+            PaletteCmd::CutSelected => self.copy_selected_to_clipboard(true),
+            PaletteCmd::CopySelected => self.copy_selected_to_clipboard(false),
+            PaletteCmd::PasteItems => self.paste_from_clipboard(),
+            PaletteCmd::RenameSelected => self.begin_rename(),
+            PaletteCmd::BatchRename => {
+                let paths = self.selected_paths();
+                if !paths.is_empty() {
+                    self.open_batch_rename(paths);
+                }
+            }
+            PaletteCmd::DeleteSelected => self.delete_selected(false),
+            PaletteCmd::PermanentDeleteSelected => self.delete_selected(true),
+            PaletteCmd::EmptyRecycleBin => {
+                if let Err(e) = ops::empty_recycle_bin(self.hwnd) {
+                    self.show_toast(format!("Empty Recycle Bin failed: {e}"));
+                } else {
+                    self.show_toast("Recycle Bin emptied");
+                    self.refresh_active_pane();
+                }
+            }
+            PaletteCmd::UndoAction => self.undo_last(),
+            PaletteCmd::SelectAll => {
+                let idx = self.active_pane_idx;
+                let pane = &mut self.panes[idx];
+                pane.selected = pane.visible_entries.iter().map(|e| e.path.clone()).collect();
+                pane.primary_selected = pane.visible_entries.first().map(|e| e.path.clone());
+            }
+            PaletteCmd::InvertSelection => {
+                let idx = self.active_pane_idx;
+                let pane = &mut self.panes[idx];
+                let old = std::mem::take(&mut pane.selected);
+                for e in &pane.visible_entries {
+                    if !old.contains(&e.path) {
+                        pane.selected.insert(e.path.clone());
+                    }
+                }
+                pane.primary_selected = pane.selected.iter().next().cloned();
+            }
+            PaletteCmd::ClearSelection => {
+                let pane = self.active_pane_mut();
+                pane.selected.clear();
+                pane.primary_selected = None;
+            }
+            PaletteCmd::CopyPath | PaletteCmd::CopyPathQuoted => {
+                let quoted = matches!(cmd, PaletteCmd::CopyPathQuoted);
+                let paths = self.selected_paths();
+                let s = if paths.is_empty() {
+                    let raw = self.active_pane().dir.to_string_lossy().to_string();
+                    if quoted { format!("\"{raw}\"") } else { raw }
+                } else {
+                    paths
+                        .iter()
+                        .map(|p| {
+                            let r = p.to_string_lossy();
+                            if quoted { format!("\"{r}\"") } else { r.to_string() }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                platform::set_clipboard_text(&s);
+                self.show_toast("Path copied to clipboard");
+            }
+            PaletteCmd::CopyCurrentDirPath => {
+                let s = self
+                    .active_pane()
+                    .ftp
+                    .as_ref()
+                    .map(|f| f.display_url())
+                    .unwrap_or_else(|| self.active_pane().dir.to_string_lossy().to_string());
+                platform::set_clipboard_text(&s);
+                self.show_toast("Directory path copied");
+            }
+            PaletteCmd::SmartExtract => self.smart_extract_selected(),
+            PaletteCmd::CompressToZip => {
+                let paths = self.selected_paths();
+                if paths.is_empty() {
+                    self.show_toast("Select item(s) to compress");
+                } else {
+                    let stem = paths[0]
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("archive");
+                    let zip_path = ops::unique_path_in_dir(&self.active_pane().dir, stem, Some("zip"));
+                    match ops::compress_to_zip(&paths, &zip_path) {
+                        Ok(()) => {
+                            self.show_toast(format!("Created {}", dir_title(&zip_path)));
+                            self.refresh_active_pane();
+                        }
+                        Err(e) => self.show_toast(format!("Compress failed: {e}")),
+                    }
+                }
+            }
+            PaletteCmd::RevealInExplorer => {
+                if let Some(p) = self.active_pane().primary_selected.clone() {
+                    ops::reveal_in_explorer(&p);
+                }
+            }
+            PaletteCmd::OpenProperties => {
+                if let Some(p) = self.active_pane().primary_selected.clone() {
+                    ops::open_properties(&p);
+                }
+            }
+            PaletteCmd::ComputeSha256 => {
+                if let Some(p) = self.active_pane().primary_selected.clone() {
+                    self.preview_open = true;
+                    self.relayout(win);
+                    self.fs.request_hash(p);
+                }
+            }
+            PaletteCmd::GitToggleMode => {
+                self.handle_hit_action(HitAction::StatusGitToggleMode, win, Modifiers::default(), MouseButton::Left);
+            }
+            PaletteCmd::GitBranchesMenu => {
+                self.handle_hit_action(HitAction::StatusGitBranchMenu, win, Modifiers::default(), MouseButton::Right);
+            }
+            PaletteCmd::GitPull => self.run_git_on_active(|root| GitCommand::Pull { repo_root: root }, "Pulling..."),
+            PaletteCmd::GitPush => self.run_git_on_active(|root| GitCommand::Push { repo_root: root }, "Pushing..."),
+            PaletteCmd::GitFetch => self.run_git_on_active(|root| GitCommand::Fetch { repo_root: root }, "Fetching..."),
+            PaletteCmd::GitStageAll => {
+                self.run_git_on_active(|root| GitCommand::Stage { repo_root: root, paths: vec![PathBuf::from(".")] }, "Staging changes...");
+            }
+            PaletteCmd::GitCommit => {
+                if let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) {
+                    let mut input = TextInput::new("Commit message...");
+                    input.focus(false);
+                    self.active_modal = Some(ActiveModal::GitCommit { repo_root: root, input });
+                    self.focus = FocusField::Modal;
+                }
+            }
+            PaletteCmd::GitClone => {
+                let mut url_input = TextInput::new("https://github.com/user/repo.git");
+                url_input.focus(false);
+                self.active_modal = Some(ActiveModal::GitClone {
+                    url_input,
+                    dest_dir: self.active_pane().dir.clone(),
+                });
+                self.focus = FocusField::Modal;
+            }
+            PaletteCmd::GoHome => self.load_home_view(self.active_pane_idx, true),
+            PaletteCmd::GoDesktop => self.navigate_to(self.active_pane_idx, self.places.desktop.clone(), true),
+            PaletteCmd::GoDownloads => self.navigate_to(self.active_pane_idx, self.places.downloads.clone(), true),
+            PaletteCmd::GoDocuments => self.navigate_to(self.active_pane_idx, self.places.documents.clone(), true),
+            PaletteCmd::GoPictures => self.navigate_to(self.active_pane_idx, self.places.pictures.clone(), true),
+            PaletteCmd::GoRecycleBin => self.load_recycle_bin_view(self.active_pane_idx, true),
+            PaletteCmd::GoCloudDrives => self.load_cloud_view(self.active_pane_idx, true),
+            PaletteCmd::GoNetwork => self.load_network_view(self.active_pane_idx, None),
+        }
+    }
+
+    fn run_git_on_active(&mut self, build: impl FnOnce(PathBuf) -> GitCommand, toast_msg: &str) {
+        let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) else {
+            self.show_toast("Not inside a Git repository");
+            return;
+        };
+        let _ = self.git.tx.send(build(root));
+        self.show_toast(toast_msg);
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode) {
+        let idx = self.active_pane_idx;
+        self.panes[idx].view_mode = mode;
+        if mode == ViewMode::Columns {
+            self.rebuild_miller_columns(idx);
+        }
+        self.apply_filter_and_sort(idx);
+    }
+
+    fn handle_hit_action(&mut self, action: HitAction, win: &Window, mods: Modifiers, button: MouseButton) {
+        match action {
+            HitAction::Noop => {}
+            HitAction::CaptionDrag | HitAction::ToolbarBackground => {
+                if button == MouseButton::Right {
+                    self.active_menu = Some(ActiveMenu::ToolbarContext {
+                        x: self.mouse_x,
+                        y: self.mouse_y,
+                    });
+                }
+            }
+            HitAction::SidebarBackground => {
+                if button == MouseButton::Right {
+                    self.active_menu = Some(ActiveMenu::SidebarContext {
+                        x: self.mouse_x,
+                        y: self.mouse_y,
+                        item_id: None,
+                        show_more: false,
+                    });
+                } else if !mods.ctrl && !mods.shift {
+                    self.clear_active_selection();
+                    self.batch_rename = None;
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                }
+            }
+            HitAction::SidebarToggle => {
+                self.active_menu = None;
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+                self.sidebar_target_w = if self.sidebar_collapsed {
+                    theme::SIDEBAR_WIDTH_COLLAPSED
+                } else {
+                    theme::SIDEBAR_WIDTH_OPEN
+                };
+            }
+            HitAction::SidebarSelect(id) => {
+                if button == MouseButton::Right {
+                    self.active_menu = Some(ActiveMenu::SidebarContext {
+                        x: self.mouse_x,
+                        y: self.mouse_y,
+                        item_id: Some(id),
+                        show_more: false,
+                    });
+                    return;
+                }
+                let target = self
+                    .sidebar_groups
+                    .iter()
+                    .flat_map(|(_, items)| items.iter())
+                    .find(|i| i.id == id)
+                    .map(|i| i.target.clone());
+                self.active_menu = None;
+                if let Some(t) = target {
+                    self.active_nav = id;
+                    match t {
+                        SidebarTarget::Home => self.load_home_view(self.active_pane_idx, true),
+                        SidebarTarget::Path(p) => self.navigate_to(self.active_pane_idx, p, true),
+                        SidebarTarget::Tag(tag) => self.load_tag_view(tag),
+                        SidebarTarget::RecycleBin => self.load_recycle_bin_view(self.active_pane_idx, true),
+                        SidebarTarget::CloudRoot => self.load_cloud_view(self.active_pane_idx, true),
+                        SidebarTarget::LaunchCloud { name, provider, exe } => self.launch_cloud_client(name, provider, exe),
+                        SidebarTarget::Network => self.load_network_view(self.active_pane_idx, None),
+                    }
+                }
+            }
+            HitAction::TabActivate(id) => {
+                if button == MouseButton::Right {
+                    self.active_menu = Some(ActiveMenu::TabContext {
+                        x: self.mouse_x,
+                        y: self.mouse_y,
+                        tab_id: id,
+                    });
+                    return;
+                }
+                if button == MouseButton::Left {
+                    self.tab_drag = Some(TabDragState {
+                        tab_id: id,
+                        start_x: self.mouse_x,
+                        start_y: self.mouse_y,
+                        cur_x: self.mouse_x,
+                        cur_y: self.mouse_y,
+                        active: false,
+                    });
+                }
+                self.active_tab_id = id;
+                if let Some(tab) = self.active_tab().cloned() {
+                    if tab.is_home_view {
+                        self.load_home_view(0, false);
+                    } else if tab.is_recycle_view {
+                        self.load_recycle_bin_view(0, false);
+                    } else if tab.is_cloud_view {
+                        self.load_cloud_view(0, false);
+                    } else if let Some(ftp) = tab.ftp {
+                        self.navigate_ftp(0, ftp, false);
+                    } else if tab.is_network_view {
+                        self.load_network_view(0, None);
+                    } else if let Some(tag) = tab.active_tag_view {
+                        self.load_tag_view(tag);
+                    } else {
+                        self.navigate_to(0, tab.dir, false);
+                    }
+                }
+            }
+            HitAction::TabClose(id) => {
+                self.active_menu = None;
+                if self.tabs.len() <= 1 {
+                    return;
+                }
+                if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
+                    let was_active = self.tabs[pos].id == self.active_tab_id;
+                    self.tabs.remove(pos);
+                    if was_active {
+                        let next = self.tabs[pos.min(self.tabs.len() - 1)].clone();
+                        self.active_tab_id = next.id;
+                        if next.is_home_view {
+                            self.load_home_view(0, false);
+                        } else if next.is_recycle_view {
+                            self.load_recycle_bin_view(0, false);
+                        } else if next.is_cloud_view {
+                            self.load_cloud_view(0, false);
+                        } else if let Some(ftp) = next.ftp {
+                            self.navigate_ftp(0, ftp, false);
+                        } else if next.is_network_view {
+                            self.load_network_view(0, None);
+                        } else if let Some(tag) = next.active_tag_view {
+                            self.load_tag_view(tag);
+                        } else {
+                            self.navigate_to(0, next.dir, false);
+                        }
+                    }
+                }
+            }
+            HitAction::TabNew => {
+                self.active_menu = None;
+                let id = self.next_tab_id;
+                self.next_tab_id += 1;
+                let dir = self.places.home.clone();
+                self.tabs.push(TabState {
+                    id,
+                    title: "Home".into(),
+                    dir,
+                    active_tag_view: None,
+                    is_home_view: true,
+                    is_recycle_view: false,
+                    is_network_view: false,
+                    is_cloud_view: false,
+                    ftp: None,
+                    back: Vec::new(),
+                    forward: Vec::new(),
+                });
+                self.active_tab_id = id;
+                self.load_home_view(0, false);
+                if self.settings.open_tabs_in_dual_pane {
+                    self.dual_pane = true;
+                    self.load_home_view(1, false);
+                    self.relayout(win);
+                }
+            }
+            HitAction::WinMinimize => win.minimize(),
+            HitAction::WinMaximize => {
+                win.toggle_maximize();
+                self.is_maximized = win.is_maximized();
+            }
+            HitAction::WinClose => win.close(),
+            HitAction::NavBack => self.navigate_back(),
+            HitAction::NavForward => self.navigate_forward(),
+            HitAction::NavRefresh => {
+                self.active_menu = None;
+                self.refresh_cloud_drives();
+                self.request_cloud_usage(true);
+                self.refresh_active_pane();
+            }
+            HitAction::LaunchCloud { name, provider, exe } => {
+                self.active_menu = None;
+                self.launch_cloud_client(name, provider, exe);
+            }
+            HitAction::BreadcrumbSegment(seg_idx) => {
+                if self.active_pane().is_home_view {
+                    self.load_home_view(self.active_pane_idx, false);
+                } else if self.active_pane().is_recycle_view {
+                    self.load_recycle_bin_view(self.active_pane_idx, false);
+                } else if self.active_pane().is_cloud_view {
+                    self.load_cloud_view(self.active_pane_idx, false);
+                } else if let Some(mut loc) = self.active_pane().ftp.clone() {
+                    let segs = loc.breadcrumb_segments();
+                    if let Some((_, rem)) = segs.get(seg_idx) {
+                        loc.remote_path = rem.clone();
+                        let idx = self.active_pane_idx;
+                        self.navigate_ftp(idx, loc, true);
+                    }
+                } else if self.active_pane().is_network_view {
+                    if seg_idx == 0 {
+                        self.load_network_view(self.active_pane_idx, None);
+                    }
+                } else {
+                    let segs = self.active_breadcrumb_segments();
+                    if let Some((_, p)) = segs.get(seg_idx) {
+                        let idx = self.active_pane_idx;
+                        self.navigate_to(idx, p.clone(), true);
+                    }
+                }
+            }
+            HitAction::AddressBarEdit => {
+                if button == MouseButton::Right && self.focus != FocusField::PathInput {
+                    self.active_menu = Some(ActiveMenu::ToolbarContext {
+                        x: self.mouse_x,
+                        y: self.mouse_y,
+                    });
+                    return;
+                }
+                if self.focus == FocusField::PathInput {
+                    if let Some(ref gfx) = self.gfx {
+                        let ar = crate::gfx::Rect::new(
+                            self.layout.address_bar.x + 8.0,
+                            self.layout.address_bar.y,
+                            (self.layout.address_bar.w - 16.0).max(20.0),
+                            self.layout.address_bar.h,
+                        );
+                        self.path_input.on_mouse_down(gfx, FontKey::Ui12, ar, self.mouse_x, mods);
+                    }
+                } else {
+                    self.active_menu = None;
+                    let text = self
+                        .active_pane()
+                        .ftp
+                        .as_ref()
+                        .map(|f| f.display_url())
+                        .unwrap_or_else(|| self.active_pane().dir.to_string_lossy().to_string());
+                    self.path_input.set_text(text, true);
+                    self.path_input.focus(true);
+                    self.focus = FocusField::PathInput;
+                }
+            }
+            HitAction::CopyCurrentPath => {
+                self.active_menu = None;
+                let s = self
+                    .active_pane()
+                    .ftp
+                    .as_ref()
+                    .map(|f| f.display_url())
+                    .unwrap_or_else(|| self.active_pane().dir.to_string_lossy().to_string());
+                platform::set_clipboard_text(&s);
+                self.show_toast("Path copied to clipboard");
+            }
+            HitAction::SearchBoxClick => {
+                self.focus = FocusField::SearchInput;
+                if let Some(ref gfx) = self.gfx {
+                    self.search_input.on_mouse_down(
+                        gfx,
+                        FontKey::Ui115,
+                        crate::gfx::Rect::new(self.layout.search_box.x + 25.0, self.layout.search_box.y, self.layout.search_box.w - 32.0, self.layout.search_box.h),
+                        self.mouse_x,
+                        mods,
+                    );
+                }
+            }
+            HitAction::ToolbarNewMenu => {
+                let anchor = if self.anchor_new.w > 1.0 { self.anchor_new } else { self.anchor_more };
+                self.active_menu = match self.active_menu {
+                    Some(ActiveMenu::New { .. }) => None,
+                    _ => Some(ActiveMenu::New { anchor }),
+                };
+            }
+            HitAction::ToolbarSortMenu => {
+                let anchor = if self.anchor_sort.w > 1.0 { self.anchor_sort } else { self.anchor_more };
+                self.active_menu = match self.active_menu {
+                    Some(ActiveMenu::Sort { .. }) => None,
+                    _ => Some(ActiveMenu::Sort { anchor }),
+                };
+            }
+            HitAction::ToolbarViewMenu => {
+                let anchor = if self.anchor_view.w > 1.0 { self.anchor_view } else { self.anchor_more };
+                self.active_menu = match self.active_menu {
+                    Some(ActiveMenu::View { .. }) => None,
+                    _ => Some(ActiveMenu::View { anchor }),
+                };
+            }
+            HitAction::ToolbarMoreMenu => {
+                self.active_menu = match self.active_menu {
+                    Some(ActiveMenu::More { .. }) => None,
+                    _ => Some(ActiveMenu::More { anchor: self.anchor_more }),
+                };
+            }
+            HitAction::ToolbarCut => self.copy_selected_to_clipboard(true),
+            HitAction::ToolbarCopy => self.copy_selected_to_clipboard(false),
+            HitAction::ToolbarPaste => self.paste_from_clipboard(),
+            HitAction::ToolbarRename => self.begin_rename(),
+            HitAction::ToolbarShare => {
+                let paths = self.selected_paths();
+                if let Some(p) = paths.first() {
+                    platform::set_clipboard_text(&p.to_string_lossy());
+                    self.show_toast("Path copied to clipboard");
+                }
+            }
+            HitAction::ToolbarDelete => self.delete_selected(mods.shift),
+            HitAction::ToolbarExtract => self.smart_extract_selected(),
+            HitAction::ToolbarSplitMenu => {
+                let anchor = if self.anchor_split.w > 1.0 { self.anchor_split } else { self.anchor_more };
+                self.active_menu = match self.active_menu {
+                    Some(ActiveMenu::SplitPane { .. }) => None,
+                    _ => Some(ActiveMenu::SplitPane { anchor }),
+                };
+            }
+            HitAction::ToolbarDualPane => self.toggle_dual_pane(win),
+            HitAction::ToolbarTerminal => ops::open_terminal_at(&self.active_pane().dir),
+            HitAction::ToolbarPreviewToggle => {
+                self.preview_open = !self.preview_open;
+                self.relayout(win);
+                self.trigger_preview_for_selection();
+            }
+            HitAction::ToolbarThemeToggle => self.toggle_mica_theme(win),
+            HitAction::ToolbarRestoreRecycle | HitAction::CtxRestoreRecycle => {
+                self.active_menu = None;
+                let paths = self.selected_paths();
+                if paths.is_empty() {
+                    self.show_toast("Select item(s) to restore");
+                } else {
+                    match ops::restore_recycle_items(self.hwnd, &paths) {
+                        Ok(n) => {
+                            self.show_toast(format!("Restored {n} item(s)"));
+                            self.fs.request_icon_req(IconRequest::RecycleBin { key: "nav:trash".into() });
+                            self.refresh_active_pane();
+                        }
+                        Err(e) => self.show_toast(format!("Restore failed: {e}")),
+                    }
+                }
+            }
+            HitAction::ToolbarEmptyRecycle => {
+                self.active_menu = None;
+                match ops::empty_recycle_bin(self.hwnd) {
+                    Ok(()) => {
+                        self.show_toast("Recycle Bin emptied");
+                        self.fs.request_icon_req(IconRequest::RecycleBin { key: "nav:trash".into() });
+                        self.refresh_active_pane();
+                    }
+                    Err(e) => self.show_toast(format!("Empty Recycle Bin failed: {e}")),
+                }
+            }
+            HitAction::SplitDividerDrag => {
+                if button == MouseButton::Left {
+                    self.resizing_split = true;
+                }
+            }
+            HitAction::SplitPaneActivate(pid) => {
+                self.active_pane_idx = pid;
+                self.focus = FocusField::Pane(pid);
+            }
+            HitAction::SplitPaneClose(pid) => {
+                self.close_split_pane(pid, win);
+            }
+            HitAction::HomeToggleSection(sec) => {
+                if button == MouseButton::Left {
+                    let pane = self.active_pane_mut();
+                    match sec {
+                        0 => pane.home_qa_collapsed = !pane.home_qa_collapsed,
+                        1 => pane.home_drives_collapsed = !pane.home_drives_collapsed,
+                        _ => pane.home_recent_collapsed = !pane.home_recent_collapsed,
+                    }
+                }
+            }
+            HitAction::ToggleDateGroup { pane_id, group } => {
+                if button == MouseButton::Left {
+                    if let Some(pane) = self.panes.get_mut(pane_id) {
+                        if !pane.collapsed_groups.remove(&group) {
+                            pane.collapsed_groups.insert(group);
+                        }
+                    }
+                }
+            }
+            HitAction::SortColumnHeader(field) => {
+                let idx = self.active_pane_idx;
+                if self.panes[idx].sort_by == field {
+                    self.panes[idx].sort_asc = !self.panes[idx].sort_asc;
+                } else {
+                    self.panes[idx].sort_by = field;
+                    self.panes[idx].sort_asc = field != SortBy::Modified;
+                }
+                self.apply_filter_and_sort(idx);
+            }
+            HitAction::PaneBackground(pane_id) => {
+                self.active_pane_idx = pane_id;
+                self.focus = FocusField::Pane(pane_id);
+                self.panes[pane_id].home_selected = None;
+                if button == MouseButton::Right {
+                    self.panes[pane_id].selected.clear();
+                    self.panes[pane_id].primary_selected = None;
+                    if self.panes[pane_id].is_home_view {
+                        self.active_menu = Some(ActiveMenu::HomeContext {
+                            x: self.mouse_x,
+                            y: self.mouse_y,
+                            pane_id,
+                            path: None,
+                            is_drive: false,
+                            is_recent: false,
+                            show_more: false,
+                        });
+                    } else {
+                        self.active_menu = Some(ActiveMenu::Context {
+                            x: self.mouse_x,
+                            y: self.mouse_y,
+                            pane_id,
+                            show_more: false,
+                            show_new_sub: false,
+                        });
+                    }
+                } else if !mods.ctrl && !mods.shift {
+                    self.panes[pane_id].selected.clear();
+                    self.panes[pane_id].primary_selected = None;
+                    self.batch_rename = None;
+                    self.marquee = Some(MarqueeState {
+                        pane_id,
+                        start_x: self.mouse_x,
+                        start_y: self.mouse_y,
+                        cur_x: self.mouse_x,
+                        cur_y: self.mouse_y,
+                        active: false,
+                    });
+                }
+            }
+            HitAction::HomeItem { pane_id, path } => {
+                self.active_pane_idx = pane_id;
+                self.focus = FocusField::Pane(pane_id);
+                self.panes[pane_id].selected.clear();
+                self.panes[pane_id].primary_selected = None;
+                self.panes[pane_id].home_selected = Some(path.clone());
+                if button == MouseButton::Right {
+                    let is_drive = self.panes[pane_id]
+                        .home_drives
+                        .iter()
+                        .any(|d| d.path.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()));
+                    if mods.shift {
+                        let pt = client_to_screen(self.hwnd, self.mouse_x * win.scale(), self.mouse_y * win.scale());
+                        ops::show_native_context_menu(self.hwnd, &path, pt);
+                    } else {
+                        self.active_menu = Some(ActiveMenu::HomeContext {
+                            x: self.mouse_x,
+                            y: self.mouse_y,
+                            pane_id,
+                            path: Some(path),
+                            is_drive,
+                            is_recent: false,
+                            show_more: false,
+                        });
+                    }
+                }
+            }
+            HitAction::FileRow { pane_id, idx } => {
+                self.panes[pane_id].home_selected = None;
+                self.active_pane_idx = pane_id;
+                self.focus = FocusField::Pane(pane_id);
+                if button == MouseButton::Right {
+                    let path = self.panes[pane_id].visible_entries.get(idx).map(|e| e.path.clone());
+                    if let Some(p) = path {
+                        if !self.panes[pane_id].selected.contains(&p) {
+                            self.select_index(pane_id, idx, Modifiers::default());
+                        }
+                    }
+                    if mods.shift {
+                        if let Some(p) = self.panes[pane_id].primary_selected.clone() {
+                            let pt = client_to_screen(self.hwnd, self.mouse_x * win.scale(), self.mouse_y * win.scale());
+                            ops::show_native_context_menu(self.hwnd, &p, pt);
+                        }
+                    } else if self.panes[pane_id].is_home_view {
+                        let p = self.panes[pane_id].primary_selected.clone();
+                        self.active_menu = Some(ActiveMenu::HomeContext {
+                            x: self.mouse_x,
+                            y: self.mouse_y,
+                            pane_id,
+                            path: p,
+                            is_drive: false,
+                            is_recent: true,
+                            show_more: false,
+                        });
+                    } else {
+                        self.active_menu = Some(ActiveMenu::Context {
+                            x: self.mouse_x,
+                            y: self.mouse_y,
+                            pane_id,
+                            show_more: false,
+                            show_new_sub: false,
+                        });
+                    }
+                } else {
+                    let clicked_selected = self.panes[pane_id]
+                        .visible_entries
+                        .get(idx)
+                        .map(|e| self.panes[pane_id].selected.contains(&e.path))
+                        .unwrap_or(false);
+                    if !clicked_selected || mods.ctrl || mods.shift {
+                        self.select_index(pane_id, idx, mods);
+                        self.pending_reselect = None;
+                    } else {
+                        self.pending_reselect = Some((pane_id, idx));
+                    }
+                    if !mods.ctrl && !mods.shift && !self.panes[pane_id].is_recycle_view && !self.panes[pane_id].is_network_view {
+                        let paths = self.selected_paths();
+                        if !paths.is_empty() {
+                            self.file_drag = Some(FileDragState {
+                                src_pane: pane_id,
+                                paths,
+                                start_x: self.mouse_x,
+                                start_y: self.mouse_y,
+                                cur_x: self.mouse_x,
+                                cur_y: self.mouse_y,
+                                active: false,
+                            });
+                        }
+                    }
+                }
+            }
+            HitAction::MillerRow { pane_id, col_idx, row_idx } => {
+                self.active_pane_idx = pane_id;
+                self.focus = FocusField::Pane(pane_id);
+                if let Some(entry) = self.panes[pane_id]
+                    .miller_cols
+                    .get(col_idx)
+                    .and_then(|c| c.entries.get(row_idx))
+                    .cloned()
+                {
+                    self.panes[pane_id].miller_cols[col_idx].selected = Some(row_idx);
+                    self.panes[pane_id].miller_active_col = col_idx;
+                    self.panes[pane_id].selected.clear();
+                    self.panes[pane_id].selected.insert(entry.path.clone());
+                    self.panes[pane_id].primary_selected = Some(entry.path.clone());
+                    if entry.is_dir {
+                        self.navigate_to(pane_id, entry.path, true);
+                    } else {
+                        self.panes[pane_id].miller_cols.truncate(col_idx + 1);
+                        self.trigger_preview_for_selection();
+                    }
+                }
+            }
+            HitAction::PreviewComputeHash(path) => self.fs.request_hash(path),
+            HitAction::PreviewCopyHash(hash) => {
+                platform::set_clipboard_text(&hash);
+                self.show_toast("SHA-256 copied to clipboard");
+            }
+            HitAction::PreviewSetTag(path, tag) => {
+                self.fs.tags.set(&path, tag);
+                if tag.is_some() {
+                    self.show_tags = true;
+                }
+                self.refresh_active_pane();
+            }
+            HitAction::ToastDismiss => {
+                self.toast = None;
+            }
+            HitAction::StatusGitToggleMode => {
+                if button == MouseButton::Right {
+                    if let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) {
+                        let _ = self.git.tx.send(GitCommand::LoadBranches { repo_root: root });
+                        self.active_menu = Some(ActiveMenu::GitBranch { anchor: self.anchor_git_branch });
+                    }
+                } else {
+                    self.active_menu = None;
+                    let idx = self.active_pane_idx;
+                    self.panes[idx].git_mode = !self.panes[idx].git_mode;
+                    if self.panes[idx].git_mode {
+                        if self.panes[idx].view_mode.is_grid_like() || self.panes[idx].view_mode == ViewMode::Columns {
+                            self.panes[idx].view_mode = ViewMode::Details;
+                        }
+                        if self.panes[idx]
+                            .git
+                            .as_ref()
+                            .map(|g| g.commits.is_empty())
+                            .unwrap_or(false)
+                        {
+                            let dir = self.panes[idx].dir.clone();
+                            let visible_paths: Vec<PathBuf> = self.panes[idx]
+                                .raw_entries
+                                .iter()
+                                .take(120)
+                                .map(|e| e.path.clone())
+                                .collect();
+                            let g_gen = self.git.inspect_dir(idx, dir, visible_paths);
+                            self.panes[idx].git_gen = g_gen;
+                        }
+                    }
+                }
+            }
+            HitAction::StatusGitBranchMenu => {
+                if let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) {
+                    let _ = self.git.tx.send(GitCommand::LoadBranches { repo_root: root });
+                    self.active_menu = Some(ActiveMenu::GitBranch { anchor: self.anchor_git_branch });
+                }
+            }
+            HitAction::StatusGitFetch => self.run_git_on_active(|r| GitCommand::Fetch { repo_root: r }, "Fetching..."),
+            HitAction::StatusGitPull => self.run_git_on_active(|r| GitCommand::Pull { repo_root: r }, "Pulling..."),
+            HitAction::StatusGitPush => self.run_git_on_active(|r| GitCommand::Push { repo_root: r }, "Pushing..."),
+            HitAction::StatusGitStageAll => {
+                self.run_git_on_active(|r| GitCommand::Stage { repo_root: r, paths: vec![PathBuf::from(".")] }, "Staging changes...");
+            }
+            HitAction::StatusGitCommitModal => {
+                if let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) {
+                    let mut input = TextInput::new("Commit message...");
+                    input.focus(false);
+                    self.active_modal = Some(ActiveModal::GitCommit { repo_root: root, input });
+                    self.focus = FocusField::Modal;
+                }
+            }
+            HitAction::MenuNewFolder => {
+                self.active_menu = None;
+                self.create_new_item(true, "New folder", "", "");
+            }
+            HitAction::MenuNewText => {
+                self.active_menu = None;
+                self.create_new_item(false, "New Text Document", "txt", "");
+            }
+            HitAction::MenuNewPs1 => {
+                self.active_menu = None;
+                self.create_new_item(false, "script", "ps1", "# PowerShell Script\n");
+            }
+            HitAction::MenuNewMd => {
+                self.active_menu = None;
+                self.create_new_item(false, "README", "md", "# Title\n");
+            }
+            HitAction::MenuShellNew(idx) => {
+                self.active_menu = None;
+                if let Some(item) = self.shell_new_items.get(idx).cloned() {
+                    let pane_idx = self.active_pane_idx;
+                    if self.panes[pane_idx].ftp.is_some() {
+                        self.show_toast("Paste local files to upload to FTP");
+                    } else {
+                        let dir = self.panes[pane_idx].dir.clone();
+                        match crate::fs::shell_new::create_shell_new_item(&dir, &item) {
+                            Ok(Some(created)) => {
+                                self.undo_stack.push(UndoAction::Create { path: created.clone() });
+                                let entries = scan_directory_with_tags(&dir, self.show_hidden, &self.fs.tags);
+                                self.panes[pane_idx].raw_entries = entries;
+                                self.panes[pane_idx].selected.clear();
+                                self.panes[pane_idx].selected.insert(created.clone());
+                                self.panes[pane_idx].primary_selected = Some(created);
+                                self.apply_filter_and_sort(pane_idx);
+                                self.begin_rename();
+                            }
+                            Ok(None) => {
+                            }
+                            Err(e) => self.show_toast(format!("Create failed: {e}")),
+                        }
+                    }
+                }
+            }
+            HitAction::CtxToggleNewSubmenu => {
+                if let Some(ActiveMenu::Context { show_new_sub, .. }) = &mut self.active_menu {
+                    *show_new_sub = !*show_new_sub;
+                }
+            }
+            HitAction::MenuSortField(f) => {
+                self.active_menu = None;
+                let idx = self.active_pane_idx;
+                self.panes[idx].sort_by = f;
+                self.apply_filter_and_sort(idx);
+            }
+            HitAction::MenuSortOrder(asc) => {
+                self.active_menu = None;
+                let idx = self.active_pane_idx;
+                self.panes[idx].sort_asc = asc;
+                self.apply_filter_and_sort(idx);
+            }
+            HitAction::MenuGroupByDate => {
+                self.active_menu = None;
+                let idx = self.active_pane_idx;
+                let pane = &mut self.panes[idx];
+                pane.group_by = if pane.group_by == GroupBy::Date {
+                    GroupBy::None
+                } else {
+                    pane.sort_by = SortBy::Modified;
+                    pane.sort_asc = false;
+                    pane.collapsed_groups.clear();
+                    GroupBy::Date
+                };
+                self.apply_filter_and_sort(idx);
+            }
+            HitAction::MenuViewMode(m) => {
+                self.active_menu = None;
+                self.set_view_mode(m);
+            }
+            HitAction::MenuToggleHidden => {
+                self.active_menu = None;
+                self.show_hidden = !self.show_hidden;
+                self.settings.show_hidden = self.show_hidden;
+                self.settings.save();
+                self.refresh_active_pane();
+            }
+            HitAction::MenuToggleExtensions => {
+                self.active_menu = None;
+                self.show_extensions = !self.show_extensions;
+                self.settings.show_extensions = self.show_extensions;
+                self.settings.save();
+            }
+            HitAction::MenuToggleFileSizes => {
+                self.active_menu = None;
+                self.toggle_file_sizes();
+            }
+            HitAction::MenuToggleFolderSizes => {
+                self.active_menu = None;
+                self.show_folder_sizes = !self.show_folder_sizes;
+                self.settings.show_folder_sizes = self.show_folder_sizes;
+                self.settings.save();
+                if self.show_file_sizes && self.show_folder_sizes {
+                    self.apply_filter_and_sort(self.active_pane_idx);
+                }
+            }
+            HitAction::MenuToggleTags => {
+                self.active_menu = None;
+                self.show_tags = !self.show_tags;
+                self.settings.show_tags = self.show_tags;
+                self.settings.save();
+            }
+            HitAction::MenuToggleDualPane => {
+                self.active_menu = None;
+                self.toggle_dual_pane(win);
+            }
+            HitAction::MenuSplitVertical => {
+                self.active_menu = None;
+                self.open_split_pane(win, true);
+            }
+            HitAction::MenuSplitHorizontal => {
+                self.active_menu = None;
+                self.open_split_pane(win, false);
+            }
+            HitAction::MenuSwapPanes => {
+                self.active_menu = None;
+                self.swap_split_panes();
+            }
+            HitAction::MenuClosePane(pid) => {
+                self.active_menu = None;
+                self.close_split_pane(pid, win);
+            }
+            HitAction::MenuTogglePreview => {
+                self.active_menu = None;
+                self.preview_open = !self.preview_open;
+                self.relayout(win);
+                self.trigger_preview_for_selection();
+            }
+            HitAction::MenuToggleTheme => {
+                self.active_menu = None;
+                self.toggle_mica_theme(win);
+            }
+            HitAction::MenuGitCloneModal => {
+                self.active_menu = None;
+                let mut url_input = TextInput::new("https://github.com/user/repo.git");
+                url_input.focus(false);
+                self.active_modal = Some(ActiveModal::GitClone {
+                    url_input,
+                    dest_dir: self.active_pane().dir.clone(),
+                });
+                self.focus = FocusField::Modal;
+            }
+            HitAction::MenuOpenTerminal => {
+                self.active_menu = None;
+                ops::open_terminal_at(&self.active_pane().dir);
+            }
+            HitAction::MenuBatchRename => {
+                self.active_menu = None;
+                let paths = self.selected_paths();
+                if !paths.is_empty() {
+                    self.open_batch_rename(paths);
+                } else {
+                    self.show_toast("Select items to batch rename");
+                }
+            }
+            HitAction::MenuSelectAll => {
+                self.active_menu = None;
+                let idx = self.active_pane_idx;
+                let pane = &mut self.panes[idx];
+                pane.selected = pane.visible_entries.iter().map(|e| e.path.clone()).collect();
+                pane.primary_selected = pane.visible_entries.first().map(|e| e.path.clone());
+            }
+            HitAction::MenuClearSelection => {
+                self.active_menu = None;
+                let pane = self.active_pane_mut();
+                pane.selected.clear();
+                pane.primary_selected = None;
+            }
+            HitAction::MenuInvertSelection => {
+                self.active_menu = None;
+                let idx = self.active_pane_idx;
+                let pane = &mut self.panes[idx];
+                let old = std::mem::take(&mut pane.selected);
+                for e in &pane.visible_entries {
+                    if !old.contains(&e.path) {
+                        pane.selected.insert(e.path.clone());
+                    }
+                }
+                pane.primary_selected = pane.selected.iter().next().cloned();
+            }
+            HitAction::MenuSwitchBranch(branch) => {
+                self.active_menu = None;
+                self.run_git_on_active(
+                    move |r| GitCommand::Checkout {
+                        repo_root: r,
+                        branch,
+                        create: false,
+                    },
+                    "Switching branch...",
+                );
+            }
+            HitAction::MenuGitTab(is_remote) => {
+                self.git_branch_tab_remotes = is_remote;
+            }
+            HitAction::MenuDeleteBranch(branch) => {
+                if let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) {
+                    let _ = self.git.tx.send(GitCommand::DeleteBranch {
+                        repo_root: root.clone(),
+                        branch,
+                    });
+                    let _ = self.git.tx.send(GitCommand::LoadBranches { repo_root: root });
+                    self.show_toast("Deleting branch...");
+                }
+            }
+            HitAction::MenuCreateBranch => {
+                self.active_menu = None;
+                if let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) {
+                    let mut input = TextInput::new("New branch name...");
+                    input.focus(false);
+                    self.active_modal = Some(ActiveModal::GitCreateBranch { repo_root: root, input });
+                    self.focus = FocusField::Modal;
+                }
+            }
+            HitAction::OpenSettingsModal => {
+                self.open_settings_modal();
+            }
+            HitAction::SettingsSelectAccent(accent) => {
+                self.apply_selection_accent(accent);
+                if let Some(ActiveModal::Settings { ref mut custom_hex_input }) = self.active_modal {
+                    custom_hex_input.set_text(accent.to_hex(), false);
+                }
+            }
+            HitAction::SettingsSetIconStyle(style) => {
+                self.settings.icon_style = style;
+                self.settings.save();
+                self.apply_filter_and_sort(self.active_pane_idx);
+            }
+            HitAction::SettingsSetIconSize(sz) => {
+                self.settings.icon_size = sz;
+                self.settings.save();
+            }
+            HitAction::SettingsSetRowDensity(density) => {
+                self.settings.row_density = density;
+                self.settings.save();
+            }
+            HitAction::SettingsToggleThumbnails => {
+                self.settings.show_thumbnails = !self.settings.show_thumbnails;
+                self.settings.save();
+                self.apply_filter_and_sort(self.active_pane_idx);
+            }
+            HitAction::SettingsToggleTheme => {
+                self.toggle_mica_theme(win);
+            }
+            HitAction::SettingsToggleHidden => {
+                self.show_hidden = !self.show_hidden;
+                self.settings.show_hidden = self.show_hidden;
+                self.settings.save();
+                self.refresh_active_pane();
+            }
+            HitAction::SettingsToggleFileSizes => {
+                self.toggle_file_sizes();
+            }
+            HitAction::SettingsToggleFolderSizes => {
+                self.show_folder_sizes = !self.show_folder_sizes;
+                self.settings.show_folder_sizes = self.show_folder_sizes;
+                self.settings.save();
+                if self.show_file_sizes && self.show_folder_sizes {
+                    self.apply_filter_and_sort(self.active_pane_idx);
+                }
+            }
+            HitAction::SettingsToggleTags => {
+                self.show_tags = !self.show_tags;
+                self.settings.show_tags = self.show_tags;
+                self.settings.save();
+            }
+            HitAction::SettingsToggleSidebarDriveStorage => {
+                self.settings.show_sidebar_drive_storage = !self.settings.show_sidebar_drive_storage;
+                self.settings.save();
+            }
+            HitAction::SettingsToggleOpenTabsDualPane => {
+                self.settings.open_tabs_in_dual_pane = !self.settings.open_tabs_in_dual_pane;
+                self.settings.save();
+            }
+            HitAction::SettingsToggleCtxOpenInNewPane => {
+                self.settings.ctx_open_in_new_pane = !self.settings.ctx_open_in_new_pane;
+                self.settings.save();
+            }
+            HitAction::SettingsApplyCustomHex => {
+                let raw = match self.active_modal {
+                    Some(ActiveModal::Settings { ref custom_hex_input }) => custom_hex_input.text.clone(),
+                    _ => String::new(),
+                };
+                if let Some(accent) = theme::SelectionAccent::parse_hex(&raw) {
+                    self.apply_selection_accent(accent);
+                    self.show_toast(format!("Highlight color set to {}", accent.to_hex()));
+                } else {
+                    self.show_toast("Enter a 6-digit hex color (e.g. #E5E7EB)");
+                }
+            }
+            HitAction::CtxOpen => {
+                self.active_menu = None;
+                self.open_selected();
+            }
+            HitAction::CtxOpenInNewPane(dir) => {
+                self.active_menu = None;
+                self.open_folder_in_new_pane(dir, win);
+            }
+            HitAction::CtxOpenWith => {
+                self.active_menu = None;
+                if let Some(p) = self.active_pane().primary_selected.clone() {
+                    ops::open_with_dialog(&p);
+                }
+            }
+            HitAction::CtxCut => {
+                self.active_menu = None;
+                self.copy_selected_to_clipboard(true);
+            }
+            HitAction::CtxCopy => {
+                self.active_menu = None;
+                self.copy_selected_to_clipboard(false);
+            }
+            HitAction::CtxPaste => {
+                self.active_menu = None;
+                self.paste_from_clipboard();
+            }
+            HitAction::CtxRename => {
+                self.active_menu = None;
+                self.begin_rename();
+            }
+            HitAction::CtxExtract => {
+                self.active_menu = None;
+                self.smart_extract_selected();
+            }
+            HitAction::CtxCopyPath => {
+                self.active_menu = None;
+                if let Some(p) = self.active_pane().primary_selected.clone() {
+                    platform::set_clipboard_text(&p.to_string_lossy());
+                    self.show_toast("Path copied");
+                }
+            }
+            HitAction::CtxOpenTerminal => {
+                self.active_menu = None;
+                let dir = self
+                    .active_pane()
+                    .primary_selected
+                    .as_ref()
+                    .filter(|p| p.is_dir())
+                    .cloned()
+                    .unwrap_or_else(|| self.active_pane().dir.clone());
+                ops::open_terminal_at(&dir);
+            }
+            HitAction::CtxProperties => {
+                self.active_menu = None;
+                if let Some(p) = self.active_pane().primary_selected.clone() {
+                    ops::open_properties(&p);
+                }
+            }
+            HitAction::CtxRevealExplorer => {
+                self.active_menu = None;
+                if let Some(p) = self.active_pane().primary_selected.clone() {
+                    ops::reveal_in_explorer(&p);
+                }
+            }
+            HitAction::CtxDelete(perm) => {
+                self.active_menu = None;
+                self.delete_selected(perm || mods.shift);
+            }
+            HitAction::CtxSetTag(tag) => {
+                self.active_menu = None;
+                if tag.is_some() {
+                    self.show_tags = true;
+                }
+                for p in self.selected_paths() {
+                    self.fs.tags.set(&p, tag);
+                }
+                self.refresh_active_pane();
+            }
+            HitAction::CtxNativeShellMenu | HitAction::CtxToggleMoreMenu => {
+                match &mut self.active_menu {
+                    Some(ActiveMenu::Context { show_more, .. })
+                    | Some(ActiveMenu::HomeContext { show_more, .. })
+                    | Some(ActiveMenu::SidebarContext { show_more, .. }) => {
+                        *show_more = !*show_more;
+                    }
+                    _ => self.active_menu = None,
+                }
+            }
+            HitAction::CtxPinQuickAccess(path) => {
+                self.active_menu = None;
+                pin_to_quick_access(&self.places, &mut self.settings, path);
+                self.settings.save();
+                self.show_toast("Pinned to Quick access");
+            }
+            HitAction::CtxUnpinQuickAccess(path) => {
+                self.active_menu = None;
+                unpin_from_quick_access(&self.places, &mut self.settings, path);
+                self.settings.save();
+                self.show_toast("Removed from Quick access");
+            }
+            HitAction::CtxRemoveRecent(path) => {
+                self.active_menu = None;
+                if !self.settings.hidden_recent_paths.iter().any(|p| p.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy())) {
+                    self.settings.hidden_recent_paths.push(path.clone());
+                }
+                self.settings.save();
+                for pane in &mut self.panes {
+                    if pane.is_home_view {
+                        pane.raw_entries.retain(|e| !e.path.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()));
+                        pane.visible_entries.retain(|e| !e.path.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()));
+                    }
+                }
+                self.show_toast("Removed from Recent");
+            }
+            HitAction::CtxPinSidebar(path) => {
+                self.active_menu = None;
+                pin_to_sidebar(&self.places, &mut self.settings, path);
+                self.settings.save();
+                self.rebuild_sidebar();
+                self.show_toast("Pinned to sidebar");
+            }
+            HitAction::CtxRemoveSidebar { id, path } => {
+                self.active_menu = None;
+                let is_custom = id.starts_with("pin-sb-");
+                remove_from_sidebar(&mut self.settings, id, path);
+                self.settings.save();
+                self.rebuild_sidebar();
+                self.show_toast(if is_custom { "Unpinned from sidebar" } else { "Removed from sidebar" });
+            }
+            HitAction::CtxRestoreDefaultSidebar => {
+                self.active_menu = None;
+                self.settings.hidden_sidebar_ids.clear();
+                self.settings.hidden_qa_paths.clear();
+                self.settings.hidden_recent_paths.clear();
+                self.settings.save();
+                self.rebuild_sidebar();
+                self.show_toast("Restored default sidebar & Quick access");
+            }
+            HitAction::CtxCopyQuotedPath(path) => {
+                self.active_menu = None;
+                platform::set_clipboard_text(&format!("\"{}\"", path.to_string_lossy()));
+                self.show_toast("Quoted path copied");
+            }
+            HitAction::CtxOpenPowerShell(dir) => {
+                self.active_menu = None;
+                let dir_target = if dir.is_dir() {
+                    dir
+                } else {
+                    dir.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.active_pane().dir.clone())
+                };
+                let _ = std::process::Command::new("powershell.exe")
+                    .args(["-NoExit", "-Command", &format!("Set-Location -LiteralPath '{}'", dir_target.to_string_lossy().replace('\'', "''"))])
+                    .spawn();
+            }
+            HitAction::CtxOpenInNewTab(path) => {
+                self.active_menu = None;
+                self.open_path_in_new_tab(path);
+            }
+            HitAction::CtxCompressZip(paths) => {
+                self.active_menu = None;
+                if !paths.is_empty() {
+                    let parent = paths[0].parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.active_pane().dir.clone());
+                    let stem = paths[0].file_stem().and_then(|s| s.to_str()).unwrap_or("Archive");
+                    let dest = parent.join(format!("{stem}.zip"));
+                    match ops::compress_to_zip(&paths, &dest) {
+                        Ok(()) => {
+                            self.show_toast(format!("Compressed to {}.zip", stem));
+                            self.refresh_active_pane();
+                        }
+                        Err(e) => self.show_toast(format!("Compress error: {e}")),
+                    }
+                }
+            }
+            HitAction::CtxCloudPin { paths, pin } => {
+                self.active_menu = None;
+                match ops::set_cloud_pin_state(&paths, pin) {
+                    Ok(()) => {
+                        self.show_toast(if pin {
+                            "Always kept on this device"
+                        } else {
+                            "Freed up space on this device"
+                        });
+                        self.refresh_active_pane();
+                    }
+                    Err(e) => self.show_toast(e),
+                }
+            }
+            HitAction::CtxCloudHydrate(path) => {
+                self.active_menu = None;
+                self.show_toast("Downloading from cloud...");
+                self.fs.request_hydrate_cloud(path);
+            }
+            HitAction::CtxShellVerb { verb_id, target } => {
+                self.active_menu = None;
+                let verb = self
+                    .shell_verbs
+                    .catalog
+                    .read()
+                    .iter()
+                    .find(|v| v.id == verb_id)
+                    .cloned();
+                if let Some(v) = verb {
+                    self.shell_verbs.invoke(&v, target);
+                }
+            }
+            HitAction::CtxHomeOpen(path) => {
+                self.active_menu = None;
+                let idx = self.active_pane_idx;
+                if path.is_dir() {
+                    self.navigate_to(idx, path, true);
+                } else {
+                    let _ = ops::open_item(&path);
+                }
+            }
+            HitAction::CtxHomeCopy(path) => {
+                self.active_menu = None;
+                platform::set_clipboard_files(&[path], false);
+                self.show_toast("Copied to clipboard");
+            }
+            HitAction::CtxHomeCopyPath(path) => {
+                self.active_menu = None;
+                platform::set_clipboard_text(&path.to_string_lossy());
+                self.show_toast("Path copied");
+            }
+            HitAction::CtxHomeProperties(path) => {
+                self.active_menu = None;
+                ops::open_properties(&path);
+            }
+            HitAction::CtxHomeNativeMenu(path) => {
+                self.active_menu = None;
+                let pt = client_to_screen(self.hwnd, self.mouse_x * win.scale(), self.mouse_y * win.scale());
+                ops::show_native_context_menu(self.hwnd, &path, pt);
+            }
+            HitAction::CtxTabDuplicate(tab_id) => {
+                self.active_menu = None;
+                if let Some(src) = self.tabs.iter().find(|t| t.id == tab_id).cloned() {
+                    let id = self.next_tab_id;
+                    self.next_tab_id += 1;
+                    self.tabs.push(TabState {
+                        id,
+                        title: src.title.clone(),
+                        dir: src.dir.clone(),
+                        active_tag_view: src.active_tag_view,
+                        is_home_view: src.is_home_view,
+                        is_recycle_view: src.is_recycle_view,
+                        is_network_view: src.is_network_view,
+                        is_cloud_view: src.is_cloud_view,
+                        ftp: src.ftp.clone(),
+                        back: Vec::new(),
+                        forward: Vec::new(),
+                    });
+                    self.active_tab_id = id;
+                    self.handle_hit_action(HitAction::TabActivate(id), win, Modifiers::default(), MouseButton::Left);
+                }
+            }
+            HitAction::CtxTabCloseOthers(tab_id) => {
+                self.active_menu = None;
+                if let Some(keep) = self.tabs.iter().find(|t| t.id == tab_id).cloned() {
+                    self.tabs = vec![keep];
+                    if self.active_tab_id != tab_id {
+                        self.active_tab_id = tab_id;
+                        self.handle_hit_action(HitAction::TabActivate(tab_id), win, Modifiers::default(), MouseButton::Left);
+                    }
+                }
+            }
+            HitAction::CtxTabCloseRight(tab_id) => {
+                self.active_menu = None;
+                if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.tabs.truncate(pos + 1);
+                    if !self.tabs.iter().any(|t| t.id == self.active_tab_id) {
+                        self.active_tab_id = tab_id;
+                        self.handle_hit_action(HitAction::TabActivate(tab_id), win, Modifiers::default(), MouseButton::Left);
+                    }
+                }
+            }
+            HitAction::PaletteItem(cmd_idx) => {
+                if let Some(entry) = PALETTE_COMMANDS.get(cmd_idx) {
+                    self.execute_palette_cmd(entry.action, win);
+                }
+            }
+            HitAction::ModalClose => {
+                self.active_modal = None;
+                self.focus = FocusField::Pane(self.active_pane_idx);
+            }
+            HitAction::MenuDismiss => {
+                self.active_menu = None;
+            }
+            HitAction::BatchRenameField(field) => {
+                if let Some(ref mut br) = self.batch_rename {
+                    self.focus = FocusField::BatchRename;
+                    if br.pattern_mode {
+                        br.pattern_input.focused = true;
+                        br.find_input.focused = false;
+                        br.replace_input.focused = false;
+                    } else {
+                        br.active_field = field.min(1);
+                        br.pattern_input.focused = false;
+                        br.find_input.focused = br.active_field == 0;
+                        br.replace_input.focused = br.active_field == 1;
+                    }
+                }
+            }
+            HitAction::BatchRenameMode(pattern_mode) => {
+                if let Some(ref mut br) = self.batch_rename {
+                    br.pattern_mode = pattern_mode;
+                    self.focus = FocusField::BatchRename;
+                    if pattern_mode {
+                        br.pattern_input.focused = true;
+                        br.find_input.focused = false;
+                        br.replace_input.focused = false;
+                    } else {
+                        br.pattern_input.focused = false;
+                        br.find_input.focused = br.active_field == 0;
+                        br.replace_input.focused = br.active_field == 1;
+                    }
+                }
+            }
+            HitAction::BatchRenameInsertToken(tok) => {
+                if let Some(ref mut br) = self.batch_rename {
+                    self.focus = FocusField::BatchRename;
+                    br.pattern_mode = true;
+                    br.find_input.focused = false;
+                    br.replace_input.focused = false;
+                    br.pattern_input.insert_str(tok);
+                }
+            }
+            HitAction::BatchRenameToggleSeq => {
+                if let Some(ref mut br) = self.batch_rename {
+                    br.sequential = !br.sequential;
+                }
+            }
+            HitAction::BatchRenameToggleExt => {
+                if let Some(ref mut br) = self.batch_rename {
+                    br.preserve_ext = !br.preserve_ext;
+                }
+            }
+            HitAction::BatchRenameToggleCase => {
+                if let Some(ref mut br) = self.batch_rename {
+                    br.ignore_case = !br.ignore_case;
+                }
+            }
+            HitAction::BatchRenameCycleCase => {
+                if let Some(ref mut br) = self.batch_rename {
+                    br.case_mode = br.case_mode.next();
+                }
+            }
+            HitAction::BatchRenameRegenIds => {
+                if let Some(ref mut br) = self.batch_rename {
+                    br.id_seed = br.id_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    assign_batch_unique_ids(&mut br.targets, br.id_seed);
+                }
+            }
+            HitAction::BatchRenameCancel => {
+                self.batch_rename = None;
+                self.focus = FocusField::Pane(self.active_pane_idx);
+            }
+            HitAction::BatchRenameApply => {
+                if let Some(ref br) = self.batch_rename {
+                    let pairs: Vec<(PathBuf, String)> = br
+                        .targets
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            let prev = render::compute_batch_preview(t, i, br);
+                            (t.path.clone(), prev.full_name)
+                        })
+                        .collect();
+                    let pane_id = br.pane_id;
+                    match ops::rename_batch(&pairs) {
+                        Ok(done) => {
+                            let count = done.len();
+                            self.batch_rename = None;
+                            self.focus = FocusField::Pane(self.active_pane_idx);
+                            if count == 0 {
+                                self.show_toast("No file names changed");
+                            } else {
+                                if pane_id < self.panes.len() {
+                                    let pane = &mut self.panes[pane_id];
+                                    pane.selected = done.iter().map(|(_, dst)| dst.clone()).collect();
+                                    pane.primary_selected = done.first().map(|(_, dst)| dst.clone());
+                                }
+                                self.undo_stack.push(UndoAction::BatchRename { pairs: done });
+                                self.show_toast(format!("Renamed {count} item(s)"));
+                                self.refresh_active_pane();
+                            }
+                        }
+                        Err(e) => {
+                            self.show_toast(format!("Rename failed: {e}"));
+                        }
+                    }
+                }
+            }
+            HitAction::GitCommitSubmit => {
+                if let Some(ActiveModal::GitCommit { repo_root, input }) = self.active_modal.take() {
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                    let msg = input.text.trim().to_string();
+                    if !msg.is_empty() {
+                        let _ = self.git.tx.send(GitCommand::Commit { repo_root, message: msg });
+                        self.show_toast("Committing...");
+                    }
+                }
+            }
+            HitAction::GitCloneSubmit => {
+                if let Some(ActiveModal::GitClone { url_input, dest_dir }) = self.active_modal.take() {
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                    let url = url_input.text.trim().to_string();
+                    if !url.is_empty() {
+                        let _ = self.git.tx.send(GitCommand::Clone { url, dest_dir });
+                        self.show_toast("Cloning repository...");
+                    }
+                }
+            }
+            HitAction::GitCreateBranchSubmit => {
+                if let Some(ActiveModal::GitCreateBranch { repo_root, input }) = self.active_modal.take() {
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                    let name = input.text.trim().to_string();
+                    if !name.is_empty() {
+                        let _ = self.git.tx.send(GitCommand::Checkout {
+                            repo_root,
+                            branch: name,
+                            create: true,
+                        });
+                        self.show_toast("Creating branch...");
+                    }
+                }
+            }
+            HitAction::OpenNetworkConnectModal => {
+                self.open_network_connect_modal();
+            }
+            HitAction::NetworkConnectDriveCycle => {
+                if let Some(ActiveModal::NetworkConnect { ref drive_letters, ref mut drive_idx, .. }) = self.active_modal {
+                    if !drive_letters.is_empty() {
+                        *drive_idx = (*drive_idx + 1) % drive_letters.len();
+                    }
+                }
+            }
+            HitAction::NetworkConnectSubmit => {
+                if let Some(ActiveModal::NetworkConnect { unc_input, drive_letters, drive_idx }) = self.active_modal.take() {
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                    let raw = unc_input.text.trim().to_string();
+                    let drive_opt = if drive_idx > 0 {
+                        drive_letters.get(drive_idx).map(|s| s.as_str())
+                    } else {
+                        None
+                    };
+                    if !raw.is_empty() {
+                        self.connect_and_navigate_unc(&raw, drive_opt);
+                    }
+                }
+            }
+            HitAction::NetworkOpenSaved(target) => {
+                if let Some(loc) = parse_ftp_url(&target) {
+                    self.navigate_ftp(self.active_pane_idx, loc, true);
+                } else {
+                    self.connect_and_navigate_unc(&target, None);
+                }
+            }
+            HitAction::NetworkRemoveSaved(target) => {
+                self.settings.saved_network_locations.retain(|s| !s.eq_ignore_ascii_case(&target));
+                self.settings.save();
+                self.show_toast("Removed saved connection");
+            }
+            HitAction::NetworkDisconnect(target) => {
+                match crate::fs::disconnect_network_drive(&target) {
+                    Ok(()) => {
+                        self.show_toast(format!("Disconnected {target}"));
+                        self.places = discover_places();
+                        self.rebuild_sidebar();
+                        self.load_network_view(self.active_pane_idx, None);
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("Disconnect failed: {e}"));
+                    }
+                }
+            }
+            HitAction::OpenFtpConnectModal => {
+                self.open_ftp_connect_modal();
+            }
+            HitAction::FtpConnectSubmit => {
+                if let Some(ActiveModal::FtpConnect { url_input }) = self.active_modal.take() {
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                    let raw = url_input.text.trim().to_string();
+                    if let Some(loc) = parse_ftp_url(&raw) {
+                        self.navigate_ftp(self.active_pane_idx, loc, true);
+                    } else if !raw.is_empty() {
+                        let guessed = format!("ftp://{raw}");
+                        if let Some(loc) = parse_ftp_url(&guessed) {
+                            self.navigate_ftp(self.active_pane_idx, loc, true);
+                        } else {
+                            self.show_toast("Enter a valid ftp:// or ftps:// address");
+                        }
+                    }
+                }
+            }
+            HitAction::FtpAuthField(field) => {
+                if let Some(ActiveModal::FtpAuth { ref mut user_input, ref mut pass_input, ref mut active_field, .. }) = self.active_modal {
+                    *active_field = field;
+                    user_input.focused = field == 0;
+                    pass_input.focused = field == 1;
+                }
+            }
+            HitAction::FtpAuthSubmit => {
+                if let Some(ActiveModal::FtpAuth { pane_id, mut loc, user_input, pass_input, .. }) = self.active_modal.take() {
+                    self.focus = FocusField::Pane(pane_id);
+                    loc.username = user_input.text.trim().to_string();
+                    loc.password = pass_input.text;
+                    self.navigate_ftp(pane_id, loc, false);
+                }
+            }
+            HitAction::CloudOpenDownload(idx) => {
+                if let Some(spec) = crate::fs::SUPPORTED_CLOUD_PROVIDERS.get(idx) {
+                    let spec_provider = crate::fs::CloudProvider::from_name(spec.name);
+                    if let Some(info) = self
+                        .places
+                        .cloud_drives
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(spec.name) || (spec_provider != crate::fs::CloudProvider::Other && c.provider == spec_provider))
+                        .cloned()
+                    {
+                        self.navigate_to(self.active_pane_idx, info.path, true);
+                    } else {
+                        ops::open_url(spec.info_url);
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_async_events(&mut self) {
+        let catalog_len = self.shell_verbs.catalog.read().len();
+        if catalog_len != self.last_verb_catalog_len {
+            self.last_verb_catalog_len = catalog_len;
+            let catalog_snapshot = self.shell_verbs.catalog.read().clone();
+            if !catalog_snapshot.is_empty() {
+                self.ensure_verb_icons(&catalog_snapshot);
+            }
+        }
+        while let Ok(evt) = self.fs.rx.try_recv() {
+            match evt {
+                FsEvent::DirLoaded { pane_id, gen_id, dir, entries } => {
+                    if let Some(pane) = self.panes.get_mut(pane_id) {
+                        if pane.scan_gen == gen_id && !pane.is_search_mode {
+                            pane.dir = dir.clone();
+                            pane.raw_entries = entries;
+                            pane.loading = false;
+                            let visible_paths: Vec<PathBuf> = pane.raw_entries.iter().take(120).map(|e| e.path.clone()).collect();
+                            self.apply_filter_and_sort(pane_id);
+                            let g_gen = self.git.inspect_dir(pane_id, dir, visible_paths);
+                            self.panes[pane_id].git_gen = g_gen;
+                        }
+                    }
+                }
+                FsEvent::SearchResults { pane_id, gen_id, entries, .. } => {
+                    if let Some(pane) = self.panes.get_mut(pane_id) {
+                        if pane.search_gen == gen_id && pane.is_search_mode {
+                            pane.visible_entries = entries;
+                            pane.loading = false;
+                        }
+                    }
+                }
+                FsEvent::DirChanged { dir } => {
+                    self.folder_sizes.retain(|p, _| p.parent() != Some(dir.as_path()));
+                    self.dir_non_empty.retain(|p, _| p.parent() != Some(dir.as_path()));
+                    self.probed_dirs.retain(|p| p.parent() != Some(dir.as_path()));
+                    for idx in 0..self.panes.len() {
+                        if self.panes[idx].dir == dir && !self.panes[idx].is_search_mode {
+                            self.load_pane_dir(idx, dir.clone(), false);
+                        }
+                    }
+                }
+                FsEvent::DirOccupancy { states } => {
+                    for (p, non_empty) in states {
+                        self.dir_non_empty.insert(p, non_empty);
+                    }
+                }
+                FsEvent::FolderSizeReady { path, bytes, approx } => {
+                    self.folder_sizes.insert(path, (bytes, approx));
+                }
+                FsEvent::NetworkLoaded { pane_id, gen_id, container, entries } => {
+                    if let Some(pane) = self.panes.get_mut(pane_id) {
+                        if pane.scan_gen == gen_id && pane.is_network_view {
+                            pane.network_container = container;
+                            pane.raw_entries = entries;
+                            pane.loading = false;
+                            pane.visible_entries = pane.raw_entries.clone();
+                        }
+                    }
+                }
+                FsEvent::HomeLoaded { pane_id, gen_id, drives, recent } => {
+                    let filtered_recent: Vec<FileEntry> = recent
+                        .into_iter()
+                        .filter(|e| {
+                            !self
+                                .settings
+                                .hidden_recent_paths
+                                .iter()
+                                .any(|h| h.to_string_lossy().eq_ignore_ascii_case(&e.path.to_string_lossy()))
+                        })
+                        .collect();
+                    if let Some(pane) = self.panes.get_mut(pane_id) {
+                        if pane.scan_gen == gen_id && pane.is_home_view {
+                            pane.home_drives = drives;
+                            pane.raw_entries = filtered_recent.clone();
+                            pane.visible_entries = filtered_recent;
+                            pane.loading = false;
+                        }
+                    }
+                    self.request_cloud_usage(false);
+                }
+                FsEvent::RecycleBinLoaded { pane_id, gen_id, entries } => {
+                    if let Some(pane) = self.panes.get_mut(pane_id) {
+                        if pane.scan_gen == gen_id && pane.is_recycle_view {
+                            pane.raw_entries = entries.clone();
+                            pane.visible_entries = entries;
+                            pane.loading = false;
+                        }
+                    }
+                }
+                FsEvent::PreviewLoaded { gen_id, data } => {
+                    if self.preview.gen_id == gen_id {
+                        self.preview.data = Some(data);
+                    }
+                }
+                FsEvent::PdfPageLoaded {
+                    gen_id,
+                    path,
+                    page_idx,
+                    png_bytes,
+                } => {
+                    if self.preview.gen_id == gen_id && self.preview.path.as_ref() == Some(&path) {
+                        if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_bytes(&png_bytes, 1024)) {
+                            self.preview.pdf_pages.insert(page_idx, bmp);
+                        }
+                    }
+                }
+                FsEvent::HashComputed { path, sha256 } => {
+                    self.preview.sha256.insert(path, sha256);
+                }
+                FsEvent::IconReady { key, payload } => {
+                    self.pending_icon_uploads.push_back((key, payload));
+                }
+                FsEvent::OpToast { message, .. } => {
+                    self.show_toast(message);
+                }
+            }
+        }
+
+        while let Ok(ge) = self.git.rx.try_recv() {
+            match ge {
+                GitEvent::SummaryReady { pane_id, gen_id, summary } => {
+                    if let Some(p) = self.panes.get_mut(pane_id) {
+                        let matches_cur_repo = summary
+                            .as_ref()
+                            .map(|s| !p.is_home_view && !p.is_recycle_view && !p.is_network_view && p.dir.starts_with(&s.root))
+                            .unwrap_or(false);
+                        if p.git_gen == gen_id || (p.git.is_none() && matches_cur_repo) {
+                            p.git = summary;
+                        }
+                    }
+                }
+                GitEvent::CommitsReady { pane_id, gen_id, repo_root, commits } => {
+                    if let Some(p) = self.panes.get_mut(pane_id) {
+                        if p.git_gen == gen_id {
+                            if let Some(ref mut g) = p.git {
+                                if g.root == repo_root {
+                                    g.commits.extend(commits);
+                                }
+                            }
+                        }
+                    }
+                }
+                GitEvent::BranchesReady { repo_root, branches } => {
+                    for p in &mut self.panes {
+                        if let Some(ref mut g) = p.git {
+                            if g.root == repo_root {
+                                g.branches = branches.clone();
+                            }
+                        }
+                    }
+                }
+                GitEvent::ActionFinished { repo_root, ok: _, message, cloned_dir } => {
+                    self.show_toast(message);
+                    if let Some(cd) = cloned_dir {
+                        self.navigate_to(self.active_pane_idx, cd, true);
+                    } else {
+                        for idx in 0..self.panes.len() {
+                            if self.panes[idx].git.as_ref().map(|g| &g.root) == Some(&repo_root) {
+                                let d = self.panes[idx].dir.clone();
+                                self.load_pane_dir(idx, d, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        while let Ok(fe) = self.ftp.rx.try_recv() {
+            match fe {
+                FtpEvent::DirLoaded { pane_id, gen_id, loc, entries } => {
+                    if let Some(pane) = self.panes.get_mut(pane_id) {
+                        if pane.ftp_gen == gen_id && pane.ftp.is_some() {
+                            pane.ftp = Some(loc);
+                            pane.raw_entries = entries;
+                            pane.loading = false;
+                            self.apply_filter_and_sort(pane_id);
+                        }
+                    }
+                }
+                FtpEvent::AuthRequired { pane_id, gen_id, loc, message } => {
+                    if let Some(pane) = self.panes.get_mut(pane_id) {
+                        if pane.ftp_gen == gen_id {
+                            pane.loading = false;
+                            let mut user_input = TextInput::new("Username");
+                            user_input.set_text(&loc.username, false);
+                            user_input.focus(false);
+                            let mut pass_input = TextInput::new("Password");
+                            pass_input.set_text(&loc.password, false);
+                            self.active_modal = Some(ActiveModal::FtpAuth {
+                                pane_id,
+                                loc,
+                                user_input,
+                                pass_input,
+                                active_field: 0,
+                                error: Some(message),
+                            });
+                            self.focus = FocusField::Modal;
+                        }
+                    }
+                }
+                FtpEvent::Error { pane_id, gen_id, message } => {
+                    if let Some(pane) = self.panes.get_mut(pane_id) {
+                        if pane.ftp_gen == gen_id {
+                            pane.loading = false;
+                        }
+                    }
+                    self.show_toast(format!("FTP error: {message}"));
+                }
+                FtpEvent::ActionFinished { pane_id, loc, ok: _, message, refresh } => {
+                    self.show_toast(message);
+                    if refresh {
+                        self.navigate_ftp(pane_id, loc, false);
+                    }
+                }
+            }
+        }
+        let mut uploaded = 0usize;
+        while uploaded < 8 {
+            let Some((key, payload)) = self.pending_icon_uploads.pop_front() else {
+                break;
+            };
+            uploaded += 1;
+            match payload {
+                IconPayload::Bitmap(raw) => {
+                    let h = HBITMAP(raw as *mut _);
+                    if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h)) {
+                        self.icon_cache.insert(key, bmp);
+                    }
+                    unsafe {
+                        let _ = DeleteObject(h.into());
+                    }
+                }
+                IconPayload::Icon(raw) => {
+                    let h = HICON(raw as *mut _);
+                    if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hicon(h)) {
+                        self.icon_cache.insert(key, bmp);
+                    }
+                    unsafe {
+                        let _ = DestroyIcon(h);
+                    }
+                }
+                IconPayload::File(path) => {
+                    if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&path, 32)) {
+                        self.icon_cache.insert(key, bmp);
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_animations(&mut self, win: &Window) {
+        let now = Instant::now();
+        let dt = (now - self.last_anim).as_secs_f32().clamp(0.001, 0.05);
+        self.last_anim = now;
+        let k = 1.0 - (-18.0 * dt).exp();
+        let k_scroll = 1.0 - (-26.0 * dt).exp();
+
+        let mut layout_dirty = false;
+        if (self.sidebar_w - self.sidebar_target_w).abs() > 0.25 {
+            self.sidebar_w += (self.sidebar_target_w - self.sidebar_w) * k;
+            layout_dirty = true;
+        } else if (self.sidebar_w - self.sidebar_target_w).abs() > 0.0 {
+            self.sidebar_w = self.sidebar_target_w;
+            layout_dirty = true;
+        }
+
+        for p in &mut self.panes {
+            if (p.scroll_y - p.target_scroll_y).abs() > 0.3 {
+                p.scroll_y += (p.target_scroll_y - p.scroll_y) * k_scroll;
+            } else {
+                p.scroll_y = p.target_scroll_y;
+            }
+            if (p.miller_scroll_x - p.miller_target_scroll_x).abs() > 0.3 {
+                p.miller_scroll_x += (p.miller_target_scroll_x - p.miller_scroll_x) * k_scroll;
+            } else {
+                p.miller_scroll_x = p.miller_target_scroll_x;
+            }
+        }
+
+        if let Some(ref t) = self.toast {
+            if now >= t.expires_at {
+                self.toast = None;
+            }
+        }
+
+        if layout_dirty {
+            self.relayout(win);
+        }
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<&HitRegion> {
+        self.hits.iter().rev().find(|h| h.rect.contains(x, y))
+    }
+
+    fn clear_active_selection(&mut self) {
+        let pane = self.active_pane_mut();
+        pane.selected.clear();
+        pane.primary_selected = None;
+        pane.home_selected = None;
+    }
+
+    fn blur_text_inputs(&mut self) {
+        if self.focus == FocusField::PathInput {
+            self.path_input.blur();
+            self.focus = FocusField::Pane(self.active_pane_idx);
+        }
+        if self.focus == FocusField::SearchInput {
+            self.search_input.blur();
+            self.focus = FocusField::Pane(self.active_pane_idx);
+        }
+    }
+}
+
+impl WindowHandler for VelumApp {
+    fn is_caption_area(&self, x: f32, y: f32) -> bool {
+        if self.active_menu.is_some() || self.active_modal.is_some() {
+            return false;
+        }
+        if !self.layout.tab_strip.contains(x, y) {
+            return false;
+        }
+        matches!(
+            self.hit_test(x, y).map(|h| &h.action),
+            Some(HitAction::CaptionDrag)
+        )
+    }
+
+    fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
+        self.hit_test(x, y)
+            .map(|h| h.cursor)
+            .unwrap_or(CursorKind::Arrow)
+    }
+
+    fn wants_animation(&self) -> bool {
+        let sb = (self.sidebar_w - self.sidebar_target_w).abs() > 0.25;
+        let sc = self.panes.iter().any(|p| {
+            (p.scroll_y - p.target_scroll_y).abs() > 0.3
+                || (p.miller_scroll_x - p.miller_target_scroll_x).abs() > 0.3
+        });
+        let toast = self.toast.is_some();
+        let cloud_wait = self.pending_cloud_open.is_some();
+        let pending_icons = !self.pending_icon_uploads.is_empty();
+        let caret = matches!(
+            self.focus,
+            FocusField::PathInput | FocusField::SearchInput | FocusField::InlineRename | FocusField::Modal
+        );
+        sb || sc || toast || caret || cloud_wait || pending_icons
+    }
+
+    fn on_event(&mut self, win: &Window, event: PlatformEvent) {
+        match event {
+            PlatformEvent::Resize { width, height, dpi } => {
+                self.is_maximized = win.is_maximized();
+                self.active_menu = None;
+                if let Some(ref mut gfx) = self.gfx {
+                    gfx.resize(width, height, dpi);
+                }
+                self.relayout(win);
+                self.render_frame();
+            }
+            PlatformEvent::DpiChanged { dpi } => {
+                let (w, h) = win.client_size_px();
+                if let Some(ref mut gfx) = self.gfx {
+                    gfx.resize(w, h, dpi);
+                }
+                self.relayout(win);
+                self.render_frame();
+            }
+            PlatformEvent::Paint => {
+                self.drain_async_events();
+                self.render_frame();
+            }
+            PlatformEvent::Wake => {
+                self.drain_async_events();
+                win.request_paint();
+            }
+            PlatformEvent::AnimTick => {
+                self.drain_async_events();
+                self.step_animations(win);
+                if let Some((provider, expires, last_poll)) = self.pending_cloud_open {
+                    let now = Instant::now();
+                    if now >= expires {
+                        self.pending_cloud_open = None;
+                    } else if now.duration_since(last_poll) >= std::time::Duration::from_millis(600) {
+                        self.pending_cloud_open = Some((provider, expires, now));
+                        self.refresh_cloud_drives();
+                        self.check_pending_cloud_open();
+                    }
+                }
+                win.request_paint();
+            }
+            PlatformEvent::MouseMove { x, y, .. } => {
+                self.mouse_x = x;
+                self.mouse_y = y;
+                if self.focus == FocusField::SearchInput {
+                    let sr = crate::gfx::Rect::new(self.layout.search_box.x + 25.0, self.layout.search_box.y, self.layout.search_box.w - 32.0, self.layout.search_box.h);
+                    if let Some(ref gfx) = self.gfx {
+                        self.search_input.on_mouse_move(gfx, FontKey::Ui115, sr, x);
+                    }
+                } else if self.focus == FocusField::PathInput {
+                    let ar = crate::gfx::Rect::new(self.layout.address_bar.x + 8.0, self.layout.address_bar.y, self.layout.address_bar.w - 16.0, self.layout.address_bar.h);
+                    if let Some(ref gfx) = self.gfx {
+                        self.path_input.on_mouse_move(gfx, FontKey::Ui12, ar, x);
+                    }
+                }
+                if matches!(
+                    self.active_menu,
+                    Some(ActiveMenu::Context { .. })
+                        | Some(ActiveMenu::HomeContext { .. })
+                        | Some(ActiveMenu::SidebarContext { .. })
+                ) {
+                    let hovered = self.hit_test(x, y).map(|h| h.action.clone());
+                    let is_submenu_row = matches!(
+                        hovered,
+                        Some(HitAction::MenuNewFolder)
+                            | Some(HitAction::MenuShellNew(_))
+                            | Some(HitAction::CtxPinQuickAccess(_))
+                            | Some(HitAction::CtxUnpinQuickAccess(_))
+                            | Some(HitAction::CtxPinSidebar(_))
+                            | Some(HitAction::CtxRemoveSidebar { .. })
+                            | Some(HitAction::CtxOpenWith)
+                            | Some(HitAction::CtxCopyQuotedPath(_))
+                            | Some(HitAction::CtxOpenPowerShell(_))
+                            | Some(HitAction::CtxRevealExplorer)
+                            | Some(HitAction::CtxHomeProperties(_))
+                            | Some(HitAction::CtxDelete(true))
+                            | Some(HitAction::Noop)
+                            | Some(HitAction::MenuDismiss)
+                            | None
+                    );
+                    match &mut self.active_menu {
+                        Some(ActiveMenu::Context { show_more, show_new_sub, .. }) => match hovered {
+                            Some(HitAction::CtxToggleNewSubmenu) => {
+                                *show_new_sub = true;
+                                *show_more = false;
+                            }
+                            Some(HitAction::CtxToggleMoreMenu) => {
+                                *show_more = true;
+                                *show_new_sub = false;
+                            }
+                            _ if !is_submenu_row => {
+                                *show_new_sub = false;
+                                *show_more = false;
+                            }
+                            _ => {}
+                        },
+                        Some(ActiveMenu::HomeContext { show_more, .. })
+                        | Some(ActiveMenu::SidebarContext { show_more, .. }) => match hovered {
+                            Some(HitAction::CtxToggleMoreMenu) => {
+                                *show_more = true;
+                            }
+                            _ if !is_submenu_row => {
+                                *show_more = false;
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+                if self.resizing_split && self.dual_pane {
+                    let ws = self.layout.workspace;
+                    let preview_w = self.layout.preview_pane.map(|r| r.w).unwrap_or(0.0);
+                    let ratio = if self.split_vertical {
+                        let avail_w = (ws.w - preview_w).max(200.0);
+                        (x - ws.x) / avail_w
+                    } else {
+                        (y - ws.y) / ws.h.max(160.0)
+                    };
+                    self.split_ratio = ratio.clamp(0.2, 0.8);
+                    self.relayout(win);
+                }
+                if let Some(ref mut fd) = self.file_drag {
+                    fd.cur_x = x;
+                    fd.cur_y = y;
+                    if (fd.cur_x - fd.start_x).hypot(fd.cur_y - fd.start_y) > 7.0 {
+                        fd.active = true;
+                    }
+                }
+                if let Some(ref mut td) = self.tab_drag {
+                    td.cur_x = x;
+                    td.cur_y = y;
+                    if (td.cur_x - td.start_x).hypot(td.cur_y - td.start_y) > 10.0
+                        && y > self.layout.tab_bar.y + self.layout.tab_bar.h
+                    {
+                        td.active = true;
+                    }
+                }
+                if let Some(ref mut mq) = self.marquee {
+                    mq.cur_x = x;
+                    mq.cur_y = y;
+                    if (mq.cur_x - mq.start_x).hypot(mq.cur_y - mq.start_y) > 5.0 {
+                        mq.active = true;
+                        let pane_idx = mq.pane_id;
+                        let pane_rect = if pane_idx == 0 {
+                            self.layout.pane_primary
+                        } else {
+                            self.layout.pane_secondary.unwrap_or(self.layout.pane_primary)
+                        };
+                        let y0 = mq.start_y.min(mq.cur_y);
+                        let y1 = mq.start_y.max(mq.cur_y);
+                        let pane = &mut self.panes[pane_idx];
+                        if matches!(pane.view_mode, ViewMode::List | ViewMode::Details | ViewMode::Content) {
+                            let row_h = self.settings.row_density.list_row_height();
+                            let body_y = pane_rect.y + theme::LIST_HEADER_HEIGHT;
+                            pane.selected.clear();
+                            for (i, e) in pane.visible_entries.iter().enumerate() {
+                                let ry0 = body_y + i as f32 * row_h - pane.scroll_y;
+                                let ry1 = ry0 + row_h;
+                                if ry1 >= y0 && ry0 <= y1 {
+                                    pane.selected.insert(e.path.clone());
+                                    pane.primary_selected = Some(e.path.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                win.request_paint();
+            }
+            PlatformEvent::MouseLeave => {
+                self.mouse_x = -1.0;
+                self.mouse_y = -1.0;
+                win.request_paint();
+            }
+            PlatformEvent::NonClientClick => {
+                if self.focus == FocusField::InlineRename {
+                    self.commit_inline_rename();
+                }
+                self.active_menu = None;
+                self.blur_text_inputs();
+                win.request_paint();
+            }
+            PlatformEvent::MouseDown { x, y, button, mods } => {
+                self.mouse_x = x;
+                self.mouse_y = y;
+                self.pending_reselect = None;
+
+                if button == MouseButton::X1 {
+                    self.navigate_back();
+                    win.request_paint();
+                    return;
+                }
+                if button == MouseButton::X2 {
+                    self.navigate_forward();
+                    win.request_paint();
+                    return;
+                }
+
+                if self.focus == FocusField::InlineRename {
+                    self.commit_inline_rename();
+                }
+
+                if let Some(hit) = self.hit_test(x, y).cloned() {
+                    let is_menu_hit = matches!(
+                        hit.action,
+                        HitAction::MenuNewFolder
+                            | HitAction::MenuNewText
+                            | HitAction::MenuNewPs1
+                            | HitAction::MenuNewMd
+                            | HitAction::MenuShellNew(_)
+                            | HitAction::CtxToggleNewSubmenu
+                            | HitAction::MenuSortField(_)
+                            | HitAction::MenuSortOrder(_)
+                            | HitAction::MenuGroupByDate
+                            | HitAction::MenuViewMode(_)
+                            | HitAction::MenuToggleHidden
+                            | HitAction::MenuToggleExtensions
+                            | HitAction::MenuToggleFileSizes
+                            | HitAction::MenuToggleFolderSizes
+                            | HitAction::MenuToggleTags
+                            | HitAction::MenuToggleDualPane
+                            | HitAction::MenuSplitVertical
+                            | HitAction::MenuSplitHorizontal
+                            | HitAction::MenuSwapPanes
+                            | HitAction::MenuClosePane(_)
+                            | HitAction::MenuTogglePreview
+                            | HitAction::MenuToggleTheme
+                            | HitAction::MenuGitCloneModal
+                            | HitAction::MenuOpenTerminal
+                            | HitAction::MenuBatchRename
+                            | HitAction::MenuGitTab(_)
+                            | HitAction::MenuDeleteBranch(_)
+                            | HitAction::MenuSwitchBranch(_)
+                            | HitAction::MenuCreateBranch
+                            | HitAction::CtxOpen
+                            | HitAction::CtxOpenInNewPane(_)
+                            | HitAction::CtxOpenWith
+                            | HitAction::CtxCut
+                            | HitAction::CtxCopy
+                            | HitAction::CtxPaste
+                            | HitAction::CtxRename
+                            | HitAction::CtxExtract
+                            | HitAction::CtxCopyPath
+                            | HitAction::CtxOpenTerminal
+                            | HitAction::CtxProperties
+                            | HitAction::CtxRevealExplorer
+                            | HitAction::CtxDelete(_)
+                            | HitAction::CtxSetTag(_)
+                            | HitAction::CtxNativeShellMenu
+                            | HitAction::CtxToggleMoreMenu
+                            | HitAction::CtxPinQuickAccess(_)
+                            | HitAction::CtxUnpinQuickAccess(_)
+                            | HitAction::CtxRemoveRecent(_)
+                            | HitAction::CtxPinSidebar(_)
+                            | HitAction::CtxRemoveSidebar { .. }
+                            | HitAction::CtxRestoreDefaultSidebar
+                            | HitAction::CtxCopyQuotedPath(_)
+                            | HitAction::CtxOpenPowerShell(_)
+                            | HitAction::CtxOpenInNewTab(_)
+                            | HitAction::CtxCompressZip(_)
+                            | HitAction::CtxCloudPin { .. }
+                            | HitAction::CtxCloudHydrate(_)
+                            | HitAction::CtxShellVerb { .. }
+                            | HitAction::CtxHomeOpen(_)
+                            | HitAction::CtxHomeCopy(_)
+                            | HitAction::CtxHomeCopyPath(_)
+                            | HitAction::CtxHomeProperties(_)
+                            | HitAction::CtxHomeNativeMenu(_)
+                            | HitAction::CtxTabDuplicate(_)
+                            | HitAction::CtxTabCloseOthers(_)
+                            | HitAction::CtxTabCloseRight(_)
+                            | HitAction::CopyCurrentPath
+                            | HitAction::NavRefresh
+                            | HitAction::LaunchCloud { .. }
+                            | HitAction::SidebarToggle
+                            | HitAction::SidebarSelect(_)
+                            | HitAction::TabNew
+                            | HitAction::TabClose(_)
+                            | HitAction::OpenSettingsModal
+                            | HitAction::OpenNetworkConnectModal
+                            | HitAction::OpenFtpConnectModal
+                            | HitAction::ToolbarEmptyRecycle
+                            | HitAction::ToolbarNewMenu
+                            | HitAction::ToolbarSortMenu
+                            | HitAction::ToolbarViewMenu
+                            | HitAction::ToolbarSplitMenu
+                            | HitAction::ToolbarMoreMenu
+                            | HitAction::StatusGitToggleMode
+                            | HitAction::StatusGitBranchMenu
+                            | HitAction::Noop
+                    );
+                    if !is_menu_hit {
+                        self.active_menu = None;
+                    }
+                    if !matches!(hit.action, HitAction::AddressBarEdit) && self.focus == FocusField::PathInput {
+                        self.path_input.blur();
+                        self.focus = FocusField::Pane(self.active_pane_idx);
+                    }
+                    if !matches!(hit.action, HitAction::SearchBoxClick) && self.focus == FocusField::SearchInput {
+                        self.search_input.blur();
+                        self.focus = FocusField::Pane(self.active_pane_idx);
+                    }
+                    self.handle_hit_action(hit.action, win, mods, button);
+                } else {
+                    self.active_menu = None;
+                    self.blur_text_inputs();
+                    if button == MouseButton::Left && !mods.ctrl && !mods.shift {
+                        self.clear_active_selection();
+                        self.batch_rename = None;
+                    }
+                }
+                win.request_paint();
+            }
+            PlatformEvent::MouseDoubleClick { x, y, button, mods } => {
+                self.pending_reselect = None;
+                if button == MouseButton::Left {
+                    if let Some(hit) = self.hit_test(x, y).cloned() {
+                        match hit.action {
+                            HitAction::FileRow { pane_id, idx } => {
+                                self.active_pane_idx = pane_id;
+                                self.select_index(pane_id, idx, Modifiers::default());
+                                self.open_selected();
+                            }
+                            HitAction::HomeItem { pane_id, path } => {
+                                self.active_pane_idx = pane_id;
+                                self.navigate_to(pane_id, path, true);
+                            }
+                            HitAction::ToggleDateGroup { .. }
+                            | HitAction::HomeToggleSection(_)
+                            | HitAction::SidebarToggle
+                            | HitAction::ToolbarPreviewToggle
+                            | HitAction::ToolbarThemeToggle
+                            | HitAction::StatusGitToggleMode
+                            | HitAction::SortColumnHeader(_)
+                            | HitAction::NavBack
+                            | HitAction::NavForward
+                            | HitAction::NavRefresh
+                            | HitAction::LaunchCloud { .. } => {
+                                self.handle_hit_action(hit.action, win, mods, MouseButton::Left);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                win.request_paint();
+            }
+            PlatformEvent::MouseUp { x, y, mods, .. } => {
+                self.search_input.on_mouse_up();
+                self.path_input.on_mouse_up();
+                self.marquee = None;
+                self.resizing_split = false;
+
+                let mut drag_was_active = false;
+                if let Some(drag) = self.file_drag.take() {
+                    drag_was_active = drag.active;
+                    if drag.active {
+                        let dest_opt = if let Some(hit) = self.hit_test(x, y) {
+                            match &hit.action {
+                                HitAction::FileRow { pane_id, idx } => {
+                                    let p = &self.panes[*pane_id];
+                                    if let Some(entry) = p.visible_entries.get(*idx) {
+                                        if entry.is_dir && !drag.paths.contains(&entry.path) {
+                                            Some((*pane_id, entry.path.clone()))
+                                        } else if *pane_id != drag.src_pane && !p.is_home_view && !p.is_recycle_view && !p.is_network_view {
+                                            Some((*pane_id, p.dir.clone()))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                                HitAction::PaneBackground(pane_id) | HitAction::SplitPaneActivate(pane_id) => {
+                                    let p = &self.panes[*pane_id];
+                                    if *pane_id != drag.src_pane && !p.is_home_view && !p.is_recycle_view && !p.is_network_view {
+                                        Some((*pane_id, p.dir.clone()))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                HitAction::HomeItem { pane_id, path } if path.is_dir() && !drag.paths.contains(path) => {
+                                    Some((*pane_id, path.clone()))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+
+                        if let Some((_dest_pane, dest_dir)) = dest_opt {
+                            let same_parent = drag.paths.first().and_then(|p| p.parent()) == Some(dest_dir.as_path());
+                            if !same_parent && dest_dir.is_dir() {
+                                let same_vol = drag
+                                    .paths
+                                    .first()
+                                    .map(|s| s.components().next() == dest_dir.components().next())
+                                    .unwrap_or(false);
+                                let do_copy = mods.ctrl || !same_vol;
+                                let res = if do_copy {
+                                    ops::copy_items(&drag.paths, &dest_dir)
+                                } else {
+                                    ops::move_items(&drag.paths, &dest_dir).map(|pairs| {
+                                        self.undo_stack.push(UndoAction::Move { items: pairs });
+                                    })
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        let verb = if do_copy { "Copied" } else { "Moved" };
+                                        self.show_toast(format!("{verb} {} item(s) to {}", drag.paths.len(), dir_title(&dest_dir)));
+                                        self.refresh_active_pane();
+                                        if self.dual_pane {
+                                            let other = 1 - self.active_pane_idx;
+                                            let od = self.panes[other].dir.clone();
+                                            if !self.panes[other].is_home_view && !self.panes[other].is_recycle_view && !self.panes[other].is_network_view {
+                                                self.load_pane_dir(other, od, false);
+                                            }
+                                        }
+                                    }
+                                    Err(e) => self.show_toast(format!("Transfer failed: {e}")),
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some((pane_id, idx)) = self.pending_reselect.take() {
+                    if !drag_was_active && !mods.ctrl && !mods.shift {
+                        self.select_index(pane_id, idx, Modifiers::default());
+                    }
+                }
+
+                if let Some(td) = self.tab_drag.take() {
+                    if td.active {
+                        if let Some(side) = self.tab_drop_zone(x, y) {
+                            if let Some(dragged_tab) = self.tabs.iter().find(|t| t.id == td.tab_id).cloned() {
+                                let vertical = matches!(side, DropSplitSide::Left | DropSplitSide::Right);
+                                let target_is_first = matches!(side, DropSplitSide::Left | DropSplitSide::Top);
+                                self.split_vertical = vertical;
+                                self.dual_pane = true;
+                                if self.tabs.len() > 1 {
+                                    self.tabs.retain(|t| t.id != td.tab_id);
+                                    if let Some(first_tab) = self.tabs.first() {
+                                        self.active_tab_id = first_tab.id;
+                                    }
+                                }
+                                let dest_pane = if target_is_first { 0 } else { 1 };
+                                if target_is_first {
+                                    let cur0 = self.panes[0].dir.clone();
+                                    self.navigate_to(1, cur0, false);
+                                }
+                                if dragged_tab.is_home_view {
+                                    self.load_home_view(dest_pane, false);
+                                } else if dragged_tab.is_recycle_view {
+                                    self.load_recycle_bin_view(dest_pane, false);
+                                } else if dragged_tab.is_network_view {
+                                    self.load_network_view(dest_pane, None);
+                                } else {
+                                    self.navigate_to(dest_pane, dragged_tab.dir, false);
+                                }
+                                self.active_pane_idx = dest_pane;
+                                self.focus = FocusField::Pane(dest_pane);
+                                self.relayout(win);
+                            }
+                        }
+                    }
+                }
+
+                win.request_paint();
+            }
+            PlatformEvent::MouseWheel { x, y, delta_y, delta_x, .. } => {
+                if let Some(prev_r) = self.layout.preview_pane {
+                    if prev_r.contains(x, y) {
+                        self.preview.pdf_scroll_y = (self.preview.pdf_scroll_y - delta_y * 92.0).max(0.0);
+                        win.request_paint();
+                        return;
+                    }
+                }
+                let pane_idx = if let Some(sec) = self.layout.pane_secondary {
+                    if sec.contains(x, y) { 1 } else { 0 }
+                } else {
+                    0
+                };
+                let pane = &mut self.panes[pane_idx];
+                if pane.view_mode == ViewMode::Columns {
+                    let pane_w = if pane_idx == 0 {
+                        self.layout.pane_primary.w
+                    } else {
+                        self.layout.pane_secondary.map(|r| r.w).unwrap_or(self.layout.pane_primary.w)
+                    };
+                    let total_w = pane.miller_cols.len() as f32 * theme::MILLER_COL_WIDTH;
+                    let max_sx = (total_w - pane_w).max(0.0);
+                    pane.miller_target_scroll_x = (pane.miller_target_scroll_x + delta_x * 90.0).clamp(0.0, max_sx);
+                    let rel_x = x - self.layout.pane_primary.x + pane.miller_scroll_x;
+                    let col_i = (rel_x / theme::MILLER_COL_WIDTH).floor() as usize;
+                    if let Some(col) = pane.miller_cols.get_mut(col_i) {
+                        let max_sy = (col.entries.len() as f32 * theme::MILLER_ROW_HEIGHT - self.layout.pane_primary.h + 16.0).max(0.0);
+                        col.scroll_y = (col.scroll_y - delta_y * 72.0).clamp(0.0, max_sy);
+                    }
+                } else {
+                    let max_s = pane.max_scroll.max(0.0);
+                    pane.target_scroll_y = (pane.target_scroll_y - delta_y * 92.0).clamp(0.0, max_s);
+                }
+                win.request_paint();
+            }
+            PlatformEvent::KeyDown { vk, mods } => {
+                self.on_key_down(vk, mods, win);
+                win.request_paint();
+            }
+            PlatformEvent::Char { ch, mods } => {
+                self.on_char(ch, mods, win);
+                win.request_paint();
+            }
+            PlatformEvent::DropFiles { paths, .. } => {
+                if !paths.is_empty() {
+                    let dest = self.active_pane().dir.clone();
+                    match ops::copy_items(&paths, &dest) {
+                        Ok(()) => {
+                            self.show_toast(format!("Copied {} dropped item(s)", paths.len()));
+                            self.refresh_active_pane();
+                        }
+                        Err(e) => self.show_toast(format!("Drop failed: {e}")),
+                    }
+                    win.request_paint();
+                }
+            }
+            PlatformEvent::SystemThemeChanged { is_light } => {
+                let base = if is_light {
+                    theme::Palette::light_mica()
+                } else {
+                    theme::Palette::dark_mica()
+                };
+                self.palette = base.with_selection_accent(self.settings.selection_accent);
+                win.request_paint();
+            }
+            PlatformEvent::DeviceChange => {
+                self.refresh_cloud_drives();
+                self.check_pending_cloud_open();
+                win.request_paint();
+            }
+        }
+    }
+}
+
+impl VelumApp {
+    fn on_key_down(&mut self, vk: u16, mods: Modifiers, win: &Window) {
+        const VK_BACK: u16 = 0x08;
+        const VK_TAB: u16 = 0x09;
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
+        const VK_SPACE: u16 = 0x20;
+        const VK_PRIOR: u16 = 0x21;
+        const VK_NEXT: u16 = 0x22;
+        const VK_END: u16 = 0x23;
+        const VK_HOME: u16 = 0x24;
+        const VK_LEFT: u16 = 0x25;
+        const VK_UP: u16 = 0x26;
+        const VK_RIGHT: u16 = 0x27;
+        const VK_DOWN: u16 = 0x28;
+        const VK_DELETE: u16 = 0x2E;
+        const VK_F1: u16 = 0x70;
+        const VK_F2: u16 = 0x71;
+        const VK_F3: u16 = 0x72;
+        const VK_F5: u16 = 0x74;
+        const VK_F11: u16 = 0x7A;
+        const VK_F12: u16 = 0x7B;
+        const VK_OEM_3: u16 = 0xC0;
+        const VK_OEM_5: u16 = 0xDC;
+
+        if self.batch_rename.is_some() && vk == VK_ESCAPE && self.focus != FocusField::Modal {
+            self.batch_rename = None;
+            self.focus = FocusField::Pane(self.active_pane_idx);
+            return;
+        }
+
+        if self.focus == FocusField::Modal {
+            if vk == VK_ESCAPE {
+                self.active_modal = None;
+                self.focus = FocusField::Pane(self.active_pane_idx);
+                return;
+            }
+            match self.active_modal {
+                Some(ActiveModal::CommandPalette { ref mut input, ref mut selected_idx, ref mut scroll_offset }) => {
+                    let total = filter_palette(input.text.trim()).len();
+                    if vk == VK_UP {
+                        *selected_idx = selected_idx.saturating_sub(1);
+                        if *selected_idx < *scroll_offset {
+                            *scroll_offset = *selected_idx;
+                        }
+                        return;
+                    }
+                    if vk == VK_DOWN {
+                        if total > 0 {
+                            *selected_idx = (*selected_idx + 1).min(total - 1);
+                            if *selected_idx >= *scroll_offset + 9 {
+                                *scroll_offset = *selected_idx + 1 - 9;
+                            }
+                        }
+                        return;
+                    }
+                    if vk == VK_PRIOR {
+                        *selected_idx = selected_idx.saturating_sub(9);
+                        if *selected_idx < *scroll_offset {
+                            *scroll_offset = *selected_idx;
+                        }
+                        return;
+                    }
+                    if vk == VK_NEXT {
+                        if total > 0 {
+                            *selected_idx = (*selected_idx + 9).min(total - 1);
+                            if *selected_idx >= *scroll_offset + 9 {
+                                *scroll_offset = *selected_idx + 1 - 9;
+                            }
+                        }
+                        return;
+                    }
+                    if vk == VK_HOME && mods.ctrl {
+                        *selected_idx = 0;
+                        *scroll_offset = 0;
+                        return;
+                    }
+                    if vk == VK_END && mods.ctrl && total > 0 {
+                        *selected_idx = total - 1;
+                        *scroll_offset = total.saturating_sub(9);
+                        return;
+                    }
+                    if vk == VK_RETURN {
+                        let filtered = filter_palette(input.text.trim());
+                        if let Some(&cmd_idx) = filtered.get(*selected_idx).or_else(|| filtered.first()) {
+                            let cmd = PALETTE_COMMANDS[cmd_idx].action;
+                            self.execute_palette_cmd(cmd, win);
+                        }
+                        return;
+                    }
+                    let (_, changed) = input.on_key_down(vk, mods);
+                    if changed {
+                        *selected_idx = 0;
+                        *scroll_offset = 0;
+                    }
+                    return;
+                }
+                Some(ActiveModal::GitCommit { ref mut input, .. }) => {
+                    if vk == VK_RETURN {
+                        self.handle_hit_action(HitAction::GitCommitSubmit, win, mods, MouseButton::Left);
+                        return;
+                    }
+                    input.on_key_down(vk, mods);
+                    return;
+                }
+                Some(ActiveModal::GitClone { ref mut url_input, .. }) => {
+                    if vk == VK_RETURN {
+                        self.handle_hit_action(HitAction::GitCloneSubmit, win, mods, MouseButton::Left);
+                        return;
+                    }
+                    url_input.on_key_down(vk, mods);
+                    return;
+                }
+                Some(ActiveModal::NetworkConnect { ref mut unc_input, .. }) => {
+                    if vk == VK_RETURN {
+                        self.handle_hit_action(HitAction::NetworkConnectSubmit, win, mods, MouseButton::Left);
+                        return;
+                    }
+                    unc_input.on_key_down(vk, mods);
+                    return;
+                }
+                Some(ActiveModal::FtpConnect { ref mut url_input }) => {
+                    if vk == VK_RETURN {
+                        self.handle_hit_action(HitAction::FtpConnectSubmit, win, mods, MouseButton::Left);
+                        return;
+                    }
+                    url_input.on_key_down(vk, mods);
+                    return;
+                }
+                Some(ActiveModal::FtpAuth { ref mut user_input, ref mut pass_input, ref mut active_field, .. }) => {
+                    if vk == VK_TAB {
+                        *active_field = (*active_field + 1) % 2;
+                        user_input.focused = *active_field == 0;
+                        pass_input.focused = *active_field == 1;
+                        return;
+                    }
+                    if vk == VK_RETURN {
+                        self.handle_hit_action(HitAction::FtpAuthSubmit, win, mods, MouseButton::Left);
+                        return;
+                    }
+                    if *active_field == 0 {
+                        user_input.on_key_down(vk, mods);
+                    } else {
+                        pass_input.on_key_down(vk, mods);
+                    }
+                    return;
+                }
+                Some(ActiveModal::GitCreateBranch { ref mut input, .. }) => {
+                    if vk == VK_RETURN {
+                        self.handle_hit_action(HitAction::GitCreateBranchSubmit, win, mods, MouseButton::Left);
+                        return;
+                    }
+                    input.on_key_down(vk, mods);
+                    return;
+                }
+                Some(ActiveModal::Settings { ref mut custom_hex_input }) => {
+                    if vk == VK_RETURN {
+                        self.handle_hit_action(HitAction::SettingsApplyCustomHex, win, mods, MouseButton::Left);
+                        return;
+                    }
+                    custom_hex_input.on_key_down(vk, mods);
+                    return;
+                }
+                None => {}
+            }
+        }
+
+        if self.focus == FocusField::InlineRename {
+            if vk == VK_RETURN {
+                self.commit_inline_rename();
+                return;
+            }
+            if vk == VK_ESCAPE {
+                self.inline_rename = None;
+                self.focus = FocusField::Pane(self.active_pane_idx);
+                return;
+            }
+            if let Some(ref mut ir) = self.inline_rename {
+                ir.input.on_key_down(vk, mods);
+            }
+            return;
+        }
+
+        if self.focus == FocusField::BatchRename {
+            if vk == VK_RETURN {
+                self.handle_hit_action(HitAction::BatchRenameApply, win, mods, MouseButton::Left);
+                return;
+            }
+            if vk == VK_ESCAPE {
+                self.handle_hit_action(HitAction::BatchRenameCancel, win, mods, MouseButton::Left);
+                return;
+            }
+            if let Some(ref mut br) = self.batch_rename {
+                if !br.pattern_mode && vk == VK_TAB {
+                    br.active_field = 1 - br.active_field.min(1);
+                    br.find_input.focused = br.active_field == 0;
+                    br.replace_input.focused = br.active_field == 1;
+                    return;
+                }
+                let inp = if br.pattern_mode {
+                    &mut br.pattern_input
+                } else if br.active_field == 0 {
+                    &mut br.find_input
+                } else {
+                    &mut br.replace_input
+                };
+                inp.on_key_down(vk, mods);
+            }
+            return;
+        }
+
+        if self.focus == FocusField::PathInput {
+            if vk == VK_ESCAPE {
+                self.path_input.blur();
+                self.focus = FocusField::Pane(self.active_pane_idx);
+                return;
+            }
+            if vk == VK_RETURN {
+                let raw = self.path_input.text.trim().to_string();
+                self.path_input.blur();
+                self.focus = FocusField::Pane(self.active_pane_idx);
+                if let Some(cmd_query) = raw.strip_prefix('>') {
+                    self.open_command_palette_with(cmd_query.trim());
+                } else if let Some(loc) = parse_ftp_url(&raw) {
+                    let idx = self.active_pane_idx;
+                    self.navigate_ftp(idx, loc, true);
+                } else if raw.starts_with("\\\\") {
+                    self.connect_and_navigate_unc(&raw, None);
+                } else if !raw.is_empty() {
+                    let idx = self.active_pane_idx;
+                    self.navigate_to(idx, PathBuf::from(raw), true);
+                }
+                return;
+            }
+            self.path_input.on_key_down(vk, mods);
+            return;
+        }
+
+        if self.focus == FocusField::SearchInput {
+            if vk == VK_ESCAPE {
+                self.search_input.set_text("", false);
+                self.search_input.blur();
+                self.focus = FocusField::Pane(self.active_pane_idx);
+                self.apply_filter_and_sort(self.active_pane_idx);
+                return;
+            }
+            if vk == VK_RETURN {
+                self.search_input.blur();
+                self.focus = FocusField::Pane(self.active_pane_idx);
+                if !self.panes[self.active_pane_idx].visible_entries.is_empty() {
+                    self.select_index(self.active_pane_idx, 0, Modifiers::default());
+                }
+                return;
+            }
+            let (handled, changed) = self.search_input.on_key_down(vk, mods);
+            if changed {
+                self.apply_filter_and_sort(self.active_pane_idx);
+            }
+            if handled {
+                return;
+            }
+        }
+
+        if mods.ctrl {
+            const VK_OEM_COMMA: u16 = 0xBC;
+            const VK_K: u16 = b'K' as u16;
+            const VK_P: u16 = b'P' as u16;
+            const VK_R: u16 = b'R' as u16;
+            const VK_E: u16 = b'E' as u16;
+            const VK_F: u16 = b'F' as u16;
+            const VK_L: u16 = b'L' as u16;
+            const VK_N: u16 = b'N' as u16;
+            const VK_T: u16 = b'T' as u16;
+            const VK_W: u16 = b'W' as u16;
+            const VK_B: u16 = b'B' as u16;
+            const VK_H: u16 = b'H' as u16;
+            const VK_M: u16 = b'M' as u16;
+            const VK_1: u16 = b'1' as u16;
+            const VK_2: u16 = b'2' as u16;
+            const VK_3: u16 = b'3' as u16;
+            const VK_4: u16 = b'4' as u16;
+            const VK_A: u16 = b'A' as u16;
+            const VK_C: u16 = b'C' as u16;
+            const VK_X: u16 = b'X' as u16;
+            const VK_V: u16 = b'V' as u16;
+            const VK_Z: u16 = b'Z' as u16;
+            match vk {
+                VK_OEM_COMMA if mods.shift => return self.execute_palette_cmd(PaletteCmd::OpenSettingsFile, win),
+                VK_OEM_COMMA => return self.open_settings_modal(),
+                VK_UP if mods.alt => return self.set_compact_overlay(win, true),
+                VK_DOWN if mods.alt => return self.set_compact_overlay(win, false),
+                VK_C if mods.alt => return self.execute_palette_cmd(PaletteCmd::CopyPathQuoted, win),
+                VK_E if mods.shift => return self.smart_extract_selected(),
+                VK_R => return self.refresh_active_pane(),
+                VK_K => return self.open_command_palette(),
+                VK_P if mods.shift => return self.open_command_palette(),
+                VK_F => {
+                    self.focus = FocusField::SearchInput;
+                    self.search_input.focus(true);
+                    return;
+                }
+                VK_L => {
+                    let s = self.active_pane().dir.to_string_lossy().to_string();
+                    self.path_input.set_text(s, true);
+                    self.path_input.focus(true);
+                    self.focus = FocusField::PathInput;
+                    return;
+                }
+                VK_N if mods.shift => return self.create_new_item(true, "New folder", "", ""),
+                VK_M if mods.shift => return self.toggle_mica_theme(win),
+                VK_T => return self.handle_hit_action(HitAction::TabNew, win, mods, MouseButton::Left),
+                VK_W if mods.shift && self.dual_pane => {
+                    return self.close_split_pane(self.active_pane_idx, win);
+                }
+                VK_W => {
+                    let id = self.active_tab_id;
+                    return self.handle_hit_action(HitAction::TabClose(id), win, mods, MouseButton::Left);
+                }
+                VK_B => return self.handle_hit_action(HitAction::SidebarToggle, win, mods, MouseButton::Left),
+                VK_OEM_5 => return self.handle_hit_action(HitAction::ToolbarDualPane, win, mods, MouseButton::Left),
+                VK_OEM_3 => return ops::open_terminal_at(&self.active_pane().dir),
+                VK_H => {
+                    self.show_hidden = !self.show_hidden;
+                    self.refresh_active_pane();
+                    return;
+                }
+                VK_1 => return self.set_view_mode(ViewMode::List),
+                VK_2 => return self.set_view_mode(ViewMode::Details),
+                VK_3 => return self.set_view_mode(ViewMode::MediumIcons),
+                VK_4 => return self.set_view_mode(ViewMode::Columns),
+                VK_A => {
+                    let idx = self.active_pane_idx;
+                    let pane = &mut self.panes[idx];
+                    pane.selected = pane.visible_entries.iter().map(|e| e.path.clone()).collect();
+                    if let Some(first) = pane.visible_entries.first() {
+                        pane.primary_selected = Some(first.path.clone());
+                    }
+                    return;
+                }
+                VK_C if mods.shift => {
+                    return self.execute_palette_cmd(PaletteCmd::CopyPath, win);
+                }
+                VK_C => return self.copy_selected_to_clipboard(false),
+                VK_X => return self.copy_selected_to_clipboard(true),
+                VK_V => return self.paste_from_clipboard(),
+                VK_Z => return self.undo_last(),
+                VK_TAB => {
+                    if self.tabs.len() > 1 {
+                        let cur = self.tabs.iter().position(|t| t.id == self.active_tab_id).unwrap_or(0);
+                        let next = self.tabs[(cur + 1) % self.tabs.len()].id;
+                        return self.handle_hit_action(HitAction::TabActivate(next), win, mods, MouseButton::Left);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if mods.alt {
+            const VK_D: u16 = b'D' as u16;
+            const VK_V: u16 = b'V' as u16;
+            const VK_H: u16 = b'H' as u16;
+            match vk {
+                VK_V if mods.shift => return self.open_split_pane(win, true),
+                VK_H if mods.shift => return self.open_split_pane(win, false),
+                VK_UP => return self.execute_palette_cmd(PaletteCmd::GoParentFolder, win),
+                VK_LEFT => return self.navigate_back(),
+                VK_RIGHT => return self.navigate_forward(),
+                VK_RETURN => {
+                    if let Some(p) = self.active_pane().primary_selected.clone() {
+                        ops::open_properties(&p);
+                    }
+                    return;
+                }
+                VK_D => {
+                    let s = self.active_pane().dir.to_string_lossy().to_string();
+                    self.path_input.set_text(s, true);
+                    self.path_input.focus(true);
+                    self.focus = FocusField::PathInput;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match vk {
+            VK_ESCAPE => {
+                self.active_menu = None;
+                self.active_pane_mut().selected.clear();
+                self.active_pane_mut().primary_selected = None;
+            }
+            VK_SPACE => {
+                self.preview_open = !self.preview_open;
+                self.relayout(win);
+                self.trigger_preview_for_selection();
+            }
+            VK_F1 => ops::open_url("https://files.community/docs"),
+            VK_F2 => self.begin_rename(),
+            VK_F3 => {
+                self.focus = FocusField::SearchInput;
+                self.search_input.focus(true);
+            }
+            VK_F5 => self.refresh_active_pane(),
+            VK_F11 => self.toggle_fullscreen(win),
+            VK_F12 => self.set_compact_overlay(win, !self.is_compact_overlay),
+            VK_DELETE => self.delete_selected(mods.shift),
+            VK_RETURN => self.open_selected(),
+            VK_BACK => self.navigate_back(),
+            VK_TAB => {
+                if self.dual_pane {
+                    self.active_pane_idx = 1 - self.active_pane_idx;
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                }
+            }
+            VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_PRIOR | VK_NEXT => {
+                self.navigate_selection(vk, mods);
+            }
+            _ => {}
+        }
+    }
+
+    fn navigate_selection(&mut self, vk: u16, mods: Modifiers) {
+        const VK_PRIOR: u16 = 0x21;
+        const VK_NEXT: u16 = 0x22;
+        const VK_END: u16 = 0x23;
+        const VK_HOME: u16 = 0x24;
+        const VK_LEFT: u16 = 0x25;
+        const VK_UP: u16 = 0x26;
+        const VK_RIGHT: u16 = 0x27;
+        const VK_DOWN: u16 = 0x28;
+
+        let idx = self.active_pane_idx;
+        let len = self.panes[idx].visible_entries.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.panes[idx]
+            .primary_selected
+            .as_ref()
+            .and_then(|p| self.panes[idx].visible_entries.iter().position(|e| &e.path == p));
+
+        let next = match vk {
+            VK_UP => cur.map(|i| i.saturating_sub(1)).unwrap_or(0),
+            VK_DOWN => cur.map(|i| (i + 1).min(len - 1)).unwrap_or(0),
+            VK_HOME => 0,
+            VK_END => len - 1,
+            VK_PRIOR => cur.map(|i| i.saturating_sub(10)).unwrap_or(0),
+            VK_NEXT => cur.map(|i| (i + 10).min(len - 1)).unwrap_or(0),
+            VK_LEFT => {
+                if self.panes[idx].view_mode == ViewMode::Columns {
+                    if let Some(parent) = self.panes[idx].dir.parent().map(|p| p.to_path_buf()) {
+                        self.navigate_to(idx, parent, true);
+                    }
+                    return;
+                }
+                cur.map(|i| i.saturating_sub(1)).unwrap_or(0)
+            }
+            VK_RIGHT => {
+                if self.panes[idx].view_mode == ViewMode::Columns {
+                    if let Some(p) = self.panes[idx].primary_selected.clone() {
+                        if p.is_dir() {
+                            self.navigate_to(idx, p, true);
+                        }
+                    }
+                    return;
+                }
+                cur.map(|i| (i + 1).min(len - 1)).unwrap_or(0)
+            }
+            _ => return,
+        };
+        self.select_index(idx, next, mods);
+    }
+
+    fn on_char(&mut self, ch: char, mods: Modifiers, _win: &Window) {
+        if mods.ctrl || mods.alt || ch.is_control() {
+            return;
+        }
+        match self.focus {
+            FocusField::Modal => match self.active_modal {
+                Some(ActiveModal::CommandPalette { ref mut input, ref mut selected_idx, ref mut scroll_offset }) => {
+                    if input.on_char(ch, mods) {
+                        *selected_idx = 0;
+                        *scroll_offset = 0;
+                    }
+                }
+                Some(ActiveModal::GitCommit { ref mut input, .. }) => {
+                    input.on_char(ch, mods);
+                }
+                Some(ActiveModal::GitClone { ref mut url_input, .. }) => {
+                    url_input.on_char(ch, mods);
+                }
+                Some(ActiveModal::NetworkConnect { ref mut unc_input, .. }) => {
+                    unc_input.on_char(ch, mods);
+                }
+                Some(ActiveModal::FtpConnect { ref mut url_input }) => {
+                    url_input.on_char(ch, mods);
+                }
+                Some(ActiveModal::FtpAuth { ref mut user_input, ref mut pass_input, active_field, .. }) => {
+                    if active_field == 0 {
+                        user_input.on_char(ch, mods);
+                    } else {
+                        pass_input.on_char(ch, mods);
+                    }
+                }
+                Some(ActiveModal::GitCreateBranch { ref mut input, .. }) => {
+                    input.on_char(ch, mods);
+                }
+                Some(ActiveModal::Settings { ref mut custom_hex_input }) => {
+                    custom_hex_input.on_char(ch, mods);
+                }
+                None => {}
+            },
+            FocusField::InlineRename => {
+                if let Some(ref mut ir) = self.inline_rename {
+                    ir.input.on_char(ch, mods);
+                }
+            }
+            FocusField::BatchRename => {
+                if let Some(ref mut br) = self.batch_rename {
+                    let inp = if br.pattern_mode {
+                        &mut br.pattern_input
+                    } else if br.active_field == 0 {
+                        &mut br.find_input
+                    } else {
+                        &mut br.replace_input
+                    };
+                    inp.on_char(ch, mods);
+                }
+            }
+            FocusField::PathInput => {
+                if self.path_input.text.is_empty() && ch == '>' {
+                    self.path_input.blur();
+                    self.open_command_palette_with("");
+                    return;
+                }
+                self.path_input.on_char(ch, mods);
+            }
+            FocusField::SearchInput => {
+                if self.search_input.on_char(ch, mods) {
+                    self.apply_filter_and_sort(self.active_pane_idx);
+                }
+            }
+            FocusField::Pane(pane_idx) => {
+                if ch == '/' {
+                    self.focus = FocusField::SearchInput;
+                    self.search_input.focus(true);
+                    return;
+                }
+                if ch == ' ' {
+                    return;
+                }
+                if self.typeahead_at.elapsed() > Duration::from_millis(750) {
+                    self.typeahead_buf.clear();
+                }
+                self.typeahead_at = Instant::now();
+                self.typeahead_buf.push(ch.to_ascii_lowercase());
+                let needle = self.typeahead_buf.clone();
+                if let Some(found) = self.panes[pane_idx]
+                    .visible_entries
+                    .iter()
+                    .position(|e| e.name.to_ascii_lowercase().starts_with(&needle))
+                {
+                    self.select_index(pane_idx, found, Modifiers::default());
+                }
+            }
+        }
+    }
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = m as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn weekday_sun0(epoch_days: i64) -> i64 {
+    (epoch_days + 4).rem_euclid(7)
+}
+
+pub fn current_local_ymd() -> (i32, u32, u32) {
+    let (y, m, d, _, _, _) = crate::fs::format_local_date_parts(0);
+    (y as i32, m as u32, d as u32)
+}
+
+pub fn date_group_from_ymd(item_ymd: (i32, u32, u32), now_ymd: (i32, u32, u32)) -> DateGroup {
+    let item_days = days_from_civil(item_ymd.0, item_ymd.1, item_ymd.2);
+    let now_days = days_from_civil(now_ymd.0, now_ymd.1, now_ymd.2);
+    let diff = now_days - item_days;
+    if diff <= 0 {
+        return DateGroup::Today;
+    }
+    if diff == 1 {
+        return DateGroup::Yesterday;
+    }
+    let days_into_week = weekday_sun0(now_days);
+    if diff <= days_into_week {
+        return DateGroup::EarlierThisWeek;
+    }
+    if diff <= days_into_week + 7 {
+        return DateGroup::LastWeek;
+    }
+    if item_ymd.0 == now_ymd.0 && item_ymd.1 == now_ymd.1 {
+        return DateGroup::EarlierThisMonth;
+    }
+    let (prev_y, prev_m) = if now_ymd.1 == 1 {
+        (now_ymd.0 - 1, 12)
+    } else {
+        (now_ymd.0, now_ymd.1 - 1)
+    };
+    if item_ymd.0 == prev_y && item_ymd.1 == prev_m {
+        return DateGroup::LastMonth;
+    }
+    if item_ymd.0 == now_ymd.0 {
+        return DateGroup::EarlierThisYear;
+    }
+    DateGroup::LongTimeAgo
+}
+
+pub fn entry_date_group(unix_secs: u64, now_ymd: (i32, u32, u32)) -> DateGroup {
+    if unix_secs == 0 {
+        return DateGroup::LongTimeAgo;
+    }
+    let (y, m, d, _, _, _) = crate::fs::format_local_date_parts(unix_secs);
+    date_group_from_ymd((y as i32, m as u32, d as u32), now_ymd)
+}
+
+pub fn sort_entries(entries: &mut [FileEntry], sort_by: SortBy, asc: bool) {
+    sort_entries_with_group(entries, sort_by, asc, GroupBy::None);
+}
+
+pub fn sort_entries_with_group(
+    entries: &mut [FileEntry],
+    sort_by: SortBy,
+    asc: bool,
+    group_by: GroupBy,
+) {
+    if group_by == GroupBy::Date {
+        let now_ymd = current_local_ymd();
+        entries.sort_by(|a, b| {
+            let ga = entry_date_group(a.modified_unix, now_ymd);
+            let gb = entry_date_group(b.modified_unix, now_ymd);
+            let g_ord = if asc { gb.cmp(&ga) } else { ga.cmp(&gb) };
+            if g_ord != std::cmp::Ordering::Equal {
+                return g_ord;
+            }
+            let ord = match sort_by {
+                SortBy::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+                SortBy::Modified => a.modified_unix.cmp(&b.modified_unix),
+                SortBy::Type => a.ext.cmp(&b.ext).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                SortBy::Size => a.size.cmp(&b.size).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+            };
+            if asc { ord } else { ord.reverse() }
+        });
+        return;
+    }
+    entries.sort_by(|a, b| {
+        if a.is_dir != b.is_dir {
+            return if a.is_dir {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+        }
+        let ord = match sort_by {
+            SortBy::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            SortBy::Modified => a.modified_unix.cmp(&b.modified_unix),
+            SortBy::Type => a.ext.cmp(&b.ext).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+            SortBy::Size => a.size.cmp(&b.size).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+        };
+        if asc { ord } else { ord.reverse() }
+    });
+}
+
+fn dir_title(dir: &Path) -> String {
+    dir.file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| dir.to_string_lossy().to_string())
+}
+
+fn assign_batch_unique_ids(targets: &mut [BatchTarget], seed: u64) {
+    const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    for (i, t) in targets.iter_mut().enumerate() {
+        let mut z = seed ^ ((i as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let mut out = String::with_capacity(6);
+        for _ in 0..6 {
+            out.push(ALPHABET[(z % 36) as usize] as char);
+            z /= 36;
+            if z == 0 {
+                z = seed.wrapping_add(0x517C_C1B7_2722_0A95);
+            }
+        }
+        t.unique_id = out;
+    }
+}
+
+fn client_to_screen(hwnd: HWND, px_x: f32, px_y: f32) -> POINT {
+    let mut pt = POINT {
+        x: px_x.round() as i32,
+        y: px_y.round() as i32,
+    };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    pt
+}
+
+pub fn filter_palette(query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return (0..PALETTE_COMMANDS.len()).collect();
+    }
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pat = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, usize)> = PALETTE_COMMANDS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, cmd)| {
+            let hay = Utf32Str::new(cmd.label, &mut buf);
+            pat.score(hay, &mut matcher).map(|s| (s, i))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().map(|(_, i)| i).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_group_matches_windows_downloads_buckets() {
+        let now = (2026, 12, 23);
+        assert_eq!(date_group_from_ymd((2026, 12, 23), now), DateGroup::Today);
+        assert_eq!(date_group_from_ymd((2026, 12, 22), now), DateGroup::Yesterday);
+        assert_eq!(date_group_from_ymd((2026, 12, 21), now), DateGroup::EarlierThisWeek);
+        assert_eq!(date_group_from_ymd((2026, 12, 20), now), DateGroup::EarlierThisWeek);
+        assert_eq!(date_group_from_ymd((2026, 12, 19), now), DateGroup::LastWeek);
+        assert_eq!(date_group_from_ymd((2026, 12, 17), now), DateGroup::LastWeek);
+        assert_eq!(date_group_from_ymd((2026, 12, 5), now), DateGroup::EarlierThisMonth);
+        assert_eq!(date_group_from_ymd((2026, 11, 20), now), DateGroup::LastMonth);
+        assert_eq!(date_group_from_ymd((2026, 3, 1), now), DateGroup::EarlierThisYear);
+        assert_eq!(date_group_from_ymd((2025, 12, 31), now), DateGroup::LongTimeAgo);
+    }
+
+    #[test]
+    fn quick_access_and_sidebar_pins_are_independent() {
+        let places = KnownPlaces {
+            home: PathBuf::from("C:\\Users\\test"),
+            desktop: PathBuf::from("C:\\Users\\test\\Desktop"),
+            downloads: PathBuf::from("C:\\Users\\test\\Downloads"),
+            documents: PathBuf::from("C:\\Users\\test\\Documents"),
+            pictures: PathBuf::from("C:\\Users\\test\\Pictures"),
+            music: PathBuf::from("C:\\Users\\test\\Music"),
+            videos: PathBuf::from("C:\\Users\\test\\Videos"),
+            repos: None,
+            cloud_drives: Vec::new(),
+            drives: Vec::new(),
+        };
+        let mut s = theme::AppSettings::default();
+        let custom = PathBuf::from("C:\\Projects\\alpha");
+
+        pin_to_quick_access(&places, &mut s, custom.clone());
+        assert!(is_pinned_in_quick_access(&places, &s, &custom));
+        assert!(!is_pinned_in_sidebar(&places, &s, &custom));
+        assert!(s.pinned_sidebar_paths.is_empty());
+
+        unpin_from_quick_access(&places, &mut s, custom.clone());
+        assert!(!is_pinned_in_quick_access(&places, &s, &custom));
+        assert!(s.hidden_qa_paths.is_empty());
+        pin_to_sidebar(&places, &mut s, custom.clone());
+        assert!(is_pinned_in_sidebar(&places, &s, &custom));
+        assert!(!is_pinned_in_quick_access(&places, &s, &custom));
+        assert!(s.pinned_qa_paths.is_empty());
+
+        pin_to_quick_access(&places, &mut s, custom.clone());
+        remove_from_sidebar(&mut s, "pin-sb-0".into(), Some(custom.clone()));
+        assert!(!is_pinned_in_sidebar(&places, &s, &custom));
+        assert!(is_pinned_in_quick_access(&places, &s, &custom));
+
+        assert!(is_pinned_in_quick_access(&places, &s, &places.downloads));
+        assert!(is_pinned_in_sidebar(&places, &s, &places.downloads));
+        unpin_from_quick_access(&places, &mut s, places.downloads.clone());
+        assert!(!is_pinned_in_quick_access(&places, &s, &places.downloads));
+        assert!(is_pinned_in_sidebar(&places, &s, &places.downloads));
+        assert!(s.hidden_sidebar_ids.is_empty());
+
+        pin_to_quick_access(&places, &mut s, places.downloads.clone());
+        assert!(is_pinned_in_quick_access(&places, &s, &places.downloads));
+        assert!(s.pinned_qa_paths.iter().all(|p| p != &places.downloads));
+        remove_from_sidebar(&mut s, "downloads".into(), Some(places.downloads.clone()));
+        assert!(!is_pinned_in_sidebar(&places, &s, &places.downloads));
+        assert!(is_pinned_in_quick_access(&places, &s, &places.downloads));
+
+        pin_to_sidebar(&places, &mut s, places.downloads.clone());
+        assert!(is_pinned_in_sidebar(&places, &s, &places.downloads));
+        assert!(s.hidden_sidebar_ids.is_empty());
+        assert!(s.pinned_sidebar_paths.is_empty());
+    }
+}

@@ -1,0 +1,1118 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+
+use crate::fs::{DriveInfo, FileEntry, FileTag, KnownPlaces, QuickPreviewData};
+use crate::ftp::FtpLocation;
+use crate::gfx::Rect;
+use crate::git::GitRepoSummary;
+
+use super::text_input::TextInput;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    ExtraLargeIcons,
+    LargeIcons,
+    MediumIcons,
+    SmallIcons,
+    List,
+    Details,
+    Tiles,
+    Content,
+    Columns,
+}
+
+impl ViewMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ExtraLargeIcons => "Extra large icons",
+            Self::LargeIcons => "Large icons",
+            Self::MediumIcons => "Medium icons",
+            Self::SmallIcons => "Small icons",
+            Self::List => "List",
+            Self::Details => "Details",
+            Self::Tiles => "Tiles",
+            Self::Content => "Content",
+            Self::Columns => "Miller Columns",
+        }
+    }
+
+    pub fn is_grid_like(self) -> bool {
+        matches!(
+            self,
+            Self::ExtraLargeIcons | Self::LargeIcons | Self::MediumIcons | Self::SmallIcons | Self::Tiles
+        )
+    }
+
+    pub fn icon_px(self) -> i32 {
+        match self {
+            Self::ExtraLargeIcons => 256,
+            Self::LargeIcons => 128,
+            Self::MediumIcons | Self::Tiles => 64,
+            _ => 48,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortBy {
+    Name,
+    Modified,
+    Type,
+    Size,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupBy {
+    None,
+    Date,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DateGroup {
+    Today,
+    Yesterday,
+    EarlierThisWeek,
+    LastWeek,
+    EarlierThisMonth,
+    LastMonth,
+    EarlierThisYear,
+    LongTimeAgo,
+}
+
+impl DateGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Yesterday => "Yesterday",
+            Self::EarlierThisWeek => "Earlier this week",
+            Self::LastWeek => "Last week",
+            Self::EarlierThisMonth => "Earlier this month",
+            Self::LastMonth => "Last month",
+            Self::EarlierThisYear => "Earlier this year",
+            Self::LongTimeAgo => "A long time ago",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusField {
+    Pane(usize),
+    PathInput,
+    SearchInput,
+    InlineRename,
+    BatchRename,
+    Modal,
+}
+
+#[derive(Clone, Debug)]
+pub struct TabState {
+    pub id: u64,
+    pub title: String,
+    pub dir: PathBuf,
+    pub active_tag_view: Option<FileTag>,
+    pub is_home_view: bool,
+    pub is_recycle_view: bool,
+    pub is_network_view: bool,
+    pub is_cloud_view: bool,
+    pub ftp: Option<FtpLocation>,
+    pub back: Vec<PathBuf>,
+    pub forward: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MillerColumn {
+    pub dir: PathBuf,
+    pub entries: Vec<FileEntry>,
+    pub selected: Option<usize>,
+    pub scroll_y: f32,
+}
+
+pub struct PaneState {
+    pub id: usize,
+    pub dir: PathBuf,
+    pub active_tag_view: Option<FileTag>,
+    pub is_home_view: bool,
+    pub home_drives: Vec<DriveInfo>,
+    pub home_selected: Option<PathBuf>,
+    pub home_qa_collapsed: bool,
+    pub home_drives_collapsed: bool,
+    pub home_recent_collapsed: bool,
+    pub is_recycle_view: bool,
+    pub is_network_view: bool,
+    pub is_cloud_view: bool,
+    pub network_container: Option<String>,
+    pub ftp: Option<FtpLocation>,
+    pub ftp_gen: u64,
+    pub raw_entries: Vec<FileEntry>,
+    pub visible_entries: Vec<FileEntry>,
+    pub selected: HashSet<PathBuf>,
+    pub primary_selected: Option<PathBuf>,
+    pub anchor_idx: Option<usize>,
+    pub scroll_y: f32,
+    pub target_scroll_y: f32,
+    pub max_scroll: f32,
+    pub view_mode: ViewMode,
+    pub sort_by: SortBy,
+    pub sort_asc: bool,
+    pub group_by: GroupBy,
+    pub collapsed_groups: HashSet<DateGroup>,
+    pub loading: bool,
+    pub scan_gen: u64,
+    pub is_search_mode: bool,
+    pub search_gen: u64,
+    pub miller_cols: Vec<MillerColumn>,
+    pub miller_scroll_x: f32,
+    pub miller_target_scroll_x: f32,
+    pub miller_active_col: usize,
+    pub git: Option<GitRepoSummary>,
+    pub git_gen: u64,
+    pub git_mode: bool,
+    pub back: Vec<PathBuf>,
+    pub forward: Vec<PathBuf>,
+}
+
+impl PaneState {
+    pub fn new(id: usize, dir: PathBuf) -> Self {
+        Self {
+            id,
+            dir,
+            active_tag_view: None,
+            is_home_view: false,
+            home_drives: Vec::new(),
+            home_selected: None,
+            home_qa_collapsed: false,
+            home_drives_collapsed: false,
+            home_recent_collapsed: false,
+            is_recycle_view: false,
+            is_network_view: false,
+            is_cloud_view: false,
+            network_container: None,
+            ftp: None,
+            ftp_gen: 0,
+            raw_entries: Vec::new(),
+            visible_entries: Vec::new(),
+            selected: HashSet::new(),
+            primary_selected: None,
+            anchor_idx: None,
+            scroll_y: 0.0,
+            target_scroll_y: 0.0,
+            max_scroll: 0.0,
+            view_mode: ViewMode::List,
+            sort_by: SortBy::Name,
+            sort_asc: true,
+            group_by: GroupBy::None,
+            collapsed_groups: HashSet::new(),
+            loading: true,
+            scan_gen: 0,
+            is_search_mode: false,
+            search_gen: 0,
+            miller_cols: Vec::new(),
+            miller_scroll_x: 0.0,
+            miller_target_scroll_x: 0.0,
+            miller_active_col: 0,
+            git: None,
+            git_gen: 0,
+            git_mode: false,
+            back: Vec::new(),
+            forward: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidebarTarget {
+    Home,
+    Path(PathBuf),
+    Tag(FileTag),
+    RecycleBin,
+    CloudRoot,
+    LaunchCloud { name: String, provider: crate::fs::CloudProvider, exe: PathBuf },
+    Network,
+}
+
+#[derive(Clone, Debug)]
+pub struct SidebarItem {
+    pub id: String,
+    pub label: String,
+    pub icon: &'static str,
+    pub indent: bool,
+    pub dot_color: Option<crate::theme::Color>,
+    pub target: SidebarTarget,
+}
+
+#[derive(Clone, Debug)]
+pub enum ActiveMenu {
+    New { anchor: Rect },
+    Sort { anchor: Rect },
+    View { anchor: Rect },
+    SplitPane { anchor: Rect },
+    More { anchor: Rect },
+    GitBranch { anchor: Rect },
+    Context { x: f32, y: f32, pane_id: usize, show_more: bool, show_new_sub: bool },
+    HomeContext { x: f32, y: f32, pane_id: usize, path: Option<PathBuf>, is_drive: bool, is_recent: bool, show_more: bool },
+    SidebarContext { x: f32, y: f32, item_id: Option<String>, show_more: bool },
+    TabContext { x: f32, y: f32, tab_id: u64 },
+    ToolbarContext { x: f32, y: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchCaseMode {
+    AsIs,
+    Lower,
+    Upper,
+    Title,
+}
+
+impl BatchCaseMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::AsIs => Self::Lower,
+            Self::Lower => Self::Upper,
+            Self::Upper => Self::Title,
+            Self::Title => Self::AsIs,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AsIs => "Case: Original",
+            Self::Lower => "Case: lowercase",
+            Self::Upper => "Case: UPPERCASE",
+            Self::Title => "Case: Title Case",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchTarget {
+    pub path: PathBuf,
+    pub orig_name: String,
+    pub is_dir: bool,
+    pub modified_unix: u64,
+    pub unique_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchRenameState {
+    pub pane_id: usize,
+    pub targets: Vec<BatchTarget>,
+    pub pattern_mode: bool,
+    pub pattern_input: TextInput,
+    pub find_input: TextInput,
+    pub replace_input: TextInput,
+    pub active_field: usize,
+    pub sequential: bool,
+    pub preserve_ext: bool,
+    pub ignore_case: bool,
+    pub case_mode: BatchCaseMode,
+    pub id_seed: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum ActiveModal {
+    CommandPalette {
+        input: TextInput,
+        selected_idx: usize,
+        scroll_offset: usize,
+    },
+    GitCommit {
+        repo_root: PathBuf,
+        input: TextInput,
+    },
+    GitClone {
+        url_input: TextInput,
+        dest_dir: PathBuf,
+    },
+    NetworkConnect {
+        unc_input: TextInput,
+        drive_letters: Vec<String>,
+        drive_idx: usize,
+    },
+    FtpConnect {
+        url_input: TextInput,
+    },
+    FtpAuth {
+        pane_id: usize,
+        loc: FtpLocation,
+        user_input: TextInput,
+        pass_input: TextInput,
+        active_field: usize,
+        error: Option<String>,
+    },
+    GitCreateBranch {
+        repo_root: PathBuf,
+        input: TextInput,
+    },
+    Settings {
+        custom_hex_input: TextInput,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineRenameState {
+    pub pane_id: usize,
+    pub path: PathBuf,
+    pub input: TextInput,
+}
+
+#[derive(Clone, Debug)]
+pub enum HitAction {
+    CaptionDrag,
+    SidebarToggle,
+    SidebarSelect(String),
+    TabActivate(u64),
+    TabClose(u64),
+    TabNew,
+    WinMinimize,
+    WinMaximize,
+    WinClose,
+    NavBack,
+    NavForward,
+    NavRefresh,
+    BreadcrumbSegment(usize),
+    AddressBarEdit,
+    CopyCurrentPath,
+    SearchBoxClick,
+    ToolbarNewMenu,
+    ToolbarCut,
+    ToolbarCopy,
+    ToolbarPaste,
+    ToolbarRename,
+    ToolbarShare,
+    ToolbarDelete,
+    ToolbarExtract,
+    ToolbarSortMenu,
+    ToolbarViewMenu,
+    ToolbarSplitMenu,
+    ToolbarDualPane,
+    ToolbarTerminal,
+    ToolbarMoreMenu,
+    ToolbarPreviewToggle,
+    ToolbarThemeToggle,
+    ToolbarRestoreRecycle,
+    ToolbarEmptyRecycle,
+    SortColumnHeader(SortBy),
+    PaneBackground(usize),
+    SplitDividerDrag,
+    SplitPaneActivate(usize),
+    SplitPaneClose(usize),
+    HomeToggleSection(u8),
+    ToggleDateGroup { pane_id: usize, group: DateGroup },
+    HomeItem { pane_id: usize, path: PathBuf },
+    FileRow { pane_id: usize, idx: usize },
+    MillerRow { pane_id: usize, col_idx: usize, row_idx: usize },
+    PreviewComputeHash(PathBuf),
+    PreviewCopyHash(String),
+    PreviewSetTag(PathBuf, Option<FileTag>),
+    ToastDismiss,
+    StatusGitToggleMode,
+    StatusGitBranchMenu,
+    StatusGitFetch,
+    StatusGitPull,
+    StatusGitPush,
+    StatusGitStageAll,
+    StatusGitCommitModal,
+    MenuNewFolder,
+    MenuNewText,
+    MenuNewPs1,
+    MenuNewMd,
+    MenuShellNew(usize),
+    CtxToggleNewSubmenu,
+    MenuSortField(SortBy),
+    MenuSortOrder(bool),
+    MenuGroupByDate,
+    MenuViewMode(ViewMode),
+    MenuToggleHidden,
+    MenuToggleExtensions,
+    MenuToggleFileSizes,
+    MenuToggleFolderSizes,
+    MenuToggleTags,
+    MenuToggleDualPane,
+    MenuSplitVertical,
+    MenuSplitHorizontal,
+    MenuSwapPanes,
+    MenuClosePane(usize),
+    MenuTogglePreview,
+    MenuToggleTheme,
+    MenuGitCloneModal,
+    MenuOpenTerminal,
+    MenuBatchRename,
+    MenuSelectAll,
+    MenuClearSelection,
+    MenuInvertSelection,
+    MenuGitTab(bool),
+    MenuDeleteBranch(String),
+    MenuSwitchBranch(String),
+    MenuCreateBranch,
+    OpenSettingsModal,
+    SettingsSelectAccent(crate::theme::SelectionAccent),
+    SettingsSetIconStyle(crate::theme::IconStyle),
+    SettingsSetIconSize(crate::theme::IconSizePreset),
+    SettingsSetRowDensity(crate::theme::RowDensity),
+    SettingsToggleThumbnails,
+    SettingsToggleTheme,
+    SettingsToggleHidden,
+    SettingsToggleFileSizes,
+    SettingsToggleFolderSizes,
+    SettingsToggleTags,
+    SettingsToggleSidebarDriveStorage,
+    SettingsToggleOpenTabsDualPane,
+    SettingsToggleCtxOpenInNewPane,
+    SettingsApplyCustomHex,
+    CtxOpen,
+    CtxOpenInNewPane(PathBuf),
+    CtxOpenWith,
+    CtxCut,
+    CtxCopy,
+    CtxPaste,
+    CtxRename,
+    CtxExtract,
+    CtxCopyPath,
+    CtxOpenTerminal,
+    CtxProperties,
+    CtxRevealExplorer,
+    CtxDelete(bool),
+    CtxRestoreRecycle,
+    CtxSetTag(Option<FileTag>),
+    CtxNativeShellMenu,
+    CtxToggleMoreMenu,
+    CtxPinQuickAccess(PathBuf),
+    CtxUnpinQuickAccess(PathBuf),
+    CtxRemoveRecent(PathBuf),
+    CtxPinSidebar(PathBuf),
+    CtxRemoveSidebar { id: String, path: Option<PathBuf> },
+    CtxRestoreDefaultSidebar,
+    CtxCopyQuotedPath(PathBuf),
+    CtxOpenPowerShell(PathBuf),
+    CtxOpenInNewTab(PathBuf),
+    CtxCompressZip(Vec<PathBuf>),
+    CtxCloudPin { paths: Vec<PathBuf>, pin: bool },
+    CtxCloudHydrate(PathBuf),
+    CtxShellVerb { verb_id: String, target: PathBuf },
+    CtxHomeOpen(PathBuf),
+    CtxHomeCopy(PathBuf),
+    CtxHomeCopyPath(PathBuf),
+    CtxHomeProperties(PathBuf),
+    CtxHomeNativeMenu(PathBuf),
+    CtxTabDuplicate(u64),
+    CtxTabCloseOthers(u64),
+    CtxTabCloseRight(u64),
+    SidebarBackground,
+    ToolbarBackground,
+    PaletteItem(usize),
+    ModalClose,
+    BatchRenameField(usize),
+    BatchRenameMode(bool),
+    BatchRenameInsertToken(&'static str),
+    BatchRenameToggleSeq,
+    BatchRenameToggleExt,
+    BatchRenameToggleCase,
+    BatchRenameCycleCase,
+    BatchRenameRegenIds,
+    BatchRenameApply,
+    BatchRenameCancel,
+    GitCommitSubmit,
+    GitCloneSubmit,
+    GitCreateBranchSubmit,
+    OpenNetworkConnectModal,
+    NetworkConnectDriveCycle,
+    NetworkConnectSubmit,
+    NetworkOpenSaved(String),
+    NetworkRemoveSaved(String),
+    NetworkDisconnect(String),
+    OpenFtpConnectModal,
+    FtpConnectSubmit,
+    FtpAuthField(usize),
+    FtpAuthSubmit,
+    CloudOpenDownload(usize),
+    LaunchCloud { name: String, provider: crate::fs::CloudProvider, exe: PathBuf },
+    MenuDismiss,
+    Noop,
+}
+
+#[derive(Clone, Debug)]
+pub struct HitRegion {
+    pub rect: Rect,
+    pub action: HitAction,
+    pub cursor: crate::platform::CursorKind,
+    pub tooltip: Option<&'static str>,
+}
+
+pub struct PaletteEntry {
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub icon: &'static str,
+    pub action: PaletteCmd,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PaletteCmd {
+    NewFolder,
+    NewTextFile,
+    NewMarkdownFile,
+    NewPowerShellFile,
+    ToggleViewList,
+    ToggleViewDetails,
+    ToggleViewExtraLarge,
+    ToggleViewLarge,
+    ToggleViewMedium,
+    ToggleViewSmall,
+    ToggleViewTiles,
+    ToggleViewContent,
+    ToggleViewColumns,
+    ToggleDualPane,
+    SplitVertically,
+    SplitHorizontally,
+    SwapPanes,
+    CloseActivePane,
+    TogglePreview,
+    ToggleTheme,
+    ToggleSidebar,
+    ToggleFullScreen,
+    ToggleCompactOverlay,
+    EnterCompactOverlay,
+    ExitCompactOverlay,
+    ToggleHiddenFiles,
+    ToggleExtensions,
+    ToggleFileSizes,
+    ToggleFolderSizes,
+    ToggleTags,
+    ToggleThumbnails,
+    ToggleIconStyle,
+    OpenSettings,
+    OpenSettingsFile,
+    OpenHelpDocs,
+    NewTab,
+    CloseTab,
+    RefreshDir,
+    GoParentFolder,
+    GoBack,
+    GoForward,
+    EditPath,
+    SearchFolder,
+    ConnectNetwork,
+    ConnectFtp,
+    OpenTerminal,
+    OpenSelected,
+    OpenSelectedWith,
+    OpenInNewPane,
+    CutSelected,
+    CopySelected,
+    PasteItems,
+    RenameSelected,
+    BatchRename,
+    DeleteSelected,
+    PermanentDeleteSelected,
+    EmptyRecycleBin,
+    UndoAction,
+    SelectAll,
+    InvertSelection,
+    ClearSelection,
+    CopyPath,
+    CopyPathQuoted,
+    CopyCurrentDirPath,
+    SmartExtract,
+    CompressToZip,
+    RevealInExplorer,
+    OpenProperties,
+    ComputeSha256,
+    GitToggleMode,
+    GitBranchesMenu,
+    GitPull,
+    GitPush,
+    GitFetch,
+    GitStageAll,
+    GitCommit,
+    GitClone,
+    GoHome,
+    GoDesktop,
+    GoDownloads,
+    GoDocuments,
+    GoPictures,
+    GoRecycleBin,
+    GoCloudDrives,
+    GoNetwork,
+}
+
+pub const PALETTE_COMMANDS: &[PaletteEntry] = &[
+    PaletteEntry { label: "Toggle full screen mode", shortcut: "F11", icon: crate::theme::icons::MAXIMIZE, action: PaletteCmd::ToggleFullScreen },
+    PaletteEntry { label: "Toggle compact overlay mode", shortcut: "F12", icon: crate::theme::icons::SPLIT, action: PaletteCmd::ToggleCompactOverlay },
+    PaletteEntry { label: "Enter compact overlay mode", shortcut: "Ctrl+Alt+Up", icon: crate::theme::icons::CHEVRON_UP, action: PaletteCmd::EnterCompactOverlay },
+    PaletteEntry { label: "Exit compact overlay mode", shortcut: "Ctrl+Alt+Down", icon: crate::theme::icons::CHEVRON_DOWN, action: PaletteCmd::ExitCompactOverlay },
+    PaletteEntry { label: "Start search in OmniBar", shortcut: "Ctrl+F, F3", icon: crate::theme::icons::SEARCH, action: PaletteCmd::SearchFolder },
+    PaletteEntry { label: "Edit path (Omnibar)", shortcut: "Ctrl+L, Alt+D", icon: crate::theme::icons::RENAME, action: PaletteCmd::EditPath },
+    PaletteEntry { label: "Undo last file operation", shortcut: "Ctrl+Z", icon: crate::theme::icons::SYNC, action: PaletteCmd::UndoAction },
+    PaletteEntry { label: "Refresh items", shortcut: "Ctrl+R, F5", icon: crate::theme::icons::REFRESH, action: PaletteCmd::RefreshDir },
+    PaletteEntry { label: "Go up to parent folder", shortcut: "Alt+Up", icon: crate::theme::icons::CHEVRON_UP, action: PaletteCmd::GoParentFolder },
+    PaletteEntry { label: "Go back", shortcut: "Alt+Left", icon: crate::theme::icons::CHEVRON_LEFT, action: PaletteCmd::GoBack },
+    PaletteEntry { label: "Go forward", shortcut: "Alt+Right", icon: crate::theme::icons::CHEVRON_RIGHT, action: PaletteCmd::GoForward },
+    PaletteEntry { label: "Toggle visibility of hidden items", shortcut: "Ctrl+H", icon: crate::theme::icons::MORE, action: PaletteCmd::ToggleHiddenFiles },
+    PaletteEntry { label: "Toggle file name extensions", shortcut: "", icon: crate::theme::icons::RENAME, action: PaletteCmd::ToggleExtensions },
+    PaletteEntry { label: "Toggle file sizes", shortcut: "", icon: crate::theme::icons::DOCUMENT, action: PaletteCmd::ToggleFileSizes },
+    PaletteEntry { label: "Toggle folder sizes", shortcut: "", icon: crate::theme::icons::FOLDER, action: PaletteCmd::ToggleFolderSizes },
+    PaletteEntry { label: "Toggle Color Tags", shortcut: "", icon: crate::theme::icons::TAG, action: PaletteCmd::ToggleTags },
+    PaletteEntry { label: "Toggle image & video thumbnails", shortcut: "", icon: crate::theme::icons::IMAGE, action: PaletteCmd::ToggleThumbnails },
+    PaletteEntry { label: "Switch icon style (Windows 11 / Minimal)", shortcut: "", icon: crate::theme::icons::GRID, action: PaletteCmd::ToggleIconStyle },
+    PaletteEntry { label: "Toggle Preview pane", shortcut: "Space", icon: crate::theme::icons::PREVIEW, action: PaletteCmd::TogglePreview },
+    PaletteEntry { label: "Toggle Sidebar", shortcut: "Ctrl+B", icon: crate::theme::icons::PANEL_LEFT_CLOSE, action: PaletteCmd::ToggleSidebar },
+    PaletteEntry { label: "Toggle Light / Dark Mica", shortcut: "Ctrl+Shift+M", icon: crate::theme::icons::SUN, action: PaletteCmd::ToggleTheme },
+    PaletteEntry { label: "View: Extra large icons", shortcut: "", icon: crate::theme::icons::GRID, action: PaletteCmd::ToggleViewExtraLarge },
+    PaletteEntry { label: "View: Large icons", shortcut: "", icon: crate::theme::icons::GRID, action: PaletteCmd::ToggleViewLarge },
+    PaletteEntry { label: "View: Medium icons", shortcut: "Ctrl+3", icon: crate::theme::icons::GRID, action: PaletteCmd::ToggleViewMedium },
+    PaletteEntry { label: "View: Small icons", shortcut: "", icon: crate::theme::icons::LIST, action: PaletteCmd::ToggleViewSmall },
+    PaletteEntry { label: "View: List", shortcut: "Ctrl+1", icon: crate::theme::icons::LIST, action: PaletteCmd::ToggleViewList },
+    PaletteEntry { label: "View: Details (with Git info)", shortcut: "Ctrl+2", icon: crate::theme::icons::LIST, action: PaletteCmd::ToggleViewDetails },
+    PaletteEntry { label: "View: Tiles", shortcut: "", icon: crate::theme::icons::GRID, action: PaletteCmd::ToggleViewTiles },
+    PaletteEntry { label: "View: Content", shortcut: "", icon: crate::theme::icons::LIST, action: PaletteCmd::ToggleViewContent },
+    PaletteEntry { label: "View: Miller Columns", shortcut: "Ctrl+4", icon: crate::theme::icons::COLUMNS, action: PaletteCmd::ToggleViewColumns },
+    PaletteEntry { label: "Toggle Dual Pane", shortcut: "Ctrl+\\", icon: crate::theme::icons::SPLIT, action: PaletteCmd::ToggleDualPane },
+    PaletteEntry { label: "Split pane vertically", shortcut: "Alt+Shift+V", icon: crate::theme::icons::SPLIT, action: PaletteCmd::SplitVertically },
+    PaletteEntry { label: "Split pane horizontally", shortcut: "Alt+Shift+H", icon: crate::theme::icons::COLUMNS, action: PaletteCmd::SplitHorizontally },
+    PaletteEntry { label: "Swap split panes", shortcut: "", icon: crate::theme::icons::SYNC, action: PaletteCmd::SwapPanes },
+    PaletteEntry { label: "Close active split pane", shortcut: "Ctrl+Shift+W", icon: crate::theme::icons::CLOSE, action: PaletteCmd::CloseActivePane },
+    PaletteEntry { label: "New tab", shortcut: "Ctrl+T", icon: crate::theme::icons::PLUS, action: PaletteCmd::NewTab },
+    PaletteEntry { label: "Close current tab", shortcut: "Ctrl+W", icon: crate::theme::icons::CLOSE, action: PaletteCmd::CloseTab },
+    PaletteEntry { label: "Create folder", shortcut: "Ctrl+Shift+N", icon: crate::theme::icons::FOLDER, action: PaletteCmd::NewFolder },
+    PaletteEntry { label: "Create text document", shortcut: "", icon: crate::theme::icons::DOCUMENT, action: PaletteCmd::NewTextFile },
+    PaletteEntry { label: "Create Markdown note", shortcut: "", icon: crate::theme::icons::DOCUMENT, action: PaletteCmd::NewMarkdownFile },
+    PaletteEntry { label: "Create PowerShell script", shortcut: "", icon: crate::theme::icons::CODE, action: PaletteCmd::NewPowerShellFile },
+    PaletteEntry { label: "Open selected item", shortcut: "Enter", icon: crate::theme::icons::FOLDER_OPEN, action: PaletteCmd::OpenSelected },
+    PaletteEntry { label: "Open item with application picker", shortcut: "", icon: crate::theme::icons::COMMAND, action: PaletteCmd::OpenSelectedWith },
+    PaletteEntry { label: "Open selected folder in new pane", shortcut: "", icon: crate::theme::icons::SPLIT, action: PaletteCmd::OpenInNewPane },
+    PaletteEntry { label: "Cut selected items", shortcut: "Ctrl+X", icon: crate::theme::icons::CUT, action: PaletteCmd::CutSelected },
+    PaletteEntry { label: "Copy selected items", shortcut: "Ctrl+C", icon: crate::theme::icons::COPY, action: PaletteCmd::CopySelected },
+    PaletteEntry { label: "Paste items from clipboard", shortcut: "Ctrl+V", icon: crate::theme::icons::PASTE, action: PaletteCmd::PasteItems },
+    PaletteEntry { label: "Copy selected item path", shortcut: "Ctrl+Shift+C", icon: crate::theme::icons::LINK, action: PaletteCmd::CopyPath },
+    PaletteEntry { label: "Copy selected item path with quotes", shortcut: "Ctrl+Alt+C", icon: crate::theme::icons::LINK, action: PaletteCmd::CopyPathQuoted },
+    PaletteEntry { label: "Copy current directory path", shortcut: "", icon: crate::theme::icons::COPY, action: PaletteCmd::CopyCurrentDirPath },
+    PaletteEntry { label: "Rename selected item", shortcut: "F2", icon: crate::theme::icons::RENAME, action: PaletteCmd::RenameSelected },
+    PaletteEntry { label: "Batch rename selected items", shortcut: "", icon: crate::theme::icons::RENAME, action: PaletteCmd::BatchRename },
+    PaletteEntry { label: "Select all items", shortcut: "Ctrl+A", icon: crate::theme::icons::CHECK, action: PaletteCmd::SelectAll },
+    PaletteEntry { label: "Invert selection", shortcut: "", icon: crate::theme::icons::CHECK, action: PaletteCmd::InvertSelection },
+    PaletteEntry { label: "Clear selection", shortcut: "Esc", icon: crate::theme::icons::CLOSE, action: PaletteCmd::ClearSelection },
+    PaletteEntry { label: "Delete selected items", shortcut: "Del", icon: crate::theme::icons::TRASH, action: PaletteCmd::DeleteSelected },
+    PaletteEntry { label: "Permanently delete selected items", shortcut: "Shift+Del", icon: crate::theme::icons::TRASH, action: PaletteCmd::PermanentDeleteSelected },
+    PaletteEntry { label: "Empty Recycle Bin", shortcut: "", icon: crate::theme::icons::TRASH, action: PaletteCmd::EmptyRecycleBin },
+    PaletteEntry { label: "Compress selected items to ZIP", shortcut: "", icon: crate::theme::icons::ARCHIVE, action: PaletteCmd::CompressToZip },
+    PaletteEntry { label: "Smart extract archive", shortcut: "Ctrl+Shift+E", icon: crate::theme::icons::ARCHIVE, action: PaletteCmd::SmartExtract },
+    PaletteEntry { label: "Compute SHA-256 hash", shortcut: "", icon: crate::theme::icons::SHIELD, action: PaletteCmd::ComputeSha256 },
+    PaletteEntry { label: "Reveal in File Explorer", shortcut: "", icon: crate::theme::icons::FOLDER, action: PaletteCmd::RevealInExplorer },
+    PaletteEntry { label: "Open properties", shortcut: "Alt+Enter", icon: crate::theme::icons::INFO, action: PaletteCmd::OpenProperties },
+    PaletteEntry { label: "Open Terminal here", shortcut: "Ctrl+`", icon: crate::theme::icons::TERMINAL, action: PaletteCmd::OpenTerminal },
+    PaletteEntry { label: "Connect FTP / FTPS server...", shortcut: "", icon: crate::theme::icons::GLOBE, action: PaletteCmd::ConnectFtp },
+    PaletteEntry { label: "Connect network share (UNC)...", shortcut: "", icon: crate::theme::icons::GLOBE, action: PaletteCmd::ConnectNetwork },
+    PaletteEntry { label: "Git: Toggle Details Mode", shortcut: "", icon: crate::theme::icons::GIT_BRANCH, action: PaletteCmd::GitToggleMode },
+    PaletteEntry { label: "Git: Branches & Sync menu", shortcut: "", icon: crate::theme::icons::GIT_BRANCH, action: PaletteCmd::GitBranchesMenu },
+    PaletteEntry { label: "Git: Pull", shortcut: "", icon: crate::theme::icons::DOWNLOAD, action: PaletteCmd::GitPull },
+    PaletteEntry { label: "Git: Push", shortcut: "", icon: crate::theme::icons::UPLOAD, action: PaletteCmd::GitPush },
+    PaletteEntry { label: "Git: Fetch", shortcut: "", icon: crate::theme::icons::SYNC, action: PaletteCmd::GitFetch },
+    PaletteEntry { label: "Git: Stage all changes", shortcut: "", icon: crate::theme::icons::PLUS, action: PaletteCmd::GitStageAll },
+    PaletteEntry { label: "Git: Commit staged", shortcut: "", icon: crate::theme::icons::CHECK, action: PaletteCmd::GitCommit },
+    PaletteEntry { label: "Git: Clone repository URL", shortcut: "", icon: crate::theme::icons::GIT_BRANCH, action: PaletteCmd::GitClone },
+    PaletteEntry { label: "Go to Home", shortcut: "", icon: crate::theme::icons::HOME, action: PaletteCmd::GoHome },
+    PaletteEntry { label: "Go to Desktop", shortcut: "", icon: crate::theme::icons::MONITOR, action: PaletteCmd::GoDesktop },
+    PaletteEntry { label: "Go to Downloads", shortcut: "", icon: crate::theme::icons::DOWNLOAD, action: PaletteCmd::GoDownloads },
+    PaletteEntry { label: "Go to Documents", shortcut: "", icon: crate::theme::icons::DOCUMENT, action: PaletteCmd::GoDocuments },
+    PaletteEntry { label: "Go to Pictures", shortcut: "", icon: crate::theme::icons::IMAGE, action: PaletteCmd::GoPictures },
+    PaletteEntry { label: "Go to Recycle Bin", shortcut: "", icon: crate::theme::icons::TRASH, action: PaletteCmd::GoRecycleBin },
+    PaletteEntry { label: "Go to Cloud Drives", shortcut: "", icon: crate::theme::icons::CLOUD, action: PaletteCmd::GoCloudDrives },
+    PaletteEntry { label: "Go to Network", shortcut: "", icon: crate::theme::icons::GLOBE, action: PaletteCmd::GoNetwork },
+    PaletteEntry { label: "Open Settings", shortcut: "Ctrl+,", icon: crate::theme::icons::GEAR, action: PaletteCmd::OpenSettings },
+    PaletteEntry { label: "Open settings file (settings.ini)", shortcut: "Ctrl+Shift+,", icon: crate::theme::icons::CODE, action: PaletteCmd::OpenSettingsFile },
+    PaletteEntry { label: "Open online documentation", shortcut: "F1", icon: crate::theme::icons::INFO, action: PaletteCmd::OpenHelpDocs },
+];
+
+pub struct PreviewCache {
+    pub gen_id: u64,
+    pub path: Option<PathBuf>,
+    pub data: Option<QuickPreviewData>,
+    pub image_bmp: Option<(PathBuf, ID2D1Bitmap1)>,
+    pub pdf_pages: HashMap<u32, ID2D1Bitmap1>,
+    pub pdf_requested: HashSet<u32>,
+    pub pdf_scroll_y: f32,
+    pub sha256: HashMap<PathBuf, String>,
+}
+
+pub struct MarqueeState {
+    pub pane_id: usize,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileDragState {
+    pub src_pane: usize,
+    pub paths: Vec<PathBuf>,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TabDragState {
+    pub tab_id: u64,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub active: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropSplitSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    Success,
+    Error,
+    Info,
+}
+
+impl ToastKind {
+    pub fn classify(msg: &str) -> Self {
+        let m = msg.to_ascii_lowercase();
+        if m.contains("failed")
+            || m.contains("error")
+            || m.contains("cannot ")
+            || m.contains("invalid")
+            || m.contains("does not exist")
+            || m.contains("enter a ")
+        {
+            Self::Error
+        } else if m.contains("copied")
+            || m.contains("moved")
+            || m.contains("pasted")
+            || m.contains("created")
+            || m.contains("restored")
+            || m.contains("emptied")
+            || m.contains("pinned")
+            || m.contains("removed")
+            || m.contains("renamed")
+            || m.contains("compressed")
+            || m.contains("extracted")
+            || m.contains("undid")
+            || m.contains("deleted")
+            || m.contains("connected")
+            || m.contains("mounted")
+            || m.contains("highlight color set")
+            || m.contains("added")
+        {
+            Self::Success
+        } else {
+            Self::Info
+        }
+    }
+}
+
+pub struct ToastState {
+    pub message: String,
+    pub kind: ToastKind,
+    pub created_at: Instant,
+    pub expires_at: Instant,
+}
+
+fn norm_path_key(path: &std::path::Path) -> String {
+    path.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase()
+}
+
+pub fn default_sidebar_id_for_path(places: &KnownPlaces, path: &std::path::Path) -> Option<&'static str> {
+    let target = norm_path_key(path);
+    if target.is_empty() {
+        return None;
+    }
+    if target == norm_path_key(&places.desktop) {
+        Some("desktop")
+    } else if target == norm_path_key(&places.downloads) {
+        Some("downloads")
+    } else if target == norm_path_key(&places.documents) {
+        Some("documents")
+    } else if target == norm_path_key(&places.pictures) {
+        Some("pictures")
+    } else {
+        None
+    }
+}
+
+pub fn is_default_qa_path(places: &KnownPlaces, path: &std::path::Path) -> bool {
+    let target = norm_path_key(path);
+    if target.is_empty() {
+        return false;
+    }
+    [
+        &places.desktop,
+        &places.downloads,
+        &places.documents,
+        &places.pictures,
+        &places.music,
+        &places.videos,
+    ]
+    .iter()
+    .any(|p| target == norm_path_key(p))
+        || places.repos.as_ref().is_some_and(|r| target == norm_path_key(r))
+}
+
+pub fn is_pinned_in_quick_access(places: &KnownPlaces, settings: &crate::theme::AppSettings, path: &std::path::Path) -> bool {
+    let target = norm_path_key(path);
+    if target.is_empty() {
+        return false;
+    }
+    if settings.hidden_qa_paths.iter().any(|p| norm_path_key(p) == target) {
+        return false;
+    }
+    is_default_qa_path(places, path)
+        || settings.pinned_qa_paths.iter().any(|p| norm_path_key(p) == target)
+}
+
+pub fn is_pinned_in_sidebar(places: &KnownPlaces, settings: &crate::theme::AppSettings, path: &std::path::Path) -> bool {
+    let target = norm_path_key(path);
+    if target.is_empty() {
+        return false;
+    }
+    if let Some(def_id) = default_sidebar_id_for_path(places, path) {
+        !settings.hidden_sidebar_ids.iter().any(|id| id == def_id)
+            || settings.pinned_sidebar_paths.iter().any(|p| norm_path_key(p) == target)
+    } else {
+        settings.pinned_sidebar_paths.iter().any(|p| norm_path_key(p) == target)
+    }
+}
+
+pub fn pin_to_quick_access(places: &KnownPlaces, settings: &mut crate::theme::AppSettings, path: PathBuf) {
+    let target = norm_path_key(&path);
+    settings.hidden_qa_paths.retain(|p| norm_path_key(p) != target);
+    if is_default_qa_path(places, &path) {
+        settings.pinned_qa_paths.retain(|p| norm_path_key(p) != target);
+    } else if !settings.pinned_qa_paths.iter().any(|p| norm_path_key(p) == target) {
+        settings.pinned_qa_paths.push(path);
+    }
+}
+
+pub fn unpin_from_quick_access(places: &KnownPlaces, settings: &mut crate::theme::AppSettings, path: PathBuf) {
+    let target = norm_path_key(&path);
+    settings.pinned_qa_paths.retain(|p| norm_path_key(p) != target);
+    if is_default_qa_path(places, &path)
+        && !settings.hidden_qa_paths.iter().any(|p| norm_path_key(p) == target)
+    {
+        settings.hidden_qa_paths.push(path);
+    }
+}
+
+pub fn pin_to_sidebar(places: &KnownPlaces, settings: &mut crate::theme::AppSettings, path: PathBuf) {
+    let target = norm_path_key(&path);
+    if let Some(def_id) = default_sidebar_id_for_path(places, &path) {
+        settings.hidden_sidebar_ids.retain(|id| id != def_id);
+        settings.pinned_sidebar_paths.retain(|p| norm_path_key(p) != target);
+    } else if !settings.pinned_sidebar_paths.iter().any(|p| norm_path_key(p) == target) {
+        settings.pinned_sidebar_paths.push(path);
+    }
+}
+
+pub fn remove_from_sidebar(settings: &mut crate::theme::AppSettings, id: String, path: Option<PathBuf>) {
+    if let Some(p) = path {
+        let target = norm_path_key(&p);
+        settings.pinned_sidebar_paths.retain(|x| norm_path_key(x) != target);
+    }
+    if !id.starts_with("pin-sb-") && id != "home" && !settings.hidden_sidebar_ids.contains(&id) {
+        settings.hidden_sidebar_ids.push(id);
+    }
+}
+
+pub fn build_sidebar_groups(places: &KnownPlaces, settings: &crate::theme::AppSettings) -> Vec<(&'static str, Vec<SidebarItem>)> {
+    use crate::theme::icons;
+    let repinned_defaults: std::collections::HashSet<&'static str> = settings
+        .pinned_sidebar_paths
+        .iter()
+        .filter_map(|p| default_sidebar_id_for_path(places, p))
+        .collect();
+    let is_hidden = |id: &str| {
+        !repinned_defaults.contains(id) && settings.hidden_sidebar_ids.iter().any(|h| h == id)
+    };
+
+    let mut pinned = Vec::new();
+    for item in [
+        SidebarItem {
+            id: "home".into(),
+            label: "Home".into(),
+            icon: icons::HOME,
+            indent: false,
+            dot_color: None,
+            target: SidebarTarget::Home,
+        },
+        SidebarItem {
+            id: "desktop".into(),
+            label: "Desktop".into(),
+            icon: icons::MONITOR,
+            indent: false,
+            dot_color: None,
+            target: SidebarTarget::Path(places.desktop.clone()),
+        },
+        SidebarItem {
+            id: "downloads".into(),
+            label: "Downloads".into(),
+            icon: icons::DOWNLOAD,
+            indent: false,
+            dot_color: None,
+            target: SidebarTarget::Path(places.downloads.clone()),
+        },
+        SidebarItem {
+            id: "documents".into(),
+            label: "Documents".into(),
+            icon: icons::DOCUMENT,
+            indent: false,
+            dot_color: None,
+            target: SidebarTarget::Path(places.documents.clone()),
+        },
+        SidebarItem {
+            id: "pictures".into(),
+            label: "Pictures".into(),
+            icon: icons::IMAGE,
+            indent: false,
+            dot_color: None,
+            target: SidebarTarget::Path(places.pictures.clone()),
+        },
+        SidebarItem {
+            id: "trash".into(),
+            label: "Recycle Bin".into(),
+            icon: icons::TRASH,
+            indent: false,
+            dot_color: None,
+            target: SidebarTarget::RecycleBin,
+        },
+    ] {
+        if item.id == "home" || !is_hidden(&item.id) {
+            pinned.push(item);
+        }
+    }
+    for (idx, p) in settings.pinned_sidebar_paths.iter().enumerate() {
+        if default_sidebar_id_for_path(places, p).is_some() {
+            continue;
+        }
+        if p.is_dir() {
+            let label = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| p.to_string_lossy().to_string());
+            pinned.push(SidebarItem {
+                id: format!("pin-sb-{idx}"),
+                label,
+                icon: icons::FOLDER,
+                indent: false,
+                dot_color: None,
+                target: SidebarTarget::Path(p.clone()),
+            });
+        }
+    }
+
+    let cloud_paths: std::collections::HashSet<String> = places
+        .cloud_drives
+        .iter()
+        .filter(|c| !c.path.as_os_str().is_empty())
+        .map(|c| c.path.to_string_lossy().trim_end_matches('\\').to_ascii_lowercase())
+        .collect();
+
+    let mut drives: Vec<SidebarItem> = places
+        .drives
+        .iter()
+        .filter(|d| {
+            let norm = d.path.to_string_lossy().trim_end_matches('\\').to_ascii_lowercase();
+            let is_cloud_mount = cloud_paths.contains(&norm)
+                || d.label.to_ascii_lowercase().starts_with("google drive");
+            !is_cloud_mount && !is_hidden(&d.id)
+        })
+        .map(|d| SidebarItem {
+            id: d.id.clone(),
+            label: d.label.clone(),
+            icon: icons::DRIVE,
+            indent: false,
+            dot_color: None,
+            target: SidebarTarget::Path(d.path.clone()),
+        })
+        .collect();
+
+    for (idx, info) in places.cloud_drives.iter().enumerate() {
+        let id = format!("cloud-{idx}");
+        if !is_hidden(&id) {
+            let clean_label = info
+                .name
+                .split(" (")
+                .next()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&info.name)
+                .to_string();
+            let target = if let Some(ref exe) = info.launch_exe {
+                if !info.path.is_dir() {
+                    SidebarTarget::LaunchCloud {
+                        name: clean_label.clone(),
+                        provider: info.provider,
+                        exe: exe.clone(),
+                    }
+                } else {
+                    SidebarTarget::Path(info.path.clone())
+                }
+            } else {
+                SidebarTarget::Path(info.path.clone())
+            };
+            drives.push(SidebarItem {
+                id,
+                label: clean_label,
+                icon: icons::CLOUD,
+                indent: false,
+                dot_color: None,
+                target,
+            });
+        }
+    }
+    if !is_hidden("cloud") {
+        drives.push(SidebarItem {
+            id: "cloud".into(),
+            label: "Cloud Drives".into(),
+            icon: icons::CLOUD,
+            indent: false,
+            dot_color: None,
+            target: SidebarTarget::CloudRoot,
+        });
+    }
+    if !is_hidden("network") {
+        drives.push(SidebarItem {
+            id: "network".into(),
+            label: "Network".into(),
+            icon: icons::GLOBE,
+            indent: false,
+            dot_color: None,
+            target: SidebarTarget::Network,
+        });
+    }
+
+    let tags = FileTag::ALL
+        .iter()
+        .map(|&t| SidebarItem {
+            id: format!("tag-{}", t.name().to_ascii_lowercase()),
+            label: t.name().into(),
+            icon: icons::TAG,
+            indent: false,
+            dot_color: Some(t.color()),
+            target: SidebarTarget::Tag(t),
+        })
+        .collect();
+
+    vec![
+        ("", pinned),
+        ("DRIVES", drives),
+        ("TAGS", tags),
+    ]
+}
