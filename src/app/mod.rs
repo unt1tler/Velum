@@ -113,16 +113,22 @@ impl VelumApp {
         let gfx = Renderer::new(win.hwnd, w_px, h_px, win.dpi).expect("Direct2D initialization failed");
 
         let places = discover_places();
+        let settings = theme::AppSettings::load();
         let cli_dir = std::env::args_os()
             .nth(1)
             .map(PathBuf::from)
             .filter(|p| p.is_dir());
-        let start_dir = cli_dir.unwrap_or_else(|| {
-            if places.downloads.is_dir() {
-                places.downloads.clone()
-            } else {
-                places.home.clone()
+        let saved_loc = settings.last_location.trim().to_string();
+        let start_dir = cli_dir.clone().unwrap_or_else(|| {
+            if !saved_loc.is_empty()
+                && !matches!(saved_loc.as_str(), "home" | "recycle" | "cloud" | "network")
+            {
+                let p = PathBuf::from(&saved_loc);
+                if p.is_dir() {
+                    return p;
+                }
             }
+            places.home.clone()
         });
         let docs_dir = if places.documents.is_dir() {
             places.documents.clone()
@@ -130,7 +136,6 @@ impl VelumApp {
             places.home.clone()
         };
 
-        let settings = theme::AppSettings::load();
         let sidebar_groups = build_sidebar_groups(&places, &settings);
         let fs = FsEngine::start();
         let shell_verbs = ShellVerbEngine::new();
@@ -268,9 +273,28 @@ impl VelumApp {
 
         app.preload_shell_icons();
         app.request_cloud_usage(false);
-        app.sync_sidebar_highlight(&start_dir);
-        app.apply_dir_sort_defaults(0, &start_dir, true);
-        app.load_pane_dir(0, start_dir, false);
+        if let Some(dir) = cli_dir {
+            app.sync_sidebar_highlight(&dir);
+            app.apply_dir_sort_defaults(0, &dir, true);
+            app.load_pane_dir(0, dir, false);
+        } else {
+            match saved_loc.as_str() {
+                "recycle" => app.load_recycle_bin_view(0, false),
+                "cloud" => app.load_cloud_view(0, false),
+                "network" => app.load_network_view(0, None),
+                "" | "home" => app.load_home_view(0, false),
+                other => {
+                    let p = PathBuf::from(other);
+                    if p.is_dir() {
+                        app.sync_sidebar_highlight(&p);
+                        app.apply_dir_sort_defaults(0, &p, true);
+                        app.load_pane_dir(0, p, false);
+                    } else {
+                        app.load_home_view(0, false);
+                    }
+                }
+            }
+        }
         if app.settings.open_tabs_in_dual_pane {
             app.dual_pane = true;
             app.load_home_view(1, false);
@@ -1031,6 +1055,7 @@ impl VelumApp {
                 tab.active_tag_view = None;
                 tab.title = "Cloud Drives".into();
             }
+            self.remember_last_location("cloud");
         }
     }
 
@@ -1169,6 +1194,13 @@ impl VelumApp {
         );
     }
 
+    fn remember_last_location(&mut self, loc: &str) {
+        if self.settings.last_location != loc {
+            self.settings.last_location = loc.to_string();
+            self.settings.save();
+        }
+    }
+
     fn navigate_to(&mut self, pane_idx: usize, dir: PathBuf, push_history: bool) {
         self.batch_rename = None;
         if !dir.is_dir() {
@@ -1226,6 +1258,10 @@ impl VelumApp {
         self.panes[pane_idx].network_container = None;
         if was_virtual {
             self.apply_dir_sort_defaults(pane_idx, &dir, true);
+        }
+        if pane_idx == 0 {
+            let s = dir.to_string_lossy().to_string();
+            self.remember_last_location(&s);
         }
         self.load_pane_dir(pane_idx, dir, true);
     }
@@ -1288,6 +1324,7 @@ impl VelumApp {
                 tab.active_tag_view = None;
                 tab.title = "Home".into();
             }
+            self.remember_last_location("home");
         }
     }
 
@@ -1340,6 +1377,7 @@ impl VelumApp {
                 tab.active_tag_view = None;
                 tab.title = "Recycle Bin".into();
             }
+            self.remember_last_location("recycle");
         }
     }
 
@@ -1379,6 +1417,9 @@ impl VelumApp {
                     .as_deref()
                     .map(|c| c.trim_start_matches('\\').to_string())
                     .unwrap_or_else(|| "Network".into());
+            }
+            if container.is_none() {
+                self.remember_last_location("network");
             }
         }
     }
@@ -4183,6 +4224,7 @@ impl VelumApp {
                     }
                 }
                 FsEvent::DirChanged { dir } => {
+                    self.fs.invalidate_search_index();
                     self.folder_sizes.remove(&dir);
                     self.folder_sizes.retain(|p, _| p.parent() != Some(dir.as_path()));
                     self.dir_non_empty.remove(&dir);

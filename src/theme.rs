@@ -379,6 +379,7 @@ pub struct AppSettings {
     pub hidden_sidebar_ids: Vec<String>,
     pub pinned_sidebar_paths: Vec<std::path::PathBuf>,
     pub saved_network_locations: Vec<String>,
+    pub last_location: String,
 }
 
 impl Default for AppSettings {
@@ -403,6 +404,7 @@ impl Default for AppSettings {
             hidden_sidebar_ids: Vec::new(),
             pinned_sidebar_paths: Vec::new(),
             saved_network_locations: Vec::new(),
+            last_location: "home".into(),
         }
     }
 }
@@ -444,6 +446,7 @@ impl AppSettings {
                     "hidden_sidebar_id" if !val.is_empty() => s.hidden_sidebar_ids.push(val.to_string()),
                     "pinned_sidebar_path" if !val.is_empty() => s.pinned_sidebar_paths.push(std::path::PathBuf::from(val)),
                     "saved_network" if !val.is_empty() => s.saved_network_locations.push(val.to_string()),
+                    "last_location" if !val.is_empty() => s.last_location = val.to_string(),
                     _ => {}
                 }
             }
@@ -500,6 +503,9 @@ impl AppSettings {
         }
         for net in &self.saved_network_locations {
             body.push_str(&format!("saved_network={}\n", sanitize(net)));
+        }
+        if !self.last_location.is_empty() {
+            body.push_str(&format!("last_location={}\n", sanitize(&self.last_location)));
         }
         let tmp = p.with_extension("ini.tmp");
         if std::fs::write(&tmp, body).is_ok() {
