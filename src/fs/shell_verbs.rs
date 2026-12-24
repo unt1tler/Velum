@@ -1,0 +1,974 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crossbeam_channel::{Sender, unbounded};
+use parking_lot::RwLock;
+use windows::Win32::Foundation::MAX_PATH;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey,
+    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+};
+use windows::Win32::UI::Shell::{
+    ECS_DISABLED, ECS_HIDDEN, ExtractIconExW, IExplorerCommand, IShellItem, IShellItemArray,
+    SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem, SHDefExtractIconW,
+    SHLoadIndirectString, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{HICON, SW_SHOWNORMAL};
+use windows::core::{GUID, PCWSTR, PWSTR, w};
+
+use crate::platform::{post_wake, to_wide_null};
+
+pub const VERB_DIR: u8 = 1 << 0;
+pub const VERB_BG: u8 = 1 << 1;
+pub const VERB_DRIVE: u8 = 1 << 2;
+pub const VERB_FILE: u8 = 1 << 3;
+
+#[derive(Clone, Debug)]
+pub enum ShellVerbTarget {
+    Directory(PathBuf),
+    Background(PathBuf),
+    Drive(PathBuf),
+    File(PathBuf),
+}
+
+impl ShellVerbTarget {
+    pub fn path(&self) -> &PathBuf {
+        match self {
+            Self::Directory(p) | Self::Background(p) | Self::Drive(p) | Self::File(p) => p,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ShellVerbHandler {
+    ExplorerCommand { clsid: GUID, fallback_exe: Option<PathBuf> },
+    RegistryCommand { template: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct ShellVerb {
+    pub id: String,
+    pub label: String,
+    pub icon_key: String,
+    pub icon_spec: Option<String>,
+    pub target_mask: u8,
+    pub extensions: Vec<String>,
+    pub handler: ShellVerbHandler,
+}
+
+enum WorkerCmd {
+    Invoke {
+        handler: ShellVerbHandler,
+        path: PathBuf,
+    },
+}
+
+pub struct ShellVerbEngine {
+    pub catalog: Arc<RwLock<Vec<ShellVerb>>>,
+    tx: Sender<WorkerCmd>,
+}
+
+impl ShellVerbEngine {
+    pub fn new() -> Self {
+        let catalog = Arc::new(RwLock::new(Vec::new()));
+        let (tx, rx) = unbounded::<WorkerCmd>();
+        let cat_bg = Arc::clone(&catalog);
+
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let discovered = discover_all_shell_verbs();
+            *cat_bg.write() = discovered;
+            post_wake();
+
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    WorkerCmd::Invoke { handler, path } => {
+                        invoke_verb_sta(&handler, &path);
+                    }
+                }
+            }
+        });
+
+        Self { catalog, tx }
+    }
+
+    pub fn invoke(&self, verb: &ShellVerb, path: PathBuf) {
+        let _ = self.tx.send(WorkerCmd::Invoke {
+            handler: verb.handler.clone(),
+            path,
+        });
+    }
+
+    pub fn verbs_for_target(&self, target: &ShellVerbTarget) -> Vec<ShellVerb> {
+        let guard = self.catalog.read();
+        let (need_mask, ext_lower) = match target {
+            ShellVerbTarget::Directory(_) => (VERB_DIR, None),
+            ShellVerbTarget::Background(_) => (VERB_BG, None),
+            ShellVerbTarget::Drive(_) => (VERB_DRIVE, None),
+            ShellVerbTarget::File(p) => (
+                VERB_FILE,
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| format!(".{}", e.to_ascii_lowercase())),
+            ),
+        };
+
+        let mut out: Vec<ShellVerb> = guard
+            .iter()
+            .filter(|v| {
+                if (v.target_mask & need_mask) == 0 {
+                    return false;
+                }
+                if need_mask == VERB_FILE && !v.extensions.is_empty() {
+                    return ext_lower
+                        .as_ref()
+                        .map(|ext| v.extensions.iter().any(|allowed| allowed == ext || allowed == "*"))
+                        .unwrap_or(false);
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        out.sort_by(|a, b| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()));
+        out.truncate(8);
+        out
+    }
+}
+
+fn discover_all_shell_verbs() -> Vec<ShellVerb> {
+    let mut map: HashMap<String, ShellVerb> = HashMap::new();
+
+    for verb in discover_packaged_explorer_verbs() {
+        merge_verb(&mut map, verb);
+    }
+
+    for verb in discover_registry_verbs() {
+        merge_verb(&mut map, verb);
+    }
+
+    let mut list: Vec<ShellVerb> = map.into_values().collect();
+    list.sort_by(|a, b| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()));
+    list
+}
+
+fn merge_verb(map: &mut HashMap<String, ShellVerb>, v: ShellVerb) {
+    let key = v.label.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    if let Some(existing) = map.get_mut(&key) {
+        existing.target_mask |= v.target_mask;
+        for ext in v.extensions {
+            if !existing.extensions.contains(&ext) {
+                existing.extensions.push(ext);
+            }
+        }
+        if existing.icon_spec.is_none() && v.icon_spec.is_some() {
+            existing.icon_spec = v.icon_spec;
+        }
+    } else {
+        map.insert(key, v);
+    }
+}
+
+struct PackagedDecl {
+    clsid: GUID,
+    clsid_str: String,
+    target_mask: u8,
+    extensions: Vec<String>,
+    fallback_logo: Option<PathBuf>,
+    fallback_exe: Option<PathBuf>,
+}
+
+fn discover_packaged_explorer_verbs() -> Vec<ShellVerb> {
+    let mut decls_by_clsid: HashMap<String, PackagedDecl> = HashMap::new();
+
+    unsafe {
+        let mut h_pkgs = HKEY::default();
+        let sub = w!("Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub, Some(0), KEY_READ, &mut h_pkgs).is_ok() {
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                if RegEnumKeyExW(
+                    h_pkgs,
+                    idx,
+                    Some(PWSTR(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                idx += 1;
+                let pkg_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                if let Some(root_str) = read_reg_string(
+                    HKEY_CURRENT_USER,
+                    &format!("Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages\\{pkg_name}"),
+                    "PackageRootFolder",
+                ) {
+                    let root = PathBuf::from(root_str);
+                    let manifest_path = {
+                        let p1 = root.join("AppxManifest.xml");
+                        if p1.is_file() {
+                            p1
+                        } else {
+                            Path::new("C:\\Program Files\\WindowsApps")
+                                .join(&pkg_name)
+                                .join("AppxManifest.xml")
+                        }
+                    };
+                    if let Ok(xml) = std::fs::read_to_string(&manifest_path) {
+                        if xml.contains("FileExplorerContextMenus") || xml.contains("fileExplorerContextMenus") {
+                            parse_appx_context_menus(&xml, &root, &mut decls_by_clsid);
+                        }
+                    }
+                }
+            }
+            let _ = RegCloseKey(h_pkgs);
+        }
+    }
+
+    let sample_dir = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32"));
+    let sample_drive = PathBuf::from("C:\\");
+    let sample_file = PathBuf::from("C:\\Windows\\System32\\notepad.exe");
+
+    let arr_dir = shell_item_array_for_path(&sample_dir);
+    let arr_drive = shell_item_array_for_path(&sample_drive);
+    let arr_file = shell_item_array_for_path(&sample_file);
+
+    let mut out = Vec::new();
+    for (_clsid_key, decl) in decls_by_clsid {
+        let Ok(cmd): Result<IExplorerCommand, _> = (unsafe { CoCreateInstance(&decl.clsid, None, CLSCTX_ALL) }) else {
+            continue;
+        };
+
+        let mut active_mask = 0u8;
+        let mut best_arr: Option<&IShellItemArray> = None;
+
+        if (decl.target_mask & VERB_DIR) != 0 {
+            if let Some(ref arr) = arr_dir {
+                if is_cmd_visible(&cmd, arr) {
+                    active_mask |= VERB_DIR;
+                    best_arr.get_or_insert(arr);
+                }
+            }
+        }
+        if (decl.target_mask & VERB_BG) != 0 {
+            if let Some(ref arr) = arr_dir {
+                if is_cmd_visible(&cmd, arr) {
+                    active_mask |= VERB_BG;
+                    best_arr.get_or_insert(arr);
+                }
+            }
+        }
+        if (decl.target_mask & VERB_DRIVE) != 0 {
+            if let Some(ref arr) = arr_drive {
+                if is_cmd_visible(&cmd, arr) {
+                    active_mask |= VERB_DRIVE;
+                    best_arr.get_or_insert(arr);
+                }
+            }
+        }
+        if (decl.target_mask & VERB_FILE) != 0 {
+            if !decl.extensions.is_empty() && !decl.extensions.iter().any(|e| e == "*") {
+                active_mask |= VERB_FILE;
+                if best_arr.is_none() {
+                    best_arr = arr_file.as_ref().or(arr_dir.as_ref());
+                }
+            } else if let Some(ref arr) = arr_file {
+                if is_cmd_visible(&cmd, arr) {
+                    active_mask |= VERB_FILE;
+                    best_arr.get_or_insert(arr);
+                }
+            }
+        }
+
+        if active_mask == 0 {
+            continue;
+        }
+
+        let probe_arr = best_arr.or(arr_dir.as_ref()).or(arr_file.as_ref());
+        let raw_title = get_cmd_title(&cmd, probe_arr);
+        let Some(title) = raw_title else {
+            continue;
+        };
+        let label = strip_mnemonic(&title);
+        if label.is_empty() || is_ignored_verb_label(&label) {
+            continue;
+        }
+
+        let mut icon_spec = get_cmd_icon(&cmd, probe_arr);
+        if icon_spec.is_none() {
+            icon_spec = decl
+                .fallback_logo
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| decl.fallback_exe.as_ref().map(|p| p.to_string_lossy().into_owned()));
+        }
+
+        let id = format!("pkg:{}", decl.clsid_str);
+        let icon_key = format!("verb:{id}");
+        out.push(ShellVerb {
+            id,
+            label,
+            icon_key,
+            icon_spec,
+            target_mask: active_mask,
+            extensions: decl.extensions,
+            handler: ShellVerbHandler::ExplorerCommand {
+                clsid: decl.clsid,
+                fallback_exe: decl.fallback_exe,
+            },
+        });
+    }
+
+    out
+}
+
+fn parse_appx_context_menus(
+    xml: &str,
+    root: &Path,
+    decls: &mut HashMap<String, PackagedDecl>,
+) {
+    let fallback_logo = extract_xml_tag_text(xml, "Logo")
+        .map(|rel| root.join(rel.replace('/', "\\")))
+        .filter(|p| p.is_file());
+    let fallback_exe = extract_xml_attr(xml, "<Application", "Executable")
+        .map(|rel| root.join(rel.replace('/', "\\")))
+        .filter(|p| p.is_file());
+
+    let mut rest = xml;
+    while let Some(it_pos) = find_tag_start(rest, "ItemType") {
+        let after_start = &rest[it_pos..];
+        let Some(tag_end) = after_start.find('>') else {
+            break;
+        };
+        let open_tag = &after_start[..tag_end];
+        let item_type = extract_attr(open_tag, "Type").unwrap_or_default();
+
+        let block = if open_tag.ends_with('/') {
+            rest = &after_start[tag_end + 1..];
+            continue;
+        } else if let Some(close_pos) = find_closing_tag(&after_start[tag_end + 1..], "ItemType") {
+            let inner = &after_start[tag_end + 1..tag_end + 1 + close_pos];
+            rest = &after_start[tag_end + 1 + close_pos..];
+            inner
+        } else {
+            rest = &after_start[tag_end + 1..];
+            continue;
+        };
+
+        let (mask, ext_opt) = match item_type.to_ascii_lowercase().as_str() {
+            "directory" | "folder" => (VERB_DIR, None),
+            "directory\\background" => (VERB_BG, None),
+            "drive" => (VERB_DRIVE, None),
+            "*" => (VERB_FILE, Some("*".to_string())),
+            other if other.starts_with('.') => (VERB_FILE, Some(other.to_string())),
+            _ => continue,
+        };
+
+        let mut v_rest = block;
+        while let Some(vp) = find_tag_start(v_rest, "Verb") {
+            let v_after = &v_rest[vp..];
+            let Some(v_end) = v_after.find('>') else {
+                break;
+            };
+            let v_tag = &v_after[..v_end];
+            if let Some(clsid_str) = extract_attr(v_tag, "Clsid") {
+                if let Some(guid) = parse_guid(&clsid_str) {
+                    let norm = clsid_str.trim().trim_matches(|c| c == '{' || c == '}').to_ascii_lowercase();
+                    let entry = decls.entry(norm.clone()).or_insert_with(|| PackagedDecl {
+                        clsid: guid,
+                        clsid_str: norm,
+                        target_mask: 0,
+                        extensions: Vec::new(),
+                        fallback_logo: fallback_logo.clone(),
+                        fallback_exe: fallback_exe.clone(),
+                    });
+                    entry.target_mask |= mask;
+                    if let Some(ref ext) = ext_opt {
+                        if !entry.extensions.contains(ext) {
+                            entry.extensions.push(ext.clone());
+                        }
+                    }
+                }
+            }
+            v_rest = &v_after[v_end + 1..];
+        }
+    }
+}
+
+fn find_tag_start(xml: &str, local_name: &str) -> Option<usize> {
+    let mut pos = 0usize;
+    while let Some(rel) = xml[pos..].find('<') {
+        let abs = pos + rel;
+        let after = &xml[abs + 1..];
+        if after.starts_with('/') || after.starts_with('!') || after.starts_with('?') {
+            pos = abs + 1;
+            continue;
+        }
+        let name_end = after
+            .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+            .unwrap_or(after.len());
+        let tag_name = &after[..name_end];
+        let local = tag_name.rsplit(':').next().unwrap_or(tag_name);
+        if local.eq_ignore_ascii_case(local_name) {
+            return Some(abs);
+        }
+        pos = abs + 1;
+    }
+    None
+}
+
+fn find_closing_tag(xml: &str, local_name: &str) -> Option<usize> {
+    let mut pos = 0usize;
+    while let Some(rel) = xml[pos..].find("</") {
+        let abs = pos + rel;
+        let after = &xml[abs + 2..];
+        let name_end = after
+            .find(|c: char| c.is_ascii_whitespace() || c == '>')
+            .unwrap_or(after.len());
+        let tag_name = &after[..name_end];
+        let local = tag_name.rsplit(':').next().unwrap_or(tag_name);
+        if local.eq_ignore_ascii_case(local_name) {
+            return Some(abs);
+        }
+        pos = abs + 2;
+    }
+    None
+}
+
+fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let mut rest = tag;
+    while let Some(eq) = rest.find('=') {
+        let before = rest[..eq].trim_end();
+        let name_start = before
+            .rfind(|c: char| c.is_ascii_whitespace() || c == '<')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let name = &before[name_start..];
+        let after = rest[eq + 1..].trim_start();
+        let quote = after.chars().next()?;
+        if quote == '"' || quote == '\'' {
+            let val_rest = &after[1..];
+            let end = val_rest.find(quote)?;
+            if name.eq_ignore_ascii_case(attr_name) {
+                return Some(val_rest[..end].to_string());
+            }
+            rest = &val_rest[end + 1..];
+        } else {
+            rest = after;
+        }
+    }
+    None
+}
+
+fn extract_xml_tag_text(xml: &str, local_name: &str) -> Option<String> {
+    let start = find_tag_start(xml, local_name)?;
+    let after = &xml[start..];
+    let gt = after.find('>')?;
+    let close = find_closing_tag(&after[gt + 1..], local_name)?;
+    Some(after[gt + 1..gt + 1 + close].trim().to_string())
+}
+
+fn extract_xml_attr(xml: &str, prefix: &str, attr_name: &str) -> Option<String> {
+    let pos = xml.find(prefix)?;
+    let end = xml[pos..].find('>')?;
+    extract_attr(&xml[pos..pos + end], attr_name)
+}
+
+fn discover_registry_verbs() -> Vec<ShellVerb> {
+    let sources: &[(&str, u8)] = &[
+        ("Directory\\shell", VERB_DIR),
+        ("Folder\\shell", VERB_DIR),
+        ("Directory\\Background\\shell", VERB_BG),
+        ("Drive\\shell", VERB_DRIVE),
+        ("*\\shell", VERB_FILE),
+    ];
+
+    let roots = [
+        (HKEY_CURRENT_USER, "Software\\Classes"),
+        (HKEY_LOCAL_MACHINE, "SOFTWARE\\Classes"),
+    ];
+
+    let mut out = Vec::new();
+    let mut seen_keys = HashSet::new();
+
+    for &(root_key, base_prefix) in &roots {
+        for &(sub_path, mask) in sources {
+            let full_shell = format!("{base_prefix}\\{sub_path}");
+            let full_w = to_wide_null(&full_shell);
+            unsafe {
+                let mut h_shell = HKEY::default();
+                if RegOpenKeyExW(root_key, PCWSTR(full_w.as_ptr()), Some(0), KEY_READ, &mut h_shell).is_err() {
+                    continue;
+                }
+                let mut idx = 0u32;
+                loop {
+                    let mut vbuf = [0u16; 256];
+                    let mut vlen = vbuf.len() as u32;
+                    if RegEnumKeyExW(
+                        h_shell,
+                        idx,
+                        Some(PWSTR(vbuf.as_mut_ptr())),
+                        &mut vlen,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    idx += 1;
+                    let verb_key = String::from_utf16_lossy(&vbuf[..vlen as usize]);
+                    if is_ignored_reg_key(&verb_key) {
+                        continue;
+                    }
+                    let verb_path = format!("{full_shell}\\{verb_key}");
+                    if has_reg_value(root_key, &verb_path, "Extended")
+                        || has_reg_value(root_key, &verb_path, "ProgrammaticAccessOnly")
+                        || has_reg_value(root_key, &verb_path, "LegacyDisable")
+                    {
+                        continue;
+                    }
+
+                    let Some(cmd_tpl) = read_reg_string(root_key, &format!("{verb_path}\\command"), "") else {
+                        continue;
+                    };
+                    if cmd_tpl.trim().is_empty() {
+                        continue;
+                    }
+
+                    let raw_lbl = read_reg_string(root_key, &verb_path, "MUIVerb")
+                        .or_else(|| read_reg_string(root_key, &verb_path, ""))
+                        .unwrap_or_else(|| verb_key.clone());
+                    let resolved = resolve_indirect_string(&raw_lbl);
+                    let label = strip_mnemonic(&resolved);
+                    if label.is_empty() || is_ignored_verb_label(&label) {
+                        continue;
+                    }
+
+                    let dedup_id = format!("reg:{}:{}", sub_path.to_ascii_lowercase(), label.to_ascii_lowercase());
+                    if !seen_keys.insert(dedup_id) {
+                        continue;
+                    }
+
+                    let icon_spec = read_reg_string(root_key, &verb_path, "Icon")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| first_exe_from_cmd(&cmd_tpl));
+
+                    let id = format!("reg:{sub_path}:{verb_key}");
+                    let icon_key = format!("verb:{id}");
+                    out.push(ShellVerb {
+                        id,
+                        label,
+                        icon_key,
+                        icon_spec,
+                        target_mask: mask,
+                        extensions: Vec::new(),
+                        handler: ShellVerbHandler::RegistryCommand { template: cmd_tpl },
+                    });
+                }
+                let _ = RegCloseKey(h_shell);
+            }
+        }
+    }
+
+    out
+}
+
+fn is_ignored_reg_key(k: &str) -> bool {
+    let l = k.to_ascii_lowercase();
+    matches!(
+        l.as_str(),
+        "open"
+            | "explore"
+            | "opennewprocess"
+            | "opennewtab"
+            | "opennewwindow"
+            | "find"
+            | "pintohome"
+            | "updateencryptionsettings"
+            | "cmd"
+            | "powershell"
+            | "shell"
+            | "opennew"
+            | "print"
+            | "printto"
+            | "runas"
+            | "runasuser"
+            | "properties"
+    ) || l.contains("bde")
+        || l.starts_with("change-")
+        || l.starts_with("resume-")
+        || l.starts_with("unlock-")
+}
+
+fn is_ignored_verb_label(lbl: &str) -> bool {
+    let l = lbl.trim().to_ascii_lowercase();
+    l.is_empty()
+        || l == "open"
+        || l == "shell"
+        || l == "play"
+        || l == "find"
+        || l == "pin to quick access"
+        || l == "open new tab"
+        || l == "open in new tab"
+        || l == "open in new window"
+        || l.starts_with("ms-resource:")
+}
+
+fn shell_item_array_for_path(path: &Path) -> Option<IShellItemArray> {
+    let wide = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        SHCreateShellItemArrayFromShellItem(&item).ok()
+    }
+}
+
+fn is_cmd_visible(cmd: &IExplorerCommand, arr: &IShellItemArray) -> bool {
+    unsafe {
+        let Ok(state) = cmd.GetState(arr, true) else {
+            return false;
+        };
+        (state & ECS_HIDDEN.0 as u32) == 0 && (state & ECS_DISABLED.0 as u32) == 0
+    }
+}
+
+fn get_cmd_title(cmd: &IExplorerCommand, arr: Option<&IShellItemArray>) -> Option<String> {
+    unsafe {
+        let pw: PWSTR = match arr {
+            Some(a) => cmd.GetTitle(a).ok()?,
+            None => cmd.GetTitle(None).ok()?,
+        };
+        if pw.is_null() {
+            return None;
+        }
+        let s = pw.to_string().ok();
+        CoTaskMemFree(Some(pw.0 as *const _));
+        s
+    }
+}
+
+fn get_cmd_icon(cmd: &IExplorerCommand, arr: Option<&IShellItemArray>) -> Option<String> {
+    unsafe {
+        let pw: PWSTR = match arr {
+            Some(a) => cmd.GetIcon(a).ok()?,
+            None => cmd.GetIcon(None).ok()?,
+        };
+        if pw.is_null() {
+            return None;
+        }
+        let s = pw.to_string().ok();
+        CoTaskMemFree(Some(pw.0 as *const _));
+        s.filter(|x| !x.trim().is_empty())
+    }
+}
+
+fn invoke_verb_sta(handler: &ShellVerbHandler, path: &Path) {
+    match handler {
+        ShellVerbHandler::ExplorerCommand { clsid, fallback_exe } => {
+            if let Some(arr) = shell_item_array_for_path(path) {
+                unsafe {
+                    if let Ok(cmd) = CoCreateInstance::<_, IExplorerCommand>(clsid, None, CLSCTX_ALL) {
+                        if cmd.Invoke(&arr, None).is_ok() {
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(exe) = fallback_exe {
+                launch_exe_with_path(exe, path);
+            }
+        }
+        ShellVerbHandler::RegistryCommand { template } => {
+            launch_registry_command(template, path);
+        }
+    }
+}
+
+fn launch_exe_with_path(exe: &Path, target: &Path) {
+    let exe_w = to_wide_null(&exe.to_string_lossy());
+    let arg_str = format!("\"{}\"", target.to_string_lossy());
+    let arg_w = to_wide_null(&arg_str);
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(arg_w.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn launch_registry_command(template: &str, target: &Path) {
+    let t_str = target.to_string_lossy();
+    let expanded = template
+        .replace("\"%1\"", &format!("\"{t_str}\""))
+        .replace("\"%V\"", &format!("\"{t_str}\""))
+        .replace("\"%v\"", &format!("\"{t_str}\""))
+        .replace("\"%L\"", &format!("\"{t_str}\""))
+        .replace("%1", &format!("\"{t_str}\""))
+        .replace("%V", &format!("\"{t_str}\""))
+        .replace("%v", &format!("\"{t_str}\""))
+        .replace("%L", &format!("\"{t_str}\""));
+
+    let (exe, args) = split_exe_and_args(&expanded);
+    if exe.is_empty() {
+        return;
+    }
+    let exe_w = to_wide_null(&exe);
+    let args_w = to_wide_null(&args);
+    let dir_str = if target.is_dir() {
+        target.to_string_lossy().into_owned()
+    } else {
+        target
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let dir_w = to_wide_null(&dir_str);
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(exe_w.as_ptr()),
+            if args.is_empty() { PCWSTR::null() } else { PCWSTR(args_w.as_ptr()) },
+            if dir_str.is_empty() { PCWSTR::null() } else { PCWSTR(dir_w.as_ptr()) },
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn split_exe_and_args(cmd: &str) -> (String, String) {
+    let s = cmd.trim();
+    if let Some(after_q) = s.strip_prefix('"') {
+        if let Some(end_q) = after_q.find('"') {
+            return (after_q[..end_q].to_string(), after_q[end_q + 1..].trim().to_string());
+        }
+    }
+    if let Some(sp) = s.find(' ') {
+        (s[..sp].to_string(), s[sp + 1..].trim().to_string())
+    } else {
+        (s.to_string(), String::new())
+    }
+}
+
+fn first_exe_from_cmd(cmd: &str) -> Option<String> {
+    let (exe, _) = split_exe_and_args(cmd);
+    let cleaned = exe.trim().trim_matches('"');
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+pub fn extract_icon_spec_hicon(spec: &str, size_px: u32) -> Option<HICON> {
+    let trimmed = spec.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (raw_path, idx) = if let Some((p, idx_str)) = trimmed.rsplit_once(',') {
+        if let Ok(n) = idx_str.trim().parse::<i32>() {
+            (p.trim().trim_matches('"'), n)
+        } else {
+            (trimmed, 0)
+        }
+    } else {
+        (trimmed, 0)
+    };
+
+    let norm_path = super::expand_env_vars(raw_path).replace('/', "\\");
+    let wide = to_wide_null(&norm_path);
+    let req_sz = size_px.clamp(16, 256);
+    unsafe {
+        let mut h_large = HICON::default();
+        let mut h_small = HICON::default();
+        if SHDefExtractIconW(
+            PCWSTR(wide.as_ptr()),
+            idx,
+            0,
+            Some(&mut h_large),
+            Some(&mut h_small),
+            req_sz,
+        )
+        .is_ok()
+            && !h_large.is_invalid()
+        {
+            if !h_small.is_invalid() {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_small);
+            }
+            return Some(h_large);
+        }
+
+        let count = ExtractIconExW(PCWSTR(wide.as_ptr()), idx, Some(&mut h_large), Some(&mut h_small), 1);
+        if count > 0 {
+            if !h_small.is_invalid() {
+                if !h_large.is_invalid() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_small);
+                    return Some(h_large);
+                }
+                return Some(h_small);
+            }
+            if !h_large.is_invalid() {
+                return Some(h_large);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_indirect_string(raw: &str) -> String {
+    if !raw.trim_start().starts_with('@') {
+        return raw.to_string();
+    }
+    let w_in = to_wide_null(raw.trim());
+    let mut out_buf = [0u16; MAX_PATH as usize];
+    unsafe {
+        if SHLoadIndirectString(PCWSTR(w_in.as_ptr()), &mut out_buf, None).is_ok() {
+            let len = out_buf.iter().position(|&c| c == 0).unwrap_or(out_buf.len());
+            let decoded = String::from_utf16_lossy(&out_buf[..len]);
+            if !decoded.trim().is_empty() {
+                return decoded;
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn strip_mnemonic(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            if chars.peek() == Some(&'&') {
+                out.push('&');
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn parse_guid(s: &str) -> Option<GUID> {
+    let hex: String = s
+        .trim()
+        .trim_matches(|c| c == '{' || c == '}')
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let data1 = u32::from_str_radix(&hex[0..8], 16).ok()?;
+    let data2 = u16::from_str_radix(&hex[8..12], 16).ok()?;
+    let data3 = u16::from_str_radix(&hex[12..16], 16).ok()?;
+    let mut data4 = [0u8; 8];
+    for i in 0..8 {
+        data4[i] = u8::from_str_radix(&hex[16 + i * 2..18 + i * 2], 16).ok()?;
+    }
+    Some(GUID::from_values(data1, data2, data3, data4))
+}
+
+fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    let sub_w = to_wide_null(subkey);
+    let val_w = to_wide_null(value_name);
+    let mut buf = [0u16; 512];
+    let mut bytes = (buf.len() * 2) as u32;
+    unsafe {
+        if RegGetValueW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            if value_name.is_empty() { PCWSTR::null() } else { PCWSTR(val_w.as_ptr()) },
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut bytes),
+        )
+        .is_ok()
+        {
+            let u16_len = ((bytes as usize) / 2).min(buf.len());
+            let end = buf[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
+            let s = String::from_utf16_lossy(&buf[..end]);
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn has_reg_value(root: HKEY, subkey: &str, value_name: &str) -> bool {
+    let sub_w = to_wide_null(subkey);
+    let val_w = to_wide_null(value_name);
+    unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            PCWSTR(val_w.as_ptr()),
+            windows::Win32::System::Registry::RRF_RT_ANY,
+            None,
+            None,
+            None,
+        )
+        .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_appx_context_menus_and_strips_mnemonics() {
+        let xml = r#"
+<Package>
+  <Properties><Logo>resources\logo.png</Logo></Properties>
+  <Extensions>
+    <desktop4:FileExplorerContextMenus>
+      <desktop4:ItemType Type="Directory">
+        <desktop4:Verb Id="OpenWithZed" Clsid="6a1f6b13-3b82-48a1-9e06-7bb0a6d0bffd" />
+      </desktop4:ItemType>
+      <desktop4:ItemType Type="*">
+        <desktop4:Verb Id="OpenWithZed" Clsid="6a1f6b13-3b82-48a1-9e06-7bb0a6d0bffd" />
+      </desktop4:ItemType>
+    </desktop4:FileExplorerContextMenus>
+  </Extensions>
+</Package>"#;
+        let mut map = HashMap::new();
+        parse_appx_context_menus(xml, Path::new("C:\\Fake"), &mut map);
+        let entry = map.get("6a1f6b13-3b82-48a1-9e06-7bb0a6d0bffd").expect("Zed CLSID parsed");
+        assert_eq!(entry.target_mask, VERB_DIR | VERB_FILE);
+        assert_eq!(entry.extensions, vec!["*"]);
+        assert_eq!(strip_mnemonic("Open w&ith Z&ed"), "Open with Zed");
+        assert_eq!(strip_mnemonic("Foo && Bar"), "Foo & Bar");
+
+        let (exe, args) = split_exe_and_args(r#""C:\Program Files\Git\git-bash.exe" --cd="C:\Repo""#);
+        assert_eq!(exe, r"C:\Program Files\Git\git-bash.exe");
+        assert_eq!(args, r#"--cd="C:\Repo""#);
+    }
+}

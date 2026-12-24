@@ -1,0 +1,3499 @@
+pub mod hash;
+pub mod ops;
+pub mod search;
+pub mod shell_new;
+pub mod shell_verbs;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use parking_lot::RwLock;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH, PROPERTYKEY, SIZE, WAIT_OBJECT_0};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::Graphics::Gdi::HBITMAP;
+use windows::Win32::NetworkManagement::WNet::{
+    NETRESOURCEW, RESOURCE_CONNECTED, RESOURCE_GLOBALNET, RESOURCE_REMEMBERED, RESOURCETYPE_DISK,
+    RESOURCEUSAGE_CONTAINER, RESOURCEUSAGE_NONE, WNetAddConnection2W, WNetCloseEnum,
+    WNetEnumResourceW, WNetOpenEnumW,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
+    FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
+    FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetFileAttributesW,
+    GetLogicalDriveStringsW, GetVolumeInformationW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    ReadDirectoryChangesW, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
+    STGM,
+};
+use windows::Win32::System::IO::GetOverlappedResult;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey,
+    RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW,
+};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects};
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_NetworkFolder, FOLDERID_RecycleBinFolder, IEnumShellItems, IShellItem,
+    IShellItem2, IShellItemImageFactory, IShellLinkW, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+    SHGSI_ICON, SHGSI_LARGEICON, SHGSI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList,
+    SHGetKnownFolderItem, SHGetStockIconInfo, SHIL_EXTRALARGE, SHIL_JUMBO, SHSTOCKICONID,
+    SHSTOCKICONINFO, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORADDRESSBAR,
+    SIID_DRIVEFIXED, SIID_FOLDER, SIID_RECYCLER, SIID_STUFFEDFOLDER, SIID_WORLD, SIIGBF_ICONONLY,
+    SIIGBF_RESIZETOFIT, SLGP_RAWPATH, ShellLink,
+};
+use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
+
+use crate::fs::search::now_unix_secs;
+use crate::platform::{post_wake, to_wide_null};
+use crate::theme::{self, Color};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    Folder,
+    Image,
+    Video,
+    Audio,
+    Code,
+    Document,
+    Sheet,
+    Pdf,
+    Archive,
+    App,
+    File,
+}
+
+impl FileKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Folder => "Folder",
+            Self::Image => "Image",
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Code => "Code",
+            Self::Document => "Document",
+            Self::Sheet => "Spreadsheet",
+            Self::Pdf => "PDF",
+            Self::Archive => "Archive",
+            Self::App => "Application",
+            Self::File => "File",
+        }
+    }
+
+    pub fn from_query_token(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "folder" | "dir" => Some(Self::Folder),
+            "image" | "img" | "photo" => Some(Self::Image),
+            "video" | "vid" => Some(Self::Video),
+            "audio" | "music" => Some(Self::Audio),
+            "code" | "src" => Some(Self::Code),
+            "doc" | "document" | "text" => Some(Self::Document),
+            "sheet" | "excel" | "csv" => Some(Self::Sheet),
+            "pdf" => Some(Self::Pdf),
+            "archive" | "zip" => Some(Self::Archive),
+            "app" | "exe" => Some(Self::App),
+            _ => None,
+        }
+    }
+
+    pub fn icon_glyph(self) -> &'static str {
+        match self {
+            Self::Folder => theme::icons::FOLDER,
+            Self::Image => theme::icons::IMAGE,
+            Self::Video => theme::icons::VIDEO,
+            Self::Audio => theme::icons::AUDIO,
+            Self::Code => theme::icons::CODE,
+            Self::Document | Self::Pdf => theme::icons::DOCUMENT,
+            Self::Sheet => theme::icons::LIST,
+            Self::Archive => theme::icons::ARCHIVE,
+            Self::App => theme::icons::COMMAND,
+            Self::File => theme::icons::FILE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileTag {
+    Important,
+    Work,
+    Personal,
+    Urgent,
+    Archive,
+}
+
+impl FileTag {
+    pub const ALL: [FileTag; 5] = [
+        FileTag::Important,
+        FileTag::Work,
+        FileTag::Personal,
+        FileTag::Urgent,
+        FileTag::Archive,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Important => "Important",
+            Self::Work => "Work",
+            Self::Personal => "Personal",
+            Self::Urgent => "Urgent",
+            Self::Archive => "Archive",
+        }
+    }
+
+    pub fn color(self) -> Color {
+        match self {
+            Self::Important => theme::ACCENT_RED,
+            Self::Work => theme::ACCENT_CYAN,
+            Self::Personal => theme::ACCENT_GREEN,
+            Self::Urgent => theme::ACCENT_AMBER,
+            Self::Archive => theme::ACCENT_PURPLE,
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "important" | "red" => Some(Self::Important),
+            "work" | "blue" | "cyan" => Some(Self::Work),
+            "personal" | "green" => Some(Self::Personal),
+            "urgent" | "yellow" | "amber" => Some(Self::Urgent),
+            "archive" | "purple" => Some(Self::Archive),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CloudSyncState {
+    None,
+    OnlineOnly,
+    LocallyAvailable,
+    AlwaysLocal,
+}
+
+impl CloudSyncState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::OnlineOnly => "Available online only",
+            Self::LocallyAvailable => "Available on this device",
+            Self::AlwaysLocal => "Always keep on this device",
+        }
+    }
+
+    pub fn from_attrs(attrs: u32) -> Self {
+        const ATTR_OFFLINE: u32 = 0x0000_1000;
+        const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const ATTR_PINNED: u32 = 0x0008_0000;
+        const ATTR_UNPINNED: u32 = 0x0010_0000;
+        const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+        if (attrs & (ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN | ATTR_OFFLINE)) != 0 {
+            Self::OnlineOnly
+        } else if (attrs & ATTR_PINNED) != 0 {
+            Self::AlwaysLocal
+        } else if (attrs & ATTR_UNPINNED) != 0 {
+            Self::LocallyAvailable
+        } else {
+            Self::None
+        }
+    }
+}
+
+pub fn file_cloud_state(path: &Path) -> CloudSyncState {
+    let wide = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let attrs = GetFileAttributesW(PCWSTR(wide.as_ptr()));
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            CloudSyncState::None
+        } else {
+            CloudSyncState::from_attrs(attrs)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CloudProvider {
+    OneDrive,
+    GoogleDrive,
+    ICloud,
+    Dropbox,
+    Box,
+    Mega,
+    Nextcloud,
+    OwnCloud,
+    PCloud,
+    ProtonDrive,
+    SynologyDrive,
+    Other,
+}
+
+impl CloudProvider {
+    pub fn from_name(name: &str) -> Self {
+        let l = name.to_ascii_lowercase();
+        if l.contains("onedrive") {
+            Self::OneDrive
+        } else if l.contains("google") {
+            Self::GoogleDrive
+        } else if l.contains("icloud") {
+            Self::ICloud
+        } else if l.contains("dropbox") {
+            Self::Dropbox
+        } else if l == "box" || l.starts_with("box ") {
+            Self::Box
+        } else if l.contains("mega") {
+            Self::Mega
+        } else if l.contains("nextcloud") {
+            Self::Nextcloud
+        } else if l.contains("owncloud") {
+            Self::OwnCloud
+        } else if l.contains("pcloud") {
+            Self::PCloud
+        } else if l.contains("proton") {
+            Self::ProtonDrive
+        } else if l.contains("synology") {
+            Self::SynologyDrive
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CloudDriveInfo {
+    pub name: String,
+    pub provider: CloudProvider,
+    pub path: PathBuf,
+    pub account_label: Option<String>,
+    pub icon_spec: Option<String>,
+    pub is_sync_root: bool,
+    pub is_virtual_drive: bool,
+    pub launch_exe: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub display_rel: String,
+    pub is_dir: bool,
+    pub is_hidden: bool,
+    pub is_reparse: bool,
+    pub size: u64,
+    pub modified_unix: u64,
+    pub modified_label: String,
+    pub size_label: String,
+    pub kind: FileKind,
+    pub ext: String,
+    pub tag: Option<FileTag>,
+    pub cloud_state: CloudSyncState,
+}
+
+#[derive(Clone, Debug)]
+pub struct DriveInfo {
+    pub id: String,
+    pub label: String,
+    pub path: PathBuf,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct KnownPlaces {
+    pub home: PathBuf,
+    pub desktop: PathBuf,
+    pub downloads: PathBuf,
+    pub documents: PathBuf,
+    pub pictures: PathBuf,
+    pub music: PathBuf,
+    pub videos: PathBuf,
+    pub repos: Option<PathBuf>,
+    pub cloud_drives: Vec<CloudDriveInfo>,
+    pub drives: Vec<DriveInfo>,
+}
+
+pub fn discover_places() -> KnownPlaces {
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\"));
+    let desktop = home.join("Desktop");
+    let downloads = home.join("Downloads");
+    let documents = home.join("Documents");
+    let pictures = home.join("Pictures");
+    let music = home.join("Music");
+    let videos = home.join("Videos");
+
+    let repos_candidates = [
+        home.join("repos"),
+        home.join("source").join("repos"),
+        documents.join("Projects"),
+        PathBuf::from("D:\\repos"),
+    ];
+    let repos = repos_candidates.into_iter().find(|p| p.is_dir());
+
+    let drives = enumerate_drives();
+    let cloud_drives = discover_cloud_drives(&home, &drives);
+
+    KnownPlaces {
+        home,
+        desktop,
+        downloads,
+        documents,
+        pictures,
+        music,
+        videos,
+        repos,
+        cloud_drives,
+        drives,
+    }
+}
+
+pub fn enumerate_drives() -> Vec<DriveInfo> {
+    let mut drives = Vec::new();
+    unsafe {
+        let mut buf = [0u16; 512];
+        let len = GetLogicalDriveStringsW(Some(&mut buf));
+        if len == 0 {
+            return drives;
+        }
+        let mut idx = 0usize;
+        let max = (len as usize).min(buf.len());
+        while idx < max && buf[idx] != 0 {
+            let end = buf[idx..max].iter().position(|&c| c == 0).unwrap_or(0);
+            if end == 0 {
+                break;
+            }
+            let root_str = String::from_utf16_lossy(&buf[idx..idx + end]);
+            let root_w = to_wide_null(&root_str);
+
+            let mut vol_name = [0u16; 128];
+            let ok = GetVolumeInformationW(
+                PCWSTR(root_w.as_ptr()),
+                Some(&mut vol_name),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_ok();
+            let vol = if ok {
+                let vend = vol_name.iter().position(|&c| c == 0).unwrap_or(0);
+                String::from_utf16_lossy(&vol_name[..vend])
+            } else {
+                String::new()
+            };
+
+            let mut free_avail = 0u64;
+            let mut total = 0u64;
+            let _ = GetDiskFreeSpaceExW(
+                PCWSTR(root_w.as_ptr()),
+                Some(&mut free_avail),
+                Some(&mut total),
+                None,
+            );
+
+            let letter = root_str.trim_end_matches('\\');
+            let label = if vol.is_empty() {
+                format!("Local Disk ({letter})")
+            } else {
+                format!("{vol} ({letter})")
+            };
+            drives.push(DriveInfo {
+                id: format!("drive-{}", letter.to_ascii_lowercase()),
+                label,
+                path: PathBuf::from(&root_str),
+                free_bytes: free_avail,
+                total_bytes: total,
+            });
+
+            idx += end + 1;
+        }
+    }
+    drives
+}
+
+pub fn classify_extension(name: &str) -> FileKind {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg" | "tif" | "tiff" | "avif" => {
+            FileKind::Image
+        }
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "m4v" => FileKind::Video,
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => FileKind::Audio,
+        "rs" | "c" | "h" | "cpp" | "hpp" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java"
+        | "cs" | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "scss" | "sh"
+        | "ps1" | "bat" | "cmd" | "ahk" | "sql" | "zig" | "lua" | "md" => FileKind::Code,
+        "pdf" => FileKind::Pdf,
+        "xlsx" | "xls" | "csv" | "tsv" | "ods" => FileKind::Sheet,
+        "txt" | "doc" | "docx" | "rtf" | "odt" | "log" | "ini" | "cfg" | "conf" => FileKind::Document,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" | "bz2" => FileKind::Archive,
+        "exe" | "msi" | "appx" | "msix" | "lnk" => FileKind::App,
+        _ => FileKind::File,
+    }
+}
+
+pub fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.0} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else if b < TB {
+        format!("{:.2} GB", b / GB)
+    } else {
+        format!("{:.2} TB", b / TB)
+    }
+}
+
+pub fn format_drive_part(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        let tb = b / TB;
+        if tb >= 10.0 { format!("{tb:.0} TB") } else { format!("{tb:.2} TB") }
+    } else {
+        let gb = b / GB;
+        if gb >= 10.0 { format!("{gb:.0} GB") } else { format!("{gb:.1} GB") }
+    }
+}
+
+pub fn format_drive_space(free_bytes: u64, total_bytes: u64) -> String {
+    if total_bytes == 0 {
+        return "Ready".into();
+    }
+    format!("{} free of {}", format_drive_part(free_bytes), format_drive_part(total_bytes))
+}
+
+#[inline]
+fn filetime_to_unix(ft: FILETIME) -> u64 {
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    ticks.saturating_sub(116_444_736_000_000_000) / 10_000_000
+}
+
+pub fn format_local_date_parts(unix_secs: u64) -> (u16, u16, u16, u16, u16, u16) {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    unsafe {
+        let local = if unix_secs == 0 {
+            GetLocalTime()
+        } else {
+            let ticks = unix_secs.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+            let ft = FILETIME {
+                dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            };
+            let mut utc = SYSTEMTIME::default();
+            let mut loc = SYSTEMTIME::default();
+            if FileTimeToSystemTime(&ft, &mut utc).is_ok()
+                && SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).is_ok()
+            {
+                loc
+            } else {
+                GetLocalTime()
+            }
+        };
+        (local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond)
+    }
+}
+
+fn civil_days(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = m as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+pub fn format_relative_time(unix_secs: u64, now_secs: u64) -> String {
+    if unix_secs == 0 {
+        return String::new();
+    }
+    let diff = now_secs.saturating_sub(unix_secs);
+    let (ny, nm, nd, _, _, _) = format_local_date_parts(now_secs);
+    let (iy, im, id, _, _, _) = format_local_date_parts(unix_secs);
+    let day_diff = civil_days(ny as i32, nm as u32, nd as u32)
+        - civil_days(iy as i32, im as u32, id as u32);
+
+    if day_diff <= 0 {
+        if diff < 60 {
+            "Just now".into()
+        } else if diff < 3600 {
+            let m = diff / 60;
+            if m == 1 { "1 min ago".into() } else { format!("{m} mins ago") }
+        } else {
+            let h = diff / 3600;
+            if h == 1 { "1 hour ago".into() } else { format!("{h} hours ago") }
+        }
+    } else if day_diff == 1 {
+        "Yesterday".into()
+    } else if day_diff < 7 {
+        format!("{day_diff} days ago")
+    } else if diff < 30 * 86_400 {
+        let w = diff / (7 * 86_400);
+        if w == 1 { "1 week ago".into() } else { format!("{w} weeks ago") }
+    } else if diff < 365 * 86_400 {
+        let mo = diff / (30 * 86_400);
+        if mo == 1 { "1 month ago".into() } else { format!("{mo} months ago") }
+    } else {
+        let y = diff / (365 * 86_400);
+        if y == 1 { "1 year ago".into() } else { format!("{y} years ago") }
+    }
+}
+
+pub struct TagStore {
+    map: RwLock<HashMap<String, FileTag>>,
+    db_path: PathBuf,
+}
+
+impl TagStore {
+    pub fn load() -> Arc<Self> {
+        let db_path = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Velum")
+            .join("tags.tsv");
+        let mut map = HashMap::new();
+        if let Ok(content) = std::fs::read_to_string(&db_path) {
+            for line in content.lines() {
+                if let Some((path, tag_name)) = line.split_once('\t') {
+                    if let Some(tag) = FileTag::from_name(tag_name) {
+                        map.insert(path.to_ascii_lowercase(), tag);
+                    }
+                }
+            }
+        }
+        Arc::new(Self {
+            map: RwLock::new(map),
+            db_path,
+        })
+    }
+
+    pub fn get(&self, path: &Path) -> Option<FileTag> {
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        self.map.read().get(&key).copied()
+    }
+
+    pub fn set(&self, path: &Path, tag: Option<FileTag>) {
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        {
+            let mut w = self.map.write();
+            match tag {
+                Some(t) => {
+                    w.insert(key, t);
+                }
+                None => {
+                    w.remove(&key);
+                }
+            }
+        }
+        let ads = format!("{}:velum.tag", path.to_string_lossy());
+        match tag {
+            Some(t) => {
+                let _ = std::fs::write(&ads, t.name().as_bytes());
+            }
+            None => {
+                let _ = std::fs::remove_file(&ads);
+            }
+        }
+        self.save_db();
+    }
+
+    pub fn tagged_paths(&self, tag: FileTag) -> Vec<PathBuf> {
+        self.map
+            .read()
+            .iter()
+            .filter_map(|(k, &v)| if v == tag { Some(PathBuf::from(k)) } else { None })
+            .collect()
+    }
+
+    fn save_db(&self) {
+        if let Some(parent) = self.db_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let guard = self.map.read();
+        let mut out = String::new();
+        for (k, v) in guard.iter() {
+            out.push_str(k);
+            out.push('\t');
+            out.push_str(v.name());
+            out.push('\n');
+        }
+        let _ = std::fs::write(&self.db_path, out);
+    }
+}
+
+pub fn scan_directory_raw(dir: &Path, show_hidden: bool) -> Vec<FileEntry> {
+    let mut entries = Vec::with_capacity(64);
+    let mut pattern = dir.to_string_lossy().to_string();
+    if !pattern.ends_with('\\') && !pattern.ends_with('/') {
+        pattern.push('\\');
+    }
+    pattern.push('*');
+    let wide = to_wide_null(&pattern);
+    let now = search::now_unix_secs();
+
+    unsafe {
+        let mut data = WIN32_FIND_DATAW::default();
+        let handle = FindFirstFileExW(
+            PCWSTR(wide.as_ptr()),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        );
+        let Ok(handle) = handle else {
+            return entries;
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return entries;
+        }
+
+        loop {
+            let end = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+            let name = String::from_utf16_lossy(&data.cFileName[..end]);
+            if name != "." && name != ".." {
+                let attrs = data.dwFileAttributes;
+                let is_hidden = (attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0;
+                if show_hidden || !is_hidden {
+                    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                    let size = if is_dir {
+                        0
+                    } else {
+                        ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+                    };
+                    let modified_unix = filetime_to_unix(data.ftLastWriteTime);
+                    let ext = if is_dir {
+                        String::new()
+                    } else {
+                        Path::new(&name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default()
+                    };
+                    let kind = if is_dir {
+                        FileKind::Folder
+                    } else {
+                        classify_extension(&name)
+                    };
+                    let full_path = dir.join(&name);
+                    entries.push(FileEntry {
+                        display_rel: name.clone(),
+                        name,
+                        path: full_path,
+                        is_dir,
+                        is_hidden,
+                        is_reparse,
+                        size,
+                        modified_unix,
+                        modified_label: format_relative_time(modified_unix, now),
+                        size_label: if is_dir { String::new() } else { format_size(size) },
+                        kind,
+                        ext,
+                        tag: None,
+                        cloud_state: CloudSyncState::from_attrs(attrs),
+                    });
+                }
+            }
+            if FindNextFileW(handle, &mut data).is_err() {
+                break;
+            }
+        }
+        let _ = FindClose(handle);
+    }
+    entries
+}
+
+pub fn scan_directory_with_tags(dir: &Path, show_hidden: bool, tags: &TagStore) -> Vec<FileEntry> {
+    let mut entries = scan_directory_raw(dir, show_hidden);
+    for e in &mut entries {
+        e.tag = tags.get(&e.path);
+    }
+    entries
+}
+
+#[derive(Clone, Debug)]
+pub enum QuickPreviewData {
+    Text {
+        path: PathBuf,
+        lines: Vec<String>,
+        total_bytes: u64,
+        truncated: bool,
+    },
+    Image {
+        path: PathBuf,
+        size_bytes: u64,
+    },
+    Pdf {
+        path: PathBuf,
+        page_count: u32,
+        preview_limit: u32,
+        page_aspects: Vec<f32>,
+    },
+    Archive {
+        path: PathBuf,
+        entries: Vec<hash::ZipEntryInfo>,
+        total_bytes: u64,
+    },
+    Folder {
+        path: PathBuf,
+        item_count: usize,
+        folder_count: usize,
+        file_count: usize,
+        direct_bytes: u64,
+    },
+    Binary {
+        path: PathBuf,
+        size_bytes: u64,
+        kind: FileKind,
+    },
+    CloudOnlineOnly {
+        path: PathBuf,
+        size_bytes: u64,
+        kind: FileKind,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum IconPayload {
+    Bitmap(isize),
+    Icon(isize),
+    File(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub enum IconRequest {
+    Path { key: String, path: PathBuf, size_px: i32 },
+    PathIconOnly { key: String, path: PathBuf, size_px: i32 },
+    ShellUri { key: String, uri: String, size_px: i32 },
+    Ext { key: String, ext: String, size_px: i32 },
+    Folder { key: String, size_px: i32, stuffed: bool },
+    DirProbeBatch { paths: Vec<PathBuf> },
+    RecycleBin { key: String },
+    Stock { key: String, kind: StockKind },
+    IconResource { key: String, spec: String },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum StockKind {
+    Folder,
+    Drive,
+    Network,
+    OneDrive,
+    Recycle,
+}
+
+pub enum FsEvent {
+    DirLoaded {
+        pane_id: usize,
+        gen_id: u64,
+        dir: PathBuf,
+        entries: Vec<FileEntry>,
+    },
+    SearchResults {
+        pane_id: usize,
+        gen_id: u64,
+        query: String,
+        entries: Vec<FileEntry>,
+    },
+    DirChanged {
+        dir: PathBuf,
+    },
+    PreviewLoaded {
+        gen_id: u64,
+        data: QuickPreviewData,
+    },
+    PdfPageLoaded {
+        gen_id: u64,
+        path: PathBuf,
+        page_idx: u32,
+        png_bytes: Vec<u8>,
+    },
+    HashComputed {
+        path: PathBuf,
+        sha256: String,
+    },
+    IconReady {
+        key: String,
+        payload: IconPayload,
+    },
+    DirOccupancy {
+        states: Vec<(PathBuf, bool)>,
+    },
+    FolderSizeReady {
+        path: PathBuf,
+        bytes: u64,
+        approx: bool,
+    },
+    NetworkLoaded {
+        pane_id: usize,
+        gen_id: u64,
+        container: Option<String>,
+        entries: Vec<FileEntry>,
+    },
+    HomeLoaded {
+        pane_id: usize,
+        gen_id: u64,
+        drives: Vec<DriveInfo>,
+        recent: Vec<FileEntry>,
+    },
+    RecycleBinLoaded {
+        pane_id: usize,
+        gen_id: u64,
+        entries: Vec<FileEntry>,
+    },
+    OpToast {
+        message: String,
+        refresh_dir: Option<PathBuf>,
+        select_path: Option<PathBuf>,
+    },
+}
+
+pub enum FsCommand {
+    LoadDir {
+        pane_id: usize,
+        gen_id: u64,
+        dir: PathBuf,
+        show_hidden: bool,
+    },
+    Search {
+        pane_id: usize,
+        gen_id: u64,
+        root: PathBuf,
+        raw_query: String,
+    },
+    WatchDir {
+        dir: PathBuf,
+    },
+    LoadPreview {
+        gen_id: u64,
+        path: PathBuf,
+        is_dir: bool,
+        kind: FileKind,
+    },
+    ComputeHash {
+        path: PathBuf,
+    },
+    HydrateCloudFile {
+        path: PathBuf,
+    },
+    LoadNetwork {
+        pane_id: usize,
+        gen_id: u64,
+        container: Option<String>,
+    },
+    LoadHome {
+        pane_id: usize,
+        gen_id: u64,
+        places: KnownPlaces,
+    },
+    LoadRecycleBin {
+        pane_id: usize,
+        gen_id: u64,
+    },
+    LoadIcon {
+        path: PathBuf,
+        size_px: i32,
+    },
+}
+
+enum PdfCommand {
+    OpenDoc { gen_id: u64, path: PathBuf },
+    RenderPage { gen_id: u64, path: PathBuf, page_idx: u32 },
+}
+
+pub struct FsEngine {
+    pub tx: Sender<FsCommand>,
+    pub rx: Receiver<FsEvent>,
+    pub tags: Arc<TagStore>,
+    pub scan_gen: Arc<[AtomicU64; 2]>,
+    pub search_gen: Arc<AtomicU64>,
+    pub preview_gen: Arc<AtomicU64>,
+    pub folder_size_gen: Arc<AtomicU64>,
+    watch_tx: Sender<PathBuf>,
+    icon_tx: Sender<IconRequest>,
+    folder_size_tx: Sender<(u64, Vec<PathBuf>)>,
+    pdf_tx: Sender<PdfCommand>,
+}
+
+impl FsEngine {
+    pub fn start() -> Self {
+        let (cmd_tx, cmd_rx) = unbounded::<FsCommand>();
+        let (evt_tx, evt_rx) = unbounded::<FsEvent>();
+        let (watch_tx, watch_rx) = unbounded::<PathBuf>();
+        let (icon_tx, icon_rx) = unbounded::<IconRequest>();
+        let (fsize_tx, fsize_rx) = unbounded::<(u64, Vec<PathBuf>)>();
+        let (pdf_tx, pdf_rx) = unbounded::<PdfCommand>();
+
+        let tags = TagStore::load();
+        let scan_gen = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let search_gen = Arc::new(AtomicU64::new(0));
+        let preview_gen = Arc::new(AtomicU64::new(0));
+        let folder_size_gen = Arc::new(AtomicU64::new(0));
+
+        {
+            let evt_tx = evt_tx.clone();
+            let tags = tags.clone();
+            let scan_gen = scan_gen.clone();
+            let search_gen = search_gen.clone();
+            let preview_gen = preview_gen.clone();
+            thread::spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        FsCommand::LoadDir {
+                            pane_id,
+                            gen_id,
+                            dir,
+                            show_hidden,
+                        } => {
+                            if scan_gen[pane_id.min(1)].load(Ordering::Relaxed) != gen_id {
+                                continue;
+                            }
+                            let entries = scan_directory_with_tags(&dir, show_hidden, &tags);
+                            let _ = evt_tx.send(FsEvent::DirLoaded {
+                                pane_id,
+                                gen_id,
+                                dir,
+                                entries,
+                            });
+                            post_wake();
+                        }
+                        FsCommand::Search {
+                            pane_id,
+                            gen_id,
+                            root,
+                            raw_query,
+                        } => {
+                            let parsed = search::parse_query(&raw_query);
+                            let search_root = parsed.scope_dir.clone().unwrap_or(root);
+                            let mut entries = search::recursive_search(
+                                &search_root,
+                                &parsed,
+                                gen_id,
+                                &search_gen,
+                                200,
+                            );
+                            for e in &mut entries {
+                                e.tag = tags.get(&e.path);
+                            }
+                            if search_gen.load(Ordering::Relaxed) == gen_id {
+                                let _ = evt_tx.send(FsEvent::SearchResults {
+                                    pane_id,
+                                    gen_id,
+                                    query: raw_query,
+                                    entries,
+                                });
+                                post_wake();
+                            }
+                        }
+                        FsCommand::WatchDir { .. } | FsCommand::LoadIcon { .. } => {}
+                        FsCommand::LoadPreview {
+                            gen_id,
+                            path,
+                            is_dir,
+                            kind,
+                        } => {
+                            if preview_gen.load(Ordering::Relaxed) != gen_id {
+                                continue;
+                            }
+                            let data = build_preview(&path, is_dir, kind);
+                            if preview_gen.load(Ordering::Relaxed) == gen_id {
+                                let _ = evt_tx.send(FsEvent::PreviewLoaded { gen_id, data });
+                                post_wake();
+                            }
+                        }
+                        FsCommand::ComputeHash { path } => {
+                            if let Ok(sha256) = hash::sha256_file(&path) {
+                                let _ = evt_tx.send(FsEvent::HashComputed { path, sha256 });
+                                post_wake();
+                            }
+                        }
+                        FsCommand::HydrateCloudFile { path } => {
+                            let refresh_dir = path.parent().map(|p| p.to_path_buf());
+                            let message = match ops::hydrate_cloud_file(&path) {
+                                Ok(()) => format!(
+                                    "Downloaded {}",
+                                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                                ),
+                                Err(e) => e,
+                            };
+                            let _ = evt_tx.send(FsEvent::OpToast {
+                                message,
+                                refresh_dir,
+                                select_path: Some(path),
+                            });
+                            post_wake();
+                        }
+                        FsCommand::LoadNetwork {
+                            pane_id,
+                            gen_id,
+                            container,
+                        } => {
+                            let pane_slot = pane_id.min(1);
+                            if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
+                                continue;
+                            }
+                            let entries = enumerate_network_resources(container.as_deref());
+                            if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                let _ = evt_tx.send(FsEvent::NetworkLoaded {
+                                    pane_id,
+                                    gen_id,
+                                    container: container.clone(),
+                                    entries: entries.clone(),
+                                });
+                                post_wake();
+                            }
+                            if container.is_none() && scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                let evt_tx_bg = evt_tx.clone();
+                                let scan_gen_bg = scan_gen.clone();
+                                thread::spawn(move || {
+                                    let mut full = entries;
+                                    let mut seen: HashSet<String> = full
+                                        .iter()
+                                        .map(|e| e.display_rel.to_ascii_lowercase())
+                                        .collect();
+                                    collect_shell_network_devices(&mut seen, &mut full);
+                                    if scan_gen_bg[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                        let _ = evt_tx_bg.send(FsEvent::NetworkLoaded {
+                                            pane_id,
+                                            gen_id,
+                                            container: None,
+                                            entries: full,
+                                        });
+                                        post_wake();
+                                    }
+                                });
+                            }
+                        }
+                        FsCommand::LoadHome {
+                            pane_id,
+                            gen_id,
+                            places,
+                        } => {
+                            let pane_slot = pane_id.min(1);
+                            if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
+                                continue;
+                            }
+                            let drives = enumerate_drives();
+                            let recent = scan_recent_files(&places, &tags);
+                            if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                let _ = evt_tx.send(FsEvent::HomeLoaded {
+                                    pane_id,
+                                    gen_id,
+                                    drives,
+                                    recent,
+                                });
+                                post_wake();
+                            }
+                        }
+                        FsCommand::LoadRecycleBin { pane_id, gen_id } => {
+                            let pane_slot = pane_id.min(1);
+                            if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
+                                continue;
+                            }
+                            let entries = enumerate_recycle_bin();
+                            if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                let _ = evt_tx.send(FsEvent::RecycleBinLoaded {
+                                    pane_id,
+                                    gen_id,
+                                    entries,
+                                });
+                                post_wake();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        for _ in 0..2 {
+            let icon_rx = icon_rx.clone();
+            let evt_tx = evt_tx.clone();
+            thread::spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                if let Some(h) = extract_folder_hicon(48, false) {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h);
+                    }
+                }
+                while let Ok(req) = icon_rx.recv() {
+                    match req {
+                        IconRequest::Path { key, path, size_px } => {
+                            if path.is_dir() && has_broken_desktop_ini_icon(&path) {
+                                if let Some(hicon) = extract_folder_hicon(size_px, false) {
+                                    let _ = evt_tx.send(FsEvent::IconReady {
+                                        key,
+                                        payload: IconPayload::Icon(hicon.0 as isize),
+                                    });
+                                    post_wake();
+                                }
+                            } else if let Some(hbmp) = extract_shell_thumbnail_opts(&path, size_px, false) {
+                                let _ = evt_tx.send(FsEvent::IconReady {
+                                    key,
+                                    payload: IconPayload::Bitmap(hbmp.0 as isize),
+                                });
+                                post_wake();
+                            }
+                        }
+                        IconRequest::PathIconOnly { key, path, size_px } => {
+                            if path.is_dir() && has_broken_desktop_ini_icon(&path) {
+                                if let Some(hicon) = extract_folder_hicon(size_px, false) {
+                                    let _ = evt_tx.send(FsEvent::IconReady {
+                                        key,
+                                        payload: IconPayload::Icon(hicon.0 as isize),
+                                    });
+                                    post_wake();
+                                }
+                            } else if let Some(hbmp) = extract_shell_thumbnail_opts(&path, size_px, true) {
+                                let _ = evt_tx.send(FsEvent::IconReady {
+                                    key,
+                                    payload: IconPayload::Bitmap(hbmp.0 as isize),
+                                });
+                                post_wake();
+                            }
+                        }
+                        IconRequest::ShellUri { key, uri, size_px } => {
+                            if let Some(hbmp) = extract_shell_uri_thumbnail(&uri, size_px) {
+                                let _ = evt_tx.send(FsEvent::IconReady {
+                                    key,
+                                    payload: IconPayload::Bitmap(hbmp.0 as isize),
+                                });
+                                post_wake();
+                            }
+                        }
+                        IconRequest::Ext { key, ext, size_px } => {
+                            if let Some(hicon) = extract_ext_hicon(&ext, size_px) {
+                                let _ = evt_tx.send(FsEvent::IconReady {
+                                    key,
+                                    payload: IconPayload::Icon(hicon.0 as isize),
+                                });
+                                post_wake();
+                            }
+                        }
+                        IconRequest::Folder { key, size_px, stuffed } => {
+                            if let Some(hicon) = extract_folder_hicon(size_px, stuffed) {
+                                let _ = evt_tx.send(FsEvent::IconReady {
+                                    key,
+                                    payload: IconPayload::Icon(hicon.0 as isize),
+                                });
+                                post_wake();
+                            }
+                        }
+                        IconRequest::DirProbeBatch { paths } => {
+                            let mut states = Vec::with_capacity(paths.len());
+                            for p in paths {
+                                let non_empty = std::fs::read_dir(&p)
+                                    .map(|mut it| it.next().is_some())
+                                    .unwrap_or(false);
+                                states.push((p, non_empty));
+                            }
+                            if !states.is_empty() {
+                                let _ = evt_tx.send(FsEvent::DirOccupancy { states });
+                                post_wake();
+                            }
+                        }
+                        IconRequest::RecycleBin { key } => {
+                            if let Some(hbmp) = extract_recycle_bin_thumbnail(256) {
+                                let _ = evt_tx.send(FsEvent::IconReady {
+                                    key,
+                                    payload: IconPayload::Bitmap(hbmp.0 as isize),
+                                });
+                                post_wake();
+                            } else if let Some(hicon) = extract_stock_hicon(SIID_RECYCLER, 256) {
+                                let _ = evt_tx.send(FsEvent::IconReady {
+                                    key,
+                                    payload: IconPayload::Icon(hicon.0 as isize),
+                                });
+                                post_wake();
+                            }
+                        }
+                        IconRequest::Stock { key, kind } => {
+                            match kind {
+                                StockKind::Network => {
+                                    if let Some(hicon) = shell_verbs::extract_icon_spec_hicon(
+                                        r"%SystemRoot%\System32\imageres.dll,-25",
+                                        256,
+                                    ) {
+                                        let _ = evt_tx.send(FsEvent::IconReady {
+                                            key,
+                                            payload: IconPayload::Icon(hicon.0 as isize),
+                                        });
+                                        post_wake();
+                                    } else if let Some(hbmp) = extract_shell_uri_thumbnail(
+                                        "shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
+                                        256,
+                                    ) {
+                                        let _ = evt_tx.send(FsEvent::IconReady {
+                                            key,
+                                            payload: IconPayload::Bitmap(hbmp.0 as isize),
+                                        });
+                                        post_wake();
+                                    } else if let Some(hicon) = extract_stock_hicon(SIID_WORLD, 256) {
+                                        let _ = evt_tx.send(FsEvent::IconReady {
+                                            key,
+                                            payload: IconPayload::Icon(hicon.0 as isize),
+                                        });
+                                        post_wake();
+                                    }
+                                }
+                                StockKind::OneDrive => {
+                                    if let Some(hicon) = shell_verbs::extract_icon_spec_hicon(
+                                        r"%SystemRoot%\System32\imageres.dll,-1043",
+                                        256,
+                                    )
+                                    .or_else(|| {
+                                        shell_verbs::extract_icon_spec_hicon(
+                                            r"%SystemRoot%\System32\OneDrive.ico",
+                                            64,
+                                        )
+                                    })
+                                    .or_else(|| {
+                                        shell_verbs::extract_icon_spec_hicon(
+                                            r"%SystemRoot%\System32\imageres.dll,-1040",
+                                            256,
+                                        )
+                                    }) {
+                                        let _ = evt_tx.send(FsEvent::IconReady {
+                                            key,
+                                            payload: IconPayload::Icon(hicon.0 as isize),
+                                        });
+                                        post_wake();
+                                    }
+                                }
+                                _ => {
+                                    let siid = match kind {
+                                        StockKind::Folder => SIID_FOLDER,
+                                        StockKind::Drive => SIID_DRIVEFIXED,
+                                        StockKind::Recycle => SIID_RECYCLER,
+                                        StockKind::Network | StockKind::OneDrive => SIID_WORLD,
+                                    };
+                                    if let Some(hicon) = extract_stock_hicon(siid, 256) {
+                                        let _ = evt_tx.send(FsEvent::IconReady {
+                                            key,
+                                            payload: IconPayload::Icon(hicon.0 as isize),
+                                        });
+                                        post_wake();
+                                    }
+                                }
+                            }
+                        }
+                        IconRequest::IconResource { key, spec } => {
+                            let expanded = expand_env_vars(spec.trim().trim_matches('"')).replace('/', "\\");
+                            let p = PathBuf::from(&expanded);
+                            let is_raster = p.extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp"))
+                                .unwrap_or(false);
+                            if is_raster && p.is_file() {
+                                let _ = evt_tx.send(FsEvent::IconReady {
+                                    key,
+                                    payload: IconPayload::File(p),
+                                });
+                                post_wake();
+                            } else if let Some(hicon) = shell_verbs::extract_icon_spec_hicon(&spec, 128) {
+                                let _ = evt_tx.send(FsEvent::IconReady {
+                                    key,
+                                    payload: IconPayload::Icon(hicon.0 as isize),
+                                });
+                                post_wake();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        {
+            let evt_tx = evt_tx.clone();
+            thread::spawn(move || run_watcher_loop(watch_rx, evt_tx));
+        }
+
+        {
+            let evt_tx = evt_tx.clone();
+            let fsize_gen = folder_size_gen.clone();
+            thread::spawn(move || {
+                while let Ok((gen_id, mut folders)) = fsize_rx.recv() {
+                    while let Ok((newer_gen, newer_folders)) = fsize_rx.try_recv() {
+                        if newer_gen >= gen_id {
+                            folders = newer_folders;
+                        }
+                    }
+                    let cur = fsize_gen.load(Ordering::Relaxed);
+                    for dir in folders {
+                        if fsize_gen.load(Ordering::Relaxed) != cur {
+                            break;
+                        }
+                        if let Some((bytes, approx)) = compute_folder_size_fast(&dir, cur, &fsize_gen) {
+                            let _ = evt_tx.send(FsEvent::FolderSizeReady {
+                                path: dir,
+                                bytes,
+                                approx,
+                            });
+                            post_wake();
+                        }
+                    }
+                }
+            });
+        }
+
+        {
+            let evt_tx = evt_tx.clone();
+            let preview_gen = preview_gen.clone();
+            thread::spawn(move || {
+                unsafe {
+                    let _ = windows::Win32::System::WinRT::RoInitialize(
+                        windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+                    );
+                }
+                let mut cached: Option<(PathBuf, windows::Data::Pdf::PdfDocument)> = None;
+                while let Ok(cmd) = pdf_rx.recv() {
+                    match cmd {
+                        PdfCommand::OpenDoc { gen_id, path } => {
+                            if preview_gen.load(Ordering::Relaxed) != gen_id {
+                                continue;
+                            }
+                            if let Some((doc, page_count, preview_limit, page_aspects)) = open_pdf_doc_winrt(&path) {
+                                if preview_gen.load(Ordering::Relaxed) != gen_id {
+                                    continue;
+                                }
+                                let _ = evt_tx.send(FsEvent::PreviewLoaded {
+                                    gen_id,
+                                    data: QuickPreviewData::Pdf {
+                                        path: path.clone(),
+                                        page_count,
+                                        preview_limit,
+                                        page_aspects,
+                                    },
+                                });
+                                post_wake();
+
+                                for idx in 0..preview_limit.min(2) {
+                                    if preview_gen.load(Ordering::Relaxed) != gen_id {
+                                        break;
+                                    }
+                                    if let Some(png_bytes) = render_pdf_doc_page(&doc, idx) {
+                                        let _ = evt_tx.send(FsEvent::PdfPageLoaded {
+                                            gen_id,
+                                            path: path.clone(),
+                                            page_idx: idx,
+                                            png_bytes,
+                                        });
+                                        post_wake();
+                                    }
+                                }
+                                cached = Some((path, doc));
+                            } else if preview_gen.load(Ordering::Relaxed) == gen_id {
+                                cached = None;
+                                let _ = evt_tx.send(FsEvent::PreviewLoaded {
+                                    gen_id,
+                                    data: QuickPreviewData::Pdf {
+                                        path,
+                                        page_count: 0,
+                                        preview_limit: 0,
+                                        page_aspects: Vec::new(),
+                                    },
+                                });
+                                post_wake();
+                            }
+                        }
+                        PdfCommand::RenderPage { gen_id, path, page_idx } => {
+                            if preview_gen.load(Ordering::Relaxed) != gen_id {
+                                continue;
+                            }
+                            let needs_open = cached.as_ref().map(|(p, _)| p != &path).unwrap_or(true);
+                            if needs_open {
+                                cached = open_pdf_doc_winrt(&path).map(|(d, _, _, _)| (path.clone(), d));
+                            }
+                            if let Some((ref cp, ref doc)) = cached {
+                                if cp == &path {
+                                    if let Some(png_bytes) = render_pdf_doc_page(doc, page_idx) {
+                                        if preview_gen.load(Ordering::Relaxed) == gen_id {
+                                            let _ = evt_tx.send(FsEvent::PdfPageLoaded {
+                                                gen_id,
+                                                path,
+                                                page_idx,
+                                                png_bytes,
+                                            });
+                                            post_wake();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                drop(cached);
+                unsafe {
+                    windows::Win32::System::WinRT::RoUninitialize();
+                }
+            });
+        }
+
+        Self {
+            tx: cmd_tx,
+            rx: evt_rx,
+            tags,
+            scan_gen,
+            search_gen,
+            preview_gen,
+            folder_size_gen,
+            watch_tx,
+            icon_tx,
+            folder_size_tx: fsize_tx,
+            pdf_tx,
+        }
+    }
+
+    pub fn request_dir(&self, pane_id: usize, dir: PathBuf, show_hidden: bool) -> u64 {
+        let gen_id = self.scan_gen[pane_id.min(1)].fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.watch_tx.send(dir.clone());
+        let _ = self.tx.send(FsCommand::LoadDir {
+            pane_id,
+            gen_id,
+            dir,
+            show_hidden,
+        });
+        gen_id
+    }
+
+    pub fn request_search(&self, pane_id: usize, root: PathBuf, raw_query: String) -> u64 {
+        let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.tx.send(FsCommand::Search {
+            pane_id,
+            gen_id,
+            root,
+            raw_query,
+        });
+        gen_id
+    }
+
+    pub fn request_preview(&self, path: PathBuf, is_dir: bool, kind: FileKind) -> u64 {
+        let gen_id = self.preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let is_pdf = !is_dir
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false);
+        if is_pdf && file_cloud_state(&path) != CloudSyncState::OnlineOnly {
+            let _ = self.pdf_tx.send(PdfCommand::OpenDoc { gen_id, path });
+        } else {
+            let _ = self.tx.send(FsCommand::LoadPreview {
+                gen_id,
+                path,
+                is_dir,
+                kind,
+            });
+        }
+        gen_id
+    }
+
+    pub fn request_hydrate_cloud(&self, path: PathBuf) {
+        let _ = self.tx.send(FsCommand::HydrateCloudFile { path });
+    }
+
+    pub fn request_pdf_page(&self, gen_id: u64, path: PathBuf, page_idx: u32) {
+        let _ = self.pdf_tx.send(PdfCommand::RenderPage { gen_id, path, page_idx });
+    }
+
+    pub fn request_hash(&self, path: PathBuf) {
+        let _ = self.tx.send(FsCommand::ComputeHash { path });
+    }
+
+    pub fn request_icon_req(&self, req: IconRequest) {
+        let _ = self.icon_tx.send(req);
+    }
+
+    pub fn request_folder_sizes(&self, folders: Vec<PathBuf>) {
+        let gen_id = self.folder_size_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.folder_size_tx.send((gen_id, folders));
+    }
+
+    pub fn request_network(&self, pane_id: usize, container: Option<String>) -> u64 {
+        let gen_id = self.scan_gen[pane_id.min(1)].fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.tx.send(FsCommand::LoadNetwork {
+            pane_id,
+            gen_id,
+            container,
+        });
+        gen_id
+    }
+
+    pub fn request_home(&self, pane_id: usize, places: KnownPlaces) -> u64 {
+        let gen_id = self.scan_gen[pane_id.min(1)].fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.tx.send(FsCommand::LoadHome {
+            pane_id,
+            gen_id,
+            places,
+        });
+        gen_id
+    }
+
+    pub fn request_recycle_bin(&self, pane_id: usize) -> u64 {
+        let gen_id = self.scan_gen[pane_id.min(1)].fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.tx.send(FsCommand::LoadRecycleBin { pane_id, gen_id });
+        gen_id
+    }
+}
+
+pub struct CloudProviderSpec {
+    pub name: &'static str,
+    pub info_url: &'static str,
+}
+
+pub const SUPPORTED_CLOUD_PROVIDERS: &[CloudProviderSpec] = &[
+    CloudProviderSpec { name: "OneDrive", info_url: "https://www.microsoft.com/en-us/microsoft-365/onedrive/download" },
+    CloudProviderSpec { name: "Google Drive", info_url: "https://www.google.com/drive/download" },
+    CloudProviderSpec { name: "iCloud", info_url: "https://support.apple.com/103232" },
+    CloudProviderSpec { name: "Box", info_url: "https://www.box.com/resources/downloads" },
+    CloudProviderSpec { name: "Dropbox", info_url: "https://www.dropbox.com/install" },
+    CloudProviderSpec { name: "Mega", info_url: "https://mega.io/desktop" },
+    CloudProviderSpec { name: "Nextcloud", info_url: "https://nextcloud.com/install" },
+    CloudProviderSpec { name: "Yandex", info_url: "https://360.yandex.com/disk/download" },
+    CloudProviderSpec { name: "Jottacloud", info_url: "https://www.jottacloud.com/download" },
+    CloudProviderSpec { name: "SynologyDrive", info_url: "https://www.synology.com/support/download" },
+    CloudProviderSpec { name: "pCloud Drive", info_url: "https://www.pcloud.com/download-free-online-cloud-file-storage.html" },
+    CloudProviderSpec { name: "Nutstore", info_url: "https://www.jianguoyun.com/s/downloads" },
+    CloudProviderSpec { name: "Seadrive", info_url: "https://www.seafile.com/en/download" },
+    CloudProviderSpec { name: "Autodesk", info_url: "https://drive.autodesk.com" },
+    CloudProviderSpec { name: "ownCloud", info_url: "https://owncloud.com/desktop-app" },
+    CloudProviderSpec { name: "Lucid Link", info_url: "https://www.lucidlink.com/download" },
+    CloudProviderSpec { name: "Infomaniak kDrive", info_url: "https://www.infomaniak.com/kdrive" },
+    CloudProviderSpec { name: "Proton Drive", info_url: "https://proton.me/drive/download" },
+    CloudProviderSpec { name: "MagentaCLOUD", info_url: "https://cloud.telekom-dienste.de/software-apps" },
+    CloudProviderSpec { name: "Sync.com", info_url: "https://www.sync.com/install/" },
+    CloudProviderSpec { name: "OX Drive", info_url: "https://files.community/docs/features/cloud-drives" },
+];
+
+fn is_onedrive_installed() -> bool {
+    let candidates = [
+        std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("Microsoft").join("OneDrive").join("OneDrive.exe")),
+        std::env::var_os("ProgramFiles").map(|b| PathBuf::from(b).join("Microsoft OneDrive").join("OneDrive.exe")),
+        std::env::var_os("ProgramFiles(x86)").map(|b| PathBuf::from(b).join("Microsoft OneDrive").join("OneDrive.exe")),
+    ];
+    candidates.into_iter().flatten().any(|p| p.is_file())
+}
+
+fn is_google_drive_installed() -> bool {
+    let exe_candidates = [
+        std::env::var_os("ProgramFiles").map(|b| PathBuf::from(b).join("Google").join("Drive File Stream")),
+        std::env::var_os("ProgramFiles(x86)").map(|b| PathBuf::from(b).join("Google").join("Drive File Stream")),
+        std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("Google").join("DriveFS")),
+    ];
+    if exe_candidates.into_iter().flatten().any(|p| p.is_dir()) {
+        return true;
+    }
+    unsafe {
+        for (root, key) in [
+            (HKEY_CURRENT_USER, w!("Software\\Google\\DriveFS")),
+            (HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Google\\DriveFS")),
+        ] {
+            let mut h = HKEY::default();
+            if RegOpenKeyExW(root, key, Some(0), KEY_READ, &mut h).is_ok() {
+                let _ = RegCloseKey(h);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn discover_google_drive_exe() -> Option<PathBuf> {
+    let mut best: Option<(String, PathBuf)> = None;
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        let Some(base) = std::env::var_os(env_key) else {
+            continue;
+        };
+        let stream_dir = PathBuf::from(base).join("Google").join("Drive File Stream");
+        let Ok(rd) = std::fs::read_dir(&stream_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let exe = p.join("GoogleDriveFS.exe");
+            if exe.is_file() {
+                let ver = entry.file_name().to_string_lossy().to_string();
+                if best.as_ref().is_none_or(|(b, _)| ver > *b) {
+                    best = Some((ver, exe));
+                }
+            }
+        }
+        let direct = stream_dir.join("GoogleDriveFS.exe");
+        if best.is_none() && direct.is_file() {
+            best = Some((String::new(), direct));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn is_google_drive_account_configured() -> bool {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return false;
+    };
+    let drivefs_dir = PathBuf::from(local).join("Google").join("DriveFS");
+    let Ok(rd) = std::fs::read_dir(&drivefs_dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.len() >= 10 && name.bytes().all(|b| b.is_ascii_digit()) {
+            let p = entry.path();
+            if p.join("enabled").exists() || p.join("metadata_sqlite_db").is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_dropbox_installed() -> bool {
+    let candidates = [
+        std::env::var_os("ProgramFiles(x86)").map(|b| PathBuf::from(b).join("Dropbox").join("Client").join("Dropbox.exe")),
+        std::env::var_os("ProgramFiles").map(|b| PathBuf::from(b).join("Dropbox").join("Client").join("Dropbox.exe")),
+        std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("Dropbox").join("Dropbox.exe")),
+    ];
+    candidates.into_iter().flatten().any(|p| p.is_file())
+}
+
+fn dir_has_google_drive_marker(p: &Path) -> bool {
+    p.join(".tmp.drivedownload").is_dir()
+        || p.join(".shortcut-targets-by-id").is_dir()
+        || p.join("My Drive").is_dir()
+}
+
+fn dir_has_real_entries(p: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(p) else {
+        return false;
+    };
+    for item in rd.flatten().take(8) {
+        let name = item.file_name().to_string_lossy().to_ascii_lowercase();
+        if name != "desktop.ini" && name != "thumbs.db" {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn discover_cloud_drives(home: &Path, drives: &[DriveInfo]) -> Vec<CloudDriveInfo> {
+    let mut cloud_drives: Vec<CloudDriveInfo> = Vec::new();
+    let push_unique = |list: &mut Vec<CloudDriveInfo>, info: CloudDriveInfo| {
+        if info.launch_exe.is_none() && !info.path.is_dir() {
+            return;
+        }
+        if info.launch_exe.is_some()
+            && list.iter().any(|e| e.provider == info.provider)
+        {
+            return;
+        }
+        if !info.path.as_os_str().is_empty() {
+            if let Some(existing) = list.iter_mut().find(|e| e.path.eq_ignore_ascii_case(&info.path)) {
+                if existing.account_label.is_none() && info.account_label.is_some() {
+                    existing.account_label = info.account_label;
+                }
+                if existing.icon_spec.is_none() && info.icon_spec.is_some() {
+                    existing.icon_spec = info.icon_spec;
+                }
+                existing.is_sync_root |= info.is_sync_root;
+                existing.is_virtual_drive |= info.is_virtual_drive;
+                return;
+            }
+        }
+        list.push(info);
+    };
+
+    let onedrive_installed = is_onedrive_installed();
+    let gdrive_installed = is_google_drive_installed();
+    let dropbox_installed = is_dropbox_installed();
+
+    let od_accounts = discover_onedrive_registry_folders();
+    for info in od_accounts {
+        push_unique(&mut cloud_drives, info);
+    }
+    if onedrive_installed {
+        for env_key in ["OneDrive", "OneDriveCommercial", "OneDriveConsumer"] {
+            if let Some(val) = std::env::var_os(env_key) {
+                let p = PathBuf::from(val);
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("OneDrive")
+                    .to_string();
+                push_unique(
+                    &mut cloud_drives,
+                    CloudDriveInfo {
+                        name,
+                        provider: CloudProvider::OneDrive,
+                        path: p,
+                        account_label: None,
+                        icon_spec: None,
+                        is_sync_root: true,
+                        is_virtual_drive: false,
+                        launch_exe: None,
+                    },
+                );
+            }
+        }
+    }
+
+    for info in discover_sync_root_manager() {
+        if info.provider == CloudProvider::OneDrive && !onedrive_installed && info.account_label.is_none() {
+            continue;
+        }
+        push_unique(&mut cloud_drives, info);
+    }
+
+    for p in discover_google_drive_mount() {
+        push_unique(
+            &mut cloud_drives,
+            CloudDriveInfo {
+                name: "Google Drive".to_string(),
+                provider: CloudProvider::GoogleDrive,
+                path: p,
+                account_label: None,
+                icon_spec: None,
+                is_sync_root: true,
+                is_virtual_drive: true,
+                launch_exe: None,
+            },
+        );
+    }
+
+    if dropbox_installed {
+        for base_env in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(base_env) {
+                let info_p = PathBuf::from(base).join("Dropbox").join("info.json");
+                if let Ok(text) = std::fs::read_to_string(info_p) {
+                    for p in parse_dropbox_info_paths(&text) {
+                        push_unique(
+                            &mut cloud_drives,
+                            CloudDriveInfo {
+                                name: "Dropbox".to_string(),
+                                provider: CloudProvider::Dropbox,
+                                path: p,
+                                account_label: None,
+                                icon_spec: None,
+                                is_sync_root: true,
+                                is_virtual_drive: false,
+                                launch_exe: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let appdata_p = PathBuf::from(appdata);
+        for (label, provider, rel_cfg) in [
+            ("Nextcloud", CloudProvider::Nextcloud, Path::new("Nextcloud").join("nextcloud.cfg")),
+            ("ownCloud", CloudProvider::OwnCloud, Path::new("ownCloud").join("owncloud.cfg")),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(appdata_p.join(rel_cfg)) {
+                for p in parse_sync_cfg_local_paths(&text) {
+                    push_unique(
+                        &mut cloud_drives,
+                        CloudDriveInfo {
+                            name: label.to_string(),
+                            provider,
+                            path: p,
+                            account_label: None,
+                            icon_spec: None,
+                            is_sync_root: false,
+                            is_virtual_drive: false,
+                            launch_exe: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let known_folders: &[(&str, &str)] = &[
+        ("Google Drive", "Google Drive"),
+        ("Google Drive", "My Drive"),
+        ("iCloud", "iCloudDrive"),
+        ("Box", "Box"),
+        ("Box", "Box Sync"),
+        ("Dropbox", "Dropbox"),
+        ("Mega", "MEGA"),
+        ("Mega", "MEGAsync"),
+        ("Nextcloud", "Nextcloud"),
+        ("Yandex", "YandexDisk"),
+        ("Yandex", "Yandex.Disk"),
+        ("Jottacloud", "Jottacloud"),
+        ("SynologyDrive", "SynologyDrive"),
+        ("pCloud Drive", "pCloudDrive"),
+        ("Nutstore", "Nutstore"),
+        ("Nutstore", "Nutstore Files"),
+        ("Seadrive", "SeaDrive"),
+        ("Autodesk", "ACCDocs"),
+        ("Autodesk", "Autodesk Docs"),
+        ("ownCloud", "ownCloud"),
+        ("Infomaniak kDrive", "kDrive"),
+        ("Proton Drive", "Proton Drive"),
+        ("Proton Drive", "ProtonDrive"),
+        ("MagentaCLOUD", "MagentaCLOUD"),
+        ("Sync.com", "Sync"),
+        ("OX Drive", "OX Drive"),
+    ];
+    for (display, rel) in known_folders {
+        let p = home.join(rel);
+        if !p.is_dir() {
+            continue;
+        }
+        let provider = CloudProvider::from_name(display);
+        let allowed = match provider {
+            CloudProvider::GoogleDrive => gdrive_installed || dir_has_google_drive_marker(&p),
+            CloudProvider::Dropbox => dropbox_installed || p.join(".dropbox").exists(),
+            _ => dir_has_real_entries(&p),
+        };
+        if allowed {
+            push_unique(
+                &mut cloud_drives,
+                CloudDriveInfo {
+                    name: (*display).to_string(),
+                    provider,
+                    path: p,
+                    account_label: None,
+                    icon_spec: None,
+                    is_sync_root: false,
+                    is_virtual_drive: false,
+                    launch_exe: None,
+                },
+            );
+        }
+    }
+
+    for d in drives {
+        let lower = d.label.to_ascii_lowercase();
+        let matched = if lower.contains("google drive") || dir_has_google_drive_marker(&d.path) {
+            Some(("Google Drive", CloudProvider::GoogleDrive))
+        } else if lower.contains("pcloud") {
+            Some(("pCloud Drive", CloudProvider::PCloud))
+        } else if lower.contains("seadrive") {
+            Some(("Seadrive", CloudProvider::Other))
+        } else if lower.contains("lucid") {
+            Some(("Lucid Link", CloudProvider::Other))
+        } else {
+            None
+        };
+        if let Some((name, provider)) = matched {
+            push_unique(
+                &mut cloud_drives,
+                CloudDriveInfo {
+                    name: name.to_string(),
+                    provider,
+                    path: d.path.clone(),
+                    account_label: None,
+                    icon_spec: None,
+                    is_sync_root: false,
+                    is_virtual_drive: true,
+                    launch_exe: None,
+                },
+            );
+        }
+    }
+
+    if !cloud_drives.iter().any(|c| c.provider == CloudProvider::GoogleDrive)
+        && is_google_drive_account_configured()
+    {
+        if let Some(exe) = discover_google_drive_exe() {
+            push_unique(
+                &mut cloud_drives,
+                CloudDriveInfo {
+                    name: "Google Drive".to_string(),
+                    provider: CloudProvider::GoogleDrive,
+                    path: PathBuf::new(),
+                    account_label: Some("Not running · Click to start".to_string()),
+                    icon_spec: None,
+                    is_sync_root: true,
+                    is_virtual_drive: true,
+                    launch_exe: Some(exe),
+                },
+            );
+        }
+    }
+
+    cloud_drives
+}
+
+trait PathEqAscii {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
+}
+
+impl PathEqAscii for PathBuf {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool {
+        self.to_string_lossy().eq_ignore_ascii_case(&other.to_string_lossy())
+    }
+}
+
+pub fn parse_dropbox_info_paths(json_text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut rest = json_text;
+    while let Some(idx) = rest.find("\"path\"") {
+        rest = &rest[idx + 6..];
+        let Some(colon) = rest.find(':') else { break };
+        rest = rest[colon + 1..].trim_start();
+        if let Some(after_q) = rest.strip_prefix('"') {
+            let mut raw = String::new();
+            let mut escaped = false;
+            let mut consumed = 0;
+            for ch in after_q.chars() {
+                consumed += ch.len_utf8();
+                if escaped {
+                    raw.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    break;
+                } else {
+                    raw.push(ch);
+                }
+            }
+            if !raw.is_empty() {
+                out.push(PathBuf::from(raw));
+            }
+            rest = &after_q[consumed..];
+        }
+    }
+    out
+}
+
+pub fn parse_sync_cfg_local_paths(cfg_text: &str) -> Vec<PathBuf> {
+    cfg_text
+        .lines()
+        .filter_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            if k.trim().eq_ignore_ascii_case("localPath") {
+                let cleaned = v.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    return Some(PathBuf::from(cleaned));
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+fn friendly_sync_provider(raw_id: &str) -> String {
+    let base = raw_id.split('!').next().unwrap_or(raw_id);
+    let lower = base.to_ascii_lowercase();
+    if lower.contains("onedrive") {
+        "OneDrive".into()
+    } else if lower.contains("googledrive") || lower.contains("google") {
+        "Google Drive".into()
+    } else if lower.contains("icloud") {
+        "iCloud".into()
+    } else if lower.contains("dropbox") {
+        "Dropbox".into()
+    } else if lower.contains("box") {
+        "Box".into()
+    } else if lower.contains("proton") {
+        "Proton Drive".into()
+    } else if lower.contains("nextcloud") {
+        "Nextcloud".into()
+    } else if lower.contains("owncloud") {
+        "ownCloud".into()
+    } else if lower.contains("pcloud") {
+        "pCloud Drive".into()
+    } else if lower.contains("mega") {
+        "Mega".into()
+    } else if lower.contains("synology") {
+        "SynologyDrive".into()
+    } else if lower.contains("kdrive") {
+        "Infomaniak kDrive".into()
+    } else {
+        base.to_string()
+    }
+}
+
+fn reg_read_sz(root: HKEY, subkey: &str, value_name: PCWSTR) -> Option<String> {
+    let sub_w = to_wide_null(subkey);
+    let mut buf = [0u16; 512];
+    let mut bytes = (buf.len() * 2) as u32;
+    unsafe {
+        if RegGetValueW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            value_name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut bytes),
+        )
+        .is_ok()
+        {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn discover_sync_root_manager() -> Vec<CloudDriveInfo> {
+    let mut out = Vec::new();
+    let bases = [
+        (HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager"),
+        (HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager"),
+    ];
+    for (root_key, subkey_str) in bases {
+        let subkey_w = to_wide_null(subkey_str);
+        unsafe {
+            let mut h_mgr = HKEY::default();
+            if RegOpenKeyExW(root_key, PCWSTR(subkey_w.as_ptr()), Some(0), KEY_READ, &mut h_mgr).is_err() {
+                continue;
+            }
+            let mut idx = 0u32;
+            loop {
+                let mut sub_buf = [0u16; 256];
+                let mut sub_len = sub_buf.len() as u32;
+                if RegEnumKeyExW(h_mgr, idx, Some(PWSTR(sub_buf.as_mut_ptr())), &mut sub_len, None, None, None, None).is_err() {
+                    break;
+                }
+                idx += 1;
+                let sub_name = String::from_utf16_lossy(&sub_buf[..sub_len as usize]);
+                let lower_sub = sub_name.to_ascii_lowercase();
+                if lower_sub.contains("crossdevice") || lower_sub.contains("phonelink") || lower_sub.contains("yourphone") {
+                    continue;
+                }
+                let entry_key = format!("{subkey_str}\\{sub_name}");
+                let fallback_name = friendly_sync_provider(&sub_name);
+                let display_name = reg_read_sz(root_key, &entry_key, w!("DisplayNameResource"))
+                    .map(|r| shell_verbs::resolve_indirect_string(&r))
+                    .filter(|s| !s.is_empty() && !s.starts_with('@'))
+                    .unwrap_or(fallback_name);
+                let provider = CloudProvider::from_name(&format!("{sub_name} {display_name}"));
+                let icon_spec = reg_read_sz(root_key, &entry_key, w!("IconResource"));
+
+                let roots_key = format!("{entry_key}\\UserSyncRoots");
+                let roots_w = to_wide_null(&roots_key);
+                let hives: &[HKEY] = if root_key == HKEY_LOCAL_MACHINE {
+                    &[HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+                } else {
+                    &[HKEY_CURRENT_USER]
+                };
+                for &hive in hives {
+                    let mut h_roots = HKEY::default();
+                    if RegOpenKeyExW(hive, PCWSTR(roots_w.as_ptr()), Some(0), KEY_READ, &mut h_roots).is_ok() {
+                        let mut v_idx = 0u32;
+                        loop {
+                            let mut val_name = [0u16; 256];
+                            let mut val_name_len = val_name.len() as u32;
+                            let mut val_data = [0u16; 512];
+                            let mut val_bytes = (val_data.len() * 2) as u32;
+                            if RegEnumValueW(
+                                h_roots,
+                                v_idx,
+                                Some(PWSTR(val_name.as_mut_ptr())),
+                                &mut val_name_len,
+                                None,
+                                None,
+                                Some(val_data.as_mut_ptr() as *mut u8),
+                                Some(&mut val_bytes),
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                            v_idx += 1;
+                            let u16_len = ((val_bytes as usize) / 2).min(val_data.len());
+                            let end = val_data[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
+                            let p = PathBuf::from(String::from_utf16_lossy(&val_data[..end]));
+                            if p.is_dir() {
+                                out.push(CloudDriveInfo {
+                                    name: display_name.clone(),
+                                    provider,
+                                    path: p,
+                                    account_label: None,
+                                    icon_spec: icon_spec.clone(),
+                                    is_sync_root: true,
+                                    is_virtual_drive: false,
+                                    launch_exe: None,
+                                });
+                            }
+                        }
+                        let _ = RegCloseKey(h_roots);
+                    }
+                }
+            }
+            let _ = RegCloseKey(h_mgr);
+        }
+    }
+    out
+}
+
+fn discover_google_drive_mount() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for (root, key_str) in [
+        (HKEY_CURRENT_USER, "Software\\Google\\DriveFS"),
+        (HKEY_LOCAL_MACHINE, "SOFTWARE\\Google\\DriveFS"),
+    ] {
+        for val_w in [w!("MountPoint"), w!("DefaultMountPoint")] {
+            if let Some(s) = reg_read_sz(root, key_str, val_w) {
+                let p = if s.len() == 1 {
+                    PathBuf::from(format!("{s}:\\"))
+                } else {
+                    PathBuf::from(s)
+                };
+                if p.is_dir() && !out.iter().any(|e: &PathBuf| e.eq_ignore_ascii_case(&p)) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn discover_onedrive_registry_folders() -> Vec<CloudDriveInfo> {
+    let mut out = Vec::new();
+    let od_installed = is_onedrive_installed();
+    unsafe {
+        let mut h_accounts = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\OneDrive\\Accounts"),
+            Some(0),
+            KEY_READ,
+            &mut h_accounts,
+        )
+        .is_err()
+        {
+            return out;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut sub_buf = [0u16; 128];
+            let mut sub_len = sub_buf.len() as u32;
+            let err = RegEnumKeyExW(
+                h_accounts,
+                idx,
+                Some(PWSTR(sub_buf.as_mut_ptr())),
+                &mut sub_len,
+                None,
+                None,
+                None,
+                None,
+            );
+            idx += 1;
+            if err.is_err() {
+                break;
+            }
+            let sub_name = String::from_utf16_lossy(&sub_buf[..sub_len as usize]);
+            let sub_path = format!("Software\\Microsoft\\OneDrive\\Accounts\\{sub_name}");
+            let Some(folder_str) = reg_read_sz(HKEY_CURRENT_USER, &sub_path, w!("UserFolder")) else {
+                continue;
+            };
+            let user_email = reg_read_sz(HKEY_CURRENT_USER, &sub_path, w!("UserEmail"));
+            let cid = reg_read_sz(HKEY_CURRENT_USER, &sub_path, w!("cid"));
+            let display_raw = reg_read_sz(HKEY_CURRENT_USER, &sub_path, w!("DisplayName"));
+            if !od_installed && user_email.is_none() && cid.is_none() {
+                continue;
+            }
+            let p = PathBuf::from(&folder_str);
+            if p.is_dir() {
+                let label = if let Some(dn) = display_raw.filter(|s| !s.eq_ignore_ascii_case("Personal")) {
+                    format!("OneDrive - {dn}")
+                } else {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("OneDrive")
+                        .to_string()
+                };
+                out.push(CloudDriveInfo {
+                    name: label,
+                    provider: CloudProvider::OneDrive,
+                    path: p,
+                    account_label: user_email,
+                    icon_spec: None,
+                    is_sync_root: true,
+                    is_virtual_drive: false,
+                    launch_exe: None,
+                });
+            }
+        }
+        let _ = RegCloseKey(h_accounts);
+    }
+    out
+}
+
+fn format_recent_location(path: &Path, home: &Path) -> String {
+    let Some(parent) = path.parent() else {
+        return String::new();
+    };
+    if let Ok(rel) = parent.strip_prefix(home) {
+        let s = rel.to_string_lossy().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    parent.to_string_lossy().to_string()
+}
+
+fn scan_recent_files(places: &KnownPlaces, tags: &TagStore) -> Vec<FileEntry> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let now = now_unix_secs();
+    let mut out: Vec<FileEntry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let recent_dir = PathBuf::from(appdata).join("Microsoft\\Windows\\Recent");
+        if recent_dir.is_dir() {
+            let mut lnks = scan_directory_raw(&recent_dir, false);
+            lnks.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix));
+            for lnk in lnks.into_iter().take(90) {
+                if lnk.is_dir || lnk.ext != "lnk" {
+                    continue;
+                }
+                if let Some(target) = resolve_lnk_target(&lnk.path) {
+                    if !target.is_file() {
+                        continue;
+                    }
+                    let Some(name) = target.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
+                        continue;
+                    };
+                    if name.eq_ignore_ascii_case("desktop.ini") {
+                        continue;
+                    }
+                    let key = target.to_string_lossy().to_ascii_lowercase();
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let meta = std::fs::metadata(&target).ok();
+                    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let mtime = lnk.modified_unix.max(
+                        meta.and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                    );
+                    let ext = target
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let kind = classify_extension(&name);
+                    let display_rel = format_recent_location(&target, &places.home);
+                    let tag = tags.get(&target);
+                    let cloud_state = file_cloud_state(&target);
+                    out.push(FileEntry {
+                        name,
+                        path: target,
+                        display_rel,
+                        is_dir: false,
+                        is_hidden: false,
+                        is_reparse: false,
+                        size,
+                        modified_unix: mtime,
+                        modified_label: format_relative_time(mtime, now),
+                        size_label: format_size(size),
+                        kind,
+                        ext,
+                        tag,
+                        cloud_state,
+                    });
+                    if out.len() >= 25 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if out.len() < 25 {
+        let mut fallback = Vec::new();
+        let folders = [
+            ("Downloads", &places.downloads),
+            ("Desktop", &places.desktop),
+            ("Documents", &places.documents),
+            ("Pictures", &places.pictures),
+            ("Music", &places.music),
+            ("Videos", &places.videos),
+        ];
+        for (folder_label, dir) in folders {
+            if !dir.is_dir() {
+                continue;
+            }
+            for mut e in scan_directory_with_tags(dir, false, tags) {
+                if !e.is_dir && !e.name.eq_ignore_ascii_case("desktop.ini") {
+                    let key = e.path.to_string_lossy().to_ascii_lowercase();
+                    if seen.insert(key) {
+                        e.display_rel = folder_label.to_string();
+                        fallback.push(e);
+                    }
+                }
+            }
+        }
+        fallback.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix));
+        for e in fallback {
+            out.push(e);
+            if out.len() >= 25 {
+                break;
+            }
+        }
+    }
+
+    out.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix));
+    out.truncate(25);
+    out
+}
+
+fn resolve_lnk_target(lnk_path: &Path) -> Option<PathBuf> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let pf: IPersistFile = link.cast().ok()?;
+        let wide = to_wide_null(&lnk_path.to_string_lossy());
+        pf.Load(PCWSTR(wide.as_ptr()), STGM(0)).ok()?;
+        let mut buf = [0u16; MAX_PATH as usize];
+        let mut fd = WIN32_FIND_DATAW::default();
+        if link.GetPath(&mut buf, &mut fd, SLGP_RAWPATH.0 as u32).is_err() {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if end == 0 {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+    }
+}
+
+const PKEY_STORAGE_SIZE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+    pid: 12,
+};
+const PKEY_ORIG_LOCATION: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9b174b33_40ff_11d2_a27e_00c04fc30871),
+    pid: 2,
+};
+const PKEY_DATE_DELETED: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9b174b33_40ff_11d2_a27e_00c04fc30871),
+    pid: 3,
+};
+
+pub fn enumerate_recycle_bin() -> Vec<FileEntry> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(rb_item): Result<IShellItem, _> =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+        else {
+            return Vec::new();
+        };
+        let Ok(enum_items): Result<IEnumShellItems, _> = rb_item.BindToHandler(None, &BHID_EnumItems) else {
+            return Vec::new();
+        };
+
+        let now = now_unix_secs();
+        let mut entries = Vec::new();
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+
+        while enum_items.Next(&mut batch, Some(&mut fetched)).is_ok() && fetched == 1 {
+            if let Some(item) = batch[0].take() {
+                let name = item
+                    .GetDisplayName(SIGDN_NORMALDISPLAY)
+                    .ok()
+                    .and_then(|p| p.to_string().ok())
+                    .unwrap_or_default();
+                let disk_path_str = item
+                    .GetDisplayName(SIGDN_FILESYSPATH)
+                    .ok()
+                    .and_then(|p| p.to_string().ok())
+                    .unwrap_or_else(|| name.clone());
+                let path = PathBuf::from(&disk_path_str);
+                let is_dir = path.is_dir();
+
+                let mut orig_loc = String::new();
+                let mut size = 0u64;
+                let mut deleted_unix = 0u64;
+                if let Ok(item2) = item.cast::<IShellItem2>() {
+                    if let Ok(pw) = item2.GetString(&PKEY_ORIG_LOCATION) {
+                        orig_loc = pw.to_string().unwrap_or_default();
+                    }
+                    if let Ok(sz) = item2.GetUInt64(&PKEY_STORAGE_SIZE) {
+                        size = sz;
+                    }
+                    if let Ok(ft) = item2.GetFileTime(&PKEY_DATE_DELETED) {
+                        deleted_unix = filetime_to_unix(ft);
+                    }
+                }
+                if size == 0 && !is_dir {
+                    size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                }
+
+                let ext = Path::new(&name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let kind = if is_dir { FileKind::Folder } else { classify_extension(&name) };
+                entries.push(FileEntry {
+                    display_rel: orig_loc,
+                    name,
+                    path,
+                    is_dir,
+                    is_hidden: false,
+                    is_reparse: false,
+                    size,
+                    modified_unix: deleted_unix,
+                    modified_label: format_relative_time(deleted_unix, now),
+                    size_label: if is_dir { String::new() } else { format_size(size) },
+                    kind,
+                    ext,
+                    tag: None,
+                    cloud_state: CloudSyncState::None,
+                });
+            }
+        }
+        entries.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix));
+        entries
+    }
+}
+
+fn compute_folder_size_fast(
+    root: &Path,
+    gen_id: u64,
+    current_gen: &AtomicU64,
+) -> Option<(u64, bool)> {
+    const MAX_ENTRIES: usize = 40_000;
+    let mut stack = vec![root.to_path_buf()];
+    let mut total: u64 = 0;
+    let mut seen: usize = 0;
+    let mut approx = false;
+
+    while let Some(dir) = stack.pop() {
+        if current_gen.load(Ordering::Relaxed) != gen_id {
+            return None;
+        }
+        let mut pattern = dir.to_string_lossy().to_string();
+        if !pattern.ends_with('\\') && !pattern.ends_with('/') {
+            pattern.push('\\');
+        }
+        pattern.push('*');
+        let wide = to_wide_null(&pattern);
+
+        unsafe {
+            let mut data = WIN32_FIND_DATAW::default();
+            let Ok(handle) = FindFirstFileExW(
+                PCWSTR(wide.as_ptr()),
+                FindExInfoBasic,
+                &mut data as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            ) else {
+                continue;
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            loop {
+                let end = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+                let name = String::from_utf16_lossy(&data.cFileName[..end]);
+                if name != "." && name != ".." {
+                    seen += 1;
+                    let attrs = data.dwFileAttributes;
+                    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                    if is_dir {
+                        if !is_reparse {
+                            stack.push(dir.join(&name));
+                        }
+                    } else {
+                        total = total.saturating_add(((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64));
+                    }
+                    if seen >= MAX_ENTRIES {
+                        approx = true;
+                        break;
+                    }
+                }
+                if FindNextFileW(handle, &mut data).is_err() {
+                    break;
+                }
+            }
+            let _ = FindClose(handle);
+        }
+        if approx {
+            break;
+        }
+    }
+    Some((total, approx))
+}
+
+fn build_preview(path: &Path, is_dir: bool, kind: FileKind) -> QuickPreviewData {
+    if is_dir {
+        let items = scan_directory_raw(path, false);
+        let folder_count = items.iter().filter(|e| e.is_dir).count();
+        let file_count = items.len() - folder_count;
+        let direct_bytes: u64 = items.iter().map(|e| e.size).sum();
+        return QuickPreviewData::Folder {
+            path: path.to_path_buf(),
+            item_count: items.len(),
+            folder_count,
+            file_count,
+            direct_bytes,
+        };
+    }
+
+    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if file_cloud_state(path) == CloudSyncState::OnlineOnly {
+        return QuickPreviewData::CloudOnlineOnly {
+            path: path.to_path_buf(),
+            size_bytes,
+            kind,
+        };
+    }
+    if kind == FileKind::Image {
+        return QuickPreviewData::Image {
+            path: path.to_path_buf(),
+            size_bytes,
+        };
+    }
+
+    if kind == FileKind::Archive {
+        if let Some(entries) = hash::inspect_zip(path, 80) {
+            return QuickPreviewData::Archive {
+                path: path.to_path_buf(),
+                entries,
+                total_bytes: size_bytes,
+            };
+        }
+    }
+
+    if matches!(kind, FileKind::Code | FileKind::Document | FileKind::Sheet | FileKind::File) {
+        if let Ok(mut file) = std::fs::File::open(path) {
+            use std::io::Read;
+            let mut buf = vec![0u8; 32 * 1024];
+            if let Ok(n) = file.read(&mut buf) {
+                buf.truncate(n);
+                let looks_binary = buf.iter().take(512).any(|&b| b == 0);
+                if !looks_binary {
+                    let text = String::from_utf8_lossy(&buf);
+                    let lines: Vec<String> = text.lines().take(120).map(|l| l.to_string()).collect();
+                    return QuickPreviewData::Text {
+                        path: path.to_path_buf(),
+                        lines,
+                        total_bytes: size_bytes,
+                        truncated: size_bytes as usize > n,
+                    };
+                }
+            }
+        }
+    }
+
+    QuickPreviewData::Binary {
+        path: path.to_path_buf(),
+        size_bytes,
+        kind,
+    }
+}
+
+pub fn render_pdf_page(path: &Path, page_idx: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let p = path.to_path_buf();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(
+                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+            );
+        }
+        let res = open_pdf_doc_winrt(&p).and_then(|(doc, page_count, _, _)| {
+            let actual = page_idx.min(page_count - 1);
+            render_pdf_doc_page(&doc, actual).map(|b| (actual, page_count, b))
+        });
+        unsafe {
+            windows::Win32::System::WinRT::RoUninitialize();
+        }
+        res
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+fn open_pdf_doc_winrt(path: &Path) -> Option<(windows::Data::Pdf::PdfDocument, u32, u32, Vec<f32>)> {
+    use windows::Data::Pdf::PdfDocument;
+    use windows::Storage::StorageFile;
+    use windows::core::HSTRING;
+
+    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let path_str = path.to_string_lossy();
+    let hpath = HSTRING::from(path_str.as_ref());
+    let file = StorageFile::GetFileFromPathAsync(&hpath).ok()?.get().ok()?;
+    let doc = PdfDocument::LoadFromFileAsync(&file).ok()?.get().ok()?;
+    let page_count = doc.PageCount().ok()?;
+    if page_count == 0 {
+        return None;
+    }
+
+    let is_very_large = size_bytes > 25 * 1024 * 1024 || page_count > 50;
+    let preview_limit = if is_very_large { page_count.min(5) } else { page_count };
+
+    let mut aspects = Vec::with_capacity(preview_limit as usize);
+    let sample_n = preview_limit.min(32);
+    let mut default_aspect = 0.77_f32;
+    for i in 0..sample_n {
+        let asp = doc
+            .GetPage(i)
+            .ok()
+            .and_then(|p| p.Size().ok())
+            .map(|sz| (sz.Width / sz.Height.max(1.0)).clamp(0.3, 3.0))
+            .unwrap_or(default_aspect);
+        if i == 0 {
+            default_aspect = asp;
+        }
+        aspects.push(asp);
+    }
+    while aspects.len() < preview_limit as usize {
+        aspects.push(default_aspect);
+    }
+    Some((doc, page_count, preview_limit, aspects))
+}
+
+fn render_pdf_doc_page(doc: &windows::Data::Pdf::PdfDocument, page_idx: u32) -> Option<Vec<u8>> {
+    use windows::Data::Pdf::PdfPageRenderOptions;
+    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+
+    let page = doc.GetPage(page_idx).ok()?;
+    let sz = page.Size().ok()?;
+    let scale = (560.0 / sz.Width.max(1.0)).min(780.0 / sz.Height.max(1.0)).clamp(0.5, 2.5);
+    let dst_w = (sz.Width * scale).round().max(32.0) as u32;
+    let dst_h = (sz.Height * scale).round().max(32.0) as u32;
+
+    let opts = PdfPageRenderOptions::new().ok()?;
+    opts.SetDestinationWidth(dst_w).ok()?;
+    opts.SetDestinationHeight(dst_h).ok()?;
+
+    let stream = InMemoryRandomAccessStream::new().ok()?;
+    page.RenderWithOptionsToStreamAsync(&stream, &opts).ok()?.get().ok()?;
+    let size = stream.Size().ok()? as usize;
+    if size == 0 || size > 32 * 1024 * 1024 {
+        return None;
+    }
+    let input = stream.GetInputStreamAt(0).ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    reader.LoadAsync(size as u32).ok()?.get().ok()?;
+    let mut buf = vec![0u8; size];
+    reader.ReadBytes(&mut buf).ok()?;
+    Some(buf)
+}
+
+pub fn has_broken_desktop_ini_icon(dir: &Path) -> bool {
+    let ini = dir.join("desktop.ini");
+    let Ok(bytes) = std::fs::read(&ini) else {
+        return false;
+    };
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let val = trimmed
+            .split_once('=')
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("IconResource") || k.trim().eq_ignore_ascii_case("IconFile"))
+            .map(|(_, v)| v.trim());
+        if let Some(raw) = val {
+            let without_idx = raw.rsplit_once(',').map(|(p, _)| p).unwrap_or(raw).trim().trim_matches('"');
+            if without_idx.is_empty() {
+                continue;
+            }
+            let expanded = expand_env_vars(without_idx);
+            let p = Path::new(&expanded);
+            let resolved = if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
+            if !resolved.exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() {
+                if let Some(val) = std::env::var_os(var_name) {
+                    out.push_str(&val.to_string_lossy());
+                } else {
+                    out.push('%');
+                    out.push_str(var_name);
+                    out.push('%');
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            out.push_str(after);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+static SHELL_IMGLIST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub fn folder_has_custom_icon(dir: &Path) -> bool {
+    dir.join("desktop.ini").exists() && !has_broken_desktop_ini_icon(dir)
+}
+
+fn extract_sys_image_list_icon(
+    sys_idx: i32,
+    size_px: i32,
+) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    if sys_idx < 0 {
+        return None;
+    }
+    let _guard = SHELL_IMGLIST_LOCK.lock();
+    unsafe {
+        if size_px >= 64 {
+            if let Ok(list) = SHGetImageList::<IImageList>(SHIL_JUMBO as i32) {
+                if let Ok(hicon) = list.GetIcon(sys_idx, ILD_TRANSPARENT.0) {
+                    if !hicon.is_invalid() {
+                        return Some(hicon);
+                    }
+                }
+            }
+        }
+        if let Ok(list) = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32) {
+            if let Ok(hicon) = list.GetIcon(sys_idx, ILD_TRANSPARENT.0) {
+                if !hicon.is_invalid() {
+                    return Some(hicon);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_shell_thumbnail_opts(path: &Path, size_px: i32, icon_only: bool) -> Option<HBITMAP> {
+    if path.is_dir() && has_broken_desktop_ini_icon(path) {
+        return None;
+    }
+    let req = size_px.clamp(32, 256);
+    unsafe {
+        let wide = to_wide_null(&path.to_string_lossy());
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let factory: IShellItemImageFactory = windows::core::Interface::cast(&item).ok()?;
+        let flags = if icon_only || (path.is_dir() && req <= 48) {
+            SIIGBF_ICONONLY
+        } else {
+            SIIGBF_RESIZETOFIT
+        };
+        factory
+            .GetImage(
+                SIZE {
+                    cx: req,
+                    cy: req,
+                },
+                flags,
+            )
+            .ok()
+    }
+}
+
+fn extract_recycle_bin_thumbnail(size_px: i32) -> Option<HBITMAP> {
+    unsafe {
+        let item: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None).ok()?;
+        let factory: IShellItemImageFactory = windows::core::Interface::cast(&item).ok()?;
+        factory
+            .GetImage(
+                SIZE {
+                    cx: size_px,
+                    cy: size_px,
+                },
+                SIIGBF_RESIZETOFIT,
+            )
+            .ok()
+    }
+}
+
+fn extract_ext_hicon(ext: &str, size_px: i32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    let dummy = if ext.is_empty() {
+        "file".to_string()
+    } else {
+        format!("file.{ext}")
+    };
+    let wide = to_wide_null(&dummy);
+    unsafe {
+        if size_px >= 40 {
+            let i_icon = {
+                let _guard = SHELL_IMGLIST_LOCK.lock();
+                let mut sfi = SHFILEINFOW::default();
+                let res = SHGetFileInfoW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_ATTRIBUTE_NORMAL,
+                    Some(&mut sfi),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
+                );
+                if res != 0 { Some(sfi.iIcon) } else { None }
+            };
+            if let Some(idx) = i_icon {
+                if let Some(hicon) = extract_sys_image_list_icon(idx, size_px) {
+                    return Some(hicon);
+                }
+            }
+        }
+        let _guard = SHELL_IMGLIST_LOCK.lock();
+        let mut sfi_icon = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut sfi_icon),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        );
+        if res != 0 && !sfi_icon.hIcon.is_invalid() {
+            Some(sfi_icon.hIcon)
+        } else {
+            None
+        }
+    }
+}
+
+fn extract_folder_hicon(size_px: i32, stuffed: bool) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    if stuffed {
+        if let Some(hicon) = extract_stock_hicon(SIID_STUFFEDFOLDER, size_px) {
+            return Some(hicon);
+        }
+    }
+    let wide = to_wide_null("folder");
+    unsafe {
+        if size_px >= 40 {
+            let sfi_idx = {
+                let _guard = SHELL_IMGLIST_LOCK.lock();
+                let mut sfi = SHFILEINFOW::default();
+                let res = SHGetFileInfoW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    Some(&mut sfi),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
+                );
+                if res != 0 { Some(sfi.iIcon) } else { None }
+            };
+            if let Some(idx) = sfi_idx {
+                if let Some(hicon) = extract_sys_image_list_icon(idx, size_px) {
+                    return Some(hicon);
+                }
+            }
+            let sii_idx = {
+                let _guard = SHELL_IMGLIST_LOCK.lock();
+                let mut sii = SHSTOCKICONINFO {
+                    cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+                    ..Default::default()
+                };
+                if SHGetStockIconInfo(SIID_FOLDER, SHGSI_SYSICONINDEX, &mut sii).is_ok() {
+                    Some(sii.iSysImageIndex)
+                } else {
+                    None
+                }
+            };
+            if let Some(idx) = sii_idx {
+                if let Some(hicon) = extract_sys_image_list_icon(idx, size_px) {
+                    return Some(hicon);
+                }
+            }
+        }
+        let _guard = SHELL_IMGLIST_LOCK.lock();
+        let mut sfi = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_ATTRIBUTE_DIRECTORY,
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        );
+        if res != 0 && !sfi.hIcon.is_invalid() {
+            Some(sfi.hIcon)
+        } else {
+            None
+        }
+    }
+}
+
+fn extract_stock_hicon(siid: SHSTOCKICONID, size_px: i32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    unsafe {
+        if size_px >= 40 {
+            let sii_idx = {
+                let _guard = SHELL_IMGLIST_LOCK.lock();
+                let mut sii = SHSTOCKICONINFO {
+                    cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+                    ..Default::default()
+                };
+                if SHGetStockIconInfo(siid, SHGSI_SYSICONINDEX, &mut sii).is_ok() {
+                    Some(sii.iSysImageIndex)
+                } else {
+                    None
+                }
+            };
+            if let Some(idx) = sii_idx {
+                if let Some(hicon) = extract_sys_image_list_icon(idx, size_px) {
+                    return Some(hicon);
+                }
+            }
+        }
+        let _guard = SHELL_IMGLIST_LOCK.lock();
+        let mut sii_icon = SHSTOCKICONINFO {
+            cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+            ..Default::default()
+        };
+        if SHGetStockIconInfo(siid, SHGSI_ICON | SHGSI_LARGEICON, &mut sii_icon).is_ok()
+            && !sii_icon.hIcon.is_invalid()
+        {
+            Some(sii_icon.hIcon)
+        } else {
+            None
+        }
+    }
+}
+
+fn run_watcher_loop(watch_rx: Receiver<PathBuf>, evt_tx: Sender<FsEvent>) {
+    let mut current_dir: Option<PathBuf> = None;
+    loop {
+        let dir = match current_dir.take() {
+            Some(d) => d,
+            None => match watch_rx.recv() {
+                Ok(d) => d,
+                Err(_) => return,
+            },
+        };
+        let mut latest = dir;
+        while let Ok(newer) = watch_rx.try_recv() {
+            latest = newer;
+        }
+
+        let wide = to_wide_null(&latest.to_string_lossy());
+        unsafe {
+            let Ok(dir_handle) = CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                None,
+            ) else {
+                continue;
+            };
+            if dir_handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let Ok(io_event) = CreateEventW(None, true, false, w!("")) else {
+                let _ = CloseHandle(dir_handle);
+                continue;
+            };
+
+            let mut buf = vec![0u8; 16 * 1024];
+            let mut overlapped = windows::Win32::System::IO::OVERLAPPED {
+                hEvent: io_event,
+                ..Default::default()
+            };
+
+            'watch: loop {
+                if let Ok(newer) = watch_rx.try_recv() {
+                    current_dir = Some(newer);
+                    break 'watch;
+                }
+                let _ = ResetEvent(io_event);
+                let ok = ReadDirectoryChangesW(
+                    dir_handle,
+                    buf.as_mut_ptr() as *mut _,
+                    buf.len() as u32,
+                    false,
+                    FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FILE_NOTIFY_CHANGE_DIR_NAME
+                        | FILE_NOTIFY_CHANGE_SIZE
+                        | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                    None,
+                    Some(&mut overlapped),
+                    None,
+                );
+                if ok.is_err() {
+                    break 'watch;
+                }
+
+                loop {
+                    if let Ok(newer) = watch_rx.try_recv() {
+                        current_dir = Some(newer);
+                        break 'watch;
+                    }
+                    let handles = [io_event];
+                    let wait = WaitForMultipleObjects(&handles, false, 180);
+                    if wait == WAIT_OBJECT_0 {
+                        let mut bytes = 0u32;
+                        if GetOverlappedResult(dir_handle, &overlapped, &mut bytes, false).is_ok()
+                            && bytes > 0
+                        {
+                            let mut ptr = buf.as_ptr();
+                            let mut relevant = false;
+                            loop {
+                                let info = &*(ptr as *const FILE_NOTIFY_INFORMATION);
+                                let name_len = (info.FileNameLength as usize) / 2;
+                                let name_slice = std::slice::from_raw_parts(info.FileName.as_ptr(), name_len);
+                                let fname = String::from_utf16_lossy(name_slice);
+                                let is_git_internal = fname.eq_ignore_ascii_case(".git")
+                                    || fname.starts_with(".git\\")
+                                    || fname.starts_with(".git/");
+                                let is_dir_action = matches!(
+                                    info.Action,
+                                    FILE_ACTION_ADDED
+                                        | FILE_ACTION_REMOVED
+                                        | FILE_ACTION_MODIFIED
+                                        | FILE_ACTION_RENAMED_OLD_NAME
+                                        | FILE_ACTION_RENAMED_NEW_NAME
+                                );
+                                if is_dir_action && !is_git_internal {
+                                    relevant = true;
+                                    break;
+                                }
+                                if info.NextEntryOffset == 0 {
+                                    break;
+                                }
+                                ptr = ptr.add(info.NextEntryOffset as usize);
+                            }
+                            if relevant {
+                                let _ = evt_tx.send(FsEvent::DirChanged {
+                                    dir: latest.clone(),
+                                });
+                                post_wake();
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let _ = windows::Win32::System::IO::CancelIo(dir_handle);
+            let _ = SetEvent(io_event);
+            let _ = CloseHandle(io_event);
+            let _ = CloseHandle(dir_handle);
+        }
+    }
+}
+
+fn extract_shell_uri_thumbnail(uri: &str, size_px: i32) -> Option<HBITMAP> {
+    unsafe {
+        let wide = to_wide_null(uri);
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let factory: IShellItemImageFactory = windows::core::Interface::cast(&item).ok()?;
+        factory
+            .GetImage(
+                SIZE {
+                    cx: size_px,
+                    cy: size_px,
+                },
+                SIIGBF_ICONONLY,
+            )
+            .ok()
+    }
+}
+
+pub fn enumerate_network_resources(container_unc: Option<&str>) -> Vec<FileEntry> {
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(unc) = container_unc {
+        let remote_w = to_wide_null(unc);
+        let mut nr = NETRESOURCEW {
+            dwScope: RESOURCE_GLOBALNET,
+            dwType: RESOURCETYPE_DISK,
+            dwUsage: RESOURCEUSAGE_CONTAINER.0,
+            lpRemoteName: windows::core::PWSTR(remote_w.as_ptr() as *mut _),
+            ..Default::default()
+        };
+        collect_wnet(RESOURCE_GLOBALNET, Some(&mut nr), 1, &mut seen, &mut entries);
+        return entries;
+    }
+
+    collect_wnet(RESOURCE_CONNECTED, None, 0, &mut seen, &mut entries);
+    collect_wnet(RESOURCE_REMEMBERED, None, 0, &mut seen, &mut entries);
+
+    collect_shell_network_devices(&mut seen, &mut entries);
+
+    entries.sort_by(|a, b| {
+        let rank = |m: &str| match m {
+            "Mapped Drive" => 0,
+            "Shared Folder" => 1,
+            "Network Computer" => 2,
+            _ => 3,
+        };
+        rank(&a.modified_label)
+            .cmp(&rank(&b.modified_label))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    entries
+}
+
+fn collect_shell_network_devices(seen: &mut HashSet<String>, out: &mut Vec<FileEntry>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(net_item): Result<IShellItem, _> =
+            SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)
+        else {
+            return;
+        };
+        let Ok(enum_items): Result<IEnumShellItems, _> = net_item.BindToHandler(None, &BHID_EnumItems) else {
+            return;
+        };
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        while enum_items.Next(&mut batch, Some(&mut fetched)).is_ok() && fetched == 1 {
+            if let Some(item) = batch[0].take() {
+                let display = item
+                    .GetDisplayName(SIGDN_NORMALDISPLAY)
+                    .ok()
+                    .and_then(|p| p.to_string().ok())
+                    .unwrap_or_default();
+                let parsing = item
+                    .GetDisplayName(SIGDN_PARENTRELATIVEFORADDRESSBAR)
+                    .ok()
+                    .and_then(|p| p.to_string().ok())
+                    .unwrap_or_else(|| format!("\\\\{display}"));
+                let unc = if parsing.starts_with("\\\\") {
+                    parsing
+                } else if !display.is_empty() {
+                    format!("\\\\{display}")
+                } else {
+                    continue;
+                };
+                if seen.insert(unc.to_ascii_lowercase()) {
+                    let label = if display.is_empty() {
+                        unc.trim_start_matches('\\').to_string()
+                    } else {
+                        display
+                    };
+                    out.push(FileEntry {
+                        display_rel: unc.clone(),
+                        name: label,
+                        path: PathBuf::from(&unc),
+                        is_dir: true,
+                        is_hidden: false,
+                        is_reparse: false,
+                        size: 0,
+                        modified_unix: 0,
+                        modified_label: "Network Computer".into(),
+                        size_label: String::new(),
+                        kind: FileKind::Folder,
+                        ext: String::new(),
+                        tag: None,
+                        cloud_state: CloudSyncState::None,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn collect_wnet(
+    scope: windows::Win32::NetworkManagement::WNet::NET_RESOURCE_SCOPE,
+    root: Option<*const NETRESOURCEW>,
+    max_depth: usize,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<FileEntry>,
+) {
+    unsafe {
+        let mut henum = HANDLE::default();
+        if WNetOpenEnumW(scope, RESOURCETYPE_DISK, RESOURCEUSAGE_NONE, root, &mut henum).0 != 0 {
+            return;
+        }
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let mut count = u32::MAX;
+            let mut buf_size = buf.len() as u32;
+            let err = WNetEnumResourceW(henum, &mut count, buf.as_mut_ptr() as *mut _, &mut buf_size);
+            if err.0 != 0 || count == 0 {
+                break;
+            }
+            let slice = std::slice::from_raw_parts(buf.as_ptr() as *const NETRESOURCEW, count as usize);
+            for item in slice {
+                let remote = pwstr_to_string(item.lpRemoteName);
+                let local = pwstr_to_string(item.lpLocalName);
+                let is_container = (item.dwUsage & RESOURCEUSAGE_CONTAINER.0) != 0;
+
+                if !remote.is_empty() && remote.starts_with("\\\\") {
+                    let key = remote.to_ascii_lowercase();
+                    if seen.insert(key) {
+                        let name = if !local.is_empty() {
+                            format!("{local} ({remote})")
+                        } else {
+                            remote.trim_start_matches('\\').to_string()
+                        };
+                        let nav_path = if !local.is_empty() {
+                            PathBuf::from(format!("{local}\\"))
+                        } else {
+                            PathBuf::from(&remote)
+                        };
+                        let modified_label = if !local.is_empty() {
+                            "Mapped Drive".into()
+                        } else if is_container {
+                            "Network".into()
+                        } else {
+                            "Shared Folder".into()
+                        };
+                        out.push(FileEntry {
+                            display_rel: remote.clone(),
+                            name,
+                            path: nav_path,
+                            is_dir: true,
+                            is_hidden: false,
+                            is_reparse: false,
+                            size: 0,
+                            modified_unix: 0,
+                            modified_label,
+                            size_label: String::new(),
+                            kind: FileKind::Folder,
+                            ext: String::new(),
+                            tag: None,
+                            cloud_state: CloudSyncState::None,
+                        });
+                    }
+                } else if is_container && max_depth > 0 {
+                    collect_wnet(scope, Some(item as *const NETRESOURCEW), max_depth - 1, seen, out);
+                }
+            }
+        }
+        let _ = WNetCloseEnum(henum);
+    }
+}
+
+pub fn available_drive_letters() -> Vec<String> {
+    let mut out = vec!["None (UNC path only)".to_string()];
+    let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+    for idx in (3..26).rev() {
+        if (mask & (1 << idx)) == 0 {
+            let ch = (b'A' + idx as u8) as char;
+            out.push(format!("{ch}:"));
+        }
+    }
+    out
+}
+
+pub fn connect_network_share(unc: &str, drive_letter: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let remote_w = to_wide_null(unc.trim());
+    let local_str = drive_letter
+        .map(|d| d.trim().trim_end_matches('\\').to_string())
+        .filter(|d| d.len() == 2 && d.ends_with(':'));
+    let local_w = local_str.as_ref().map(|d| to_wide_null(d));
+    let nr = NETRESOURCEW {
+        dwType: RESOURCETYPE_DISK,
+        lpLocalName: local_w
+            .as_ref()
+            .map(|w| windows::core::PWSTR(w.as_ptr() as *mut _))
+            .unwrap_or(windows::core::PWSTR::null()),
+        lpRemoteName: windows::core::PWSTR(remote_w.as_ptr() as *mut _),
+        ..Default::default()
+    };
+    let flags = if local_str.is_some() {
+        windows::Win32::NetworkManagement::WNet::CONNECT_UPDATE_PROFILE
+    } else {
+        windows::Win32::NetworkManagement::WNet::NET_CONNECT_FLAGS(0)
+    };
+    unsafe {
+        let err = WNetAddConnection2W(&nr, PCWSTR::null(), PCWSTR::null(), flags);
+        if err.0 == 0 {
+            Ok(local_str.map(|d| PathBuf::from(format!("{d}\\"))))
+        } else {
+            Err(format!("Windows error {}", err.0))
+        }
+    }
+}
+
+pub fn disconnect_network_drive(local_or_unc: &str) -> Result<(), String> {
+    let target = local_or_unc.trim().trim_end_matches('\\');
+    if target.is_empty() {
+        return Err("Empty target".into());
+    }
+    let wide = to_wide_null(target);
+    unsafe {
+        let err = windows::Win32::NetworkManagement::WNet::WNetCancelConnection2W(
+            PCWSTR(wide.as_ptr()),
+            windows::Win32::NetworkManagement::WNet::CONNECT_UPDATE_PROFILE,
+            true,
+        );
+        if err.0 == 0 {
+            Ok(())
+        } else {
+            Err(format!("Windows error {}", err.0))
+        }
+    }
+}
+
+unsafe fn pwstr_to_string(p: windows::core::PWSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut len = 0usize;
+        while *p.0.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
+    }
+}
+
+#[allow(dead_code)]
+fn _unused_handle(_: HANDLE) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_and_ext_icons_load() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let h48 = extract_folder_hicon(48, false);
+        let h256 = extract_folder_hicon(256, false);
+        let hf48 = extract_folder_hicon(48, true);
+        let hf256 = extract_folder_hicon(256, true);
+        let e48 = extract_ext_hicon("txt", 48);
+        let e256 = extract_ext_hicon("zip", 256);
+        let count_alpha = |h: windows::Win32::UI::WindowsAndMessaging::HICON| -> (u32, u32, usize) {
+            unsafe {
+                let wic: windows::Win32::Graphics::Imaging::IWICImagingFactory = CoCreateInstance(
+                    &windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                ).unwrap();
+                let bmp = wic.CreateBitmapFromHICON(h).unwrap();
+                let conv = wic.CreateFormatConverter().unwrap();
+                conv.Initialize(
+                    &bmp,
+                    &windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppPBGRA,
+                    windows::Win32::Graphics::Imaging::WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    windows::Win32::Graphics::Imaging::WICBitmapPaletteTypeCustom,
+                ).unwrap();
+                let (mut w, mut hp) = (0u32, 0u32);
+                conv.GetSize(&mut w, &mut hp).unwrap();
+                let mut px = vec![0u8; (w * hp * 4) as usize];
+                conv.CopyPixels(std::ptr::null(), w * 4, &mut px).unwrap();
+                let nz = px.chunks_exact(4).filter(|c| c[3] > 8).count();
+                (w, hp, nz)
+            }
+        };
+        let s48 = h48.map(count_alpha);
+        let s256 = h256.map(count_alpha);
+        let sf48 = hf48.map(count_alpha);
+        let sf256 = hf256.map(count_alpha);
+        let se48 = e48.map(count_alpha);
+        let se256 = e256.map(count_alpha);
+        eprintln!("s48={s48:?} s256={s256:?} sf48={sf48:?} sf256={sf256:?} se48={se48:?} se256={se256:?}");
+        assert!(s48.map(|(_, _, n)| n > 0).unwrap_or(false));
+        assert!(s256.map(|(_, _, n)| n > 0).unwrap_or(false));
+        assert!(sf48.map(|(_, _, n)| n > 0).unwrap_or(false));
+        assert!(sf256.map(|(_, _, n)| n > 0).unwrap_or(false));
+        assert!(se48.map(|(_, _, n)| n > 0).unwrap_or(false));
+        assert!(se256.map(|(_, _, n)| n > 0).unwrap_or(false));
+    }
+
+    #[test]
+    fn pdf_preview_renders_multipage_pdf() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        let s1 = "BT /F1 18 Tf 24 190 Td (Velum PDF Page 1) Tj ET";
+        let s2 = "BT /F1 18 Tf 24 190 Td (Velum PDF Page 2) Tj ET";
+        let objs = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 320] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n".to_string(),
+            format!("4 0 obj\n<< /Length {} >>\nstream\n{s1}\nendstream\nendobj\n", s1.len()),
+            "5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 320] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n".to_string(),
+            format!("6 0 obj\n<< /Length {} >>\nstream\n{s2}\nendstream\nendobj\n", s2.len()),
+            "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ];
+        for o in &objs {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(o.as_bytes());
+        }
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n", objs.len() + 1).as_bytes());
+
+        let path = std::env::temp_dir().join(format!("velum_pdf_test_{}.pdf", std::process::id()));
+        std::fs::write(&path, &pdf).unwrap();
+
+        let p0 = render_pdf_page(&path, 0).expect("page 0 rendered");
+        assert_eq!(p0.0, 0);
+        assert_eq!(p0.1, 2);
+        assert!(p0.2.starts_with(b"\x89PNG"));
+
+        let p1 = render_pdf_page(&path, 1).expect("page 1 rendered");
+        assert_eq!(p1.0, 1);
+        assert_eq!(p1.1, 2);
+        assert!(p1.2.starts_with(b"\x89PNG"));
+        assert_ne!(p0.2, p1.2);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cloud_sync_state_and_provider_helpers() {
+        assert_eq!(CloudSyncState::from_attrs(0x0040_0000), CloudSyncState::OnlineOnly);
+        assert_eq!(CloudSyncState::from_attrs(0x0004_0000), CloudSyncState::OnlineOnly);
+        assert_eq!(CloudSyncState::from_attrs(0x0000_1000), CloudSyncState::OnlineOnly);
+        assert_eq!(CloudSyncState::from_attrs(0x0008_0000), CloudSyncState::AlwaysLocal);
+        assert_eq!(CloudSyncState::from_attrs(0x0010_0000), CloudSyncState::LocallyAvailable);
+        assert_eq!(CloudSyncState::from_attrs(0x0000_0020), CloudSyncState::None);
+
+        assert_eq!(CloudProvider::from_name("OneDrive - Contoso"), CloudProvider::OneDrive);
+        assert_eq!(CloudProvider::from_name("Google Drive"), CloudProvider::GoogleDrive);
+        assert_eq!(CloudProvider::from_name("iCloud Drive"), CloudProvider::ICloud);
+        assert_eq!(CloudProvider::from_name("Dropbox"), CloudProvider::Dropbox);
+        assert_eq!(CloudProvider::from_name("Proton Drive"), CloudProvider::ProtonDrive);
+    }
+}

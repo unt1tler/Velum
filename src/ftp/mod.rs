@@ -1,0 +1,641 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+
+use crate::fs::ops::{self, CommandNoWindow};
+use crate::fs::{FileEntry, FileKind, classify_extension, format_size};
+use crate::platform::post_wake;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FtpScheme {
+    Ftp,
+    Ftps,
+}
+
+impl FtpScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ftp => "ftp",
+            Self::Ftps => "ftps",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Ftp => 21,
+            Self::Ftps => 990,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FtpLocation {
+    pub scheme: FtpScheme,
+    pub host: String,
+    pub port: u16,
+    pub remote_path: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl FtpLocation {
+    pub fn normalized_dir(&self) -> String {
+        let p = self.remote_path.trim();
+        if p.is_empty() || p == "/" {
+            "/".to_string()
+        } else {
+            let trimmed = p.trim_matches('/');
+            format!("/{trimmed}")
+        }
+    }
+
+    pub fn authority(&self) -> String {
+        if self.port == self.scheme.default_port() {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    pub fn display_url(&self) -> String {
+        let dir = self.normalized_dir();
+        let suffix = if dir == "/" { "/" } else { &dir };
+        format!("{}://{}:{}{}", self.scheme.as_str(), self.host, self.port, suffix)
+    }
+
+    pub fn dir_url(&self) -> String {
+        let dir = self.normalized_dir();
+        if dir == "/" {
+            format!("{}://{}:{}/", self.scheme.as_str(), self.host, self.port)
+        } else {
+            format!("{}://{}:{}{}/", self.scheme.as_str(), self.host, self.port, dir)
+        }
+    }
+
+    pub fn root_url(&self) -> String {
+        format!("{}://{}:{}/", self.scheme.as_str(), self.host, self.port)
+    }
+
+    pub fn entry_remote_path(&self, name: &str) -> String {
+        let dir = self.normalized_dir();
+        let clean = name.trim_start_matches('/');
+        if dir == "/" {
+            format!("/{clean}")
+        } else {
+            format!("{dir}/{clean}")
+        }
+    }
+
+    pub fn entry_url(&self, name: &str) -> String {
+        format!("{}://{}:{}{}", self.scheme.as_str(), self.host, self.port, self.entry_remote_path(name))
+    }
+
+    pub fn parent_remote(&self) -> Option<String> {
+        let dir = self.normalized_dir();
+        if dir == "/" {
+            return None;
+        }
+        match dir.rsplit_once('/') {
+            Some(("", _)) | None => Some("/".to_string()),
+            Some((parent, _)) => Some(parent.to_string()),
+        }
+    }
+
+    pub fn breadcrumb_segments(&self) -> Vec<(String, String)> {
+        let mut out = vec![(format!("{}://{}", self.scheme.as_str(), self.authority()), "/".to_string())];
+        let dir = self.normalized_dir();
+        if dir != "/" {
+            let mut accum = String::new();
+            for part in dir.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
+                accum.push('/');
+                accum.push_str(part);
+                out.push((part.to_string(), accum.clone()));
+            }
+        }
+        out
+    }
+}
+
+pub fn parse_ftp_url(raw: &str) -> Option<FtpLocation> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, rest) = if lower.starts_with("ftps://") {
+        (FtpScheme::Ftps, &trimmed[7..])
+    } else if lower.starts_with("ftp://") {
+        (FtpScheme::Ftp, &trimmed[6..])
+    } else {
+        return None;
+    };
+
+    let (auth_and_host, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+
+    let (user_pass, host_port) = match auth_and_host.rsplit_once('@') {
+        Some((up, hp)) => (Some(up), hp),
+        None => (None, auth_and_host),
+    };
+
+    if host_port.is_empty() {
+        return None;
+    }
+
+    let (host, port) = if host_port.starts_with('[') {
+        if let Some(end_bracket) = host_port.find(']') {
+            let h = &host_port[..=end_bracket];
+            let p = host_port[end_bracket + 1..]
+                .strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or_else(|| scheme.default_port());
+            (h.to_string(), p)
+        } else {
+            return None;
+        }
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        let p = p_str.parse::<u16>().unwrap_or_else(|_| scheme.default_port());
+        (h.to_string(), p)
+    } else {
+        (host_port.to_string(), scheme.default_port())
+    };
+
+    if host.trim().is_empty() {
+        return None;
+    }
+
+    let (username, password) = match user_pass {
+        Some(up) => match up.split_once(':') {
+            Some((u, p)) => (u.to_string(), p.to_string()),
+            None => (up.to_string(), String::new()),
+        },
+        None => (String::new(), String::new()),
+    };
+
+    let remote_path = if path_part.is_empty() || path_part == "/" {
+        "/".to_string()
+    } else {
+        format!("/{}", path_part.trim_matches('/'))
+    };
+
+    Some(FtpLocation {
+        scheme,
+        host,
+        port,
+        remote_path,
+        username,
+        password,
+    })
+}
+
+pub enum FtpCommand {
+    LoadDir {
+        pane_id: usize,
+        gen_id: u64,
+        loc: FtpLocation,
+    },
+    Download {
+        loc: FtpLocation,
+        remote_name: String,
+        dest_dir: PathBuf,
+        open_after: bool,
+    },
+    Upload {
+        pane_id: usize,
+        loc: FtpLocation,
+        local_files: Vec<PathBuf>,
+    },
+    CreateDir {
+        pane_id: usize,
+        loc: FtpLocation,
+        name: String,
+    },
+    Rename {
+        pane_id: usize,
+        loc: FtpLocation,
+        old_name: String,
+        new_name: String,
+    },
+    Delete {
+        pane_id: usize,
+        loc: FtpLocation,
+        name: String,
+        is_dir: bool,
+    },
+}
+
+pub enum FtpEvent {
+    DirLoaded {
+        pane_id: usize,
+        gen_id: u64,
+        loc: FtpLocation,
+        entries: Vec<FileEntry>,
+    },
+    AuthRequired {
+        pane_id: usize,
+        gen_id: u64,
+        loc: FtpLocation,
+        message: String,
+    },
+    Error {
+        pane_id: usize,
+        gen_id: u64,
+        message: String,
+    },
+    ActionFinished {
+        pane_id: usize,
+        loc: FtpLocation,
+        ok: bool,
+        message: String,
+        refresh: bool,
+    },
+}
+
+pub struct FtpEngine {
+    pub tx: Sender<FtpCommand>,
+    pub rx: Receiver<FtpEvent>,
+    pub generation: Arc<[AtomicU64; 2]>,
+}
+
+impl FtpEngine {
+    pub fn start() -> Self {
+        let (tx, cmd_rx) = unbounded::<FtpCommand>();
+        let (evt_tx, rx) = unbounded::<FtpEvent>();
+        let generation = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let worker_gen = generation.clone();
+
+        thread::spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    FtpCommand::LoadDir { pane_id, gen_id, loc } => {
+                        let slot = pane_id.min(1);
+                        if worker_gen[slot].load(Ordering::Relaxed) != gen_id {
+                            continue;
+                        }
+                        match list_ftp_dir(&loc) {
+                            Ok(entries) => {
+                                if worker_gen[slot].load(Ordering::Relaxed) == gen_id {
+                                    let _ = evt_tx.send(FtpEvent::DirLoaded {
+                                        pane_id,
+                                        gen_id,
+                                        loc,
+                                        entries,
+                                    });
+                                    post_wake();
+                                }
+                            }
+                            Err(FtpErr::Auth(msg)) => {
+                                let _ = evt_tx.send(FtpEvent::AuthRequired {
+                                    pane_id,
+                                    gen_id,
+                                    loc,
+                                    message: msg,
+                                });
+                                post_wake();
+                            }
+                            Err(FtpErr::Msg(msg)) => {
+                                let _ = evt_tx.send(FtpEvent::Error { pane_id, gen_id, message: msg });
+                                post_wake();
+                            }
+                        }
+                    }
+                    FtpCommand::Download { loc, remote_name, dest_dir, open_after } => {
+                        let _ = std::fs::create_dir_all(&dest_dir);
+                        let local_target = dest_dir.join(&remote_name);
+                        let mut cmd = curl_base(&loc);
+                        cmd.arg("-o").arg(&local_target).arg(loc.entry_url(&remote_name));
+                        match cmd.output() {
+                            Ok(o) if o.status.success() => {
+                                if open_after {
+                                    let _ = ops::open_item(&local_target);
+                                }
+                                let _ = evt_tx.send(FtpEvent::ActionFinished {
+                                    pane_id: 0,
+                                    loc,
+                                    ok: true,
+                                    message: if open_after {
+                                        format!("Opened {remote_name}")
+                                    } else {
+                                        format!("Downloaded {remote_name}")
+                                    },
+                                    refresh: false,
+                                });
+                            }
+                            Ok(o) => {
+                                let _ = evt_tx.send(FtpEvent::ActionFinished {
+                                    pane_id: 0,
+                                    loc,
+                                    ok: false,
+                                    message: first_err(&o.stderr),
+                                    refresh: false,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(FtpEvent::ActionFinished {
+                                    pane_id: 0,
+                                    loc,
+                                    ok: false,
+                                    message: e.to_string(),
+                                    refresh: false,
+                                });
+                            }
+                        }
+                        post_wake();
+                    }
+                    FtpCommand::Upload { pane_id, loc, local_files } => {
+                        let mut count = 0usize;
+                        let mut last_err = None;
+                        for f in &local_files {
+                            if f.is_dir() {
+                                continue;
+                            }
+                            let Some(name) = f.file_name().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            let mut cmd = curl_base(&loc);
+                            cmd.arg("-T").arg(f).arg(loc.entry_url(name));
+                            match cmd.output() {
+                                Ok(o) if o.status.success() => count += 1,
+                                Ok(o) => last_err = Some(first_err(&o.stderr)),
+                                Err(e) => last_err = Some(e.to_string()),
+                            }
+                        }
+                        let (ok, msg) = if let Some(err) = last_err {
+                            if count > 0 {
+                                (true, format!("Uploaded {count} file(s); error: {err}"))
+                            } else {
+                                (false, err)
+                            }
+                        } else {
+                            (true, format!("Uploaded {count} file(s)"))
+                        };
+                        let _ = evt_tx.send(FtpEvent::ActionFinished {
+                            pane_id,
+                            loc,
+                            ok,
+                            message: msg,
+                            refresh: count > 0,
+                        });
+                        post_wake();
+                    }
+                    FtpCommand::CreateDir { pane_id, loc, name } => {
+                        let remote_target = loc.entry_remote_path(&name);
+                        let (ok, msg) = run_quote(&loc, &[format!("MKD {remote_target}")], &format!("Created folder {name}"));
+                        let _ = evt_tx.send(FtpEvent::ActionFinished {
+                            pane_id,
+                            loc,
+                            ok,
+                            message: msg,
+                            refresh: ok,
+                        });
+                        post_wake();
+                    }
+                    FtpCommand::Rename { pane_id, loc, old_name, new_name } => {
+                        let old_p = loc.entry_remote_path(&old_name);
+                        let new_p = loc.entry_remote_path(&new_name);
+                        let (ok, msg) = run_quote(
+                            &loc,
+                            &[format!("RNFR {old_p}"), format!("RNTO {new_p}")],
+                            &format!("Renamed to {new_name}"),
+                        );
+                        let _ = evt_tx.send(FtpEvent::ActionFinished {
+                            pane_id,
+                            loc,
+                            ok,
+                            message: msg,
+                            refresh: ok,
+                        });
+                        post_wake();
+                    }
+                    FtpCommand::Delete { pane_id, loc, name, is_dir } => {
+                        let target = loc.entry_remote_path(&name);
+                        let verb = if is_dir { "RMD" } else { "DELE" };
+                        let (ok, msg) = run_quote(&loc, &[format!("{verb} {target}")], &format!("Deleted {name}"));
+                        let _ = evt_tx.send(FtpEvent::ActionFinished {
+                            pane_id,
+                            loc,
+                            ok,
+                            message: msg,
+                            refresh: ok,
+                        });
+                        post_wake();
+                    }
+                }
+            }
+        });
+
+        Self { tx, rx, generation }
+    }
+
+    pub fn request_dir(&self, pane_id: usize, loc: FtpLocation) -> u64 {
+        let slot = pane_id.min(1);
+        let gen_id = self.generation[slot].fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.tx.send(FtpCommand::LoadDir { pane_id, gen_id, loc });
+        gen_id
+    }
+}
+
+enum FtpErr {
+    Auth(String),
+    Msg(String),
+}
+
+fn curl_base(loc: &FtpLocation) -> Command {
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(["-sS", "--fail", "--max-time", "15"]);
+    if loc.scheme == FtpScheme::Ftps {
+        cmd.arg("--ssl-reqd");
+    }
+    if !loc.username.is_empty() {
+        cmd.arg("-u").arg(format!("{}:{}", loc.username, loc.password));
+    } else {
+        cmd.arg("-u").arg("anonymous:velum@local");
+    }
+    cmd.creation_flags_no_window();
+    cmd
+}
+
+fn list_ftp_dir(loc: &FtpLocation) -> Result<Vec<FileEntry>, FtpErr> {
+    let mut cmd = curl_base(loc);
+    cmd.arg(loc.dir_url());
+    let out = cmd.output().map_err(|e| FtpErr::Msg(e.to_string()))?;
+    if !out.status.success() {
+        if out.status.code() == Some(67) {
+            return Err(FtpErr::Auth("Login required for FTP server".into()));
+        }
+        return Err(FtpErr::Msg(first_err(&out.stderr)));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_ftp_list_output(&text, &loc.normalized_dir()))
+}
+
+fn run_quote(loc: &FtpLocation, cmds: &[String], ok_msg: &str) -> (bool, String) {
+    let mut cmd = curl_base(loc);
+    for q in cmds {
+        cmd.arg("-Q").arg(q);
+    }
+    cmd.args(["--nobody"]).arg(loc.root_url());
+    match cmd.output() {
+        Ok(o) if o.status.success() => (true, ok_msg.to_string()),
+        Ok(o) => (false, first_err(&o.stderr)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+fn first_err(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("FTP request failed")
+        .to_string()
+}
+
+pub fn parse_ftp_list_output(output: &str, remote_dir: &str) -> Vec<FileEntry> {
+    let mut entries = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(entry) = parse_unix_ftp_line(line, remote_dir).or_else(|| parse_dos_ftp_line(line, remote_dir)) {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+fn parse_unix_ftp_line(line: &str, remote_dir: &str) -> Option<FileEntry> {
+    let first = line.as_bytes().first().copied()?;
+    if !matches!(first, b'd' | b'-' | b'l') {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(9);
+    let mut rest = line.trim_start();
+    for _ in 0..8 {
+        let ws = rest.find(char::is_whitespace)?;
+        parts.push(&rest[..ws]);
+        rest = rest[ws..].trim_start();
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let name_raw = if first == b'l' {
+        rest.split(" -> ").next().unwrap_or(rest).trim()
+    } else {
+        rest.trim()
+    };
+    if name_raw.is_empty() {
+        return None;
+    }
+    let is_dir = first == b'd';
+    let size: u64 = if is_dir { 0 } else { parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0) };
+    let modified_label = format!("{} {} {}", parts.get(5).copied().unwrap_or(""), parts.get(6).copied().unwrap_or(""), parts.get(7).copied().unwrap_or("")).trim().to_string();
+    Some(build_ftp_entry(name_raw, remote_dir, is_dir, size, modified_label))
+}
+
+fn parse_dos_ftp_line(line: &str, remote_dir: &str) -> Option<FileEntry> {
+    let trimmed = line.trim_start();
+    let date_end = trimmed.find(char::is_whitespace)?;
+    let date_tok = &trimmed[..date_end];
+    if !date_tok.contains('-') && !date_tok.contains('/') {
+        return None;
+    }
+    let after_date = trimmed[date_end..].trim_start();
+    let time_end = after_date.find(char::is_whitespace)?;
+    let time_tok = &after_date[..time_end];
+    let after_time = after_date[time_end..].trim_start();
+    let type_or_size_end = after_time.find(char::is_whitespace)?;
+    let tos = &after_time[..type_or_size_end];
+    let name = after_time[type_or_size_end..].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let is_dir = tos.eq_ignore_ascii_case("<DIR>");
+    let size: u64 = if is_dir { 0 } else { tos.parse().ok()? };
+    Some(build_ftp_entry(name, remote_dir, is_dir, size, format!("{date_tok} {time_tok}")))
+}
+
+fn build_ftp_entry(name: &str, remote_dir: &str, is_dir: bool, size: u64, modified_label: String) -> FileEntry {
+    let ext = if is_dir {
+        String::new()
+    } else {
+        Path::new(name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let kind = if is_dir { FileKind::Folder } else { classify_extension(&ext) };
+    let rel_path = if remote_dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{remote_dir}/{name}")
+    };
+    FileEntry {
+        name: name.to_string(),
+        path: PathBuf::from(&rel_path),
+        display_rel: rel_path,
+        is_dir,
+        is_hidden: name.starts_with('.'),
+        is_reparse: false,
+        size,
+        modified_unix: 0,
+        modified_label,
+        size_label: if is_dir { String::new() } else { format_size(size) },
+        kind,
+        ext,
+        tag: None,
+        cloud_state: crate::fs::CloudSyncState::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ftp_and_ftps_urls() {
+        let a = parse_ftp_url("ftp://ftp.example.com").unwrap();
+        assert_eq!(a.scheme, FtpScheme::Ftp);
+        assert_eq!(a.host, "ftp.example.com");
+        assert_eq!(a.port, 21);
+        assert_eq!(a.remote_path, "/");
+
+        let b = parse_ftp_url("ftps://alice:secret@files.example.org:2121/pub/releases/").unwrap();
+        assert_eq!(b.scheme, FtpScheme::Ftps);
+        assert_eq!(b.username, "alice");
+        assert_eq!(b.password, "secret");
+        assert_eq!(b.host, "files.example.org");
+        assert_eq!(b.port, 2121);
+        assert_eq!(b.remote_path, "/pub/releases");
+
+        let c = parse_ftp_url("ftps://secure.host.com").unwrap();
+        assert_eq!(c.port, 990);
+        assert!(parse_ftp_url("https://example.com").is_none());
+    }
+
+    #[test]
+    fn parses_unix_and_dos_ftp_listings() {
+        let unix = "drwxr-xr-x 2 ftp ftp 0 Dec 21 10:00 docs\n-rw-r--r-- 1 ftp ftp 2048 Dec 21 10:05 readme.txt\n";
+        let res = parse_ftp_list_output(unix, "/");
+        assert_eq!(res.len(), 2);
+        assert!(res[0].is_dir);
+        assert_eq!(res[0].name, "docs");
+        assert!(!res[1].is_dir);
+        assert_eq!(res[1].size, 2048);
+
+        let dos = "12-21-26  05:00PM       <DIR>          Assets\r\n12-21-26  05:01PM                4096 app.zip\r\n";
+        let res2 = parse_ftp_list_output(dos, "/sub");
+        assert_eq!(res2.len(), 2);
+        assert!(res2[0].is_dir);
+        assert_eq!(res2[0].name, "Assets");
+        assert_eq!(res2[1].size, 4096);
+    }
+}
