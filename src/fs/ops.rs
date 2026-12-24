@@ -250,7 +250,10 @@ pub fn unique_path_in_dir(dir: &Path, base: &str, ext: Option<&str>) -> PathBuf 
             return cand;
         }
     }
-    dir.join(format!("{base}_new"))
+    match ext {
+        Some(e) => dir.join(format!("{base}_new.{e}")),
+        None => dir.join(format!("{base}_new")),
+    }
 }
 
 pub fn create_folder(dir: &Path, base: &str) -> Result<PathBuf, String> {
@@ -279,7 +282,7 @@ pub fn open_item(path: &Path) -> Result<(), String> {
 }
 
 pub fn open_with_dialog(path: &Path) {
-    let arg = format!("shell32.dll,OpenAs_RunDLL {}", path.to_string_lossy());
+    let arg = format!("shell32.dll,OpenAs_RunDLL \"{}\"", path.to_string_lossy());
     let _ = Command::new("rundll32.exe").arg(arg).spawn();
 }
 
@@ -331,6 +334,7 @@ pub fn invoke_recycle_verb(hwnd: HWND, disk_paths: &[PathBuf], verb: PCSTR) -> R
                             matched_items.push(item);
                         }
                     }
+                    windows::Win32::System::Com::CoTaskMemFree(Some(pw.0 as *const _));
                 }
             }
         }
@@ -402,7 +406,12 @@ pub fn smart_extract(archive: &Path) -> Result<PathBuf, String> {
         }
         if roots.len() == 1 {
             if let Some(only) = roots.into_iter().next() {
-                if entries.iter().any(|e| e.name.contains('/') || e.name.contains('\\')) {
+                if only != "."
+                    && only != ".."
+                    && !only.contains(':')
+                    && entries.iter().all(|e| !e.name.split(['/', '\\']).any(|seg| seg == ".."))
+                    && entries.iter().any(|e| e.name.contains('/') || e.name.contains('\\'))
+                {
                     single_root = Some(only);
                 }
             }
@@ -447,7 +456,11 @@ pub fn smart_extract(archive: &Path) -> Result<PathBuf, String> {
                 .output()
                 .map_err(|e| e.to_string())?;
             if ps.status.success() {
-                Ok(target_dir)
+                Ok(if let Some(r) = single_root {
+                    parent.join(r)
+                } else {
+                    target_dir
+                })
             } else {
                 Err(String::from_utf8_lossy(&ps.stderr).trim().to_string())
             }

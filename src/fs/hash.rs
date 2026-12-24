@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 const K: [u32; 64] = [
@@ -14,18 +14,17 @@ const K: [u32; 64] = [
 ];
 
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut file = File::open(path)?;
     let mut state: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut block = [0u8; 64];
     let mut block_len = 0usize;
     let mut total_bits = 0u64;
 
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -138,8 +137,11 @@ pub fn inspect_zip(path: &Path, limit: usize) -> Option<Vec<ZipEntryInfo>> {
     let mut eocd_pos = None;
     for i in (0..=tail_len.saturating_sub(22)).rev() {
         if tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
-            eocd_pos = Some(i);
-            break;
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+            if i + 22 + comment_len == tail_len {
+                eocd_pos = Some(i);
+                break;
+            }
         }
     }
     let eocd = eocd_pos?;
@@ -195,5 +197,17 @@ mod tests {
             digest,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn inspect_zip_rejects_spoofed_eocd_comment() {
+        let tmp = std::env::temp_dir().join("velum_spoof_zip_test.zip");
+        let mut data = vec![0u8; 32];
+        data[0..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        data[20..22].copy_from_slice(&0u16.to_le_bytes());
+        std::fs::write(&tmp, &data).unwrap();
+        let res = inspect_zip(&tmp, 10);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_none());
     }
 }

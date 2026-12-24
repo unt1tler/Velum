@@ -722,17 +722,37 @@ fn launch_exe_with_path(exe: &Path, target: &Path) {
     }
 }
 
+fn expand_cmd_placeholders(template: &str, target_quoted: &str) -> String {
+    let mut out = String::with_capacity(template.len() + target_quoted.len());
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' && i + 3 < bytes.len() && bytes[i + 1] == b'%' && bytes[i + 3] == b'"' {
+            let c = bytes[i + 2];
+            if matches!(c, b'1' | b'V' | b'v' | b'L' | b'l') {
+                out.push_str(target_quoted);
+                i += 4;
+                continue;
+            }
+        }
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            let c = bytes[i + 1];
+            if matches!(c, b'1' | b'V' | b'v' | b'L' | b'l') {
+                out.push_str(target_quoted);
+                i += 2;
+                continue;
+            }
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn launch_registry_command(template: &str, target: &Path) {
-    let t_str = target.to_string_lossy();
-    let expanded = template
-        .replace("\"%1\"", &format!("\"{t_str}\""))
-        .replace("\"%V\"", &format!("\"{t_str}\""))
-        .replace("\"%v\"", &format!("\"{t_str}\""))
-        .replace("\"%L\"", &format!("\"{t_str}\""))
-        .replace("%1", &format!("\"{t_str}\""))
-        .replace("%V", &format!("\"{t_str}\""))
-        .replace("%v", &format!("\"{t_str}\""))
-        .replace("%L", &format!("\"{t_str}\""));
+    let target_quoted = format!("\"{}\"", target.to_string_lossy());
+    let expanded = expand_cmd_placeholders(template, &target_quoted);
 
     let (exe, args) = split_exe_and_args(&expanded);
     if exe.is_empty() {
@@ -815,12 +835,16 @@ pub fn extract_icon_spec_hicon(spec: &str, size_px: u32) -> Option<HICON> {
             req_sz,
         )
         .is_ok()
-            && !h_large.is_invalid()
         {
+            if !h_large.is_invalid() {
+                if !h_small.is_invalid() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_small);
+                }
+                return Some(h_large);
+            }
             if !h_small.is_invalid() {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_small);
             }
-            return Some(h_large);
         }
 
         let count = ExtractIconExW(PCWSTR(wide.as_ptr()), idx, Some(&mut h_large), Some(&mut h_small), 1);
@@ -904,7 +928,7 @@ fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
             root,
             PCWSTR(sub_w.as_ptr()),
             if value_name.is_empty() { PCWSTR::null() } else { PCWSTR(val_w.as_ptr()) },
-            RRF_RT_REG_SZ,
+            RRF_RT_REG_SZ | windows::Win32::System::Registry::RRF_RT_REG_EXPAND_SZ,
             None,
             Some(buf.as_mut_ptr() as *mut _),
             Some(&mut bytes),
@@ -970,5 +994,8 @@ mod tests {
         let (exe, args) = split_exe_and_args(r#""C:\Program Files\Git\git-bash.exe" --cd="C:\Repo""#);
         assert_eq!(exe, r"C:\Program Files\Git\git-bash.exe");
         assert_eq!(args, r#"--cd="C:\Repo""#);
+
+        let expanded = expand_cmd_placeholders(r#"app.exe "%V" %1"#, r#""C:\100%Visual\a%1.txt""#);
+        assert_eq!(expanded, r#"app.exe "C:\100%Visual\a%1.txt" "C:\100%Visual\a%1.txt""#);
     }
 }

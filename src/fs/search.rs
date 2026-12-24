@@ -182,6 +182,7 @@ pub fn now_unix_secs() -> u64 {
 
 pub fn matches_filters(
     name: &str,
+    ext: &str,
     is_dir: bool,
     size: u64,
     modified_unix: u64,
@@ -193,12 +194,7 @@ pub fn matches_filters(
         if is_dir {
             return false;
         }
-        let ext = Path::new(name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        if !q.exts.iter().any(|x| x == &ext) {
+        if !q.exts.iter().any(|x| x == ext) {
             return false;
         }
     }
@@ -244,21 +240,78 @@ pub fn matches_filters(
     true
 }
 
-pub fn contains_text_in_file(path: &Path, needle: &str) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if meta.len() > 4 * 1024 * 1024 {
+fn find_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.len() < needle_lower.len() {
         return false;
     }
-    let Ok(bytes) = std::fs::read(path) else {
-        return false;
-    };
-    if bytes.iter().take(512).any(|&b| b == 0) {
+    let first = needle_lower[0];
+    let limit = hay.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= limit {
+        if hay[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            for j in 1..needle_lower.len() {
+                if hay[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn contains_text_in_file(path: &Path, file_size: u64, needle_lower: &[u8]) -> bool {
+    use std::io::Read;
+    if file_size > 4 * 1024 * 1024 || needle_lower.is_empty() {
         return false;
     }
-    let hay = String::from_utf8_lossy(&bytes);
-    hay.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64 * 1024];
+    let overlap = needle_lower.len().saturating_sub(1).min(4096);
+    let mut carry = Vec::with_capacity(overlap);
+    let mut first_chunk = true;
+    loop {
+        let Ok(n) = file.read(&mut buf) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        let chunk = &buf[..n];
+        if first_chunk {
+            first_chunk = false;
+            if chunk.iter().take(512).any(|&b| b == 0) {
+                return false;
+            }
+        }
+        if carry.is_empty() {
+            if find_ascii_ci(chunk, needle_lower) {
+                return true;
+            }
+        } else {
+            let mut combined = Vec::with_capacity(carry.len() + chunk.len());
+            combined.extend_from_slice(&carry);
+            combined.extend_from_slice(chunk);
+            if find_ascii_ci(&combined, needle_lower) {
+                return true;
+            }
+        }
+        if overlap > 0 {
+            carry.clear();
+            let start = n.saturating_sub(overlap);
+            carry.extend_from_slice(&chunk[start..]);
+        }
+    }
 }
 
 pub fn recursive_search(
@@ -284,6 +337,7 @@ pub fn recursive_search(
     };
     let mut buf = Vec::new();
     let now = now_unix_secs();
+    let needle_lower = q.contains.as_ref().map(|s| s.to_ascii_lowercase().into_bytes());
     let mut visited_dirs = 0usize;
 
     while let Some(dir) = queue.pop_front() {
@@ -306,7 +360,7 @@ pub fn recursive_search(
                     queue.push_back(e.path.clone());
                 }
             }
-            if !matches_filters(&e.name, e.is_dir, e.size, e.modified_unix, e.tag, q, now) {
+            if !matches_filters(&e.name, &e.ext, e.is_dir, e.size, e.modified_unix, e.tag, q, now) {
                 continue;
             }
             if let Some(ref pat) = pattern {
@@ -315,8 +369,11 @@ pub fn recursive_search(
                     continue;
                 }
             }
-            if let Some(ref needle) = q.contains {
-                if e.is_dir || !contains_text_in_file(&e.path, needle) {
+            if let Some(ref needle) = needle_lower {
+                if e.is_dir
+                    || e.cloud_state == super::CloudSyncState::OnlineOnly
+                    || !contains_text_in_file(&e.path, e.size, needle)
+                {
                     continue;
                 }
             }

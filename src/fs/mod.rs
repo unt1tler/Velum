@@ -426,13 +426,8 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
     drives
 }
 
-pub fn classify_extension(name: &str) -> FileKind {
-    let ext = Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
+pub fn classify_ext_lower(ext: &str) -> FileKind {
+    match ext {
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg" | "tif" | "tiff" | "avif" => {
             FileKind::Image
         }
@@ -448,6 +443,15 @@ pub fn classify_extension(name: &str) -> FileKind {
         "exe" | "msi" | "appx" | "msix" | "lnk" => FileKind::App,
         _ => FileKind::File,
     }
+}
+
+pub fn classify_extension(name: &str) -> FileKind {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    classify_ext_lower(&ext)
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -530,15 +534,13 @@ fn civil_days(y: i32, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-pub fn format_relative_time(unix_secs: u64, now_secs: u64) -> String {
+pub fn format_relative_time_with_day(unix_secs: u64, now_secs: u64, now_day: i64) -> String {
     if unix_secs == 0 {
         return String::new();
     }
     let diff = now_secs.saturating_sub(unix_secs);
-    let (ny, nm, nd, _, _, _) = format_local_date_parts(now_secs);
     let (iy, im, id, _, _, _) = format_local_date_parts(unix_secs);
-    let day_diff = civil_days(ny as i32, nm as u32, nd as u32)
-        - civil_days(iy as i32, im as u32, id as u32);
+    let day_diff = now_day - civil_days(iy as i32, im as u32, id as u32);
 
     if day_diff <= 0 {
         if diff < 60 {
@@ -564,6 +566,15 @@ pub fn format_relative_time(unix_secs: u64, now_secs: u64) -> String {
         let y = diff / (365 * 86_400);
         if y == 1 { "1 year ago".into() } else { format!("{y} years ago") }
     }
+}
+
+pub fn format_relative_time(unix_secs: u64, now_secs: u64) -> String {
+    if unix_secs == 0 {
+        return String::new();
+    }
+    let (ny, nm, nd, _, _, _) = format_local_date_parts(now_secs);
+    let now_day = civil_days(ny as i32, nm as u32, nd as u32);
+    format_relative_time_with_day(unix_secs, now_secs, now_day)
 }
 
 pub struct TagStore {
@@ -644,7 +655,11 @@ impl TagStore {
             out.push_str(v.name());
             out.push('\n');
         }
-        let _ = std::fs::write(&self.db_path, out);
+        drop(guard);
+        let tmp = self.db_path.with_extension("tsv.tmp");
+        if std::fs::write(&tmp, out).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.db_path);
+        }
     }
 }
 
@@ -657,6 +672,8 @@ pub fn scan_directory_raw(dir: &Path, show_hidden: bool) -> Vec<FileEntry> {
     pattern.push('*');
     let wide = to_wide_null(&pattern);
     let now = search::now_unix_secs();
+    let (ny, nm, nd, _, _, _) = format_local_date_parts(now);
+    let now_day = civil_days(ny as i32, nm as u32, nd as u32);
 
     unsafe {
         let mut data = WIN32_FIND_DATAW::default();
@@ -677,11 +694,14 @@ pub fn scan_directory_raw(dir: &Path, show_hidden: bool) -> Vec<FileEntry> {
 
         loop {
             let end = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
-            let name = String::from_utf16_lossy(&data.cFileName[..end]);
-            if name != "." && name != ".." {
+            let name_u16 = &data.cFileName[..end];
+            let is_dot = (name_u16.len() == 1 && name_u16[0] == b'.' as u16)
+                || (name_u16.len() == 2 && name_u16[0] == b'.' as u16 && name_u16[1] == b'.' as u16);
+            if !is_dot {
                 let attrs = data.dwFileAttributes;
                 let is_hidden = (attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0;
                 if show_hidden || !is_hidden {
+                    let name = String::from_utf16_lossy(name_u16);
                     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
                     let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
                     let size = if is_dir {
@@ -702,7 +722,7 @@ pub fn scan_directory_raw(dir: &Path, show_hidden: bool) -> Vec<FileEntry> {
                     let kind = if is_dir {
                         FileKind::Folder
                     } else {
-                        classify_extension(&name)
+                        classify_ext_lower(&ext)
                     };
                     let full_path = dir.join(&name);
                     entries.push(FileEntry {
@@ -714,7 +734,7 @@ pub fn scan_directory_raw(dir: &Path, show_hidden: bool) -> Vec<FileEntry> {
                         is_reparse,
                         size,
                         modified_unix,
-                        modified_label: format_relative_time(modified_unix, now),
+                        modified_label: format_relative_time_with_day(modified_unix, now, now_day),
                         size_label: if is_dir { String::new() } else { format_size(size) },
                         kind,
                         ext,
@@ -734,8 +754,12 @@ pub fn scan_directory_raw(dir: &Path, show_hidden: bool) -> Vec<FileEntry> {
 
 pub fn scan_directory_with_tags(dir: &Path, show_hidden: bool, tags: &TagStore) -> Vec<FileEntry> {
     let mut entries = scan_directory_raw(dir, show_hidden);
-    for e in &mut entries {
-        e.tag = tags.get(&e.path);
+    let guard = tags.map.read();
+    if !guard.is_empty() {
+        for e in &mut entries {
+            let key = e.path.to_string_lossy().to_ascii_lowercase();
+            e.tag = guard.get(&key).copied();
+        }
     }
     entries
 }
@@ -1031,10 +1055,13 @@ impl FsEngine {
                             }
                         }
                         FsCommand::ComputeHash { path } => {
-                            if let Ok(sha256) = hash::sha256_file(&path) {
-                                let _ = evt_tx.send(FsEvent::HashComputed { path, sha256 });
-                                post_wake();
-                            }
+                            let evt_tx = evt_tx.clone();
+                            thread::spawn(move || {
+                                if let Ok(sha256) = hash::sha256_file(&path) {
+                                    let _ = evt_tx.send(FsEvent::HashComputed { path, sha256 });
+                                    post_wake();
+                                }
+                            });
                         }
                         FsCommand::HydrateCloudFile { path } => {
                             let refresh_dir = path.parent().map(|p| p.to_path_buf());
@@ -1342,10 +1369,13 @@ impl FsEngine {
             let evt_tx = evt_tx.clone();
             let fsize_gen = folder_size_gen.clone();
             thread::spawn(move || {
-                while let Ok((gen_id, mut folders)) = fsize_rx.recv() {
-                    while let Ok((newer_gen, newer_folders)) = fsize_rx.try_recv() {
-                        if newer_gen >= gen_id {
-                            folders = newer_folders;
+                while let Ok((_gen_id, mut folders)) = fsize_rx.recv() {
+                    let mut seen_batch: HashSet<PathBuf> = folders.iter().cloned().collect();
+                    while let Ok((_newer_gen, newer_folders)) = fsize_rx.try_recv() {
+                        for d in newer_folders {
+                            if seen_batch.insert(d.clone()) {
+                                folders.push(d);
+                            }
                         }
                     }
                     let cur = fsize_gen.load(Ordering::Relaxed);
@@ -1380,6 +1410,19 @@ impl FsEngine {
                     match cmd {
                         PdfCommand::OpenDoc { gen_id, path } => {
                             if preview_gen.load(Ordering::Relaxed) != gen_id {
+                                continue;
+                            }
+                            if file_cloud_state(&path) == CloudSyncState::OnlineOnly {
+                                let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                                let _ = evt_tx.send(FsEvent::PreviewLoaded {
+                                    gen_id,
+                                    data: QuickPreviewData::CloudOnlineOnly {
+                                        path,
+                                        size_bytes,
+                                        kind: FileKind::Pdf,
+                                    },
+                                });
+                                post_wake();
                                 continue;
                             }
                             if let Some((doc, page_count, preview_limit, page_aspects)) = open_pdf_doc_winrt(&path) {
@@ -1505,7 +1548,7 @@ impl FsEngine {
                 .and_then(|e| e.to_str())
                 .map(|e| e.eq_ignore_ascii_case("pdf"))
                 .unwrap_or(false);
-        if is_pdf && file_cloud_state(&path) != CloudSyncState::OnlineOnly {
+        if is_pdf {
             let _ = self.pdf_tx.send(PdfCommand::OpenDoc { gen_id, path });
         } else {
             let _ = self.tx.send(FsCommand::LoadPreview {
@@ -1925,10 +1968,19 @@ fn read_google_drive_account_meta() -> (Option<String>, Option<u64>, Option<u64>
     type Finalize = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
     type Close = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
 
-    unsafe {
-        let Ok(lib) = LoadLibraryW(w!("winsqlite3.dll")) else {
-            return (None, None, None);
-        };
+    #[derive(Clone, Copy)]
+    struct SqliteApi {
+        open_v2: OpenV2,
+        prepare_v2: PrepareV2,
+        step: Step,
+        col_blob: ColBlob,
+        col_bytes: ColBytes,
+        finalize: Finalize,
+        close: Close,
+    }
+    static API: std::sync::OnceLock<Option<SqliteApi>> = std::sync::OnceLock::new();
+    let Some(api) = *API.get_or_init(|| unsafe {
+        let lib = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
         let (Some(p_open), Some(p_prep), Some(p_step), Some(p_blob), Some(p_bytes), Some(p_fin), Some(p_close)) = (
             GetProcAddress(lib, windows::core::s!("sqlite3_open_v2")),
             GetProcAddress(lib, windows::core::s!("sqlite3_prepare_v2")),
@@ -1938,43 +1990,49 @@ fn read_google_drive_account_meta() -> (Option<String>, Option<u64>, Option<u64>
             GetProcAddress(lib, windows::core::s!("sqlite3_finalize")),
             GetProcAddress(lib, windows::core::s!("sqlite3_close")),
         ) else {
-            return (None, None, None);
+            return None;
         };
-        let open_v2: OpenV2 = std::mem::transmute(p_open);
-        let prepare_v2: PrepareV2 = std::mem::transmute(p_prep);
-        let step: Step = std::mem::transmute(p_step);
-        let col_blob: ColBlob = std::mem::transmute(p_blob);
-        let col_bytes: ColBytes = std::mem::transmute(p_bytes);
-        let finalize: Finalize = std::mem::transmute(p_fin);
-        let close: Close = std::mem::transmute(p_close);
+        Some(SqliteApi {
+            open_v2: std::mem::transmute(p_open),
+            prepare_v2: std::mem::transmute(p_prep),
+            step: std::mem::transmute(p_step),
+            col_blob: std::mem::transmute(p_blob),
+            col_bytes: std::mem::transmute(p_bytes),
+            finalize: std::mem::transmute(p_fin),
+            close: std::mem::transmute(p_close),
+        })
+    }) else {
+        return (None, None, None);
+    };
 
+    unsafe {
         let uri = encode_sqlite_uri_path(&db_path);
         let Ok(c_uri) = std::ffi::CString::new(uri) else {
             return (None, None, None);
         };
         let mut db: *mut std::ffi::c_void = std::ptr::null_mut();
-        if open_v2(c_uri.as_ptr(), &mut db, 0x0000_0001 | 0x0000_0040, std::ptr::null()) != 0 || db.is_null() {
+        if (api.open_v2)(c_uri.as_ptr(), &mut db, 0x0000_0001 | 0x0000_0040, std::ptr::null()) != 0 || db.is_null() {
             if !db.is_null() {
-                let _ = close(db);
+                let _ = (api.close)(db);
             }
             return (None, None, None);
         }
 
-        let sql = std::ffi::CString::new("SELECT value FROM properties WHERE property='driveway_account'").unwrap();
+        let sql = c"SELECT value FROM properties WHERE property='driveway_account'";
         let mut stmt: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut out = (None, None, None);
-        if prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0 && !stmt.is_null() {
-            if step(stmt) == 100 {
-                let ptr = col_blob(stmt, 0);
-                let len = col_bytes(stmt, 0);
+        if (api.prepare_v2)(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0 && !stmt.is_null() {
+            if (api.step)(stmt) == 100 {
+                let ptr = (api.col_blob)(stmt, 0);
+                let len = (api.col_bytes)(stmt, 0);
                 if !ptr.is_null() && len > 0 {
                     let slice = std::slice::from_raw_parts(ptr, len as usize);
                     out = parse_driveway_account_pb(slice);
                 }
             }
-            let _ = finalize(stmt);
+            let _ = (api.finalize)(stmt);
         }
-        let _ = close(db);
+        let _ = (api.close)(db);
         out
     }
 }
@@ -2893,12 +2951,20 @@ pub fn enumerate_recycle_bin() -> Vec<FileEntry> {
                 let name = item
                     .GetDisplayName(SIGDN_NORMALDISPLAY)
                     .ok()
-                    .and_then(|p| p.to_string().ok())
+                    .map(|p| {
+                        let s = p.to_string().unwrap_or_default();
+                        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                        s
+                    })
                     .unwrap_or_default();
                 let disk_path_str = item
                     .GetDisplayName(SIGDN_FILESYSPATH)
                     .ok()
-                    .and_then(|p| p.to_string().ok())
+                    .map(|p| {
+                        let s = p.to_string().unwrap_or_default();
+                        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                        s
+                    })
                     .unwrap_or_else(|| name.clone());
                 let path = PathBuf::from(&disk_path_str);
                 let is_dir = path.is_dir();
@@ -2909,6 +2975,7 @@ pub fn enumerate_recycle_bin() -> Vec<FileEntry> {
                 if let Ok(item2) = item.cast::<IShellItem2>() {
                     if let Ok(pw) = item2.GetString(&PKEY_ORIG_LOCATION) {
                         orig_loc = pw.to_string().unwrap_or_default();
+                        windows::Win32::System::Com::CoTaskMemFree(Some(pw.0 as *const _));
                     }
                     if let Ok(sz) = item2.GetUInt64(&PKEY_STORAGE_SIZE) {
                         size = sz;
@@ -2956,26 +3023,33 @@ fn compute_folder_size_fast(
     current_gen: &AtomicU64,
 ) -> Option<(u64, bool)> {
     const MAX_ENTRIES: usize = 40_000;
-    let mut stack = vec![root.to_path_buf()];
+    const MAX_DEPTH: usize = 64;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut total: u64 = 0;
     let mut seen: usize = 0;
     let mut approx = false;
+    let mut pattern_buf = String::with_capacity(260);
+    let mut wide_buf = Vec::<u16>::with_capacity(260);
 
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, depth)) = stack.pop() {
         if current_gen.load(Ordering::Relaxed) != gen_id {
             return None;
         }
-        let mut pattern = dir.to_string_lossy().to_string();
-        if !pattern.ends_with('\\') && !pattern.ends_with('/') {
-            pattern.push('\\');
+        pattern_buf.clear();
+        pattern_buf.push_str(&dir.to_string_lossy());
+        if !pattern_buf.ends_with('\\') && !pattern_buf.ends_with('/') {
+            pattern_buf.push('\\');
         }
-        pattern.push('*');
-        let wide = to_wide_null(&pattern);
+        pattern_buf.push('*');
+        use std::os::windows::ffi::OsStrExt;
+        wide_buf.clear();
+        wide_buf.extend(std::ffi::OsStr::new(&pattern_buf).encode_wide());
+        wide_buf.push(0);
 
         unsafe {
             let mut data = WIN32_FIND_DATAW::default();
             let Ok(handle) = FindFirstFileExW(
-                PCWSTR(wide.as_ptr()),
+                PCWSTR(wide_buf.as_ptr()),
                 FindExInfoBasic,
                 &mut data as *mut _ as *mut _,
                 FindExSearchNameMatch,
@@ -2989,15 +3063,18 @@ fn compute_folder_size_fast(
             }
             loop {
                 let end = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
-                let name = String::from_utf16_lossy(&data.cFileName[..end]);
-                if name != "." && name != ".." {
+                let name_u16 = &data.cFileName[..end];
+                let is_dot = (name_u16.len() == 1 && name_u16[0] == b'.' as u16)
+                    || (name_u16.len() == 2 && name_u16[0] == b'.' as u16 && name_u16[1] == b'.' as u16);
+                if !is_dot {
                     seen += 1;
                     let attrs = data.dwFileAttributes;
                     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
                     let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
                     if is_dir {
-                        if !is_reparse {
-                            stack.push(dir.join(&name));
+                        if !is_reparse && depth < MAX_DEPTH {
+                            let name = String::from_utf16_lossy(name_u16);
+                            stack.push((dir.join(name), depth + 1));
                         }
                     } else {
                         total = total.saturating_add(((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64));
@@ -3064,8 +3141,17 @@ fn build_preview(path: &Path, is_dir: bool, kind: FileKind) -> QuickPreviewData 
         if let Ok(mut file) = std::fs::File::open(path) {
             use std::io::Read;
             let mut buf = vec![0u8; 32 * 1024];
-            if let Ok(n) = file.read(&mut buf) {
-                buf.truncate(n);
+            let mut total_read = 0usize;
+            while total_read < buf.len() {
+                match file.read(&mut buf[total_read..]) {
+                    Ok(0) => break,
+                    Ok(n) => total_read += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if total_read > 0 || size_bytes == 0 {
+                buf.truncate(total_read);
                 let looks_binary = buf.iter().take(512).any(|&b| b == 0);
                 if !looks_binary {
                     let text = String::from_utf8_lossy(&buf);
@@ -3074,7 +3160,7 @@ fn build_preview(path: &Path, is_dir: bool, kind: FileKind) -> QuickPreviewData 
                         path: path.to_path_buf(),
                         lines,
                         total_bytes: size_bytes,
-                        truncated: size_bytes as usize > n,
+                        truncated: size_bytes > total_read as u64,
                     };
                 }
             }
@@ -3277,9 +3363,6 @@ fn extract_sys_image_list_icon(
 }
 
 fn extract_shell_thumbnail_opts(path: &Path, size_px: i32, icon_only: bool) -> Option<HBITMAP> {
-    if path.is_dir() && has_broken_desktop_ini_icon(path) {
-        return None;
-    }
     let req = size_px.clamp(32, 256);
     unsafe {
         let wide = to_wide_null(&path.to_string_lossy());
@@ -3537,32 +3620,42 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, evt_tx: Sender<FsEvent>) {
                         if GetOverlappedResult(dir_handle, &overlapped, &mut bytes, false).is_ok()
                             && bytes > 0
                         {
-                            let mut ptr = buf.as_ptr();
+                            let buf_len = (bytes as usize).min(buf.len());
+                            let mut off = 0usize;
                             let mut relevant = false;
-                            loop {
-                                let info = &*(ptr as *const FILE_NOTIFY_INFORMATION);
-                                let name_len = (info.FileNameLength as usize) / 2;
-                                let name_slice = std::slice::from_raw_parts(info.FileName.as_ptr(), name_len);
-                                let fname = String::from_utf16_lossy(name_slice);
-                                let is_git_internal = fname.eq_ignore_ascii_case(".git")
-                                    || fname.starts_with(".git\\")
-                                    || fname.starts_with(".git/");
-                                let is_dir_action = matches!(
-                                    info.Action,
-                                    FILE_ACTION_ADDED
-                                        | FILE_ACTION_REMOVED
-                                        | FILE_ACTION_MODIFIED
-                                        | FILE_ACTION_RENAMED_OLD_NAME
-                                        | FILE_ACTION_RENAMED_NEW_NAME
-                                );
-                                if is_dir_action && !is_git_internal {
-                                    relevant = true;
-                                    break;
+                            let header_size = std::mem::size_of::<FILE_NOTIFY_INFORMATION>();
+                            while off + header_size <= buf_len {
+                                let info = &*(buf.as_ptr().add(off) as *const FILE_NOTIFY_INFORMATION);
+                                let name_bytes = info.FileNameLength as usize;
+                                let name_off = off + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+                                if name_off + name_bytes <= buf_len {
+                                    let name_len = name_bytes / 2;
+                                    let name_slice = std::slice::from_raw_parts(info.FileName.as_ptr(), name_len);
+                                    let fname = String::from_utf16_lossy(name_slice);
+                                    let is_git_internal = fname.eq_ignore_ascii_case(".git")
+                                        || fname.starts_with(".git\\")
+                                        || fname.starts_with(".git/");
+                                    let is_dir_action = matches!(
+                                        info.Action,
+                                        FILE_ACTION_ADDED
+                                            | FILE_ACTION_REMOVED
+                                            | FILE_ACTION_MODIFIED
+                                            | FILE_ACTION_RENAMED_OLD_NAME
+                                            | FILE_ACTION_RENAMED_NEW_NAME
+                                    );
+                                    if is_dir_action && !is_git_internal {
+                                        relevant = true;
+                                        break;
+                                    }
                                 }
                                 if info.NextEntryOffset == 0 {
                                     break;
                                 }
-                                ptr = ptr.add(info.NextEntryOffset as usize);
+                                let next = off.saturating_add(info.NextEntryOffset as usize);
+                                if next <= off || next >= buf_len {
+                                    break;
+                                }
+                                off = next;
                             }
                             if relevant {
                                 let _ = evt_tx.send(FsEvent::DirChanged {
@@ -3577,6 +3670,8 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, evt_tx: Sender<FsEvent>) {
             }
 
             let _ = windows::Win32::System::IO::CancelIo(dir_handle);
+            let mut cancel_bytes = 0u32;
+            let _ = GetOverlappedResult(dir_handle, &overlapped, &mut cancel_bytes, true);
             let _ = SetEvent(io_event);
             let _ = CloseHandle(io_event);
             let _ = CloseHandle(dir_handle);
@@ -3656,12 +3751,20 @@ fn collect_shell_network_devices(seen: &mut HashSet<String>, out: &mut Vec<FileE
                 let display = item
                     .GetDisplayName(SIGDN_NORMALDISPLAY)
                     .ok()
-                    .and_then(|p| p.to_string().ok())
+                    .map(|p| {
+                        let s = p.to_string().unwrap_or_default();
+                        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                        s
+                    })
                     .unwrap_or_default();
                 let parsing = item
                     .GetDisplayName(SIGDN_PARENTRELATIVEFORADDRESSBAR)
                     .ok()
-                    .and_then(|p| p.to_string().ok())
+                    .map(|p| {
+                        let s = p.to_string().unwrap_or_default();
+                        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                        s
+                    })
                     .unwrap_or_else(|| format!("\\\\{display}"));
                 let unc = if parsing.starts_with("\\\\") {
                     parsing
@@ -3715,6 +3818,14 @@ fn collect_wnet(
             let mut count = u32::MAX;
             let mut buf_size = buf.len() as u32;
             let err = WNetEnumResourceW(henum, &mut count, buf.as_mut_ptr() as *mut _, &mut buf_size);
+            if err.0 == 234 {
+                let new_len = (buf_size as usize).max(buf.len() * 2).min(4 * 1024 * 1024);
+                if new_len <= buf.len() {
+                    break;
+                }
+                buf.resize(new_len, 0);
+                continue;
+            }
             if err.0 != 0 || count == 0 {
                 break;
             }

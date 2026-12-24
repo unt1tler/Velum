@@ -1,5 +1,6 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -91,7 +92,13 @@ impl FtpLocation {
     }
 
     pub fn entry_url(&self, name: &str) -> String {
-        format!("{}://{}:{}{}", self.scheme.as_str(), self.host, self.port, self.entry_remote_path(name))
+        format!(
+            "{}://{}:{}{}",
+            self.scheme.as_str(),
+            self.host,
+            self.port,
+            encode_url_path(&self.entry_remote_path(name))
+        )
     }
 
     pub fn parent_remote(&self) -> Option<String> {
@@ -303,11 +310,25 @@ impl FtpEngine {
                         }
                     }
                     FtpCommand::Download { loc, remote_name, dest_dir, open_after } => {
+                        if !is_safe_remote_name(&remote_name) {
+                            let _ = evt_tx.send(FtpEvent::ActionFinished {
+                                pane_id: 0,
+                                loc,
+                                ok: false,
+                                message: "Invalid remote file name".to_string(),
+                                refresh: false,
+                            });
+                            post_wake();
+                            continue;
+                        }
                         let _ = std::fs::create_dir_all(&dest_dir);
                         let local_target = dest_dir.join(&remote_name);
-                        let mut cmd = curl_base(&loc);
-                        cmd.arg("-o").arg(&local_target).arg(loc.entry_url(&remote_name));
-                        match cmd.output() {
+                        let args = vec![
+                            "-o".to_string(),
+                            local_target.to_string_lossy().into_owned(),
+                            loc.entry_url(&remote_name),
+                        ];
+                        match run_curl(&loc, &args) {
                             Ok(o) if o.status.success() => {
                                 if open_after {
                                     let _ = ops::open_item(&local_target);
@@ -347,17 +368,26 @@ impl FtpEngine {
                     }
                     FtpCommand::Upload { pane_id, loc, local_files } => {
                         let mut count = 0usize;
+                        let mut skipped_dirs = 0usize;
                         let mut last_err = None;
                         for f in &local_files {
                             if f.is_dir() {
+                                skipped_dirs += 1;
                                 continue;
                             }
                             let Some(name) = f.file_name().and_then(|s| s.to_str()) else {
                                 continue;
                             };
-                            let mut cmd = curl_base(&loc);
-                            cmd.arg("-T").arg(f).arg(loc.entry_url(name));
-                            match cmd.output() {
+                            if !is_safe_remote_name(name) {
+                                last_err = Some(format!("Invalid file name: {name}"));
+                                continue;
+                            }
+                            let args = vec![
+                                "-T".to_string(),
+                                f.to_string_lossy().into_owned(),
+                                loc.entry_url(name),
+                            ];
+                            match run_curl(&loc, &args) {
                                 Ok(o) if o.status.success() => count += 1,
                                 Ok(o) => last_err = Some(first_err(&o.stderr)),
                                 Err(e) => last_err = Some(e.to_string()),
@@ -369,6 +399,10 @@ impl FtpEngine {
                             } else {
                                 (false, err)
                             }
+                        } else if count == 0 && skipped_dirs > 0 {
+                            (false, "Folder upload is not supported over FTP".to_string())
+                        } else if skipped_dirs > 0 {
+                            (true, format!("Uploaded {count} file(s); skipped {skipped_dirs} folder(s)"))
                         } else {
                             (true, format!("Uploaded {count} file(s)"))
                         };
@@ -382,6 +416,17 @@ impl FtpEngine {
                         post_wake();
                     }
                     FtpCommand::CreateDir { pane_id, loc, name } => {
+                        if !is_safe_remote_name(&name) {
+                            let _ = evt_tx.send(FtpEvent::ActionFinished {
+                                pane_id,
+                                loc,
+                                ok: false,
+                                message: "Invalid folder name".to_string(),
+                                refresh: false,
+                            });
+                            post_wake();
+                            continue;
+                        }
                         let remote_target = loc.entry_remote_path(&name);
                         let (ok, msg) = run_quote(&loc, &[format!("MKD {remote_target}")], &format!("Created folder {name}"));
                         let _ = evt_tx.send(FtpEvent::ActionFinished {
@@ -394,6 +439,17 @@ impl FtpEngine {
                         post_wake();
                     }
                     FtpCommand::Rename { pane_id, loc, old_name, new_name } => {
+                        if !is_safe_remote_name(&old_name) || !is_safe_remote_name(&new_name) {
+                            let _ = evt_tx.send(FtpEvent::ActionFinished {
+                                pane_id,
+                                loc,
+                                ok: false,
+                                message: "Invalid name".to_string(),
+                                refresh: false,
+                            });
+                            post_wake();
+                            continue;
+                        }
                         let old_p = loc.entry_remote_path(&old_name);
                         let new_p = loc.entry_remote_path(&new_name);
                         let (ok, msg) = run_quote(
@@ -411,6 +467,17 @@ impl FtpEngine {
                         post_wake();
                     }
                     FtpCommand::Delete { pane_id, loc, name, is_dir } => {
+                        if !is_safe_remote_name(&name) {
+                            let _ = evt_tx.send(FtpEvent::ActionFinished {
+                                pane_id,
+                                loc,
+                                ok: false,
+                                message: "Invalid name".to_string(),
+                                refresh: false,
+                            });
+                            post_wake();
+                            continue;
+                        }
                         let target = loc.entry_remote_path(&name);
                         let verb = if is_dir { "RMD" } else { "DELE" };
                         let (ok, msg) = run_quote(&loc, &[format!("{verb} {target}")], &format!("Deleted {name}"));
@@ -438,30 +505,100 @@ impl FtpEngine {
     }
 }
 
+fn is_safe_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\r', '\n', '\0'])
+}
+
+fn encode_url_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn encode_url_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for seg in path.split('/') {
+        if !seg.is_empty() {
+            out.push('/');
+            out.push_str(&encode_url_path_segment(seg));
+        }
+    }
+    if out.is_empty() {
+        "/".to_string()
+    } else {
+        out
+    }
+}
+
+fn escape_curl_config_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn run_curl(loc: &FtpLocation, args: &[String]) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(["-sS", "--fail", "--connect-timeout", "15", "--config", "-"]);
+    if loc.scheme == FtpScheme::Ftps {
+        cmd.arg("--ssl-reqd");
+    }
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags_no_window();
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let user_line = if !loc.username.is_empty() {
+            format!(
+                "user = \"{}:{}\"\n",
+                escape_curl_config_value(&loc.username),
+                escape_curl_config_value(&loc.password)
+            )
+        } else {
+            "user = \"anonymous:velum@local\"\n".to_string()
+        };
+        let _ = stdin.write_all(user_line.as_bytes());
+    }
+    child.wait_with_output()
+}
+
 enum FtpErr {
     Auth(String),
     Msg(String),
 }
 
-fn curl_base(loc: &FtpLocation) -> Command {
-    let mut cmd = Command::new("curl.exe");
-    cmd.args(["-sS", "--fail", "--max-time", "15"]);
-    if loc.scheme == FtpScheme::Ftps {
-        cmd.arg("--ssl-reqd");
-    }
-    if !loc.username.is_empty() {
-        cmd.arg("-u").arg(format!("{}:{}", loc.username, loc.password));
-    } else {
-        cmd.arg("-u").arg("anonymous:velum@local");
-    }
-    cmd.creation_flags_no_window();
-    cmd
-}
-
 fn list_ftp_dir(loc: &FtpLocation) -> Result<Vec<FileEntry>, FtpErr> {
-    let mut cmd = curl_base(loc);
-    cmd.arg(loc.dir_url());
-    let out = cmd.output().map_err(|e| FtpErr::Msg(e.to_string()))?;
+    let dir_url = format!(
+        "{}://{}:{}{}",
+        loc.scheme.as_str(),
+        loc.host,
+        loc.port,
+        {
+            let enc = encode_url_path(&loc.normalized_dir());
+            if enc.ends_with('/') { enc } else { format!("{enc}/") }
+        }
+    );
+    let out = run_curl(loc, &[dir_url]).map_err(|e| FtpErr::Msg(e.to_string()))?;
     if !out.status.success() {
         if out.status.code() == Some(67) {
             return Err(FtpErr::Auth("Login required for FTP server".into()));
@@ -473,12 +610,14 @@ fn list_ftp_dir(loc: &FtpLocation) -> Result<Vec<FileEntry>, FtpErr> {
 }
 
 fn run_quote(loc: &FtpLocation, cmds: &[String], ok_msg: &str) -> (bool, String) {
-    let mut cmd = curl_base(loc);
+    let mut args = Vec::with_capacity(cmds.len() * 2 + 2);
     for q in cmds {
-        cmd.arg("-Q").arg(q);
+        args.push("-Q".to_string());
+        args.push(q.clone());
     }
-    cmd.args(["--nobody"]).arg(loc.root_url());
-    match cmd.output() {
+    args.push("--nobody".to_string());
+    args.push(loc.root_url());
+    match run_curl(loc, &args) {
         Ok(o) if o.status.success() => (true, ok_msg.to_string()),
         Ok(o) => (false, first_err(&o.stderr)),
         Err(e) => (false, e.to_string()),
@@ -572,7 +711,7 @@ fn build_ftp_entry(name: &str, remote_dir: &str, is_dir: bool, size: u64, modifi
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default()
     };
-    let kind = if is_dir { FileKind::Folder } else { classify_extension(&ext) };
+    let kind = if is_dir { FileKind::Folder } else { classify_extension(name) };
     let rel_path = if remote_dir == "/" {
         format!("/{name}")
     } else {
@@ -637,5 +776,15 @@ mod tests {
         assert!(res2[0].is_dir);
         assert_eq!(res2[0].name, "Assets");
         assert_eq!(res2[1].size, 4096);
+        assert_eq!(res2[1].kind, FileKind::Archive);
+    }
+
+    #[test]
+    fn rejects_unsafe_remote_names() {
+        assert!(is_safe_remote_name("report.pdf"));
+        assert!(!is_safe_remote_name(".."));
+        assert!(!is_safe_remote_name("a/b"));
+        assert!(!is_safe_remote_name("a\nb"));
+        assert!(!is_safe_remote_name(""));
     }
 }

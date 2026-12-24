@@ -79,7 +79,7 @@ fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
         if !ok || (typ != REG_SZ && typ != REG_EXPAND_SZ) {
             return None;
         }
-        let u16s: Vec<u16> = buf[..len as usize]
+        let u16s: Vec<u16> = buf[..(len as usize).min(buf.len())]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .take_while(|&c| c != 0)
@@ -115,7 +115,7 @@ fn read_reg_multi_sz(root: HKEY, subkey: &str, value_name: &str) -> Vec<String> 
         if !ok || typ != REG_MULTI_SZ {
             return Vec::new();
         }
-        let u16s: Vec<u16> = buf[..len as usize]
+        let u16s: Vec<u16> = buf[..(len as usize).min(buf.len())]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
@@ -410,14 +410,14 @@ pub fn discover_shell_new_items() -> Vec<ShellNewItem> {
     items
 }
 
-fn unique_target_path(dir: &Path, base: &str, ext: &str) -> PathBuf {
+fn unique_target_path(dir: &Path, base: &str, ext: &str) -> Result<PathBuf, String> {
     let first = if ext.is_empty() {
         dir.join(base)
     } else {
         dir.join(format!("{base}.{ext}"))
     };
     if !first.exists() {
-        return first;
+        return Ok(first);
     }
     for i in 2..=9999 {
         let cand = if ext.is_empty() {
@@ -426,10 +426,10 @@ fn unique_target_path(dir: &Path, base: &str, ext: &str) -> PathBuf {
             dir.join(format!("{base} ({i}).{ext}"))
         };
         if !cand.exists() {
-            return cand;
+            return Ok(cand);
         }
     }
-    first
+    Err("Too many existing items with that name".to_string())
 }
 
 fn split_command_line(cmd: &str) -> Option<(String, Vec<String>)> {
@@ -462,17 +462,17 @@ fn split_command_line(cmd: &str) -> Option<(String, Vec<String>)> {
 pub fn create_shell_new_item(dir: &Path, item: &ShellNewItem) -> Result<Option<PathBuf>, String> {
     match &item.action {
         ShellNewAction::EmptyFile => {
-            let path = unique_target_path(dir, &item.default_base, &item.ext);
+            let path = unique_target_path(dir, &item.default_base, &item.ext)?;
             std::fs::write(&path, []).map_err(|e| e.to_string())?;
             Ok(Some(path))
         }
         ShellNewAction::CopyTemplate(src) => {
-            let path = unique_target_path(dir, &item.default_base, &item.ext);
+            let path = unique_target_path(dir, &item.default_base, &item.ext)?;
             std::fs::copy(src, &path).map_err(|e| e.to_string())?;
             Ok(Some(path))
         }
         ShellNewAction::Data(bytes) => {
-            let path = unique_target_path(dir, &item.default_base, &item.ext);
+            let path = unique_target_path(dir, &item.default_base, &item.ext)?;
             std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
             Ok(Some(path))
         }
@@ -485,9 +485,14 @@ pub fn create_shell_new_item(dir: &Path, item: &ShellNewItem) -> Result<Option<P
             Ok(None)
         }
         ShellNewAction::Command(template) => {
-            let target = unique_target_path(dir, &item.default_base, &item.ext);
-            let target_str = target.to_string_lossy().to_string();
-            let expanded = expand_env(template).replace("%1", &target_str);
+            let target = unique_target_path(dir, &item.default_base, &item.ext)?;
+            let target_quoted = format!("\"{}\"", target.to_string_lossy());
+            let exp = expand_env(template);
+            let expanded = if exp.contains("\"%1\"") {
+                exp.replace("\"%1\"", &target_quoted)
+            } else {
+                exp.replace("%1", &target_quoted)
+            };
             let (exe, args) = split_command_line(&expanded).ok_or_else(|| "Invalid command".to_string())?;
             let mut c = Command::new(exe);
             c.args(args).current_dir(dir);

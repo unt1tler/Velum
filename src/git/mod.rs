@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -254,7 +254,7 @@ impl GitEngine {
                         post_wake();
                     }
                     GitCommand::Stage { repo_root, paths } => {
-                        let mut cmd = Command::new("git");
+                        let mut cmd = git_cmd();
                         cmd.arg("-C").arg(&repo_root).arg("add").arg("--");
                         for p in &paths {
                             cmd.arg(p);
@@ -288,14 +288,9 @@ impl GitEngine {
                         post_wake();
                     }
                     GitCommand::Clone { url, dest_dir } => {
-                        let repo_name = url
-                            .trim_end_matches('/')
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or("repo")
-                            .trim_end_matches(".git");
+                        let repo_name = extract_repo_name(&url);
                         let target = dest_dir.join(repo_name);
-                        let out = Command::new("git")
+                        let out = git_cmd()
                             .arg("clone")
                             .arg(&url)
                             .arg(&target)
@@ -347,6 +342,34 @@ pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
+fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd
+}
+
+fn extract_repo_name(url: &str) -> &str {
+    let trimmed = url.trim().trim_end_matches(['/', '\\']);
+    let last = trimmed.rsplit(['/', ':', '\\']).next().unwrap_or("repo");
+    let stripped = last.strip_suffix(".git").unwrap_or(last);
+    if stripped.is_empty() || stripped == "." || stripped == ".." {
+        "repo"
+    } else {
+        stripped
+    }
+}
+
+fn state_priority(s: GitFileState) -> u8 {
+    match s {
+        GitFileState::Conflict => 6,
+        GitFileState::Modified => 5,
+        GitFileState::Deleted => 4,
+        GitFileState::Renamed => 3,
+        GitFileState::Added => 2,
+        GitFileState::Untracked => 1,
+    }
+}
+
 fn read_head_branch_fast(root: &Path) -> String {
     let head_path = root.join(".git").join("HEAD");
     if let Ok(content) = std::fs::read_to_string(head_path) {
@@ -354,7 +377,10 @@ fn read_head_branch_fast(root: &Path) -> String {
         if let Some(ref_name) = trimmed.strip_prefix("ref: refs/heads/") {
             return ref_name.to_string();
         }
-        if trimmed.len() >= 7 {
+        if let Some(ref_name) = trimmed.strip_prefix("ref: ") {
+            return ref_name.to_string();
+        }
+        if trimmed.len() >= 7 && trimmed.is_ascii() {
             return format!("HEAD@{}", &trimmed[..7]);
         }
     }
@@ -368,7 +394,7 @@ fn read_repo_status(root: &Path) -> GitRepoSummary {
         ..Default::default()
     };
 
-    let out = Command::new("git")
+    let out = git_cmd()
         .arg("-C")
         .arg(root)
         .args(["status", "--porcelain=v2", "--branch", "-z"])
@@ -455,7 +481,15 @@ fn insert_status(summary: &mut GitRepoSummary, root: &Path, rel_posix: &str, sta
 
     let mut parent = full.parent();
     while let Some(dir) = parent {
-        summary.folder_dirty.entry(dir.to_path_buf()).or_insert(state);
+        summary
+            .folder_dirty
+            .entry(dir.to_path_buf())
+            .and_modify(|cur| {
+                if state_priority(state) > state_priority(*cur) {
+                    *cur = state;
+                }
+            })
+            .or_insert(state);
         if dir == root {
             break;
         }
@@ -470,8 +504,10 @@ fn read_commits_for_dir(
 ) -> HashMap<PathBuf, GitCommitMeta> {
     let mut map = HashMap::new();
     let rel_dir = dir.strip_prefix(root).unwrap_or(Path::new(""));
-    let mut cmd = Command::new("git");
+    let mut cmd = git_cmd();
     cmd.arg("-C").arg(root).args([
+        "-c",
+        "core.quotepath=false",
         "log",
         "--name-only",
         "-n",
@@ -493,9 +529,10 @@ fn read_commits_for_dir(
         .iter()
         .filter_map(|p| {
             let rel = p.strip_prefix(root).ok()?;
-            Some((rel.to_string_lossy().replace('\\', "/"), p.clone()))
+            Some((rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase(), p.clone()))
         })
         .collect();
+    let target_keys: HashSet<&str> = target_set.keys().map(|s| s.as_str()).collect();
 
     let text = String::from_utf8_lossy(&out.stdout);
     let mut current: Option<GitCommitMeta> = None;
@@ -518,15 +555,17 @@ fn read_commits_for_dir(
             continue;
         }
         if let Some(ref meta) = current {
-            if let Some(full) = target_set.get(trimmed) {
-                map.entry(full.clone()).or_insert_with(|| meta.clone());
-            } else {
-                for (rel_posix, full) in &target_set {
-                    if trimmed.starts_with(rel_posix)
-                        && trimmed.as_bytes().get(rel_posix.len()) == Some(&b'/')
-                    {
+            let lower = trimmed.to_ascii_lowercase();
+            let mut probe = lower.as_str();
+            loop {
+                if target_keys.contains(probe) {
+                    if let Some(full) = target_set.get(probe) {
                         map.entry(full.clone()).or_insert_with(|| meta.clone());
                     }
+                }
+                match probe.rsplit_once('/') {
+                    Some((parent, _)) => probe = parent,
+                    None => break,
                 }
             }
             if map.len() >= target_set.len() {
@@ -539,7 +578,7 @@ fn read_commits_for_dir(
 }
 
 fn list_branches(root: &Path) -> Vec<GitBranchInfo> {
-    let Ok(out) = Command::new("git")
+    let Ok(out) = git_cmd()
         .arg("-C")
         .arg(root)
         .args(["branch", "-a", "--format=%(refname:short)\t%(HEAD)\t%(refname)"])
@@ -572,7 +611,7 @@ fn list_branches(root: &Path) -> Vec<GitBranchInfo> {
 }
 
 fn run_git_action(root: &Path, args: &[&str], ok_msg: &str) -> (bool, String) {
-    let out = Command::new("git")
+    let out = git_cmd()
         .arg("-C")
         .arg(root)
         .args(args)
@@ -636,5 +675,12 @@ mod tests {
         let branches = list_branches(&test_dir);
         assert!(branches.iter().any(|b| b.is_head));
         assert!(branches.iter().any(|b| !b.is_remote));
+    }
+
+    #[test]
+    fn extract_repo_name_handles_urls() {
+        assert_eq!(extract_repo_name("https://github.com/user/Velum.git"), "Velum");
+        assert_eq!(extract_repo_name("git@github.com:user/Velum.git"), "Velum");
+        assert_eq!(extract_repo_name("git@github.com:Velum"), "Velum");
     }
 }
