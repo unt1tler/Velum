@@ -323,8 +323,58 @@ fn should_skip_search_dir(name: &str, multi_root: bool) -> bool {
             || name.eq_ignore_ascii_case("system volume information")
             || name.eq_ignore_ascii_case("winsxs")
             || name.eq_ignore_ascii_case("$windows.~bt")
+            || name.eq_ignore_ascii_case("$windows.~ws")
             || name.eq_ignore_ascii_case("recovery")
-            || name.eq_ignore_ascii_case("installer");
+            || name.eq_ignore_ascii_case("installer")
+            || name.eq_ignore_ascii_case("servicing")
+            || name.eq_ignore_ascii_case("softwaredistribution")
+            || name.eq_ignore_ascii_case("assembly")
+            || name.eq_ignore_ascii_case("cache")
+            || name.eq_ignore_ascii_case("cachestorage")
+            || name.eq_ignore_ascii_case("code cache")
+            || name.eq_ignore_ascii_case("gpucache")
+            || name.eq_ignore_ascii_case("dawncache")
+            || name.eq_ignore_ascii_case("grshadercache")
+            || name.eq_ignore_ascii_case("crashdumps")
+            || name.eq_ignore_ascii_case(".cargo")
+            || name.eq_ignore_ascii_case(".rustup")
+            || name.eq_ignore_ascii_case(".gradle")
+            || name.eq_ignore_ascii_case(".m2")
+            || name.eq_ignore_ascii_case(".nuget")
+            || name.eq_ignore_ascii_case(".bun")
+            || name.eq_ignore_ascii_case(".gemini")
+            || name.eq_ignore_ascii_case(".codex")
+            || name.eq_ignore_ascii_case(".duskbot")
+            || name.eq_ignore_ascii_case(".eigent")
+            || name.eq_ignore_ascii_case(".cache")
+            || name.eq_ignore_ascii_case("npm-cache")
+            || name.eq_ignore_ascii_case("pnpm-cache")
+            || name.eq_ignore_ascii_case("go")
+            || name.eq_ignore_ascii_case("flutter")
+            || name.eq_ignore_ascii_case("mozilla-build");
+    }
+    false
+}
+
+#[inline]
+fn find_subslice_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return true;
+    }
+    if hay.len() < nlen {
+        return false;
+    }
+    let first = needle[0];
+    let limit = hay.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        if hay[i] == first {
+            if hay[i..i + nlen] == *needle {
+                return true;
+            }
+        }
+        i += 1;
     }
     false
 }
@@ -364,42 +414,113 @@ fn matches_all_tokens_ci(name_lower: &str, tokens: &[String]) -> bool {
     tokens.iter().all(|t| name_lower.contains(t.as_str()))
 }
 
-fn search_single_root(
-    root: PathBuf,
-    multi_root: bool,
-    q: &SearchQuery,
-    gen_id: u64,
-    current_gen: &AtomicU64,
-    max_results: usize,
-    max_dirs: usize,
-    now: u64,
-    now_day: i64,
-    mut emit: impl FnMut(super::FileEntry) -> bool,
-) {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
-        FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
-    };
-    use windows::core::PCWSTR;
+struct WalkItem {
+    dir: String,
+    root_idx: usize,
+    recurse: bool,
+    max_depth: u16,
+}
 
-    if !root.is_dir() {
-        return;
-    }
+struct WalkQueue {
+    tiers: [std::collections::VecDeque<WalkItem>; 3],
+    active: usize,
+    visited_dirs: usize,
+    stopped: bool,
+}
 
-    let mut queue = std::collections::VecDeque::new();
-    let mut deferred = Vec::new();
-    if multi_root {
-        queue.push_back((root.clone(), false));
-        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
-            if profile.starts_with(&root) && profile.is_dir() {
-                queue.push_back((profile, true));
+struct SeedSpec {
+    tiers: [Vec<WalkItem>; 3],
+}
+
+fn build_seed_spec(roots: &[PathBuf], multi_root: bool, include_system_deep: bool) -> SeedSpec {
+    let mut t0 = Vec::new();
+    let mut t1 = Vec::new();
+    let mut t2 = Vec::new();
+
+    if !multi_root {
+        for (ri, r) in roots.iter().enumerate() {
+            if r.is_dir() {
+                t0.push(WalkItem {
+                    dir: r.to_string_lossy().into_owned(),
+                    root_idx: ri,
+                    recurse: true,
+                    max_depth: 128,
+                });
             }
         }
-        if let Ok(rd) = std::fs::read_dir(&root) {
+        return SeedSpec { tiers: [t0, t1, t2] };
+    }
+
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    for (ri, r) in roots.iter().enumerate() {
+        if !r.is_dir() {
+            continue;
+        }
+        t0.push(WalkItem {
+            dir: r.to_string_lossy().into_owned(),
+            root_idx: ri,
+            recurse: false,
+            max_depth: 0,
+        });
+
+        let is_profile_drive = profile.as_ref().map(|p| p.starts_with(r)).unwrap_or(false);
+        if is_profile_drive {
+            if let Some(ref prof) = profile {
+                if prof.is_dir() {
+                    if let Ok(rd) = std::fs::read_dir(prof) {
+                        for entry in rd.flatten() {
+                            let p = entry.path();
+                            if !p.is_dir() {
+                                continue;
+                            }
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            if should_skip_search_dir(&name, true) {
+                                continue;
+                            }
+                            let s = p.to_string_lossy().into_owned();
+                            if name.eq_ignore_ascii_case("AppData") {
+                                let local_progs = p.join("Local").join("Programs");
+                                if local_progs.is_dir() {
+                                    t1.push(WalkItem {
+                                        dir: local_progs.to_string_lossy().into_owned(),
+                                        root_idx: ri,
+                                        recurse: true,
+                                        max_depth: 6,
+                                    });
+                                }
+                                let roaming = p.join("Roaming");
+                                if roaming.is_dir() && include_system_deep {
+                                    t2.push(WalkItem {
+                                        dir: roaming.to_string_lossy().into_owned(),
+                                        root_idx: ri,
+                                        recurse: true,
+                                        max_depth: 5,
+                                    });
+                                }
+                            } else if name.starts_with('.') {
+                                if include_system_deep {
+                                    t2.push(WalkItem {
+                                        dir: s,
+                                        root_idx: ri,
+                                        recurse: true,
+                                        max_depth: 6,
+                                    });
+                                }
+                            } else {
+                                t0.push(WalkItem {
+                                    dir: s,
+                                    root_idx: ri,
+                                    recurse: true,
+                                    max_depth: 48,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(rd) = std::fs::read_dir(r) {
             for entry in rd.flatten() {
                 let p = entry.path();
                 if !p.is_dir() {
@@ -409,25 +530,579 @@ fn search_single_root(
                 if should_skip_search_dir(&name, true) {
                     continue;
                 }
-                if name.eq_ignore_ascii_case("Windows")
-                    || name.eq_ignore_ascii_case("Program Files")
-                    || name.eq_ignore_ascii_case("Program Files (x86)")
-                    || name.eq_ignore_ascii_case("ProgramData")
-                {
-                    deferred.push((p, true));
-                } else if name.eq_ignore_ascii_case("Users") {
+                let s = p.to_string_lossy().into_owned();
+                if is_profile_drive && name.eq_ignore_ascii_case("Users") {
                     continue;
+                }
+                if name.eq_ignore_ascii_case("Program Files") || name.eq_ignore_ascii_case("Program Files (x86)") {
+                    t1.push(WalkItem {
+                        dir: s,
+                        root_idx: ri,
+                        recurse: true,
+                        max_depth: if include_system_deep { 10 } else { 3 },
+                    });
+                } else if name.eq_ignore_ascii_case("Windows") {
+                    if include_system_deep {
+                        t2.push(WalkItem {
+                            dir: s,
+                            root_idx: ri,
+                            recurse: true,
+                            max_depth: 4,
+                        });
+                    }
+                } else if name.eq_ignore_ascii_case("ProgramData") {
+                    if include_system_deep {
+                        t2.push(WalkItem {
+                            dir: s,
+                            root_idx: ri,
+                            recurse: true,
+                            max_depth: 5,
+                        });
+                    }
+                } else if !is_profile_drive {
+                    t0.push(WalkItem {
+                        dir: s,
+                        root_idx: ri,
+                        recurse: true,
+                        max_depth: 32,
+                    });
                 } else {
-                    queue.push_back((p, true));
+                    t1.push(WalkItem {
+                        dir: s,
+                        root_idx: ri,
+                        recurse: true,
+                        max_depth: 32,
+                    });
                 }
             }
         }
-        for item in deferred {
-            queue.push_back(item);
+    }
+
+    SeedSpec { tiers: [t0, t1, t2] }
+}
+
+fn pop_work_batch(
+    lock: &parking_lot::Mutex<WalkQueue>,
+    cv: &parking_lot::Condvar,
+    out: &mut Vec<WalkItem>,
+    max_dirs: usize,
+) -> bool {
+    let mut g = lock.lock();
+    loop {
+        if g.stopped || g.visited_dirs >= max_dirs {
+            g.stopped = true;
+            cv.notify_all();
+            return false;
+        }
+        let mut popped = false;
+        for tier in 0..3 {
+            while out.len() < 4 {
+                if let Some(item) = g.tiers[tier].pop_front() {
+                    out.push(item);
+                    popped = true;
+                } else {
+                    break;
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+        if popped {
+            g.active += 1;
+            g.visited_dirs += out.len();
+            return true;
+        }
+        if g.active == 0 {
+            g.stopped = true;
+            cv.notify_all();
+            return false;
+        }
+        cv.wait(&mut g);
+    }
+}
+
+fn finish_work_batch(
+    lock: &parking_lot::Mutex<WalkQueue>,
+    cv: &parking_lot::Condvar,
+    new_dirs: &mut [Vec<WalkItem>; 3],
+    stop_now: bool,
+) {
+    let mut g = lock.lock();
+    g.active = g.active.saturating_sub(1);
+    if stop_now {
+        g.stopped = true;
+    } else if !g.stopped {
+        for tier in 0..3 {
+            for item in new_dirs[tier].drain(..) {
+                g.tiers[tier].push_back(item);
+            }
         }
     } else {
-        queue.push_back((root.clone(), true));
+        for t in new_dirs.iter_mut() {
+            t.clear();
+        }
     }
+    cv.notify_all();
+}
+
+#[derive(Clone, Copy)]
+struct IndexEntry {
+    dir_idx: u32,
+    name_off: u32,
+    name_len: u16,
+    ext_len: u16,
+    size: u64,
+    modified_unix: u64,
+    attrs: u32,
+}
+
+struct IndexShard {
+    dirs: Vec<String>,
+    names: Vec<u8>,
+    lower_names: Vec<u8>,
+    items: Vec<IndexEntry>,
+}
+
+impl IndexShard {
+    fn new() -> Self {
+        Self {
+            dirs: Vec::with_capacity(512),
+            names: Vec::with_capacity(64 * 1024),
+            lower_names: Vec::with_capacity(64 * 1024),
+            items: Vec::with_capacity(4096),
+        }
+    }
+}
+
+pub struct PcSearchIndex {
+    dirs: Vec<String>,
+    dirs_lower: Vec<String>,
+    names: Vec<u8>,
+    lower_names: Vec<u8>,
+    items: Vec<IndexEntry>,
+    pub complete: bool,
+    pub built_at: std::time::Instant,
+}
+
+impl PcSearchIndex {
+    pub fn build(roots: &[PathBuf], deep: bool, cancel: &std::sync::atomic::AtomicBool) -> Option<Self> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
+            FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+        };
+        use windows::core::PCWSTR;
+
+        let seed = build_seed_spec(roots, true, deep);
+        let [t0, t1, t2] = seed.tiers;
+        let q = WalkQueue {
+            tiers: [t0.into(), t1.into(), t2.into()],
+            active: 0,
+            visited_dirs: 0,
+            stopped: false,
+        };
+        if q.tiers.iter().all(|t| t.is_empty()) {
+            return None;
+        }
+
+        let max_dirs = if deep { 140_000 } else { 40_000 };
+        let lock = parking_lot::Mutex::new(q);
+        let cv = parking_lot::Condvar::new();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8)
+            .clamp(4, 10);
+
+        let shards = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut shard = IndexShard::new();
+                    let mut batch = Vec::with_capacity(4);
+                    let mut new_dirs: [Vec<WalkItem>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                    let mut pat_buf = String::with_capacity(260);
+                    let mut wide_buf = Vec::<u16>::with_capacity(260);
+                    let mut name_buf = String::with_capacity(128);
+
+                    while pop_work_batch(&lock, &cv, &mut batch, max_dirs) {
+                        let mut cancelled = cancel.load(Ordering::Relaxed);
+                        if !cancelled {
+                            for item in batch.drain(..) {
+                                let dir_idx = shard.dirs.len() as u32;
+                                shard.dirs.push(item.dir.clone());
+
+                                pat_buf.clear();
+                                pat_buf.push_str(&item.dir);
+                                if !pat_buf.ends_with('\\') && !pat_buf.ends_with('/') {
+                                    pat_buf.push('\\');
+                                }
+                                pat_buf.push('*');
+                                wide_buf.clear();
+                                wide_buf.extend(OsStr::new(&pat_buf).encode_wide());
+                                wide_buf.push(0);
+
+                                unsafe {
+                                    let mut data = WIN32_FIND_DATAW::default();
+                                    let Ok(handle) = FindFirstFileExW(
+                                        PCWSTR(wide_buf.as_ptr()),
+                                        FindExInfoBasic,
+                                        &mut data as *mut _ as *mut _,
+                                        FindExSearchNameMatch,
+                                        None,
+                                        FIND_FIRST_EX_LARGE_FETCH,
+                                    ) else {
+                                        continue;
+                                    };
+                                    if handle == INVALID_HANDLE_VALUE {
+                                        continue;
+                                    }
+
+                                    loop {
+                                        if cancel.load(Ordering::Relaxed) {
+                                            cancelled = true;
+                                            break;
+                                        }
+                                        let end = data
+                                            .cFileName
+                                            .iter()
+                                            .position(|&c| c == 0)
+                                            .unwrap_or(data.cFileName.len());
+                                        let name_u16 = &data.cFileName[..end];
+                                        let is_dot = (name_u16.len() == 1 && name_u16[0] == b'.' as u16)
+                                            || (name_u16.len() == 2
+                                                && name_u16[0] == b'.' as u16
+                                                && name_u16[1] == b'.' as u16);
+                                        if !is_dot {
+                                            let attrs = data.dwFileAttributes;
+                                            let is_hidden = (attrs
+                                                & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0))
+                                                != 0;
+                                            if !is_hidden {
+                                                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                                                let is_reparse =
+                                                    (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+
+                                                name_buf.clear();
+                                                for ch in std::char::decode_utf16(name_u16.iter().copied()) {
+                                                    name_buf.push(ch.unwrap_or('\u{FFFD}'));
+                                                }
+                                                let nb = name_buf.as_bytes();
+                                                if nb.len() <= u16::MAX as usize
+                                                    && shard.names.len() + nb.len() <= u32::MAX as usize
+                                                {
+                                                    let name_off = shard.names.len() as u32;
+                                                    let name_len = nb.len() as u16;
+                                                    shard.names.extend_from_slice(nb);
+                                                    for &b in nb {
+                                                        shard.lower_names.push(b.to_ascii_lowercase());
+                                                    }
+                                                    let ext_len = if is_dir {
+                                                        0u16
+                                                    } else if let Some(dot) = nb.iter().rposition(|&b| b == b'.') {
+                                                        if dot > 0 && dot + 1 < nb.len() {
+                                                            (nb.len() - dot - 1) as u16
+                                                        } else {
+                                                            0u16
+                                                        }
+                                                    } else {
+                                                        0u16
+                                                    };
+
+                                                    let size = if is_dir {
+                                                        0
+                                                    } else {
+                                                        ((data.nFileSizeHigh as u64) << 32)
+                                                            | (data.nFileSizeLow as u64)
+                                                    };
+                                                    let modified_unix =
+                                                        super::filetime_to_unix(data.ftLastWriteTime);
+
+                                                    shard.items.push(IndexEntry {
+                                                        dir_idx,
+                                                        name_off,
+                                                        name_len,
+                                                        ext_len,
+                                                        size,
+                                                        modified_unix,
+                                                        attrs,
+                                                    });
+
+                                                    if is_dir
+                                                        && item.recurse
+                                                        && item.max_depth > 0
+                                                        && !is_reparse
+                                                        && !should_skip_search_dir(&name_buf, true)
+                                                    {
+                                                        let mut next_dir = String::with_capacity(
+                                                            item.dir.len() + 1 + name_buf.len(),
+                                                        );
+                                                        next_dir.push_str(&item.dir);
+                                                        if !next_dir.ends_with('\\') && !next_dir.ends_with('/') {
+                                                            next_dir.push('\\');
+                                                        }
+                                                        next_dir.push_str(&name_buf);
+                                                        let tier = if item.root_idx == 0
+                                                            && next_dir.len() > 260
+                                                        {
+                                                            2
+                                                        } else {
+                                                            1
+                                                        };
+                                                        new_dirs[tier].push(WalkItem {
+                                                            dir: next_dir,
+                                                            root_idx: item.root_idx,
+                                                            recurse: true,
+                                                            max_depth: item.max_depth - 1,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if FindNextFileW(handle, &mut data).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    let _ = FindClose(handle);
+                                }
+                                if cancelled {
+                                    break;
+                                }
+                            }
+                        } else {
+                            batch.clear();
+                        }
+                        finish_work_batch(&lock, &cv, &mut new_dirs, cancelled);
+                    }
+                    shard
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>()
+        });
+
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        let total_dirs: usize = shards.iter().map(|s| s.dirs.len()).sum();
+        let total_items: usize = shards.iter().map(|s| s.items.len()).sum();
+        let total_bytes: usize = shards.iter().map(|s| s.names.len()).sum();
+
+        let mut dirs = Vec::with_capacity(total_dirs);
+        let mut dirs_lower = Vec::with_capacity(total_dirs);
+        let mut names = Vec::with_capacity(total_bytes);
+        let mut lower_names = Vec::with_capacity(total_bytes);
+        let mut items = Vec::with_capacity(total_items);
+
+        for s in shards {
+            let dir_base = dirs.len() as u32;
+            let name_base = names.len() as u32;
+            for d in s.dirs {
+                dirs_lower.push(d.to_ascii_lowercase());
+                dirs.push(d);
+            }
+            names.extend_from_slice(&s.names);
+            lower_names.extend_from_slice(&s.lower_names);
+            for mut it in s.items {
+                it.dir_idx += dir_base;
+                it.name_off += name_base;
+                items.push(it);
+            }
+        }
+
+        Some(Self {
+            dirs,
+            dirs_lower,
+            names,
+            lower_names,
+            items,
+            complete: deep,
+            built_at: std::time::Instant::now(),
+        })
+    }
+
+    pub fn stats(&self) -> (usize, usize, usize) {
+        let mem = self.dirs.capacity() * std::mem::size_of::<String>() * 2
+            + self.dirs.iter().map(|s| s.capacity() * 2).sum::<usize>()
+            + self.names.capacity()
+            + self.lower_names.capacity()
+            + self.items.capacity() * std::mem::size_of::<IndexEntry>();
+        (self.dirs.len(), self.items.len(), mem)
+    }
+
+    pub fn query(
+        &self,
+        roots: &[PathBuf],
+        multi_root: bool,
+        q: &SearchQuery,
+        max_results: usize,
+        gen_id: u64,
+        current_gen: &AtomicU64,
+    ) -> Vec<super::FileEntry> {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+
+        if max_results == 0 || !q.contains.is_none() {
+            return Vec::new();
+        }
+
+        let scope_mask: Option<Vec<bool>> = if !multi_root && roots.len() == 1 {
+            let scope = roots[0]
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase();
+            let scope_slash = format!("{scope}\\");
+            Some(
+                self.dirs_lower
+                    .iter()
+                    .map(|d| d == &scope || d.starts_with(&scope_slash))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        let text_trim = q.text.trim();
+        let text_tokens: Vec<String> = text_trim
+            .split_whitespace()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let single_needle: Option<&[u8]> = if text_tokens.len() == 1 && text_tokens[0].is_ascii() {
+            Some(text_tokens[0].as_bytes())
+        } else {
+            None
+        };
+
+        let now = now_unix_secs();
+        let (ny, nm, nd, _, _, _) = super::format_local_date_parts(now);
+        let now_day = super::civil_days(ny as i32, nm as u32, nd as u32);
+        let single_root = if !multi_root && roots.len() == 1 {
+            Some(roots[0].as_path())
+        } else {
+            None
+        };
+
+        let mut results = Vec::with_capacity(max_results.min(256));
+        for (idx, it) in self.items.iter().enumerate() {
+            if (idx & 4095) == 0 && current_gen.load(Ordering::Relaxed) != gen_id {
+                break;
+            }
+            if let Some(ref mask) = scope_mask {
+                if !mask[it.dir_idx as usize] {
+                    continue;
+                }
+            }
+            let off = it.name_off as usize;
+            let len = it.name_len as usize;
+            let lower_slice = &self.lower_names[off..off + len];
+
+            let name_ok = if let Some(needle) = single_needle {
+                find_subslice_bytes(lower_slice, needle)
+            } else if text_tokens.is_empty() {
+                true
+            } else {
+                let lower_str = std::str::from_utf8(lower_slice).unwrap_or("");
+                matches_all_tokens_ci(lower_str, &text_tokens)
+            };
+            if !name_ok {
+                continue;
+            }
+
+            let is_dir = (it.attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let ext_str = if !is_dir && it.ext_len > 0 {
+                let es = off + len - it.ext_len as usize;
+                std::str::from_utf8(&self.lower_names[es..off + len]).unwrap_or("")
+            } else {
+                ""
+            };
+            if !matches_filters("", ext_str, is_dir, it.size, it.modified_unix, None, q, now) {
+                continue;
+            }
+
+            let name = String::from_utf8_lossy(&self.names[off..off + len]).into_owned();
+            let dir_str = &self.dirs[it.dir_idx as usize];
+            let mut full_str = String::with_capacity(dir_str.len() + 1 + name.len());
+            full_str.push_str(dir_str);
+            if !full_str.ends_with('\\') && !full_str.ends_with('/') {
+                full_str.push('\\');
+            }
+            full_str.push_str(&name);
+            let full_path = PathBuf::from(&full_str);
+            let display_rel = if let Some(r) = single_root {
+                full_path
+                    .strip_prefix(r)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or(full_str)
+            } else {
+                full_str
+            };
+            let is_reparse = (it.attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            let kind = if is_dir {
+                FileKind::Folder
+            } else {
+                classify_ext_lower(ext_str)
+            };
+            results.push(super::FileEntry {
+                name,
+                path: full_path,
+                display_rel,
+                is_dir,
+                is_hidden: false,
+                is_reparse,
+                size: it.size,
+                modified_unix: it.modified_unix,
+                modified_label: format_relative_time_with_day(it.modified_unix, now, now_day),
+                size_label: if is_dir { String::new() } else { format_size(it.size) },
+                kind,
+                ext: ext_str.to_string(),
+                tag: None,
+                cloud_state: super::CloudSyncState::from_attrs(it.attrs),
+            });
+            if results.len() >= max_results {
+                break;
+            }
+        }
+
+        results
+    }
+}
+
+pub fn recursive_search_roots(
+    roots: &[PathBuf],
+    q: &SearchQuery,
+    gen_id: u64,
+    current_gen: &AtomicU64,
+    max_results: usize,
+    mut on_batch: impl FnMut(&[super::FileEntry]),
+) -> Vec<super::FileEntry> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
+        FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+    };
+    use windows::core::PCWSTR;
+
+    let valid_roots: Vec<PathBuf> = roots.iter().filter(|r| r.is_dir()).cloned().collect();
+    if valid_roots.is_empty() || max_results == 0 {
+        return Vec::new();
+    }
+
+    let multi_root = valid_roots.len() > 1;
+    let max_dirs = if multi_root { 65_000usize } else { 60_000usize };
+    let seed = build_seed_spec(&valid_roots, multi_root, true);
+
+    let now = now_unix_secs();
+    let (ny, nm, nd, _, _, _) = super::format_local_date_parts(now);
+    let now_day = super::civil_days(ny as i32, nm as u32, nd as u32);
 
     let text_trim = q.text.trim();
     let text_tokens: Vec<String> = text_trim
@@ -440,266 +1115,329 @@ fn search_single_root(
         None
     };
     let needle_lower = q.contains.as_ref().map(|s| s.to_ascii_lowercase().into_bytes());
-    let mut visited_dirs = 0usize;
-    let mut emitted = 0usize;
-    let mut pat_buf = String::with_capacity(260);
-    let mut wide_buf = Vec::<u16>::with_capacity(260);
 
-    while let Some((dir, recurse)) = queue.pop_front() {
-        if current_gen.load(Ordering::Relaxed) != gen_id || emitted >= max_results {
-            break;
-        }
-        visited_dirs += 1;
-        if visited_dirs > max_dirs {
-            break;
-        }
-
-        pat_buf.clear();
-        pat_buf.push_str(&dir.to_string_lossy());
-        if !pat_buf.ends_with('\\') && !pat_buf.ends_with('/') {
-            pat_buf.push('\\');
-        }
-        pat_buf.push('*');
-        wide_buf.clear();
-        wide_buf.extend(OsStr::new(&pat_buf).encode_wide());
-        wide_buf.push(0);
-
-        unsafe {
-            let mut data = WIN32_FIND_DATAW::default();
-            let Ok(handle) = FindFirstFileExW(
-                PCWSTR(wide_buf.as_ptr()),
-                FindExInfoBasic,
-                &mut data as *mut _ as *mut _,
-                FindExSearchNameMatch,
-                None,
-                FIND_FIRST_EX_LARGE_FETCH,
-            ) else {
-                continue;
-            };
-            if handle == INVALID_HANDLE_VALUE {
-                continue;
-            }
-
-            loop {
-                if current_gen.load(Ordering::Relaxed) != gen_id {
-                    let _ = FindClose(handle);
-                    return;
-                }
-                let end = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
-                let name_u16 = &data.cFileName[..end];
-                let is_dot = (name_u16.len() == 1 && name_u16[0] == b'.' as u16)
-                    || (name_u16.len() == 2 && name_u16[0] == b'.' as u16 && name_u16[1] == b'.' as u16);
-                if !is_dot {
-                    let attrs = data.dwFileAttributes;
-                    let is_hidden = (attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0;
-                    if !is_hidden {
-                        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                        let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-
-                        if is_dir {
-                            let name = String::from_utf16_lossy(name_u16);
-                            if recurse && !is_reparse && !should_skip_search_dir(&name, multi_root) {
-                                queue.push_back((dir.join(&name), true));
-                            }
-                            if let Some(ref fn_bytes) = fast_needle {
-                                if !contains_u16_ascii_ci(name_u16, fn_bytes) {
-                                    if FindNextFileW(handle, &mut data).is_err() {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                            }
-                            let modified_unix = super::filetime_to_unix(data.ftLastWriteTime);
-                            if matches_filters(&name, "", true, 0, modified_unix, None, q, now) {
-                                let pat_ok = if fast_needle.is_some() || text_tokens.is_empty() {
-                                    true
-                                } else {
-                                    matches_all_tokens_ci(&name.to_ascii_lowercase(), &text_tokens)
-                                };
-                                if pat_ok && needle_lower.is_none() {
-                                    let full_path = dir.join(&name);
-                                    let display_rel = if multi_root {
-                                        full_path.to_string_lossy().to_string()
-                                    } else {
-                                        full_path
-                                            .strip_prefix(&root)
-                                            .map(|p| p.to_string_lossy().to_string())
-                                            .unwrap_or_else(|_| full_path.to_string_lossy().to_string())
-                                    };
-                                    let cloud_state = super::CloudSyncState::from_attrs(attrs);
-                                    emitted += 1;
-                                    if !emit(super::FileEntry {
-                                        name,
-                                        path: full_path,
-                                        display_rel,
-                                        is_dir: true,
-                                        is_hidden: false,
-                                        is_reparse,
-                                        size: 0,
-                                        modified_unix,
-                                        modified_label: format_relative_time_with_day(modified_unix, now, now_day),
-                                        size_label: String::new(),
-                                        kind: FileKind::Folder,
-                                        ext: String::new(),
-                                        tag: None,
-                                        cloud_state,
-                                    }) || emitted >= max_results
-                                    {
-                                        let _ = FindClose(handle);
-                                        return;
-                                    }
-                                }
-                            }
-                        } else {
-                            if let Some(ref fn_bytes) = fast_needle {
-                                if !contains_u16_ascii_ci(name_u16, fn_bytes) {
-                                    if FindNextFileW(handle, &mut data).is_err() {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                            }
-                            let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
-                            let modified_unix = super::filetime_to_unix(data.ftLastWriteTime);
-                            let name = String::from_utf16_lossy(name_u16);
-                            let ext = Path::new(&name)
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .map(|s| s.to_ascii_lowercase())
-                                .unwrap_or_default();
-
-                            if matches_filters(&name, &ext, false, size, modified_unix, None, q, now) {
-                                let pat_ok = if fast_needle.is_some() || text_tokens.is_empty() {
-                                    true
-                                } else {
-                                    matches_all_tokens_ci(&name.to_ascii_lowercase(), &text_tokens)
-                                };
-                                if pat_ok {
-                                    let cloud_state = super::CloudSyncState::from_attrs(attrs);
-                                    let full_path = dir.join(&name);
-                                    let content_ok = match needle_lower {
-                                        Some(ref needle) => {
-                                            cloud_state != super::CloudSyncState::OnlineOnly
-                                                && contains_text_in_file(&full_path, size, needle)
-                                        }
-                                        None => true,
-                                    };
-                                    if content_ok {
-                                        let display_rel = if multi_root {
-                                            full_path.to_string_lossy().to_string()
-                                        } else {
-                                            full_path
-                                                .strip_prefix(&root)
-                                                .map(|p| p.to_string_lossy().to_string())
-                                                .unwrap_or_else(|_| full_path.to_string_lossy().to_string())
-                                        };
-                                        let kind = classify_ext_lower(&ext);
-                                        emitted += 1;
-                                        if !emit(super::FileEntry {
-                                            name,
-                                            path: full_path,
-                                            display_rel,
-                                            is_dir: false,
-                                            is_hidden: false,
-                                            is_reparse,
-                                            size,
-                                            modified_unix,
-                                            modified_label: format_relative_time_with_day(modified_unix, now, now_day),
-                                            size_label: format_size(size),
-                                            kind,
-                                            ext,
-                                            tag: None,
-                                            cloud_state,
-                                        }) || emitted >= max_results
-                                        {
-                                            let _ = FindClose(handle);
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if FindNextFileW(handle, &mut data).is_err() {
-                    break;
-                }
-            }
-            let _ = FindClose(handle);
-        }
-    }
-}
-
-pub fn recursive_search_roots(
-    roots: &[PathBuf],
-    q: &SearchQuery,
-    gen_id: u64,
-    current_gen: &AtomicU64,
-    max_results: usize,
-    mut on_batch: impl FnMut(&[super::FileEntry]),
-) -> Vec<super::FileEntry> {
-    use std::time::{Duration, Instant};
-
-    let multi_root = roots.len() > 1;
-    let valid_roots: Vec<PathBuf> = roots.iter().filter(|r| r.is_dir()).cloned().collect();
-    if valid_roots.is_empty() || max_results == 0 {
-        return Vec::new();
-    }
-
-    let now = now_unix_secs();
-    let (ny, nm, nd, _, _, _) = super::format_local_date_parts(now);
-    let now_day = super::civil_days(ny as i32, nm as u32, nd as u32);
-    let max_dirs = if multi_root { 250_000usize } else { 60_000usize };
+    let [t0, t1, t2] = seed.tiers;
+    let lock = parking_lot::Mutex::new(WalkQueue {
+        tiers: [t0.into(), t1.into(), t2.into()],
+        active: 0,
+        visited_dirs: 0,
+        stopped: false,
+    });
+    let cv = parking_lot::Condvar::new();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(4, 12);
+    let sent_count = AtomicUsize::new(0);
+    let (tx, rx) = crossbeam_channel::bounded::<super::FileEntry>(512);
 
     let mut results = Vec::new();
     let mut last_emit = Instant::now();
     let mut last_emit_len = 0usize;
 
-    if valid_roots.len() == 1 {
-        let root = valid_roots[0].clone();
-        search_single_root(
-            root,
-            false,
-            q,
-            gen_id,
-            current_gen,
-            max_results,
-            max_dirs,
-            now,
-            now_day,
-            |entry| {
-                results.push(entry);
-                let new_count = results.len() - last_emit_len;
-                if new_count >= 25 || last_emit.elapsed() >= Duration::from_millis(120) {
-                    on_batch(&results);
-                    last_emit = Instant::now();
-                    last_emit_len = results.len();
-                }
-                results.len() < max_results && current_gen.load(Ordering::Relaxed) == gen_id
-            },
-        );
-        return results;
-    }
-
-    let (tx, rx) = crossbeam_channel::bounded::<super::FileEntry>(512);
-    let per_root_dirs = (max_dirs / valid_roots.len()).max(40_000);
     std::thread::scope(|scope| {
-        for root in &valid_roots {
+        for _ in 0..workers {
             let tx = tx.clone();
-            let root = root.clone();
+            let lock = &lock;
+            let cv = &cv;
+            let valid_roots = &valid_roots;
+            let text_tokens = &text_tokens;
+            let fast_needle = &fast_needle;
+            let needle_lower = &needle_lower;
+            let sent_count = &sent_count;
             scope.spawn(move || {
-                search_single_root(
-                    root,
-                    true,
-                    q,
-                    gen_id,
-                    current_gen,
-                    max_results,
-                    per_root_dirs,
-                    now,
-                    now_day,
-                    |entry| tx.send(entry).is_ok(),
-                );
+                let mut batch = Vec::with_capacity(4);
+                let mut new_dirs: [Vec<WalkItem>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                let mut pat_buf = String::with_capacity(260);
+                let mut wide_buf = Vec::<u16>::with_capacity(260);
+
+                while pop_work_batch(lock, cv, &mut batch, max_dirs) {
+                    let mut stop_now = current_gen.load(Ordering::Relaxed) != gen_id
+                        || sent_count.load(Ordering::Relaxed) >= max_results;
+
+                    if !stop_now {
+                        for item in batch.drain(..) {
+                            pat_buf.clear();
+                            pat_buf.push_str(&item.dir);
+                            if !pat_buf.ends_with('\\') && !pat_buf.ends_with('/') {
+                                pat_buf.push('\\');
+                            }
+                            pat_buf.push('*');
+                            wide_buf.clear();
+                            wide_buf.extend(OsStr::new(&pat_buf).encode_wide());
+                            wide_buf.push(0);
+
+                            unsafe {
+                                let mut data = WIN32_FIND_DATAW::default();
+                                let Ok(handle) = FindFirstFileExW(
+                                    PCWSTR(wide_buf.as_ptr()),
+                                    FindExInfoBasic,
+                                    &mut data as *mut _ as *mut _,
+                                    FindExSearchNameMatch,
+                                    None,
+                                    FIND_FIRST_EX_LARGE_FETCH,
+                                ) else {
+                                    continue;
+                                };
+                                if handle == INVALID_HANDLE_VALUE {
+                                    continue;
+                                }
+
+                                loop {
+                                    if current_gen.load(Ordering::Relaxed) != gen_id
+                                        || sent_count.load(Ordering::Relaxed) >= max_results
+                                    {
+                                        stop_now = true;
+                                        break;
+                                    }
+                                    let end = data
+                                        .cFileName
+                                        .iter()
+                                        .position(|&c| c == 0)
+                                        .unwrap_or(data.cFileName.len());
+                                    let name_u16 = &data.cFileName[..end];
+                                    let is_dot = (name_u16.len() == 1 && name_u16[0] == b'.' as u16)
+                                        || (name_u16.len() == 2
+                                            && name_u16[0] == b'.' as u16
+                                            && name_u16[1] == b'.' as u16);
+                                    if !is_dot {
+                                        let attrs = data.dwFileAttributes;
+                                        let is_hidden =
+                                            (attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0;
+                                        if !is_hidden {
+                                            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                                            let is_reparse =
+                                                (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+
+                                            if is_dir {
+                                                let name = String::from_utf16_lossy(name_u16);
+                                                if item.recurse
+                                                    && item.max_depth > 0
+                                                    && !is_reparse
+                                                    && !should_skip_search_dir(&name, multi_root)
+                                                {
+                                                    let mut next_dir = String::with_capacity(
+                                                        item.dir.len() + 1 + name.len(),
+                                                    );
+                                                    next_dir.push_str(&item.dir);
+                                                    if !next_dir.ends_with('\\') && !next_dir.ends_with('/') {
+                                                        next_dir.push('\\');
+                                                    }
+                                                    next_dir.push_str(&name);
+                                                    new_dirs[0].push(WalkItem {
+                                                        dir: next_dir,
+                                                        root_idx: item.root_idx,
+                                                        recurse: true,
+                                                        max_depth: item.max_depth - 1,
+                                                    });
+                                                }
+                                                let fast_ok = match fast_needle {
+                                                    Some(fn_bytes) => contains_u16_ascii_ci(name_u16, fn_bytes),
+                                                    None => true,
+                                                };
+                                                if fast_ok {
+                                                    let modified_unix =
+                                                        super::filetime_to_unix(data.ftLastWriteTime);
+                                                    if matches_filters(
+                                                        &name,
+                                                        "",
+                                                        true,
+                                                        0,
+                                                        modified_unix,
+                                                        None,
+                                                        q,
+                                                        now,
+                                                    ) {
+                                                        let pat_ok = if fast_needle.is_some()
+                                                            || text_tokens.is_empty()
+                                                        {
+                                                            true
+                                                        } else {
+                                                            matches_all_tokens_ci(
+                                                                &name.to_ascii_lowercase(),
+                                                                text_tokens,
+                                                            )
+                                                        };
+                                                        if pat_ok && needle_lower.is_none() {
+                                                            let full_path =
+                                                                PathBuf::from(&item.dir).join(&name);
+                                                            let display_rel = if multi_root {
+                                                                full_path.to_string_lossy().to_string()
+                                                            } else {
+                                                                full_path
+                                                                    .strip_prefix(&valid_roots[item.root_idx])
+                                                                    .map(|p| p.to_string_lossy().to_string())
+                                                                    .unwrap_or_else(|_| {
+                                                                        full_path.to_string_lossy().to_string()
+                                                                    })
+                                                            };
+                                                            let cloud_state =
+                                                                super::CloudSyncState::from_attrs(attrs);
+                                                            if sent_count.fetch_add(1, Ordering::Relaxed)
+                                                                < max_results
+                                                            {
+                                                                if tx
+                                                                    .send(super::FileEntry {
+                                                                        name,
+                                                                        path: full_path,
+                                                                        display_rel,
+                                                                        is_dir: true,
+                                                                        is_hidden: false,
+                                                                        is_reparse,
+                                                                        size: 0,
+                                                                        modified_unix,
+                                                                        modified_label:
+                                                                            format_relative_time_with_day(
+                                                                                modified_unix,
+                                                                                now,
+                                                                                now_day,
+                                                                            ),
+                                                                        size_label: String::new(),
+                                                                        kind: FileKind::Folder,
+                                                                        ext: String::new(),
+                                                                        tag: None,
+                                                                        cloud_state,
+                                                                    })
+                                                                    .is_err()
+                                                                {
+                                                                    stop_now = true;
+                                                                    break;
+                                                                }
+                                                            } else {
+                                                                stop_now = true;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                let fast_ok = match fast_needle {
+                                                    Some(fn_bytes) => contains_u16_ascii_ci(name_u16, fn_bytes),
+                                                    None => true,
+                                                };
+                                                if fast_ok {
+                                                    let size = ((data.nFileSizeHigh as u64) << 32)
+                                                        | (data.nFileSizeLow as u64);
+                                                    let modified_unix =
+                                                        super::filetime_to_unix(data.ftLastWriteTime);
+                                                    let name = String::from_utf16_lossy(name_u16);
+                                                    let ext = Path::new(&name)
+                                                        .extension()
+                                                        .and_then(|e| e.to_str())
+                                                        .map(|s| s.to_ascii_lowercase())
+                                                        .unwrap_or_default();
+
+                                                    if matches_filters(
+                                                        &name,
+                                                        &ext,
+                                                        false,
+                                                        size,
+                                                        modified_unix,
+                                                        None,
+                                                        q,
+                                                        now,
+                                                    ) {
+                                                        let pat_ok = if fast_needle.is_some()
+                                                            || text_tokens.is_empty()
+                                                        {
+                                                            true
+                                                        } else {
+                                                            matches_all_tokens_ci(
+                                                                &name.to_ascii_lowercase(),
+                                                                text_tokens,
+                                                            )
+                                                        };
+                                                        if pat_ok {
+                                                            let cloud_state =
+                                                                super::CloudSyncState::from_attrs(attrs);
+                                                            let full_path =
+                                                                PathBuf::from(&item.dir).join(&name);
+                                                            let content_ok = match needle_lower {
+                                                                Some(needle) => {
+                                                                    cloud_state
+                                                                        != super::CloudSyncState::OnlineOnly
+                                                                        && contains_text_in_file(
+                                                                            &full_path,
+                                                                            size,
+                                                                            needle,
+                                                                        )
+                                                                }
+                                                                None => true,
+                                                            };
+                                                            if content_ok {
+                                                                let display_rel = if multi_root {
+                                                                    full_path.to_string_lossy().to_string()
+                                                                } else {
+                                                                    full_path
+                                                                        .strip_prefix(
+                                                                            &valid_roots[item.root_idx],
+                                                                        )
+                                                                        .map(|p| {
+                                                                            p.to_string_lossy().to_string()
+                                                                        })
+                                                                        .unwrap_or_else(|_| {
+                                                                            full_path
+                                                                                .to_string_lossy()
+                                                                                .to_string()
+                                                                        })
+                                                                };
+                                                                let kind = classify_ext_lower(&ext);
+                                                                if sent_count.fetch_add(1, Ordering::Relaxed)
+                                                                    < max_results
+                                                                {
+                                                                    if tx
+                                                                        .send(super::FileEntry {
+                                                                            name,
+                                                                            path: full_path,
+                                                                            display_rel,
+                                                                            is_dir: false,
+                                                                            is_hidden: false,
+                                                                            is_reparse,
+                                                                            size,
+                                                                            modified_unix,
+                                                                            modified_label:
+                                                                                format_relative_time_with_day(
+                                                                                    modified_unix,
+                                                                                    now,
+                                                                                    now_day,
+                                                                                ),
+                                                                            size_label: format_size(size),
+                                                                            kind,
+                                                                            ext,
+                                                                            tag: None,
+                                                                            cloud_state,
+                                                                        })
+                                                                        .is_err()
+                                                                    {
+                                                                        stop_now = true;
+                                                                        break;
+                                                                    }
+                                                                } else {
+                                                                    stop_now = true;
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if FindNextFileW(handle, &mut data).is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = FindClose(handle);
+                            }
+                            if stop_now {
+                                break;
+                            }
+                        }
+                    } else {
+                        batch.clear();
+                    }
+                    finish_work_batch(lock, cv, &mut new_dirs, stop_now);
+                }
             });
         }
         drop(tx);
@@ -784,5 +1522,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(both.len(), 2);
         assert!(both.iter().all(|e| e.display_rel.contains('\\')));
+    }
+
+    #[test]
+    fn pc_search_index_queries_and_filters_scopes() {
+        let base = std::env::temp_dir().join("velum_pc_index_test");
+        let a = base.join("alpha");
+        let b = base.join("beta");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("Report_Final.pdf"), b"pdf").unwrap();
+        std::fs::write(b.join("Report_Draft.txt"), b"txt").unwrap();
+
+        let items = vec![
+            (0u32, "Report_Final.pdf", 3u64),
+            (1u32, "Report_Draft.txt", 3u64),
+        ];
+        let mut names = Vec::new();
+        let mut lower_names = Vec::new();
+        let mut idx_items = Vec::new();
+        for (dir_idx, name, size) in items {
+            let off = names.len() as u32;
+            let len = name.len() as u16;
+            let ext_len = name.rsplit_once('.').map(|(_, e)| e.len() as u16).unwrap_or(0);
+            names.extend_from_slice(name.as_bytes());
+            lower_names.extend(name.bytes().map(|c| c.to_ascii_lowercase()));
+            idx_items.push(IndexEntry {
+                dir_idx,
+                name_off: off,
+                name_len: len,
+                ext_len,
+                size,
+                modified_unix: now_unix_secs(),
+                attrs: 0x20,
+            });
+        }
+        let dirs = vec![
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ];
+        let dirs_lower = dirs.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let idx = PcSearchIndex {
+            dirs,
+            dirs_lower,
+            names,
+            lower_names,
+            items: idx_items,
+            complete: true,
+            built_at: std::time::Instant::now(),
+        };
+
+        let gen_id = AtomicU64::new(1);
+        let q = parse_query("report");
+        let all_hits = idx.query(&[a.clone(), b.clone()], true, &q, 50, 1, &gen_id);
+        assert_eq!(all_hits.len(), 2);
+
+        let scoped_hits = idx.query(&[a.clone()], false, &q, 50, 1, &gen_id);
+        assert_eq!(scoped_hits.len(), 1);
+        assert_eq!(scoped_hits[0].name, "Report_Final.pdf");
+
+        let q_pdf = parse_query("ext:pdf report final");
+        let pdf_hits = idx.query(&[a, b], true, &q_pdf, 50, 1, &gen_id);
+        assert_eq!(pdf_hits.len(), 1);
+        assert_eq!(pdf_hits[0].ext, "pdf");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

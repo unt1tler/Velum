@@ -6,11 +6,11 @@ pub mod shell_verbs;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use parking_lot::RwLock;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH, PROPERTYKEY, SIZE, WAIT_OBJECT_0};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -955,6 +955,13 @@ enum PdfCommand {
     RenderPage { gen_id: u64, path: PathBuf, page_idx: u32 },
 }
 
+struct SearchRequest {
+    pane_id: usize,
+    gen_id: u64,
+    roots: Vec<PathBuf>,
+    raw_query: String,
+}
+
 pub struct FsEngine {
     pub tx: Sender<FsCommand>,
     pub rx: Receiver<FsEvent>,
@@ -967,6 +974,9 @@ pub struct FsEngine {
     icon_tx: Sender<IconRequest>,
     folder_size_tx: Sender<(u64, Vec<PathBuf>)>,
     pdf_tx: Sender<PdfCommand>,
+    search_tx: Sender<SearchRequest>,
+    index_dirty: Arc<AtomicBool>,
+    index_wake_tx: Sender<()>,
 }
 
 impl FsEngine {
@@ -977,18 +987,179 @@ impl FsEngine {
         let (icon_tx, icon_rx) = unbounded::<IconRequest>();
         let (fsize_tx, fsize_rx) = unbounded::<(u64, Vec<PathBuf>)>();
         let (pdf_tx, pdf_rx) = unbounded::<PdfCommand>();
+        let (search_tx, search_rx) = unbounded::<SearchRequest>();
+        let (index_wake_tx, index_wake_rx) = bounded::<()>(1);
 
         let tags = TagStore::load();
         let scan_gen = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
         let search_gen = Arc::new(AtomicU64::new(0));
         let preview_gen = Arc::new(AtomicU64::new(0));
         let folder_size_gen = Arc::new(AtomicU64::new(0));
+        let pc_index: Arc<RwLock<Option<Arc<search::PcSearchIndex>>>> = Arc::new(RwLock::new(None));
+        let index_dirty = Arc::new(AtomicBool::new(false));
+        let index_cancel = Arc::new(AtomicBool::new(false));
+
+        {
+            let pc_index = pc_index.clone();
+            let index_dirty = index_dirty.clone();
+            let index_cancel = index_cancel.clone();
+            thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(350));
+                let drive_roots = || -> Vec<PathBuf> {
+                    enumerate_drives().into_iter().map(|d| d.path).collect()
+                };
+                let roots = drive_roots();
+                if let Some(fast) = search::PcSearchIndex::build(&roots, false, &index_cancel) {
+                    *pc_index.write() = Some(Arc::new(fast));
+                }
+                if let Some(full) = search::PcSearchIndex::build(&roots, true, &index_cancel) {
+                    *pc_index.write() = Some(Arc::new(full));
+                }
+                let mut last_build = std::time::Instant::now();
+                loop {
+                    let _ = index_wake_rx.recv_timeout(std::time::Duration::from_secs(90));
+                    while index_wake_rx.try_recv().is_ok() {}
+                    if !index_dirty.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let since = last_build.elapsed();
+                    if since < std::time::Duration::from_secs(20) {
+                        thread::sleep(std::time::Duration::from_secs(20) - since);
+                    }
+                    index_dirty.store(false, Ordering::Relaxed);
+                    let roots = drive_roots();
+                    if let Some(full) = search::PcSearchIndex::build(&roots, true, &index_cancel) {
+                        *pc_index.write() = Some(Arc::new(full));
+                    }
+                    last_build = std::time::Instant::now();
+                }
+            });
+        }
+
+        {
+            let evt_tx = evt_tx.clone();
+            let tags = tags.clone();
+            let search_gen = search_gen.clone();
+            let pc_index = pc_index.clone();
+            thread::spawn(move || {
+                while let Ok(mut req) = search_rx.recv() {
+                    while let Ok(newer) = search_rx.try_recv() {
+                        req = newer;
+                    }
+                    if search_gen.load(Ordering::Relaxed) != req.gen_id {
+                        continue;
+                    }
+                    let parsed = search::parse_query(&req.raw_query);
+                    let search_roots = if let Some(ref scope) = parsed.scope_dir {
+                        vec![scope.clone()]
+                    } else {
+                        req.roots.clone()
+                    };
+                    let multi_root = search_roots.len() > 1;
+                    let max_results = if multi_root { 400 } else { 200 };
+                    let idx_snap = pc_index.read().clone();
+
+                    if parsed.contains.is_none() {
+                        if let Some(ref idx) = idx_snap {
+                            let mut idx_hits = idx.query(
+                                &search_roots,
+                                multi_root,
+                                &parsed,
+                                max_results,
+                                req.gen_id,
+                                &search_gen,
+                            );
+                            if search_gen.load(Ordering::Relaxed) != req.gen_id {
+                                continue;
+                            }
+                            if !idx_hits.is_empty() || (multi_root && idx.complete) {
+                                for e in &mut idx_hits {
+                                    e.tag = tags.get(&e.path);
+                                }
+                                let is_done = multi_root && idx.complete;
+                                let _ = evt_tx.send(FsEvent::SearchResults {
+                                    pane_id: req.pane_id,
+                                    gen_id: req.gen_id,
+                                    query: req.raw_query.clone(),
+                                    entries: idx_hits,
+                                    done: is_done,
+                                });
+                                post_wake();
+                                if is_done {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    thread::sleep(std::time::Duration::from_millis(35));
+                    if let Ok(newer) = search_rx.try_recv() {
+                        let _ = req;
+                        req = newer;
+                        while let Ok(n2) = search_rx.try_recv() {
+                            req = n2;
+                        }
+                        if search_gen.load(Ordering::Relaxed) != req.gen_id {
+                            continue;
+                        }
+                    }
+                    if search_gen.load(Ordering::Relaxed) != req.gen_id {
+                        continue;
+                    }
+
+                    let parsed = search::parse_query(&req.raw_query);
+                    let search_roots = if let Some(ref scope) = parsed.scope_dir {
+                        vec![scope.clone()]
+                    } else {
+                        req.roots.clone()
+                    };
+                    let multi_root = search_roots.len() > 1;
+                    let max_results = if multi_root { 400 } else { 200 };
+
+                    let mut entries = search::recursive_search_roots(
+                        &search_roots,
+                        &parsed,
+                        req.gen_id,
+                        &search_gen,
+                        max_results,
+                        |batch| {
+                            if search_gen.load(Ordering::Relaxed) == req.gen_id {
+                                let mut tagged = batch.to_vec();
+                                for e in &mut tagged {
+                                    e.tag = tags.get(&e.path);
+                                }
+                                let _ = evt_tx.send(FsEvent::SearchResults {
+                                    pane_id: req.pane_id,
+                                    gen_id: req.gen_id,
+                                    query: req.raw_query.clone(),
+                                    entries: tagged,
+                                    done: false,
+                                });
+                                post_wake();
+                            }
+                        },
+                    );
+                    for e in &mut entries {
+                        e.tag = tags.get(&e.path);
+                    }
+                    if search_gen.load(Ordering::Relaxed) == req.gen_id {
+                        let _ = evt_tx.send(FsEvent::SearchResults {
+                            pane_id: req.pane_id,
+                            gen_id: req.gen_id,
+                            query: req.raw_query,
+                            entries,
+                            done: true,
+                        });
+                        post_wake();
+                    }
+                }
+            });
+        }
 
         {
             let evt_tx = evt_tx.clone();
             let tags = tags.clone();
             let scan_gen = scan_gen.clone();
-            let search_gen = search_gen.clone();
             let preview_gen = preview_gen.clone();
             thread::spawn(move || {
                 while let Ok(cmd) = cmd_rx.recv() {
@@ -1011,62 +1182,7 @@ impl FsEngine {
                             });
                             post_wake();
                         }
-                        FsCommand::Search {
-                            pane_id,
-                            gen_id,
-                            roots,
-                            raw_query,
-                        } => {
-                            let evt_tx = evt_tx.clone();
-                            let tags = tags.clone();
-                            let search_gen = search_gen.clone();
-                            thread::spawn(move || {
-                                let parsed = search::parse_query(&raw_query);
-                                let search_roots = if let Some(ref scope) = parsed.scope_dir {
-                                    vec![scope.clone()]
-                                } else {
-                                    roots
-                                };
-                                let max_results = if search_roots.len() > 1 { 400 } else { 200 };
-                                let mut entries = search::recursive_search_roots(
-                                    &search_roots,
-                                    &parsed,
-                                    gen_id,
-                                    &search_gen,
-                                    max_results,
-                                    |batch| {
-                                        if search_gen.load(Ordering::Relaxed) == gen_id {
-                                            let mut tagged = batch.to_vec();
-                                            for e in &mut tagged {
-                                                e.tag = tags.get(&e.path);
-                                            }
-                                            let _ = evt_tx.send(FsEvent::SearchResults {
-                                                pane_id,
-                                                gen_id,
-                                                query: raw_query.clone(),
-                                                entries: tagged,
-                                                done: false,
-                                            });
-                                            post_wake();
-                                        }
-                                    },
-                                );
-                                for e in &mut entries {
-                                    e.tag = tags.get(&e.path);
-                                }
-                                if search_gen.load(Ordering::Relaxed) == gen_id {
-                                    let _ = evt_tx.send(FsEvent::SearchResults {
-                                        pane_id,
-                                        gen_id,
-                                        query: raw_query,
-                                        entries,
-                                        done: true,
-                                    });
-                                    post_wake();
-                                }
-                            });
-                        }
-                        FsCommand::WatchDir { .. } | FsCommand::LoadIcon { .. } => {}
+                        FsCommand::Search { .. } | FsCommand::WatchDir { .. } | FsCommand::LoadIcon { .. } => {}
                         FsCommand::LoadPreview {
                             gen_id,
                             path,
@@ -1542,7 +1658,15 @@ impl FsEngine {
             icon_tx,
             folder_size_tx: fsize_tx,
             pdf_tx,
+            search_tx,
+            index_dirty,
+            index_wake_tx,
         }
+    }
+
+    pub fn invalidate_search_index(&self) {
+        self.index_dirty.store(true, Ordering::Relaxed);
+        let _ = self.index_wake_tx.try_send(());
     }
 
     pub fn request_dir(&self, pane_id: usize, dir: PathBuf, show_hidden: bool) -> u64 {
@@ -1563,7 +1687,7 @@ impl FsEngine {
 
     pub fn request_search_roots(&self, pane_id: usize, roots: Vec<PathBuf>, raw_query: String) -> u64 {
         let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.tx.send(FsCommand::Search {
+        let _ = self.search_tx.send(SearchRequest {
             pane_id,
             gen_id,
             roots,
