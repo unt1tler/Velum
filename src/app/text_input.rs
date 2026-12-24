@@ -271,12 +271,7 @@ impl TextInput {
     pub fn draw(&mut self, gfx: &Renderer, rect: Rect, font: FontKey, pal: &Palette) {
         if self.text.is_empty() {
             if !self.placeholder.is_empty() {
-                let ph_r = if self.focused {
-                    Rect::new(rect.x + 5.0, rect.y, (rect.w - 5.0).max(4.0), rect.h)
-                } else {
-                    rect
-                };
-                gfx.draw_text(&self.placeholder, ph_r, font, pal.text_dim, TextAlign::Left);
+                gfx.draw_text(&self.placeholder, rect, font, pal.text_dim, TextAlign::Left);
             }
             if self.focused {
                 self.draw_caret(gfx, rect, rect.x + 1.0, pal.text_primary);

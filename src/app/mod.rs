@@ -1094,7 +1094,37 @@ impl VelumApp {
         filter_palette(query)
     }
 
+    fn sync_search_placeholder(&mut self) {
+        let pane = self.active_pane();
+        let next = if pane.is_home_view {
+            "Search files in This PC".to_string()
+        } else if pane.is_recycle_view {
+            "Search files in Recycle Bin".to_string()
+        } else if pane.is_cloud_view {
+            "Search Cloud Drives".to_string()
+        } else if pane.is_network_view {
+            "Search Network".to_string()
+        } else if let Some(ref loc) = pane.ftp {
+            format!("Search {}", loc.host)
+        } else if let Some(tag) = pane.active_tag_view {
+            format!("Search {} files", tag.name())
+        } else {
+            let folder_name = self
+                .places
+                .drives
+                .iter()
+                .find(|d| d.path == pane.dir)
+                .map(|d| d.label.clone())
+                .unwrap_or_else(|| dir_title(&pane.dir));
+            format!("Search files in {folder_name}")
+        };
+        if self.search_input.placeholder != next {
+            self.search_input.placeholder = next;
+        }
+    }
+
     fn render_frame(&mut self) {
+        self.sync_search_placeholder();
         if let Some(mut gfx) = self.gfx.take() {
             if gfx.device_generation != self.last_device_gen {
                 self.last_device_gen = gfx.device_generation;
@@ -1147,6 +1177,12 @@ impl VelumApp {
         }
         let was_home = self.panes[pane_idx].is_home_view;
         let was_recycle = self.panes[pane_idx].is_recycle_view;
+        let was_virtual = was_home
+            || was_recycle
+            || self.panes[pane_idx].is_network_view
+            || self.panes[pane_idx].is_cloud_view
+            || self.panes[pane_idx].ftp.is_some()
+            || self.panes[pane_idx].active_tag_view.is_some();
         let old_dir = if was_home {
             PathBuf::from("velum://home")
         } else if was_recycle {
@@ -1188,6 +1224,9 @@ impl VelumApp {
         self.panes[pane_idx].is_cloud_view = false;
         self.panes[pane_idx].ftp = None;
         self.panes[pane_idx].network_container = None;
+        if was_virtual {
+            self.apply_dir_sort_defaults(pane_idx, &dir, true);
+        }
         self.load_pane_dir(pane_idx, dir, true);
     }
 
@@ -1224,6 +1263,9 @@ impl VelumApp {
         pane.network_container = None;
         pane.active_tag_view = None;
         pane.is_search_mode = false;
+        pane.group_by = GroupBy::None;
+        pane.collapsed_groups.clear();
+        pane.date_groups.clear();
         pane.scan_gen = gen_id;
         pane.loading = true;
         pane.scroll_y = 0.0;
@@ -1276,6 +1318,9 @@ impl VelumApp {
         pane.network_container = None;
         pane.active_tag_view = None;
         pane.is_search_mode = false;
+        pane.group_by = GroupBy::None;
+        pane.collapsed_groups.clear();
+        pane.date_groups.clear();
         pane.scan_gen = gen_id;
         pane.loading = true;
         pane.scroll_y = 0.0;
@@ -1310,6 +1355,9 @@ impl VelumApp {
         pane.network_container = container.clone();
         pane.active_tag_view = None;
         pane.is_search_mode = false;
+        pane.group_by = GroupBy::None;
+        pane.collapsed_groups.clear();
+        pane.date_groups.clear();
         pane.scan_gen = gen_id;
         pane.loading = true;
         pane.scroll_y = 0.0;
@@ -1348,20 +1396,26 @@ impl VelumApp {
 
     fn apply_dir_sort_defaults(&mut self, pane_idx: usize, dir: &Path, force: bool) {
         let now_dl = self.is_downloads_dir(dir);
-        let was_dl = self.is_downloads_dir(&self.panes[pane_idx].dir);
-        if force || now_dl != was_dl {
-            let pane = &mut self.panes[pane_idx];
-            if now_dl {
-                pane.sort_by = SortBy::Modified;
-                pane.sort_asc = false;
-                pane.group_by = GroupBy::Date;
-                pane.collapsed_groups.clear();
-            } else if was_dl {
-                pane.sort_by = SortBy::Name;
-                pane.sort_asc = true;
-                pane.group_by = GroupBy::None;
-                pane.collapsed_groups.clear();
-            }
+        let same_dir = self.panes[pane_idx]
+            .dir
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches(['\\', '/']));
+        if !force && same_dir {
+            return;
+        }
+        let pane = &mut self.panes[pane_idx];
+        if now_dl {
+            pane.sort_by = SortBy::Modified;
+            pane.sort_asc = false;
+            pane.group_by = GroupBy::Date;
+            pane.collapsed_groups.clear();
+        } else {
+            pane.sort_by = SortBy::Name;
+            pane.sort_asc = true;
+            pane.group_by = GroupBy::None;
+            pane.collapsed_groups.clear();
+            pane.date_groups.clear();
         }
     }
 
@@ -1455,8 +1509,14 @@ impl VelumApp {
         let pane = &mut self.panes[pane_idx];
         if query_str.is_empty() {
             pane.is_search_mode = false;
+            pane.loading = false;
             pane.visible_entries = pane.raw_entries.clone();
             sort_entries_with_group(&mut pane.visible_entries, pane.sort_by, pane.sort_asc, pane.group_by);
+            pane.date_groups = if pane.group_by == GroupBy::Date {
+                compute_date_groups(&pane.visible_entries)
+            } else {
+                Vec::new()
+            };
             if pane.view_mode == ViewMode::Columns {
                 if let Some(last_col) = pane.miller_cols.last_mut() {
                     if last_col.dir == pane.dir {
@@ -1465,6 +1525,7 @@ impl VelumApp {
                 }
             }
         } else {
+            pane.date_groups.clear();
             let parsed = parse_query(&query_str);
             let now = now_unix_secs();
             let mut matcher = Matcher::new(Config::DEFAULT);
@@ -1498,12 +1559,26 @@ impl VelumApp {
             sort_entries_with_group(&mut filtered, pane.sort_by, pane.sort_asc, GroupBy::None);
             pane.visible_entries = filtered;
 
-            if parsed.has_filters() || query_str.len() >= 2 {
+            let can_recurse = !pane.is_recycle_view
+                && !pane.is_cloud_view
+                && !pane.is_network_view
+                && pane.ftp.is_none()
+                && pane.active_tag_view.is_none();
+            if can_recurse && (parsed.has_filters() || query_str.len() >= 2) {
                 pane.is_search_mode = true;
-                let sg = self.fs.request_search(pane_idx, pane.dir.clone(), query_str);
-                pane.search_gen = sg;
+                let sg = if pane.is_home_view {
+                    pane.visible_entries.clear();
+                    pane.loading = true;
+                    let roots: Vec<PathBuf> = self.places.drives.iter().map(|d| d.path.clone()).collect();
+                    self.fs.request_search_roots(pane_idx, roots, query_str)
+                } else {
+                    pane.loading = true;
+                    self.fs.request_search(pane_idx, pane.dir.clone(), query_str)
+                };
+                self.panes[pane_idx].search_gen = sg;
             } else {
                 pane.is_search_mode = false;
+                pane.loading = false;
                 pane.search_gen = pane.search_gen.wrapping_add(1);
             }
         }
@@ -1733,28 +1808,23 @@ impl VelumApp {
             let header_h = if is_content { 0.0 } else { theme::LIST_HEADER_HEIGHT };
             let body_h = (rect.h - header_h).max(row_h);
             let (row_top, row_bot) = if pane.group_by == GroupBy::Date && !pane.is_search_mode {
-                let now_ymd = current_local_ymd();
                 let mut y = 6.0f32;
-                let mut last_grp: Option<DateGroup> = None;
                 let mut found = None;
-                for (i, e) in pane.visible_entries.iter().enumerate() {
-                    let g = entry_date_group(e.modified_unix, now_ymd);
-                    if last_grp != Some(g) {
-                        if last_grp.is_some() {
-                            y += 6.0;
-                        }
-                        y += 28.0;
-                        last_grp = Some(g);
+                for (gi, &(g, start, end)) in pane.date_groups.iter().enumerate() {
+                    if gi > 0 {
+                        y += 6.0;
                     }
+                    y += 28.0;
                     let collapsed = pane.collapsed_groups.contains(&g);
-                    if i == idx {
+                    if idx >= start && idx < end {
                         if !collapsed {
-                            found = Some((y, y + row_h));
+                            let off = (idx - start) as f32 * row_h;
+                            found = Some((y + off, y + off + row_h));
                         }
                         break;
                     }
                     if !collapsed {
-                        y += row_h;
+                        y += (end - start) as f32 * row_h;
                     }
                 }
                 match found {
@@ -4104,11 +4174,11 @@ impl VelumApp {
                         }
                     }
                 }
-                FsEvent::SearchResults { pane_id, gen_id, entries, .. } => {
+                FsEvent::SearchResults { pane_id, gen_id, entries, done, .. } => {
                     if let Some(pane) = self.panes.get_mut(pane_id) {
                         if pane.search_gen == gen_id && pane.is_search_mode {
                             pane.visible_entries = entries;
-                            pane.loading = false;
+                            pane.loading = !done;
                         }
                     }
                 }
@@ -4327,12 +4397,12 @@ impl VelumApp {
                 break;
             };
             uploaded += 1;
-            if key.starts_with("thumb:") && self.icon_cache.len() > 600 {
+            if key.starts_with("thumb:") && self.icon_cache.len() > 240 {
                 let mut evicted = Vec::new();
                 for k in self.icon_cache.keys() {
                     if k.starts_with("thumb:") {
                         evicted.push(k.clone());
-                        if evicted.len() >= 200 {
+                        if evicted.len() >= 80 {
                             break;
                         }
                     }
@@ -4460,7 +4530,8 @@ impl WindowHandler for VelumApp {
                 || (p.miller_scroll_x - p.miller_target_scroll_x).abs() > 0.3
         });
         let pending_icons = !self.pending_icon_uploads.is_empty();
-        if sb || sc || pending_icons {
+        let searching = self.panes.iter().any(|p| p.is_search_mode && p.loading);
+        if sb || sc || pending_icons || searching {
             return Some(16);
         }
 
@@ -4532,6 +4603,9 @@ impl WindowHandler for VelumApp {
             PlatformEvent::Paint => {
                 self.drain_async_events();
                 self.render_frame();
+                if self.panes.iter().any(|p| p.is_search_mode && p.loading) {
+                    win.request_paint();
+                }
             }
             PlatformEvent::Wake => {
                 self.drain_async_events();
@@ -5691,6 +5765,26 @@ pub fn entry_date_group(unix_secs: u64, now_ymd: (i32, u32, u32)) -> DateGroup {
     }
     let (y, m, d, _, _, _) = crate::fs::format_local_date_parts(unix_secs);
     date_group_from_ymd((y as i32, m as u32, d as u32), now_ymd)
+}
+
+pub fn compute_date_groups(entries: &[FileEntry]) -> Vec<(DateGroup, usize, usize)> {
+    let mut out = Vec::with_capacity(8);
+    if entries.is_empty() {
+        return out;
+    }
+    let now_ymd = current_local_ymd();
+    let mut start = 0usize;
+    let mut cur = entry_date_group(entries[0].modified_unix, now_ymd);
+    for (i, e) in entries.iter().enumerate().skip(1) {
+        let g = entry_date_group(e.modified_unix, now_ymd);
+        if g != cur {
+            out.push((cur, start, i));
+            cur = g;
+            start = i;
+        }
+    }
+    out.push((cur, start, entries.len()));
+    out
 }
 
 pub fn sort_entries(entries: &mut [FileEntry], sort_by: SortBy, asc: bool) {

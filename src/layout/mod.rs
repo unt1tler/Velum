@@ -138,11 +138,11 @@ impl ShellLayoutEngine {
             })
             .unwrap();
         let search_w = if win_w > 1100.0_f32 {
-            210.0_f32
+            248.0_f32
         } else if win_w >= 640.0_f32 {
-            172.0_f32
+            200.0_f32
         } else if win_w >= 480.0_f32 {
-            124.0_f32
+            136.0_f32
         } else {
             0.0_f32
         };

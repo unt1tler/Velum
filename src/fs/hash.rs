@@ -126,7 +126,7 @@ pub struct ZipEntryInfo {
 pub fn inspect_zip(path: &Path, limit: usize) -> Option<Vec<ZipEntryInfo>> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    if len < 22 {
+    if len < 22 || limit == 0 {
         return None;
     }
     let tail_len = len.min(65_557) as usize;
@@ -145,40 +145,112 @@ pub fn inspect_zip(path: &Path, limit: usize) -> Option<Vec<ZipEntryInfo>> {
         }
     }
     let eocd = eocd_pos?;
-    let total_entries = u16::from_le_bytes([tail[eocd + 10], tail[eocd + 11]]) as usize;
-    let cd_size = u32::from_le_bytes([tail[eocd + 12], tail[eocd + 13], tail[eocd + 14], tail[eocd + 15]]) as usize;
-    let cd_offset = u32::from_le_bytes([tail[eocd + 16], tail[eocd + 17], tail[eocd + 18], tail[eocd + 19]]) as u64;
-    if cd_offset + cd_size as u64 > len || cd_size > 16 * 1024 * 1024 {
+    let mut total_entries = u16::from_le_bytes([tail[eocd + 10], tail[eocd + 11]]) as u64;
+    let mut cd_size = u32::from_le_bytes([tail[eocd + 12], tail[eocd + 13], tail[eocd + 14], tail[eocd + 15]]) as u64;
+    let mut cd_offset = u32::from_le_bytes([tail[eocd + 16], tail[eocd + 17], tail[eocd + 18], tail[eocd + 19]]) as u64;
+
+    if eocd >= 20
+        && (total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF)
+        && tail[eocd - 20..eocd - 16] == [0x50, 0x4b, 0x06, 0x07]
+    {
+        let loc = eocd - 20;
+        let zip64_eocd_off = u64::from_le_bytes([
+            tail[loc + 8],
+            tail[loc + 9],
+            tail[loc + 10],
+            tail[loc + 11],
+            tail[loc + 12],
+            tail[loc + 13],
+            tail[loc + 14],
+            tail[loc + 15],
+        ]);
+        if zip64_eocd_off.saturating_add(56) <= len {
+            file.seek(SeekFrom::Start(zip64_eocd_off)).ok()?;
+            let mut z64 = [0u8; 56];
+            file.read_exact(&mut z64).ok()?;
+            if z64[0..4] == [0x50, 0x4b, 0x06, 0x06] {
+                total_entries = u64::from_le_bytes([
+                    z64[32], z64[33], z64[34], z64[35], z64[36], z64[37], z64[38], z64[39],
+                ]);
+                cd_size = u64::from_le_bytes([
+                    z64[40], z64[41], z64[42], z64[43], z64[44], z64[45], z64[46], z64[47],
+                ]);
+                cd_offset = u64::from_le_bytes([
+                    z64[48], z64[49], z64[50], z64[51], z64[52], z64[53], z64[54], z64[55],
+                ]);
+            }
+        }
+    }
+
+    if cd_offset.saturating_add(cd_size) > len {
         return None;
     }
 
-    file.seek(SeekFrom::Start(cd_offset)).ok()?;
-    let mut cd = vec![0u8; cd_size];
-    file.read_exact(&mut cd).ok()?;
+    let cd_end = cd_offset + cd_size;
+    let mut cur = cd_offset;
+    let mut hdr = [0u8; 46];
+    let mut var_buf = Vec::with_capacity(512);
+    let max_entries = (total_entries as usize).min(limit);
+    let mut entries = Vec::with_capacity(max_entries);
 
-    let mut entries = Vec::with_capacity(total_entries.min(limit));
-    let mut pos = 0usize;
-    while pos + 46 <= cd.len() && entries.len() < limit {
-        if cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+    while cur + 46 <= cd_end && entries.len() < limit {
+        file.seek(SeekFrom::Start(cur)).ok()?;
+        file.read_exact(&mut hdr).ok()?;
+        if hdr[0..4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
         }
-        let uncomp = u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]) as u64;
-        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
-        let name_start = pos + 46;
-        let name_end = name_start + name_len;
-        if name_end > cd.len() {
+        let mut uncomp = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]) as u64;
+        let name_len = u16::from_le_bytes([hdr[28], hdr[29]]) as usize;
+        let extra_len = u16::from_le_bytes([hdr[30], hdr[31]]) as usize;
+        let comment_len = u16::from_le_bytes([hdr[32], hdr[33]]) as usize;
+        let next_pos = cur
+            .saturating_add(46)
+            .saturating_add(name_len as u64)
+            .saturating_add(extra_len as u64)
+            .saturating_add(comment_len as u64);
+        if cur + 46 + name_len as u64 > cd_end || next_pos > cd_end {
             break;
         }
-        let name = String::from_utf8_lossy(&cd[name_start..name_end]).to_string();
+
+        let need = name_len + if uncomp == 0xFFFF_FFFF { extra_len } else { 0 };
+        var_buf.resize(need, 0);
+        if need > 0 {
+            file.read_exact(&mut var_buf).ok()?;
+        }
+        if uncomp == 0xFFFF_FFFF && extra_len >= 4 {
+            let extra = &var_buf[name_len..name_len + extra_len];
+            let mut ep = 0usize;
+            while ep + 4 <= extra.len() {
+                let tag = u16::from_le_bytes([extra[ep], extra[ep + 1]]);
+                let sz = u16::from_le_bytes([extra[ep + 2], extra[ep + 3]]) as usize;
+                ep += 4;
+                if ep + sz > extra.len() {
+                    break;
+                }
+                if tag == 0x0001 && sz >= 8 {
+                    uncomp = u64::from_le_bytes([
+                        extra[ep],
+                        extra[ep + 1],
+                        extra[ep + 2],
+                        extra[ep + 3],
+                        extra[ep + 4],
+                        extra[ep + 5],
+                        extra[ep + 6],
+                        extra[ep + 7],
+                    ]);
+                    break;
+                }
+                ep += sz;
+            }
+        }
+        let name = String::from_utf8_lossy(&var_buf[..name_len]).to_string();
         let is_dir = name.ends_with('/') || name.ends_with('\\');
         entries.push(ZipEntryInfo {
             name,
             uncomp_size: uncomp,
             is_dir,
         });
-        pos = name_end + extra_len + comment_len;
+        cur = next_pos;
     }
     Some(entries)
 }
@@ -209,5 +281,54 @@ mod tests {
         let res = inspect_zip(&tmp, 10);
         let _ = std::fs::remove_file(&tmp);
         assert!(res.is_none());
+    }
+
+    #[test]
+    fn inspect_zip_reads_zip64_entry() {
+        let tmp = std::env::temp_dir().join("velum_zip64_test.zip");
+        let name = b"giant.iso";
+        let extra = {
+            let mut e = vec![0u8; 12];
+            e[0..2].copy_from_slice(&0x0001u16.to_le_bytes());
+            e[2..4].copy_from_slice(&8u16.to_le_bytes());
+            e[4..12].copy_from_slice(&(6_000_000_000u64).to_le_bytes());
+            e
+        };
+        let mut cd = vec![0u8; 46 + name.len() + extra.len()];
+        cd[0..4].copy_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        cd[24..28].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        cd[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        cd[30..32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        cd[46..46 + name.len()].copy_from_slice(name);
+        cd[46 + name.len()..].copy_from_slice(&extra);
+
+        let mut z64_eocd = vec![0u8; 56];
+        z64_eocd[0..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+        z64_eocd[32..40].copy_from_slice(&1u64.to_le_bytes());
+        z64_eocd[40..48].copy_from_slice(&(cd.len() as u64).to_le_bytes());
+        z64_eocd[48..56].copy_from_slice(&0u64.to_le_bytes());
+
+        let mut z64_loc = vec![0u8; 20];
+        z64_loc[0..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+        z64_loc[8..16].copy_from_slice(&(cd.len() as u64).to_le_bytes());
+
+        let mut eocd = vec![0u8; 22];
+        eocd[0..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        eocd[10..12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        eocd[12..16].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        eocd[16..20].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&cd);
+        buf.extend_from_slice(&z64_eocd);
+        buf.extend_from_slice(&z64_loc);
+        buf.extend_from_slice(&eocd);
+
+        std::fs::write(&tmp, &buf).unwrap();
+        let entries = inspect_zip(&tmp, 10).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "giant.iso");
+        assert_eq!(entries[0].uncomp_size, 6_000_000_000);
     }
 }

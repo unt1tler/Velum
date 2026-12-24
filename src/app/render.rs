@@ -734,6 +734,58 @@ fn draw_toolbar(app: &mut VelumApp, gfx: &Renderer, layout: &ShellLayout, pal: &
         gfx.pop_clip();
     }
 
+    if app.active_pane().is_search_mode && app.active_pane().loading && addr.w >= 40.0 {
+        static PROG_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let origin = *PROG_EPOCH.get_or_init(std::time::Instant::now);
+        let cycle = 1.9_f64;
+        let phase = (origin.elapsed().as_secs_f64() % cycle) / cycle;
+
+        let ease_out_cubic = |u: f32| -> f32 {
+            let v = 1.0 - u.clamp(0.0, 1.0);
+            1.0 - v * v * v
+        };
+        let ease_in_out_cubic = |u: f32| -> f32 {
+            let x = u.clamp(0.0, 1.0);
+            if x < 0.5 {
+                4.0 * x * x * x
+            } else {
+                1.0 - (-2.0 * x + 2.0).powi(3) * 0.5
+            }
+        };
+
+        let bar_h = 2.0;
+        let track_r = Rect::new(addr.x + 2.0, addr.y + addr.h - bar_h, (addr.w - 4.0).max(1.0), bar_h);
+        let accent = app.settings.selection_accent.swatch_color(pal.is_dark);
+
+        gfx.push_clip(addr);
+        gfx.fill_rect(track_r, accent.with_alpha(0.14));
+
+        let draw_seg = |start_t: f32, end_t: f32, alpha: f32| {
+            let x0 = (track_r.x + track_r.w * start_t).max(track_r.x);
+            let x1 = (track_r.x + track_r.w * end_t).min(track_r.x + track_r.w);
+            if x1 > x0 + 0.5 {
+                gfx.fill_rounded_rect(Rect::new(x0, track_r.y, x1 - x0, bar_h), 1.0, accent.with_alpha(alpha));
+            }
+        };
+
+        let p1 = (phase as f32 / 0.68).clamp(0.0, 1.0);
+        if phase < 0.72 {
+            let lead = ease_out_cubic((p1 * 1.15).clamp(0.0, 1.0));
+            let tail = ease_in_out_cubic(((p1 - 0.16) / 0.84).clamp(0.0, 1.0));
+            let fade = if phase > 0.64 { 1.0 - (phase as f32 - 0.64) / 0.08 } else { 1.0 };
+            draw_seg(tail, lead, 0.92 * fade.clamp(0.0, 1.0));
+        }
+
+        if phase > 0.42 {
+            let p2 = ((phase as f32 - 0.42) / 0.58).clamp(0.0, 1.0);
+            let lead2 = ease_out_cubic((p2 * 1.12).clamp(0.0, 1.0));
+            let tail2 = ease_in_out_cubic(((p2 - 0.22) / 0.78).clamp(0.0, 1.0));
+            draw_seg(tail2, lead2, 0.85);
+        }
+
+        gfx.pop_clip();
+    }
+
     let sb = layout.search_box;
     if sb.w >= 44.0 {
         let sb_focus = app.focus == FocusField::SearchInput;
@@ -1335,7 +1387,7 @@ fn draw_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pa
     push_hit(app, content_rect, HitAction::PaneBackground(pane_idx), CursorKind::Arrow, None);
     gfx.push_clip(content_rect);
 
-    if app.panes[pane_idx].is_home_view {
+    if app.panes[pane_idx].is_home_view && !app.panes[pane_idx].is_search_mode {
         draw_home_pane(app, gfx, content_rect, pane_idx, pal);
     } else if app.panes[pane_idx].is_cloud_view {
         draw_cloud_pane(app, gfx, content_rect, pane_idx, pal);
@@ -1448,9 +1500,10 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
     let pane_view = app.panes[pane_idx].view_mode;
     let is_recycle = app.panes[pane_idx].is_recycle_view;
+    let is_search = app.panes[pane_idx].is_search_mode;
     let has_git = app.panes[pane_idx].git.is_some();
-    let git_mode = app.panes[pane_idx].git_mode && has_git && !is_recycle;
-    let show_git_cols = !git_mode && has_git && pane_view == ViewMode::Details && rect.w > 720.0;
+    let git_mode = app.panes[pane_idx].git_mode && has_git && !is_recycle && !is_search;
+    let show_git_cols = !git_mode && !is_search && has_git && pane_view == ViewMode::Details && rect.w > 720.0;
     let has_tags = app.show_tags && app.panes[pane_idx].visible_entries.iter().any(|e| e.tag.is_some());
 
     let x_pad = 16.0;
@@ -1467,7 +1520,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         (usable, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     } else if usable < 360.0 {
         (usable * 0.72, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, usable * 0.28)
-    } else if is_recycle {
+    } else if is_recycle || is_search {
         (usable * 0.28, 0.0, usable * 0.30, 0.0, 0.0, usable * 0.16, usable * 0.14, usable * 0.12)
     } else if show_git_cols {
         (
@@ -1532,7 +1585,13 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         draw_hdr(app, "Author", w_author, None, TextAlign::Left, &mut hx);
         draw_hdr(app, "Commit SHA", w_sha, None, TextAlign::Left, &mut hx);
     } else if w_commit > 0.0 {
-        let mid_hdr = if is_recycle { "Original location" } else { "Last commit" };
+        let mid_hdr = if is_recycle {
+            "Original location"
+        } else if is_search {
+            "Location"
+        } else {
+            "Last commit"
+        };
         draw_hdr(app, mid_hdr, w_commit, None, TextAlign::Left, &mut hx);
     }
     if w_mod > 0.0 {
@@ -1554,7 +1613,17 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             return;
         }
         let msg = if app.panes[pane_idx].loading {
-            if app.panes[pane_idx].ftp.is_some() { "Connecting to FTP server..." } else { "Loading..." }
+            if app.panes[pane_idx].ftp.is_some() {
+                "Connecting to FTP server..."
+            } else if app.panes[pane_idx].is_search_mode {
+                if app.panes[pane_idx].is_home_view {
+                    "Searching This PC..."
+                } else {
+                    "Searching..."
+                }
+            } else {
+                "Loading..."
+            }
         } else if app.panes[pane_idx].is_recycle_view {
             "Recycle Bin is empty"
         } else if app.panes[pane_idx].is_search_mode {
@@ -1568,7 +1637,8 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
     let use_date_groups = app.panes[pane_idx].group_by == GroupBy::Date
         && !app.panes[pane_idx].is_search_mode
-        && matches!(pane_view, ViewMode::List | ViewMode::Details);
+        && matches!(pane_view, ViewMode::List | ViewMode::Details)
+        && app.panes[pane_idx].date_groups.last().map(|&(_, _, e)| e) == Some(total_items);
     let grp_hdr_h = 28.0f32;
 
     enum ListDisplayRow {
@@ -1576,33 +1646,21 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         Entry { idx: usize, y: f32 },
     }
 
-    let (display_rows, content_h): (Vec<ListDisplayRow>, f32) = if use_date_groups {
-        let now_ymd = crate::app::current_local_ymd();
-        let mut rows = Vec::with_capacity(total_items + 8);
+    let content_h: f32 = if use_date_groups {
+        let pane = &app.panes[pane_idx];
         let mut y_acc = 6.0f32;
-        let mut last_grp: Option<DateGroup> = None;
-        for idx in 0..total_items {
-            let g = crate::app::entry_date_group(
-                app.panes[pane_idx].visible_entries[idx].modified_unix,
-                now_ymd,
-            );
-            let collapsed = app.panes[pane_idx].collapsed_groups.contains(&g);
-            if last_grp != Some(g) {
-                if last_grp.is_some() {
-                    y_acc += 6.0;
-                }
-                rows.push(ListDisplayRow::Header { group: g, collapsed, y: y_acc });
-                y_acc += grp_hdr_h;
-                last_grp = Some(g);
+        for (gi, &(g, start, end)) in pane.date_groups.iter().enumerate() {
+            if gi > 0 {
+                y_acc += 6.0;
             }
-            if !collapsed {
-                rows.push(ListDisplayRow::Entry { idx, y: y_acc });
-                y_acc += row_h;
+            y_acc += grp_hdr_h;
+            if !pane.collapsed_groups.contains(&g) {
+                y_acc += (end - start) as f32 * row_h;
             }
         }
-        (rows, y_acc)
+        y_acc
     } else {
-        (Vec::new(), total_items as f32 * row_h)
+        total_items as f32 * row_h
     };
 
     let max_scroll = (content_h - body.h).max(0.0);
@@ -1614,16 +1672,36 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
     let scroll_y = app.panes[pane_idx].scroll_y;
 
     let visible_iter: Vec<ListDisplayRow> = if use_date_groups {
-        display_rows
-            .into_iter()
-            .filter(|r| {
-                let (ry, rh) = match *r {
-                    ListDisplayRow::Header { y, .. } => (y, grp_hdr_h),
-                    ListDisplayRow::Entry { y, .. } => (y, row_h),
-                };
-                ry + rh >= scroll_y && ry <= scroll_y + body.h + row_h
-            })
-            .collect()
+        let pane = &app.panes[pane_idx];
+        let vis_end = scroll_y + body.h + row_h;
+        let mut out = Vec::with_capacity(((body.h / row_h).ceil() as usize) + 8);
+        let mut y_acc = 6.0f32;
+        for (gi, &(g, start, end)) in pane.date_groups.iter().enumerate() {
+            if gi > 0 {
+                y_acc += 6.0;
+            }
+            let collapsed = pane.collapsed_groups.contains(&g);
+            if y_acc + grp_hdr_h >= scroll_y && y_acc <= vis_end {
+                out.push(ListDisplayRow::Header { group: g, collapsed, y: y_acc });
+            }
+            y_acc += grp_hdr_h;
+            if !collapsed {
+                let count = end - start;
+                let sec_h = count as f32 * row_h;
+                if y_acc + sec_h >= scroll_y && y_acc <= vis_end {
+                    let first_rel = ((scroll_y - y_acc) / row_h).floor().max(0.0) as usize;
+                    let last_rel = (((vis_end - y_acc) / row_h).ceil().max(0.0) as usize).min(count);
+                    for rel in first_rel..last_rel {
+                        out.push(ListDisplayRow::Entry { idx: start + rel, y: y_acc + rel as f32 * row_h });
+                    }
+                }
+                y_acc += sec_h;
+            }
+            if y_acc > vis_end {
+                break;
+            }
+        }
+        out
     } else {
         let first_idx = ((scroll_y / row_h).floor() as usize).min(total_items);
         let visible_count = ((body.h / row_h).ceil() as usize) + 2;
@@ -1686,14 +1764,29 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         } else if let Some(prev) = batch_preview_for_path(app, pane_idx, &entry.path) {
             draw_inline_batch_preview(gfx, name_r, FontKey::Ui13, &prev, false, pal);
         } else {
-            let label = display_entry_name(&entry, app.show_extensions, app.panes[pane_idx].is_search_mode);
-            gfx.draw_text(
-                label,
-                name_r,
-                FontKey::Ui13,
-                if is_sel { pal.text_primary } else { pal.text_body },
-                TextAlign::Left,
-            );
+            let label = display_entry_name(&entry, app.show_extensions, false);
+            let search_q = app.search_input.text.trim();
+            if is_search && !search_q.is_empty() {
+                draw_text_highlighted(
+                    gfx,
+                    label,
+                    search_q,
+                    name_r,
+                    FontKey::Ui13,
+                    if is_sel { pal.text_primary } else { pal.text_body },
+                    TextAlign::Left,
+                    app.settings.selection_accent.swatch_color(pal.is_dark),
+                    pal.is_dark,
+                );
+            } else {
+                gfx.draw_text(
+                    label,
+                    name_r,
+                    FontKey::Ui13,
+                    if is_sel { pal.text_primary } else { pal.text_body },
+                    TextAlign::Left,
+                );
+            }
         }
 
         if let Some(st) = git_badge {
@@ -1742,9 +1835,18 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             }
             cx += w_commit + w_author + w_sha;
         } else if w_commit > 0.0 {
-            if is_recycle {
+            if is_recycle || is_search {
+                let loc_cow = if is_search {
+                    entry
+                        .path
+                        .parent()
+                        .map(|p| p.to_string_lossy())
+                        .unwrap_or_else(|| std::borrow::Cow::Borrowed(entry.display_rel.as_str()))
+                } else {
+                    std::borrow::Cow::Borrowed(entry.display_rel.as_str())
+                };
                 gfx.draw_text(
-                    &entry.display_rel,
+                    &loc_cow,
                     Rect::new(cx, row_r.y, (w_commit - 8.0).max(20.0), row_r.h),
                     FontKey::Ui12,
                     pal.text_muted,
@@ -1858,7 +1960,9 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
     let cols = ((usable_w + gap) / (min_w + gap)).floor().max(1.0) as usize;
     let cell_w = (usable_w - gap * (cols - 1) as f32) / cols as f32;
     let stride_y = cell_h + gap;
-    let use_date_groups = app.panes[pane_idx].group_by == GroupBy::Date && !is_search;
+    let use_date_groups = app.panes[pane_idx].group_by == GroupBy::Date
+        && !is_search
+        && app.panes[pane_idx].date_groups.last().map(|&(_, _, e)| e) == Some(entries_len);
     let grp_hdr_h = 28.0_f32;
 
     enum GridDisplayItem {
@@ -1866,53 +1970,26 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         Card { idx: usize, col: usize, y: f32 },
     }
 
-    let (items_layout, content_h): (Vec<GridDisplayItem>, f32) = if use_date_groups {
-        let now_ymd = crate::app::current_local_ymd();
-        let mut out = Vec::with_capacity(entries_len + 8);
+    let content_h: f32 = if use_date_groups {
+        let pane = &app.panes[pane_idx];
         let mut y_acc = 6.0_f32;
-        let mut idx = 0usize;
-        let mut first_grp = true;
-        while idx < entries_len {
-            let g = crate::app::entry_date_group(
-                app.panes[pane_idx].visible_entries[idx].modified_unix,
-                now_ymd,
-            );
-            let collapsed = app.panes[pane_idx].collapsed_groups.contains(&g);
-            if !first_grp {
+        for (gi, &(g, start, end)) in pane.date_groups.iter().enumerate() {
+            if gi > 0 {
                 y_acc += 8.0;
             }
-            first_grp = false;
-            out.push(GridDisplayItem::Header { group: g, collapsed, y: y_acc });
             y_acc += grp_hdr_h + 4.0;
-            let mut local_i = 0usize;
-            while idx < entries_len
-                && crate::app::entry_date_group(
-                    app.panes[pane_idx].visible_entries[idx].modified_unix,
-                    now_ymd,
-                ) == g
-            {
-                if !collapsed {
-                    let r = local_i / cols;
-                    let c = local_i % cols;
-                    out.push(GridDisplayItem::Card {
-                        idx,
-                        col: c,
-                        y: y_acc + r as f32 * stride_y,
-                    });
+            if !pane.collapsed_groups.contains(&g) {
+                let count = end - start;
+                if count > 0 {
+                    let grp_rows = (count + cols - 1) / cols;
+                    y_acc += grp_rows as f32 * cell_h + (grp_rows.saturating_sub(1)) as f32 * gap;
                 }
-                local_i += 1;
-                idx += 1;
-            }
-            if !collapsed && local_i > 0 {
-                let grp_rows = (local_i + cols - 1) / cols;
-                y_acc += grp_rows as f32 * cell_h + (grp_rows.saturating_sub(1)) as f32 * gap;
             }
         }
-        (out, y_acc + pad)
+        y_acc + pad
     } else {
         let rows = (entries_len + cols - 1) / cols;
-        let total = pad * 2.0 + rows as f32 * cell_h + (rows.saturating_sub(1)) as f32 * gap;
-        (Vec::new(), total)
+        pad * 2.0 + rows as f32 * cell_h + (rows.saturating_sub(1)) as f32 * gap
     };
 
     let max_scroll = (content_h - rect.h).max(0.0);
@@ -1924,16 +2001,47 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
     let scroll_y = app.panes[pane_idx].scroll_y;
 
     let visible_grid: Vec<GridDisplayItem> = if use_date_groups {
-        items_layout
-            .into_iter()
-            .filter(|it| {
-                let (iy, ih) = match *it {
-                    GridDisplayItem::Header { y, .. } => (y, grp_hdr_h),
-                    GridDisplayItem::Card { y, .. } => (y, cell_h),
-                };
-                iy + ih >= scroll_y && iy <= scroll_y + rect.h + cell_h
-            })
-            .collect()
+        let pane = &app.panes[pane_idx];
+        let vis_end = scroll_y + rect.h + cell_h;
+        let mut out = Vec::with_capacity(cols * (((rect.h / stride_y).ceil() as usize) + 3));
+        let mut y_acc = 6.0_f32;
+        for (gi, &(g, start, end)) in pane.date_groups.iter().enumerate() {
+            if gi > 0 {
+                y_acc += 8.0;
+            }
+            let collapsed = pane.collapsed_groups.contains(&g);
+            if y_acc + grp_hdr_h >= scroll_y && y_acc <= vis_end {
+                out.push(GridDisplayItem::Header { group: g, collapsed, y: y_acc });
+            }
+            y_acc += grp_hdr_h + 4.0;
+            if !collapsed {
+                let count = end - start;
+                if count > 0 {
+                    let grp_rows = (count + cols - 1) / cols;
+                    let sec_h = grp_rows as f32 * cell_h + (grp_rows.saturating_sub(1)) as f32 * gap;
+                    if y_acc + sec_h >= scroll_y && y_acc <= vis_end {
+                        let first_row = ((scroll_y - y_acc) / stride_y).floor().max(0.0) as usize;
+                        let last_row = (((vis_end - y_acc) / stride_y).ceil().max(0.0) as usize).min(grp_rows);
+                        for r in first_row..last_row {
+                            let row_start = r * cols;
+                            let row_end = (row_start + cols).min(count);
+                            for local_i in row_start..row_end {
+                                out.push(GridDisplayItem::Card {
+                                    idx: start + local_i,
+                                    col: local_i - row_start,
+                                    y: y_acc + r as f32 * stride_y,
+                                });
+                            }
+                        }
+                    }
+                    y_acc += sec_h;
+                }
+            }
+            if y_acc > vis_end {
+                break;
+            }
+        }
+        out
     } else {
         let rows = (entries_len + cols - 1) / cols;
         let first_row = (((scroll_y - pad).max(0.0)) / stride_y).floor() as usize;
@@ -2019,13 +2127,28 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             if let Some(prev) = batch_preview_for_path(app, pane_idx, &entry.path) {
                 draw_inline_batch_preview(gfx, name_r, FontKey::Ui125, &prev, false, pal);
             } else {
-                gfx.draw_text(
-                    label,
-                    name_r,
-                    FontKey::Ui125,
-                    if is_sel { pal.text_primary } else { pal.text_body },
-                    TextAlign::Left,
-                );
+                let search_q = app.search_input.text.trim();
+                if is_search && !search_q.is_empty() {
+                    draw_text_highlighted(
+                        gfx,
+                        label,
+                        search_q,
+                        name_r,
+                        FontKey::Ui125,
+                        if is_sel { pal.text_primary } else { pal.text_body },
+                        TextAlign::Left,
+                        app.settings.selection_accent.swatch_color(pal.is_dark),
+                        pal.is_dark,
+                    );
+                } else {
+                    gfx.draw_text(
+                        label,
+                        name_r,
+                        FontKey::Ui125,
+                        if is_sel { pal.text_primary } else { pal.text_body },
+                        TextAlign::Left,
+                    );
+                }
             }
         } else if matches!(view_mode, ViewMode::Tiles) {
             let icon_box = Rect::new(card.x + 12.0, card.y + (card.h - 42.0) * 0.5, 42.0, 42.0);
@@ -2036,7 +2159,22 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             if let Some(prev) = batch_preview_for_path(app, pane_idx, &entry.path) {
                 draw_inline_batch_preview(gfx, name_r, FontKey::Ui125, &prev, false, pal);
             } else {
-                gfx.draw_text(label, name_r, FontKey::Ui125, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Left);
+                let search_q = app.search_input.text.trim();
+                if is_search && !search_q.is_empty() {
+                    draw_text_highlighted(
+                        gfx,
+                        label,
+                        search_q,
+                        name_r,
+                        FontKey::Ui125,
+                        if is_sel { pal.text_primary } else { pal.text_body },
+                        TextAlign::Left,
+                        app.settings.selection_accent.swatch_color(pal.is_dark),
+                        pal.is_dark,
+                    );
+                } else {
+                    gfx.draw_text(label, name_r, FontKey::Ui125, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Left);
+                }
             }
             gfx.draw_text(&sub, Rect::new(tx, card.y + 33.0, tw, 16.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
         } else {
@@ -2060,7 +2198,22 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             if let Some(prev) = batch_preview_for_path(app, pane_idx, &entry.path) {
                 draw_inline_batch_preview(gfx, name_r, FontKey::Ui125, &prev, true, pal);
             } else {
-                gfx.draw_text(label, name_r, FontKey::Ui125, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Center);
+                let search_q = app.search_input.text.trim();
+                if is_search && !search_q.is_empty() {
+                    draw_text_highlighted(
+                        gfx,
+                        label,
+                        search_q,
+                        name_r,
+                        FontKey::Ui125,
+                        if is_sel { pal.text_primary } else { pal.text_body },
+                        TextAlign::Center,
+                        app.settings.selection_accent.swatch_color(pal.is_dark),
+                        pal.is_dark,
+                    );
+                } else {
+                    gfx.draw_text(label, name_r, FontKey::Ui125, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Center);
+                }
             }
 
             let sub_r = Rect::new(card.x + 8.0, text_y + 19.0, card.w - 16.0, 16.0);
@@ -2090,7 +2243,9 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
     let pad_x = 18.0;
     let row_h = 54.0;
     let is_search = app.panes[pane_idx].is_search_mode;
-    let use_date_groups = app.panes[pane_idx].group_by == GroupBy::Date && !is_search;
+    let use_date_groups = app.panes[pane_idx].group_by == GroupBy::Date
+        && !is_search
+        && app.panes[pane_idx].date_groups.last().map(|&(_, _, e)| e) == Some(entries_len);
     let grp_hdr_h = 28.0_f32;
 
     enum ContentRow {
@@ -2098,33 +2253,21 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
         Entry { idx: usize, y: f32 },
     }
 
-    let (layout_rows, content_h): (Vec<ContentRow>, f32) = if use_date_groups {
-        let now_ymd = crate::app::current_local_ymd();
-        let mut out = Vec::with_capacity(entries_len + 8);
+    let content_h: f32 = if use_date_groups {
+        let pane = &app.panes[pane_idx];
         let mut y_acc = 6.0_f32;
-        let mut last_grp: Option<DateGroup> = None;
-        for idx in 0..entries_len {
-            let g = crate::app::entry_date_group(
-                app.panes[pane_idx].visible_entries[idx].modified_unix,
-                now_ymd,
-            );
-            let collapsed = app.panes[pane_idx].collapsed_groups.contains(&g);
-            if last_grp != Some(g) {
-                if last_grp.is_some() {
-                    y_acc += 6.0;
-                }
-                out.push(ContentRow::Header { group: g, collapsed, y: y_acc });
-                y_acc += grp_hdr_h;
-                last_grp = Some(g);
+        for (gi, &(g, start, end)) in pane.date_groups.iter().enumerate() {
+            if gi > 0 {
+                y_acc += 6.0;
             }
-            if !collapsed {
-                out.push(ContentRow::Entry { idx, y: y_acc });
-                y_acc += row_h;
+            y_acc += grp_hdr_h;
+            if !pane.collapsed_groups.contains(&g) {
+                y_acc += (end - start) as f32 * row_h;
             }
         }
-        (out, y_acc + 8.0)
+        y_acc + 8.0
     } else {
-        (Vec::new(), 12.0 + entries_len as f32 * row_h)
+        12.0 + entries_len as f32 * row_h
     };
 
     let max_scroll = (content_h - rect.h).max(0.0);
@@ -2136,16 +2279,36 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
     let scroll_y = app.panes[pane_idx].scroll_y;
 
     let visible_rows: Vec<ContentRow> = if use_date_groups {
-        layout_rows
-            .into_iter()
-            .filter(|r| {
-                let (ry, rh) = match *r {
-                    ContentRow::Header { y, .. } => (y, grp_hdr_h),
-                    ContentRow::Entry { y, .. } => (y, row_h),
-                };
-                ry + rh >= scroll_y && ry <= scroll_y + rect.h + row_h
-            })
-            .collect()
+        let pane = &app.panes[pane_idx];
+        let vis_end = scroll_y + rect.h + row_h;
+        let mut out = Vec::with_capacity(((rect.h / row_h).ceil() as usize) + 8);
+        let mut y_acc = 6.0_f32;
+        for (gi, &(g, start, end)) in pane.date_groups.iter().enumerate() {
+            if gi > 0 {
+                y_acc += 6.0;
+            }
+            let collapsed = pane.collapsed_groups.contains(&g);
+            if y_acc + grp_hdr_h >= scroll_y && y_acc <= vis_end {
+                out.push(ContentRow::Header { group: g, collapsed, y: y_acc });
+            }
+            y_acc += grp_hdr_h;
+            if !collapsed {
+                let count = end - start;
+                let sec_h = count as f32 * row_h;
+                if y_acc + sec_h >= scroll_y && y_acc <= vis_end {
+                    let first_rel = ((scroll_y - y_acc) / row_h).floor().max(0.0) as usize;
+                    let last_rel = (((vis_end - y_acc) / row_h).ceil().max(0.0) as usize).min(count);
+                    for rel in first_rel..last_rel {
+                        out.push(ContentRow::Entry { idx: start + rel, y: y_acc + rel as f32 * row_h });
+                    }
+                }
+                y_acc += sec_h;
+            }
+            if y_acc > vis_end {
+                break;
+            }
+        }
+        out
     } else {
         let first = ((scroll_y / row_h).floor() as usize).min(entries_len);
         let last = (first + (rect.h / row_h).ceil() as usize + 2).min(entries_len);
@@ -2188,7 +2351,22 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
         if let Some(prev) = batch_preview_for_path(app, pane_idx, &entry.path) {
             draw_inline_batch_preview(gfx, name_r, FontKey::Ui13, &prev, false, pal);
         } else {
-            gfx.draw_text(label, name_r, FontKey::Ui13, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Left);
+            let search_q = app.search_input.text.trim();
+            if is_search && !search_q.is_empty() {
+                draw_text_highlighted(
+                    gfx,
+                    label,
+                    search_q,
+                    name_r,
+                    FontKey::Ui13,
+                    if is_sel { pal.text_primary } else { pal.text_body },
+                    TextAlign::Left,
+                    app.settings.selection_accent.swatch_color(pal.is_dark),
+                    pal.is_dark,
+                );
+            } else {
+                gfx.draw_text(label, name_r, FontKey::Ui13, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Left);
+            }
         }
         let kind_str = if entry.is_dir { "File folder".to_string() } else { entry.kind.label().to_string() };
         gfx.draw_text(&kind_str, Rect::new(left_x, row_r.y + 26.0, left_w, 16.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
@@ -3006,7 +3184,8 @@ fn draw_miller_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: us
         let use_miller_groups = col_idx + 1 == num_cols
             && app.panes[pane_idx].group_by == GroupBy::Date
             && !app.panes[pane_idx].is_search_mode
-            && col.dir == app.panes[pane_idx].dir;
+            && col.dir == app.panes[pane_idx].dir
+            && app.panes[pane_idx].date_groups.last().map(|&(_, _, e)| e) == Some(count);
         let grp_hdr_h = 26.0_f32;
 
         enum MillerItem {
@@ -3015,35 +3194,36 @@ fn draw_miller_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: us
         }
 
         let visible_miller: Vec<MillerItem> = if use_miller_groups {
-            let now_ymd = crate::app::current_local_ymd();
-            let mut out = Vec::with_capacity(count + 8);
+            let pane = &app.panes[pane_idx];
+            let vis_end = scroll_y + rect.h + row_h;
+            let mut out = Vec::with_capacity(((rect.h / row_h).ceil() as usize) + 8);
             let mut y_acc = 6.0_f32;
-            let mut last_grp: Option<DateGroup> = None;
-            for row_idx in 0..count {
-                let g = crate::app::entry_date_group(col.entries[row_idx].modified_unix, now_ymd);
-                let collapsed = app.panes[pane_idx].collapsed_groups.contains(&g);
-                if last_grp != Some(g) {
-                    if last_grp.is_some() {
-                        y_acc += 6.0;
-                    }
-                    out.push(MillerItem::Header { group: g, collapsed, y: y_acc });
-                    y_acc += grp_hdr_h;
-                    last_grp = Some(g);
+            for (gi, &(g, start, end)) in pane.date_groups.iter().enumerate() {
+                if gi > 0 {
+                    y_acc += 6.0;
                 }
+                let collapsed = pane.collapsed_groups.contains(&g);
+                if y_acc + grp_hdr_h >= scroll_y && y_acc <= vis_end {
+                    out.push(MillerItem::Header { group: g, collapsed, y: y_acc });
+                }
+                y_acc += grp_hdr_h;
                 if !collapsed {
-                    out.push(MillerItem::Entry { row_idx, y: y_acc });
-                    y_acc += row_h;
+                    let count_g = end - start;
+                    let sec_h = count_g as f32 * row_h;
+                    if y_acc + sec_h >= scroll_y && y_acc <= vis_end {
+                        let first_rel = ((scroll_y - y_acc) / row_h).floor().max(0.0) as usize;
+                        let last_rel = (((vis_end - y_acc) / row_h).ceil().max(0.0) as usize).min(count_g);
+                        for rel in first_rel..last_rel {
+                            out.push(MillerItem::Entry { row_idx: start + rel, y: y_acc + rel as f32 * row_h });
+                        }
+                    }
+                    y_acc += sec_h;
+                }
+                if y_acc > vis_end {
+                    break;
                 }
             }
-            out.into_iter()
-                .filter(|it| {
-                    let (iy, ih) = match *it {
-                        MillerItem::Header { y, .. } => (y, grp_hdr_h),
-                        MillerItem::Entry { y, .. } => (y, row_h),
-                    };
-                    iy + ih >= scroll_y && iy <= scroll_y + rect.h + row_h
-                })
-                .collect()
+            out
         } else {
             let first = ((scroll_y / row_h).floor() as usize).min(count);
             let last = (first + ((rect.h / row_h).ceil() as usize) + 2).min(count);
@@ -5370,6 +5550,82 @@ fn batch_preview_for_path(app: &VelumApp, pane_idx: usize, path: &PathBuf) -> Op
         return None;
     }
     app.batch_previews.get(path).cloned()
+}
+
+fn find_search_match_spans(label: &str, query: &str) -> Vec<(usize, usize)> {
+    let lower_label = label.to_ascii_lowercase();
+    let mut raw_spans: Vec<(usize, usize)> = Vec::new();
+    for token in query.split_whitespace() {
+        if token.contains(':') {
+            continue;
+        }
+        let needle = token.to_ascii_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        if let Some(pos) = lower_label.find(&needle) {
+            raw_spans.push((pos, pos + needle.len()));
+        }
+    }
+    if raw_spans.is_empty() {
+        return raw_spans;
+    }
+    raw_spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+    for (s, e) in raw_spans {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+fn draw_text_highlighted(
+    gfx: &Renderer,
+    label: &str,
+    query: &str,
+    rect: Rect,
+    font: FontKey,
+    text_color: Color,
+    align: TextAlign,
+    accent: Color,
+    is_dark: bool,
+) {
+    let spans = find_search_match_spans(label, query);
+    if spans.is_empty() {
+        gfx.draw_text(label, rect, font, text_color, align);
+        return;
+    }
+    if let Some(layout) = gfx.create_single_line_layout(label, font) {
+        let total_w = gfx.measure_text(label, font);
+        let base_x = match align {
+            TextAlign::Left => rect.x,
+            TextAlign::Center => rect.x + ((rect.w - total_w) * 0.5).max(0.0),
+            TextAlign::Right => rect.x + (rect.w - total_w).max(0.0),
+        };
+        let pill_h = (rect.h - 11.0).clamp(15.0, 19.0);
+        let pill_y = rect.y + (rect.h - pill_h) * 0.5;
+        let fill_col = accent.with_alpha(if is_dark { 0.24 } else { 0.20 });
+        let border_col = accent.with_alpha(if is_dark { 0.50 } else { 0.45 });
+        gfx.push_clip(rect.inset(-2.0, 0.0));
+        for (byte_s, byte_e) in spans {
+            let u16_s = label[..byte_s].encode_utf16().count() as u32;
+            let u16_e = label[..byte_e].encode_utf16().count() as u32;
+            let x0 = base_x + Renderer::caret_x_in_layout(&layout, u16_s);
+            let x1 = base_x + Renderer::caret_x_in_layout(&layout, u16_e);
+            if x1 > x0 + 0.5 {
+                let pr = Rect::new(x0 - 0.5, pill_y, (x1 - x0) + 1.0, pill_h);
+                gfx.fill_rounded_rect(pr, 3.0, fill_col);
+                gfx.stroke_rounded_rect(pr, 3.0, border_col, 1.0);
+            }
+        }
+        gfx.pop_clip();
+    }
+    gfx.draw_text(label, rect, font, text_color, align);
 }
 
 fn draw_inline_batch_preview(

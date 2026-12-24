@@ -847,6 +847,7 @@ pub enum FsEvent {
         gen_id: u64,
         query: String,
         entries: Vec<FileEntry>,
+        done: bool,
     },
     DirChanged {
         dir: PathBuf,
@@ -911,7 +912,7 @@ pub enum FsCommand {
     Search {
         pane_id: usize,
         gen_id: u64,
-        root: PathBuf,
+        roots: Vec<PathBuf>,
         raw_query: String,
     },
     WatchDir {
@@ -1013,30 +1014,57 @@ impl FsEngine {
                         FsCommand::Search {
                             pane_id,
                             gen_id,
-                            root,
+                            roots,
                             raw_query,
                         } => {
-                            let parsed = search::parse_query(&raw_query);
-                            let search_root = parsed.scope_dir.clone().unwrap_or(root);
-                            let mut entries = search::recursive_search(
-                                &search_root,
-                                &parsed,
-                                gen_id,
-                                &search_gen,
-                                200,
-                            );
-                            for e in &mut entries {
-                                e.tag = tags.get(&e.path);
-                            }
-                            if search_gen.load(Ordering::Relaxed) == gen_id {
-                                let _ = evt_tx.send(FsEvent::SearchResults {
-                                    pane_id,
+                            let evt_tx = evt_tx.clone();
+                            let tags = tags.clone();
+                            let search_gen = search_gen.clone();
+                            thread::spawn(move || {
+                                let parsed = search::parse_query(&raw_query);
+                                let search_roots = if let Some(ref scope) = parsed.scope_dir {
+                                    vec![scope.clone()]
+                                } else {
+                                    roots
+                                };
+                                let max_results = if search_roots.len() > 1 { 400 } else { 200 };
+                                let mut entries = search::recursive_search_roots(
+                                    &search_roots,
+                                    &parsed,
                                     gen_id,
-                                    query: raw_query,
-                                    entries,
-                                });
-                                post_wake();
-                            }
+                                    &search_gen,
+                                    max_results,
+                                    |batch| {
+                                        if search_gen.load(Ordering::Relaxed) == gen_id {
+                                            let mut tagged = batch.to_vec();
+                                            for e in &mut tagged {
+                                                e.tag = tags.get(&e.path);
+                                            }
+                                            let _ = evt_tx.send(FsEvent::SearchResults {
+                                                pane_id,
+                                                gen_id,
+                                                query: raw_query.clone(),
+                                                entries: tagged,
+                                                done: false,
+                                            });
+                                            post_wake();
+                                        }
+                                    },
+                                );
+                                for e in &mut entries {
+                                    e.tag = tags.get(&e.path);
+                                }
+                                if search_gen.load(Ordering::Relaxed) == gen_id {
+                                    let _ = evt_tx.send(FsEvent::SearchResults {
+                                        pane_id,
+                                        gen_id,
+                                        query: raw_query,
+                                        entries,
+                                        done: true,
+                                    });
+                                    post_wake();
+                                }
+                            });
                         }
                         FsCommand::WatchDir { .. } | FsCommand::LoadIcon { .. } => {}
                         FsCommand::LoadPreview {
@@ -1530,11 +1558,15 @@ impl FsEngine {
     }
 
     pub fn request_search(&self, pane_id: usize, root: PathBuf, raw_query: String) -> u64 {
+        self.request_search_roots(pane_id, vec![root], raw_query)
+    }
+
+    pub fn request_search_roots(&self, pane_id: usize, roots: Vec<PathBuf>, raw_query: String) -> u64 {
         let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.tx.send(FsCommand::Search {
             pane_id,
             gen_id,
-            root,
+            roots,
             raw_query,
         });
         gen_id
@@ -3022,7 +3054,7 @@ fn compute_folder_size_fast(
     gen_id: u64,
     current_gen: &AtomicU64,
 ) -> Option<(u64, bool)> {
-    const MAX_ENTRIES: usize = 40_000;
+    const MAX_ENTRIES: usize = 200_000;
     const MAX_DEPTH: usize = 64;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut total: u64 = 0;
