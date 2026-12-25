@@ -1,8 +1,11 @@
 use std::ffi::OsStr;
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicIsize, Ordering};
+
+mod ole_dnd;
 
 use windows::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -14,7 +17,6 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
@@ -23,6 +25,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
@@ -33,7 +36,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, DragQueryFileW, DROPFILES, HDROP,
+    DragFinish, DragQueryFileW, HDROP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, CS_DBLCLKS, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
@@ -50,13 +53,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
     WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IDC_SIZEWE, IDC_SIZENS, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, MSG, HTBOTTOM,
+    IDC_NO, IDC_SIZEWE, IDC_SIZENS, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, MSG, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT,
 };
 use windows::core::{PCWSTR, w};
 
 pub const WM_VELUM_WAKE: u32 = WM_APP + 1;
+const WM_VELUM_OLE_DRAG: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ANIM_ID: usize = 1;
 const CF_UNICODETEXT_U32: u32 = 13;
@@ -112,6 +116,7 @@ pub enum CursorKind {
     Text,
     ResizeEW,
     ResizeNS,
+    No,
 }
 
 #[derive(Clone, Debug)]
@@ -129,8 +134,10 @@ pub enum PlatformEvent {
     MouseUp { x: f32, y: f32, button: MouseButton, mods: Modifiers },
     MouseWheel { x: f32, y: f32, delta_y: f32, delta_x: f32, mods: Modifiers },
     KeyDown { vk: u16, mods: Modifiers },
+    KeyUp { vk: u16, mods: Modifiers },
     Char { ch: char, mods: Modifiers },
     DropFiles { x: f32, y: f32, paths: Vec<PathBuf> },
+    OleDragFinished { moved: bool },
     SystemThemeChanged { is_light: bool },
     DeviceChange,
 }
@@ -140,6 +147,13 @@ pub trait WindowHandler {
     fn is_caption_area(&self, x: f32, y: f32) -> bool;
     fn cursor_at(&self, x: f32, y: f32) -> CursorKind;
     fn next_wakeup_ms(&self) -> Option<u32>;
+    fn ole_drag_hover(&mut self, _win: &Window, _x: f32, _y: f32, _paths: &[PathBuf], _mods: Modifiers) -> u32 {
+        0
+    }
+    fn ole_drag_leave(&mut self, _win: &Window) {}
+    fn ole_drag_drop(&mut self, _win: &Window, _x: f32, _y: f32, _paths: &[PathBuf], _mods: Modifiers) -> u32 {
+        0
+    }
 }
 
 pub struct Window {
@@ -201,6 +215,16 @@ impl Window {
     pub fn release_capture(&self) {
         unsafe {
             let _ = ReleaseCapture();
+        }
+    }
+
+    pub fn begin_ole_drag(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let raw = Box::into_raw(Box::new(paths)) as isize;
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_VELUM_OLE_DRAG, WPARAM(0), LPARAM(raw));
         }
     }
 
@@ -298,7 +322,26 @@ struct WindowState<H: WindowHandler> {
     timer_ms: Option<u32>,
     current_cursor: CursorKind,
     tracking_leave: bool,
-    cursors: [HCURSOR; 5],
+    cursors: [HCURSOR; 6],
+}
+
+fn apply_cursor<H: WindowHandler>(state: &mut WindowState<H>, x: f32, y: f32) {
+    let kind = state.handler.cursor_at(x, y);
+    state.current_cursor = kind;
+    let idx = match kind {
+        CursorKind::Arrow => 0,
+        CursorKind::Pointer => 1,
+        CursorKind::Text => 2,
+        CursorKind::ResizeEW => 3,
+        CursorKind::ResizeNS => 4,
+        CursorKind::No => 5,
+    };
+    let h = state.cursors[idx];
+    if !h.is_invalid() {
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(h));
+        }
+    }
 }
 
 fn preferred_drop_effect_fmt() -> u32 {
@@ -314,7 +357,7 @@ pub fn run_app<H: WindowHandler + 'static>(
 ) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let co_init_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let ole_init_ok = OleInitialize(None).is_ok();
 
         let hinstance = GetModuleHandleW(None).unwrap();
         let class_name = w!("VelumMainWindowClass");
@@ -401,7 +444,9 @@ pub fn run_app<H: WindowHandler + 'static>(
             std::mem::size_of_val(&backdrop) as u32,
         );
 
-        DragAcceptFiles(hwnd, true);
+        let drop_target: windows::Win32::System::Ole::IDropTarget =
+            ole_dnd::VelumDropTarget::new(WindowDropCallback::<H>::new(hwnd)).into();
+        let _ = RegisterDragDrop(hwnd, &drop_target);
 
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         let win = Window { hwnd, dpi };
@@ -413,6 +458,7 @@ pub fn run_app<H: WindowHandler + 'static>(
             LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
             LoadCursorW(None, IDC_SIZEWE).unwrap_or_default(),
             LoadCursorW(None, IDC_SIZENS).unwrap_or_default(),
+            LoadCursorW(None, IDC_NO).unwrap_or_default(),
         ];
 
         let state = Box::new(WindowState {
@@ -444,8 +490,112 @@ pub fn run_app<H: WindowHandler + 'static>(
         }
 
         MAIN_HWND.store(0, Ordering::Relaxed);
-        if co_init_ok {
-            CoUninitialize();
+        if ole_init_ok {
+            OleUninitialize();
+        }
+    }
+}
+
+struct WindowDropCallback<H> {
+    hwnd_raw: isize,
+    _marker: PhantomData<H>,
+}
+
+unsafe impl<H> Send for WindowDropCallback<H> {}
+unsafe impl<H> Sync for WindowDropCallback<H> {}
+
+impl<H> WindowDropCallback<H> {
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd_raw: hwnd.0 as isize,
+            _marker: PhantomData,
+        }
+    }
+
+    fn client_pos(&self, sx: i32, sy: i32, scale: f32) -> (f32, f32) {
+        let mut pt = POINT { x: sx, y: sy };
+        unsafe {
+            let _ = ScreenToClient(HWND(self.hwnd_raw as *mut _), &mut pt);
+        }
+        (pt.x as f32 / scale, pt.y as f32 / scale)
+    }
+
+    fn mods_from_flags(flags: u32) -> Modifiers {
+        Modifiers {
+            ctrl: (flags & 8) != 0,
+            shift: (flags & 4) != 0,
+            alt: (flags & 32) != 0,
+        }
+    }
+}
+
+impl<H: WindowHandler + 'static> ole_dnd::OleDropCallback for WindowDropCallback<H> {
+    fn on_drag_hover(&self, x: i32, y: i32, paths: &[PathBuf], key_flags: u32) -> u32 {
+        unsafe {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if ptr.is_null() {
+                return 0;
+            }
+            let state = &mut *ptr;
+            let scale = state.dpi / 96.0;
+            let (dx, dy) = self.client_pos(x, y, scale);
+            let win = Window { hwnd, dpi: state.dpi };
+            let eff = state.handler.ole_drag_hover(&win, dx, dy, paths, Self::mods_from_flags(key_flags));
+            sync_anim_timer_state(hwnd, state);
+            eff
+        }
+    }
+
+    fn on_drag_leave(&self) {
+        unsafe {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if ptr.is_null() {
+                return;
+            }
+            let state = &mut *ptr;
+            let win = Window { hwnd, dpi: state.dpi };
+            state.handler.ole_drag_leave(&win);
+            sync_anim_timer_state(hwnd, state);
+        }
+    }
+
+    fn on_drop(&self, x: i32, y: i32, paths: &[PathBuf], key_flags: u32) -> u32 {
+        unsafe {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if ptr.is_null() {
+                return 0;
+            }
+            let state = &mut *ptr;
+            let scale = state.dpi / 96.0;
+            let (dx, dy) = self.client_pos(x, y, scale);
+            let win = Window { hwnd, dpi: state.dpi };
+            let eff = state.handler.ole_drag_drop(&win, dx, dy, paths, Self::mods_from_flags(key_flags));
+            sync_anim_timer_state(hwnd, state);
+            eff
+        }
+    }
+}
+
+fn sync_anim_timer_state<H: WindowHandler>(hwnd: HWND, state: &mut WindowState<H>) {
+    let want = state.handler.next_wakeup_ms().map(|ms| ms.max(10));
+    unsafe {
+        match (want, state.timer_ms) {
+            (Some(ms), Some(cur)) if ms == cur => {}
+            (Some(ms), _) => {
+                SetTimer(Some(hwnd), TIMER_ANIM_ID, ms, None);
+                state.timer_ms = Some(ms);
+            }
+            (None, Some(_)) => {
+                let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
+                state.timer_ms = None;
+            }
+            (None, None) => {}
         }
     }
 }
@@ -523,6 +673,20 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
+        if msg == WM_VELUM_OLE_DRAG {
+            let paths = *Box::from_raw(lparam.0 as *mut Vec<PathBuf>);
+            let moved = ole_dnd::start_ole_file_drag(hwnd, &paths);
+            let ptr2 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if !ptr2.is_null() {
+                let state = &mut *ptr2;
+                let win = Window { hwnd, dpi: state.dpi };
+                state.handler.on_event(&win, PlatformEvent::OleDragFinished { moved });
+                sync_anim_timer_state(hwnd, state);
+            }
+            return LRESULT(0);
+        }
+
         if msg == WM_DPICHANGED {
             let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
             let rect = *(lparam.0 as *const RECT);
@@ -551,19 +715,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         let scale = state.dpi / 96.0;
 
         let sync_anim_timer = |state: &mut WindowState<H>| {
-            let want = state.handler.next_wakeup_ms().map(|ms| ms.max(10));
-            match (want, state.timer_ms) {
-                (Some(ms), Some(cur)) if ms == cur => {}
-                (Some(ms), _) => {
-                    SetTimer(Some(hwnd), TIMER_ANIM_ID, ms, None);
-                    state.timer_ms = Some(ms);
-                }
-                (None, Some(_)) => {
-                    let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
-                    state.timer_ms = None;
-                }
-                (None, None) => {}
-            }
+            sync_anim_timer_state(hwnd, state);
         };
 
         match msg {
@@ -632,19 +784,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() {
                         let _ = ScreenToClient(hwnd, &mut pt);
-                        let kind = state.handler.cursor_at(pt.x as f32 / scale, pt.y as f32 / scale);
-                        state.current_cursor = kind;
-                        let idx = match kind {
-                            CursorKind::Arrow => 0,
-                            CursorKind::Pointer => 1,
-                            CursorKind::Text => 2,
-                            CursorKind::ResizeEW => 3,
-                            CursorKind::ResizeNS => 4,
-                        };
-                        let h = state.cursors[idx];
-                        if !h.is_invalid() {
-                            windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(h));
-                        }
+                        apply_cursor(state, pt.x as f32 / scale, pt.y as f32 / scale);
                         return LRESULT(1);
                     }
                 }
@@ -696,6 +836,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 }
                 let (x, y) = unpack_pos(lparam, scale);
                 state.handler.on_event(&win, PlatformEvent::MouseMove { x, y, mods: Modifiers::current() });
+                apply_cursor(state, x, y);
                 sync_anim_timer(state);
                 return LRESULT(0);
             }
@@ -794,10 +935,24 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 }
                 state.handler.on_event(&win, PlatformEvent::KeyDown { vk, mods });
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    apply_cursor(state, pt.x as f32 / scale, pt.y as f32 / scale);
+                }
                 sync_anim_timer(state);
                 return LRESULT(0);
             }
             WM_KEYUP => {
+                let vk = (wparam.0 & 0xFFFF) as u16;
+                let mods = Modifiers::current();
+                state.handler.on_event(&win, PlatformEvent::KeyUp { vk, mods });
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    apply_cursor(state, pt.x as f32 / scale, pt.y as f32 / scale);
+                }
+                sync_anim_timer(state);
                 return LRESULT(0);
             }
             WM_CHAR => {
@@ -844,6 +999,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                let _ = RevokeDragDrop(hwnd);
                 let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
                 MAIN_HWND.store(0, Ordering::Relaxed);
                 PostQuitMessage(0);
@@ -924,31 +1080,8 @@ pub fn set_clipboard_files(paths: &[PathBuf], is_cut: bool) {
         }
         let _ = EmptyClipboard();
 
-        let mut wide_list: Vec<u16> = Vec::new();
-        for p in paths {
-            wide_list.extend(p.as_os_str().encode_wide());
-            wide_list.push(0);
-        }
-        wide_list.push(0);
-
-        let header_size = std::mem::size_of::<DROPFILES>();
-        let total_bytes = header_size + wide_list.len() * 2;
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) {
-            let ptr = GlobalLock(hmem) as *mut u8;
-            if !ptr.is_null() {
-                let df = ptr as *mut DROPFILES;
-                (*df).pFiles = header_size as u32;
-                (*df).fWide = true.into();
-                std::ptr::copy_nonoverlapping(
-                    wide_list.as_ptr() as *const u8,
-                    ptr.add(header_size),
-                    wide_list.len() * 2,
-                );
-                let _ = GlobalUnlock(hmem);
-                if SetClipboardData(CF_HDROP_U32, Some(HANDLE(hmem.0))).is_err() {
-                    let _ = GlobalFree(Some(hmem));
-                }
-            } else {
+        if let Some(hmem) = ole_dnd::build_hdrop_hglobal(paths) {
+            if SetClipboardData(CF_HDROP_U32, Some(HANDLE(hmem.0))).is_err() {
                 let _ = GlobalFree(Some(hmem));
             }
         }

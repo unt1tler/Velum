@@ -29,7 +29,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
     FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
-    FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetFileAttributesW,
+    FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW,
     GetLogicalDriveStringsW, GetVolumeInformationW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
     ReadDirectoryChangesW, WIN32_FIND_DATAW,
 };
@@ -303,6 +303,23 @@ pub struct FileEntry {
     pub cloud_state: CloudSyncState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveKind {
+    Fixed,
+    Removable,
+    ExternalUsb,
+    Optical,
+    Network,
+    RamDisk,
+    Unknown,
+}
+
+impl DriveKind {
+    pub fn is_ejectable(self) -> bool {
+        matches!(self, Self::Removable | Self::ExternalUsb | Self::Optical)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DriveInfo {
     pub id: String,
@@ -310,6 +327,9 @@ pub struct DriveInfo {
     pub path: PathBuf,
     pub free_bytes: u64,
     pub total_bytes: u64,
+    pub kind: DriveKind,
+    pub is_ejectable: bool,
+    pub fs_name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -380,19 +400,42 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
             let root_str = String::from_utf16_lossy(&buf[idx..idx + end]);
             let root_w = to_wide_null(&root_str);
 
+            let drive_type = GetDriveTypeW(PCWSTR(root_w.as_ptr()));
+            let kind = match drive_type {
+                2 => DriveKind::Removable,
+                3 => {
+                    if ops::is_usb_or_sd_fixed_drive(&root_str) {
+                        DriveKind::ExternalUsb
+                    } else {
+                        DriveKind::Fixed
+                    }
+                }
+                4 => DriveKind::Network,
+                5 => DriveKind::Optical,
+                6 => DriveKind::RamDisk,
+                _ => DriveKind::Unknown,
+            };
+
             let mut vol_name = [0u16; 128];
+            let mut fs_buf = [0u16; 32];
             let ok = GetVolumeInformationW(
                 PCWSTR(root_w.as_ptr()),
                 Some(&mut vol_name),
                 None,
                 None,
                 None,
-                None,
+                Some(&mut fs_buf),
             )
             .is_ok();
             let vol = if ok {
                 let vend = vol_name.iter().position(|&c| c == 0).unwrap_or(0);
                 String::from_utf16_lossy(&vol_name[..vend])
+            } else {
+                String::new()
+            };
+            let fs_name = if ok {
+                let fend = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                String::from_utf16_lossy(&fs_buf[..fend])
             } else {
                 String::new()
             };
@@ -408,16 +451,27 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
 
             let letter = root_str.trim_end_matches('\\');
             let label = if vol.is_empty() {
-                format!("Local Disk ({letter})")
+                match kind {
+                    DriveKind::Removable => format!("USB Drive ({letter})"),
+                    DriveKind::ExternalUsb => format!("External Drive ({letter})"),
+                    DriveKind::Optical => format!("CD/DVD Drive ({letter})"),
+                    DriveKind::Network => format!("Network Drive ({letter})"),
+                    _ => format!("Local Disk ({letter})"),
+                }
             } else {
                 format!("{vol} ({letter})")
             };
+            let path = PathBuf::from(&root_str);
+            let is_ejectable = kind.is_ejectable() && !ops::is_system_drive(&path);
             drives.push(DriveInfo {
                 id: format!("drive-{}", letter.to_ascii_lowercase()),
                 label,
-                path: PathBuf::from(&root_str),
+                path,
                 free_bytes: free_avail,
                 total_bytes: total,
+                kind,
+                is_ejectable,
+                fs_name,
             });
 
             idx += end + 1;
@@ -900,6 +954,11 @@ pub enum FsEvent {
         refresh_dir: Option<PathBuf>,
         select_path: Option<PathBuf>,
     },
+    DriveEjected {
+        path: PathBuf,
+        ok: bool,
+        message: String,
+    },
 }
 
 pub enum FsCommand {
@@ -928,6 +987,9 @@ pub enum FsCommand {
         path: PathBuf,
     },
     HydrateCloudFile {
+        path: PathBuf,
+    },
+    EjectDrive {
         path: PathBuf,
     },
     LoadNetwork {
@@ -1222,6 +1284,19 @@ impl FsEngine {
                                 select_path: Some(path),
                             });
                             post_wake();
+                        }
+                        FsCommand::EjectDrive { path } => {
+                            let evt_tx_bg = evt_tx.clone();
+                            let wake_bg = post_wake.clone();
+                            thread::spawn(move || {
+                                thread::sleep(std::time::Duration::from_millis(220));
+                                let (ok, message) = match ops::eject_drive(&path) {
+                                    Ok(msg) => (true, msg),
+                                    Err(err) => (false, err),
+                                };
+                                let _ = evt_tx_bg.send(FsEvent::DriveEjected { path, ok, message });
+                                wake_bg();
+                            });
                         }
                         FsCommand::LoadNetwork {
                             pane_id,
@@ -1762,6 +1837,14 @@ impl FsEngine {
         let gen_id = self.scan_gen[pane_id.min(1)].fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.tx.send(FsCommand::LoadRecycleBin { pane_id, gen_id });
         gen_id
+    }
+
+    pub fn release_watch(&self, fallback: PathBuf) {
+        let _ = self.watch_tx.send(fallback);
+    }
+
+    pub fn request_eject_drive(&self, path: PathBuf) {
+        let _ = self.tx.send(FsCommand::EjectDrive { path });
     }
 }
 
@@ -4297,5 +4380,20 @@ mod tests {
             encode_sqlite_uri_path(Path::new(r"C:\Users\John Doe\a#b%c.db")),
             "file:///C:/Users/John%20Doe/a%23b%25c.db?mode=ro&immutable=1"
         );
+    }
+
+    #[test]
+    fn drive_kind_ejectable_and_enumeration() {
+        assert!(DriveKind::Removable.is_ejectable());
+        assert!(DriveKind::ExternalUsb.is_ejectable());
+        assert!(DriveKind::Optical.is_ejectable());
+        assert!(!DriveKind::Fixed.is_ejectable());
+        assert!(!DriveKind::Network.is_ejectable());
+        assert!(!DriveKind::RamDisk.is_ejectable());
+
+        let drives = enumerate_drives();
+        assert!(!drives.is_empty());
+        assert!(drives.iter().any(|d| d.path.to_string_lossy().starts_with("C:\\") || d.path.to_string_lossy().starts_with("c:\\")));
+        assert!(drives.iter().all(|d| !ops::is_system_drive(&d.path) || !d.is_ejectable));
     }
 }

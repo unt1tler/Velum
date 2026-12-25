@@ -323,6 +323,9 @@ pub enum ActiveModal {
     GitCommit {
         repo_root: PathBuf,
         input: TextInput,
+        stage_all: bool,
+        staged_count: usize,
+        unstaged_count: usize,
     },
     GitClone {
         url_input: TextInput,
@@ -517,6 +520,7 @@ pub enum HitAction {
     BatchRenameApply,
     BatchRenameCancel,
     GitCommitSubmit,
+    GitCommitToggleStageAll,
     GitCloneSubmit,
     GitCreateBranchSubmit,
     OpenNetworkConnectModal,
@@ -531,6 +535,15 @@ pub enum HitAction {
     FtpAuthSubmit,
     CloudOpenDownload(usize),
     LaunchCloud { name: String, provider: crate::fs::CloudProvider, exe: PathBuf },
+    CtxEjectDrive(PathBuf),
+    CtxFormatDrive(PathBuf),
+    CtxDiskCleanup(PathBuf),
+    CtxMountImage(PathBuf),
+    CtxRunAsAdmin(PathBuf),
+    CtxSetWallpaper(PathBuf),
+    CtxCreateShortcut(PathBuf),
+    CtxPasteShortcut,
+    CtxOpenFileLocation(PathBuf),
     MenuDismiss,
     Noop,
 }
@@ -747,14 +760,39 @@ pub struct MarqueeState {
     pub active: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropTarget {
+    Dir {
+        pane_id: Option<usize>,
+        dir: PathBuf,
+        label: String,
+        is_copy: bool,
+    },
+    OpenWith {
+        app_path: PathBuf,
+        label: String,
+    },
+    RecycleBin,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternalDragState {
+    pub paths: Vec<PathBuf>,
+    pub x: f32,
+    pub y: f32,
+    pub ctrl_held: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct FileDragState {
     pub src_pane: usize,
     pub paths: Vec<PathBuf>,
+    pub items: Vec<FileEntry>,
     pub start_x: f32,
     pub start_y: f32,
     pub cur_x: f32,
     pub cur_y: f32,
+    pub ctrl_held: bool,
     pub active: bool,
 }
 

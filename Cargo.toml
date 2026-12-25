@@ -9,6 +9,7 @@ taffy = "0.7"
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
 nucleo-matcher = "0.3"
+windows-core = "0.59"
 
 [dependencies.windows]
 version = "0.59"
@@ -33,6 +34,7 @@ features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
@@ -40,6 +42,7 @@ features = [
     "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_System_WinRT",

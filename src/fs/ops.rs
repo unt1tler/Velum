@@ -1,25 +1,31 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use windows::Win32::Foundation::{HWND, MAX_PATH, POINT};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HWND, MAX_PATH, POINT};
 use windows::Win32::Storage::FileSystem::{
-    GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    OPEN_EXISTING, SetFileAttributesW,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    IPersistFile, STGM_READ,
+};
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMINVOKECOMMANDINFOEX, CMF_NORMAL,
     FOLDERID_RecycleBinFolder, FileOperation, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR,
     FOF_RENAMEONCOLLISION, FOFX_RECYCLEONDELETE, IContextMenu, IEnumShellItems, IFileOperation,
-    IShellFolder, IShellItem, IShellItemArray, KF_FLAG_DEFAULT, SHBindToParent,
+    IShellFolder, IShellItem, IShellItemArray, IShellLinkW, KF_FLAG_DEFAULT, SHBindToParent,
     SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHEmptyRecycleBinW,
     SHGetKnownFolderItem, SHParseDisplayName, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
-    SIGDN_FILESYSPATH, ShellExecuteExW,
+    SIGDN_FILESYSPATH, SLGP_RAWPATH, ShellExecuteExW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    CreatePopupMenu, DestroyMenu, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SW_SHOWNORMAL, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
 };
-use windows::core::{PCSTR, PCWSTR, s, w};
+use windows::core::{Interface, PCSTR, PCWSTR, s, w};
 
 use crate::platform::to_wide_null;
 
@@ -614,9 +620,381 @@ pub fn hydrate_cloud_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn is_system_drive(path: &Path) -> bool {
+    let sys = std::env::var_os("SystemDrive")
+        .map(|s| s.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase())
+        .unwrap_or_else(|| "c:".to_string());
+    let drv = path
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    drv == sys
+}
+
+pub fn is_usb_or_sd_fixed_drive(root_str: &str) -> bool {
+    let letter = root_str.trim_end_matches(['\\', '/']);
+    if letter.len() != 2 || !letter.ends_with(':') {
+        return false;
+    }
+    let dev = format!("\\\\.\\{letter}");
+    let wide = to_wide_null(&dev);
+    unsafe {
+        let Ok(handle) = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        ) else {
+            return false;
+        };
+        if handle.is_invalid() {
+            return false;
+        }
+        #[repr(C)]
+        struct StoragePropertyQuery {
+            property_id: u32,
+            query_type: u32,
+            additional: [u8; 1],
+        }
+        let query = StoragePropertyQuery {
+            property_id: 0,
+            query_type: 0,
+            additional: [0],
+        };
+        let mut out = [0u8; 256];
+        let mut bytes_ret = 0u32;
+        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&query as *const _ as *const _),
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            Some(out.as_mut_ptr() as *mut _),
+            out.len() as u32,
+            Some(&mut bytes_ret),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if ok && bytes_ret >= 32 {
+            let bus_type = u32::from_le_bytes([out[28], out[29], out[30], out[31]]);
+            let removable_media = out[10] != 0;
+            return removable_media || matches!(bus_type, 7 | 12 | 13);
+        }
+    }
+    false
+}
+
+pub fn eject_drive(path: &Path) -> Result<String, String> {
+    let letter = path.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+    if letter.len() != 2 || !letter.ends_with(':') {
+        return Err("Not a valid drive root".to_string());
+    }
+    if is_system_drive(path) {
+        return Err("Cannot eject system drive".to_string());
+    }
+
+    ensure_sta();
+    let norm_root = format!("{letter}\\");
+    let shell_ok = (|| -> Result<(), windows::core::Error> {
+        let item = create_shell_item(Path::new(&norm_root))?;
+        unsafe {
+            let ctx: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject)?;
+            let mut ici = CMINVOKECOMMANDINFOEX {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                lpVerb: s!("eject"),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            ctx.InvokeCommand(&mut ici as *mut _ as *mut _)
+        }
+    })();
+
+    if shell_ok.is_ok() {
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        if !Path::new(&norm_root).exists() {
+            return Ok(format!("Safe to remove {letter}"));
+        }
+    }
+
+    let dev = format!("\\\\.\\{letter}");
+    let dev_w = to_wide_null(&dev);
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(dev_w.as_ptr()),
+            (GENERIC_READ | GENERIC_WRITE).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+        .map_err(|e| format!("Could not access {letter}: {}", e.message()))?;
+
+        const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+        const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
+        const IOCTL_STORAGE_MEDIA_REMOVAL: u32 = 0x002D_4804;
+        const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
+
+        let mut bytes = 0u32;
+        let mut locked = false;
+        for _ in 0..4 {
+            if DeviceIoControl(handle, FSCTL_LOCK_VOLUME, None, 0, None, 0, Some(&mut bytes), None).is_ok() {
+                locked = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        if !locked {
+            let _ = CloseHandle(handle);
+            if shell_ok.is_ok() {
+                return Ok(format!("Eject requested for {letter}"));
+            }
+            return Err(format!("{letter} is currently in use by another program"));
+        }
+
+        let _ = DeviceIoControl(handle, FSCTL_DISMOUNT_VOLUME, None, 0, None, 0, Some(&mut bytes), None);
+        let prevent: [u8; 1] = [0];
+        let _ = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_MEDIA_REMOVAL,
+            Some(prevent.as_ptr() as *const _),
+            1,
+            None,
+            0,
+            Some(&mut bytes),
+            None,
+        );
+        let ej_res = DeviceIoControl(handle, IOCTL_STORAGE_EJECT_MEDIA, None, 0, None, 0, Some(&mut bytes), None);
+        let _ = CloseHandle(handle);
+
+        match ej_res {
+            Ok(()) => Ok(format!("Safe to remove {letter}")),
+            Err(e) => {
+                if shell_ok.is_ok() {
+                    Ok(format!("Eject requested for {letter}"))
+                } else {
+                    Err(format!("Eject failed for {letter}: {}", e.message()))
+                }
+            }
+        }
+    }
+}
+
+pub fn open_drive_format_dialog(hwnd: HWND, path: &Path) -> Result<(), String> {
+    if is_system_drive(path) {
+        return Err("Cannot format the system drive".to_string());
+    }
+    let ch = path
+        .to_string_lossy()
+        .bytes()
+        .next()
+        .map(|b| (b as char).to_ascii_uppercase())
+        .filter(|c| c.is_ascii_alphabetic())
+        .ok_or_else(|| "Invalid drive letter".to_string())?;
+    let drive_idx = (ch as u32) - ('A' as u32);
+    type ShFormatDriveFn = unsafe extern "system" fn(HWND, u32, u32, u32) -> u32;
+    unsafe {
+        let lib = windows::Win32::System::LibraryLoader::LoadLibraryW(w!("shell32.dll"))
+            .map_err(|e| e.message())?;
+        let res = match windows::Win32::System::LibraryLoader::GetProcAddress(lib, s!("SHFormatDrive")) {
+            Some(proc_addr) => {
+                let f: ShFormatDriveFn = std::mem::transmute(proc_addr);
+                let _ = f(hwnd, drive_idx, 0xFFFF, 0);
+                Ok(())
+            }
+            None => Err("Format dialog unavailable".to_string()),
+        };
+        let _ = windows::Win32::Foundation::FreeLibrary(lib);
+        res
+    }
+}
+
+pub fn open_disk_cleanup(path: &Path) {
+    let ch = path
+        .to_string_lossy()
+        .bytes()
+        .next()
+        .map(|b| (b as char).to_ascii_uppercase())
+        .filter(|c| c.is_ascii_alphabetic());
+    if let Some(c) = ch {
+        let _ = Command::new("cleanmgr.exe").arg("/d").arg(c.to_string()).spawn();
+    }
+}
+
+pub fn mount_disk_image(path: &Path) -> Result<(), String> {
+    let wide = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            lpVerb: w!("mount"),
+            lpFile: PCWSTR(wide.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut sei).is_ok() {
+            return Ok(());
+        }
+    }
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Mount-DiskImage -ImagePath '{}' -PassThru | Out-Null",
+                path.to_string_lossy().replace('\'', "''")
+            ),
+        ])
+        .creation_flags_no_window()
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn run_as_admin(path: &Path) -> Result<(), String> {
+    let wide = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(wide.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut sei).map_err(|e| e.message())
+    }
+}
+
+pub fn set_as_wallpaper(path: &Path) -> Result<(), String> {
+    let wide = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(wide.as_ptr() as *mut _),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+        .map_err(|e| e.message())
+    }
+}
+
+pub fn create_shortcut(target: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    ensure_sta();
+    let stem = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim_end_matches(['\\', '/']))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Shortcut");
+    let base = format!("{stem} - Shortcut");
+    let lnk_path = unique_path_in_dir(dest_dir, &base, Some("lnk"));
+
+    let target_w = to_wide_null(&target.to_string_lossy());
+    let work_dir_w = target
+        .parent()
+        .map(|p| to_wide_null(&p.to_string_lossy()))
+        .unwrap_or_else(|| vec![0]);
+    let lnk_w = to_wide_null(&lnk_path.to_string_lossy());
+
+    unsafe {
+        let link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_ALL).map_err(|e| e.message())?;
+        link.SetPath(PCWSTR(target_w.as_ptr())).map_err(|e| e.message())?;
+        if work_dir_w.len() > 1 {
+            let _ = link.SetWorkingDirectory(PCWSTR(work_dir_w.as_ptr()));
+        }
+        let persist: IPersistFile = link.cast().map_err(|e| e.message())?;
+        persist
+            .Save(PCWSTR(lnk_w.as_ptr()), true)
+            .map_err(|e| e.message())?;
+    }
+    Ok(lnk_path)
+}
+
+pub fn resolve_shortcut_target(lnk: &Path) -> Option<PathBuf> {
+    if !lnk
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| e.eq_ignore_ascii_case("lnk"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    ensure_sta();
+    let lnk_w = to_wide_null(&lnk.to_string_lossy());
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_ALL).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(lnk_w.as_ptr()), STGM_READ).ok()?;
+        let mut buf = [0u16; MAX_PATH as usize];
+        if link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).is_ok() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let s = String::from_utf16_lossy(&buf[..end]);
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
 #[allow(dead_code)]
 fn _max_path_guard() -> usize {
     MAX_PATH as usize
+}
+
+pub fn open_files_with_app(app_path: &Path, files: &[PathBuf]) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let resolved_exe = if app_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| e.eq_ignore_ascii_case("lnk"))
+        .unwrap_or(false)
+    {
+        resolve_shortcut_target(app_path).unwrap_or_else(|| app_path.to_path_buf())
+    } else {
+        app_path.to_path_buf()
+    };
+    let mut cmd = std::process::Command::new(&resolved_exe);
+    cmd.args(files);
+    if let Some(work_dir) = files.first().and_then(|p| p.parent()).or_else(|| resolved_exe.parent()) {
+        if work_dir.is_dir() {
+            cmd.current_dir(work_dir);
+        }
+    }
+    if cmd.spawn().is_ok() {
+        return Ok(());
+    }
+    let app_w = to_wide_null(&app_path.to_string_lossy());
+    let params_str = files
+        .iter()
+        .map(|p| format!("\"{}\"", p.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params_w = to_wide_null(&params_str);
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(app_w.as_ptr()),
+            lpParameters: PCWSTR(params_w.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut sei).map_err(|e| e.message())
+    }
 }
 
 #[cfg(test)]
@@ -643,6 +1021,34 @@ mod tests {
         let err = rename_batch(&[(a.clone(), "existing.txt".into())]);
         assert!(err.is_err());
         assert_eq!(std::fs::read(&a).unwrap(), b"b");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_drive_and_shortcut_roundtrip() {
+        let win_dir = std::env::var_os("SystemDrive")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:"));
+        assert!(is_system_drive(&win_dir));
+        assert!(!is_system_drive(Path::new("Z:\\")));
+
+        let dir = std::env::temp_dir().join(format!("velum_lnk_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("hello.txt");
+        std::fs::write(&target, b"velum").unwrap();
+
+        let lnk = create_shortcut(&target, &dir).unwrap();
+        assert!(lnk.exists());
+        assert_eq!(
+            lnk.extension().and_then(|s| s.to_str()).unwrap().to_ascii_lowercase(),
+            "lnk"
+        );
+        let resolved = resolve_shortcut_target(&lnk).unwrap();
+        assert!(resolved
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&target.to_string_lossy()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

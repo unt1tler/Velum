@@ -56,11 +56,10 @@ pub fn render_app(app: &mut VelumApp, gfx: &mut Renderer, layout: &ShellLayout) 
     if let Some(prev_rect) = layout.preview_pane {
         draw_preview_pane(app, gfx, prev_rect, &pal);
     }
-    draw_drag_overlays(app, gfx, layout, &pal);
-
     draw_status_bar(app, gfx, layout.status_bar, &pal);
 
     draw_toast(app, gfx, layout.workspace, layout.window, &pal);
+    draw_drag_overlays(app, gfx, layout, &pal);
     draw_active_menu(app, gfx, layout.window, &pal);
     draw_active_modal(app, gfx, layout.window, &pal);
 
@@ -94,10 +93,72 @@ fn push_hit(
 }
 
 #[inline]
+fn contrast_fg(bg: Color) -> Color {
+    let luma = bg.r * 0.299 + bg.g * 0.587 + bg.b * 0.114;
+    if luma > 0.65 {
+        Color::rgb(16, 18, 22)
+    } else {
+        Color::rgb(255, 255, 255)
+    }
+}
+
+#[inline]
 fn ui_hovered(app: &VelumApp, rect: Rect) -> bool {
     app.active_menu.is_none()
         && app.active_modal.is_none()
         && rect.contains(app.mouse_x, app.mouse_y)
+}
+
+#[inline]
+fn active_drag_info(app: &VelumApp) -> Option<(&[PathBuf], f32, f32)> {
+    if let Some(ref fd) = app.file_drag {
+        if fd.active {
+            return Some((&fd.paths, fd.cur_x, fd.cur_y));
+        }
+    }
+    if let Some(ref ed) = app.external_drag {
+        return Some((&ed.paths, ed.x, ed.y));
+    }
+    None
+}
+
+#[inline]
+fn is_drag_drop_dir(app: &VelumApp, r: Rect, target_dir: &std::path::Path) -> bool {
+    let Some((paths, mx, my)) = active_drag_info(app) else {
+        return false;
+    };
+    r.contains(mx, my)
+        && target_dir.is_dir()
+        && !crate::app::is_drag_target_forbidden(paths, target_dir)
+}
+
+#[inline]
+fn is_drag_drop_target(app: &VelumApp, r: Rect, path: &std::path::Path, is_dir: bool) -> bool {
+    let Some((paths, mx, my)) = active_drag_info(app) else {
+        return false;
+    };
+    if !r.contains(mx, my) {
+        return false;
+    }
+    if is_dir {
+        return path.is_dir() && !crate::app::is_drag_target_forbidden(paths, path);
+    }
+    let eq = paths.iter().any(|s| {
+        s.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(path.to_string_lossy().trim_end_matches(['\\', '/']))
+    });
+    if eq {
+        return false;
+    }
+    if path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+        if let Some(t) = app.cached_lnk_target(path) {
+            if t.is_dir() {
+                return !crate::app::is_drag_target_forbidden(paths, &t);
+            }
+        }
+    }
+    app.open_with_app_for_entry(path, false).is_some()
 }
 
 #[inline]
@@ -216,9 +277,27 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
             let row = Rect::new(rect.x + 8.0, y, rect.w - 16.0, row_h);
             let active = app.active_nav == item.id;
             let hovered = ui_hovered(app, row);
-            if active {
+            let drag_info = active_drag_info(app);
+            let drag_active = drag_info.is_some();
+            let is_drop_dest = if let Some((paths, mx, my)) = drag_info {
+                if row.contains(mx, my) {
+                    match &item.target {
+                        SidebarTarget::Path(p) => p.is_dir() && !crate::app::is_drag_target_forbidden(paths, p),
+                        SidebarTarget::RecycleBin => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_drop_dest {
+                gfx.fill_rounded_rect(row, 8.0, pal.selection_fill);
+                gfx.stroke_rounded_rect(row, 8.0, pal.border_focus, 1.2);
+            } else if active {
                 gfx.fill_rounded_rect(row, 8.0, pal.bg_nav_active);
-            } else if hovered {
+            } else if hovered && !drag_active {
                 gfx.fill_rounded_rect(row, 8.0, pal.bg_hover);
             }
 
@@ -291,10 +370,20 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
                         TextAlign::Center,
                     );
                 }
+                let is_ejectable_drive = if item.id.starts_with("drive-") {
+                    if let SidebarTarget::Path(ref p) = item.target {
+                        app.places.drives.iter().any(|d| d.is_ejectable && d.path == *p)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let eject_pad = if is_ejectable_drive && hovered { 22.0 } else { 0.0 };
                 let is_pinned_item = item.id.starts_with("pin-sb-");
                 let pin_pad = if is_pinned_item { 20.0 } else { 0.0 };
                 let text_x = row.x + left_pad + 26.0;
-                let text_w = (row.w - left_pad - 32.0 - pin_pad).max(20.0);
+                let text_w = (row.w - left_pad - 32.0 - pin_pad - eject_pad).max(20.0);
                 if let Some((free_b, total_b)) = drive_storage {
                     let label_r = Rect::new(text_x, row.y + 4.0, text_w, 16.0);
                     gfx.draw_text(
@@ -368,6 +457,29 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
                 CursorKind::Pointer,
                 None,
             );
+            if !collapsed && hovered && item.id.starts_with("drive-") {
+                if let SidebarTarget::Path(ref p) = item.target {
+                    if app.places.drives.iter().any(|d| d.is_ejectable && d.path == *p) {
+                        let ej_r = Rect::new(row.x + row.w - 22.0, row.y + (row.h - 18.0) * 0.5, 18.0, 18.0);
+                        let ej_hov = ui_hovered(app, ej_r);
+                        if ej_hov {
+                            gfx.fill_rounded_rect(ej_r, 4.0, pal.bg_nav_active);
+                        }
+                        draw_eject_icon(
+                            gfx,
+                            Rect::new(ej_r.x + 2.0, ej_r.y + 2.0, 14.0, 14.0),
+                            if ej_hov { pal.text_primary } else { pal.text_secondary },
+                        );
+                        push_hit_vec(
+                            &mut app.hits,
+                            ej_r,
+                            HitAction::CtxEjectDrive(p.clone()),
+                            CursorKind::Pointer,
+                            Some("Eject"),
+                        );
+                    }
+                }
+            }
             y += row_h + 2.0;
         }
     }
@@ -1324,6 +1436,19 @@ fn draw_git_branch_icon(gfx: &Renderer, r: Rect, col: Color) {
     gfx.stroke_ellipse(x2, y2, nr, nr, col, sw);
 }
 
+fn draw_eject_icon(gfx: &Renderer, r: Rect, col: Color) {
+    let s = r.w.min(r.h);
+    let ox = r.x + (r.w - s) * 0.5;
+    let oy = r.y + (r.h - s) * 0.5;
+    let tri = [
+        (ox + s * 0.5, oy + s * 0.18),
+        (ox + s * 0.84, oy + s * 0.58),
+        (ox + s * 0.16, oy + s * 0.58),
+    ];
+    gfx.fill_polygon(&tri, col);
+    gfx.draw_round_line(ox + s * 0.18, oy + s * 0.78, ox + s * 0.82, oy + s * 0.78, col, 1.5);
+}
+
 fn draw_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pal: &Palette) {
     if pane_idx >= app.panes.len() {
         return;
@@ -1336,8 +1461,17 @@ fn draw_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pa
             .file_drag
             .as_ref()
             .filter(|d| d.active && d.src_pane != pane_idx)
-            .is_some()
-            && outer.contains(app.mouse_x, app.mouse_y);
+            .is_some_and(|d| {
+                let p = &app.panes[pane_idx];
+                outer.contains(app.mouse_x, app.mouse_y)
+                    && !p.is_home_view
+                    && !p.is_recycle_view
+                    && !p.is_network_view
+                    && !p.is_cloud_view
+                    && !p.is_search_mode
+                    && p.ftp.is_none()
+                    && !crate::app::is_drag_target_forbidden(&d.paths, &p.dir)
+            });
 
         if is_active {
             gfx.fill_rounded_rect(
@@ -1466,20 +1600,154 @@ fn draw_drag_overlays(app: &VelumApp, gfx: &Renderer, layout: &ShellLayout, pal:
         }
     }
 
+    let action_pill_spec = |drop: &Option<DropTarget>, accent: Color| -> Option<(String, Color, u8)> {
+        match drop {
+            Some(DropTarget::Dir { label, is_copy, .. }) => {
+                if *is_copy {
+                    Some((format!("Copy to {label}"), theme::ACCENT_GREEN, 1))
+                } else {
+                    Some((format!("Move to {label}"), accent, 0))
+                }
+            }
+            Some(DropTarget::OpenWith { label, .. }) => {
+                Some((format!("Open with {label}"), theme::ACCENT_CYAN, 3))
+            }
+            Some(DropTarget::RecycleBin) => {
+                Some(("Move to Recycle Bin".to_string(), theme::ACCENT_RED, 2))
+            }
+            None => None,
+        }
+    };
+    let draw_action_badge = |pill: Rect, atxt: &str, acol: Color, akind: u8| {
+        gfx.fill_rounded_rect(pill, 6.0, pal.bg_menu.with_alpha(0.96));
+        gfx.stroke_rounded_rect(pill, 6.0, acol.with_alpha(0.45), 1.0);
+        let icx = pill.x + 12.0;
+        let icy = pill.y + pill.h * 0.5;
+        match akind {
+            1 => {
+                gfx.draw_round_line(icx - 3.5, icy, icx + 3.5, icy, acol, 1.4);
+                gfx.draw_round_line(icx, icy - 3.5, icx, icy + 3.5, acol, 1.4);
+            }
+            2 => {
+                gfx.draw_text(theme::icons::TRASH, Rect::new(pill.x + 5.0, pill.y, 14.0, pill.h), FontKey::Icon10, acol, TextAlign::Center);
+            }
+            3 => {
+                gfx.draw_text(theme::icons::OPEN_WITH, Rect::new(pill.x + 5.0, pill.y, 14.0, pill.h), FontKey::Icon10, acol, TextAlign::Center);
+            }
+            _ => {
+                gfx.draw_round_line(icx - 4.0, icy, icx + 3.0, icy, acol, 1.4);
+                gfx.stroke_polyline(&[(icx + 0.5, icy - 3.0), (icx + 3.5, icy), (icx + 0.5, icy + 3.0)], acol, 1.4);
+            }
+        }
+        gfx.draw_text(atxt, Rect::new(pill.x + 22.0, pill.y, (pill.w - 28.0).max(20.0), pill.h), FontKey::Ui115, pal.text_primary, TextAlign::Left);
+    };
+
     if let Some(ref fd) = app.file_drag {
         if fd.active {
-            let dest = app.drag_drop_destination(fd.cur_x, fd.cur_y);
-            let msg = if let Some((_, ref dir)) = dest {
-                let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("folder");
-                format!("{} {} item(s) -> {name}", if app.panes[fd.src_pane].dir.components().next() == dir.components().next() { "Move" } else { "Copy" }, fd.paths.len())
+            let drop = app.resolve_drop_target(fd.cur_x, fd.cur_y, fd.ctrl_held);
+            let count = fd.paths.len();
+            let accent = app.settings.selection_accent.swatch_color(pal.is_dark);
+
+            let label_str: String = fd
+                .items
+                .first()
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| {
+                    fd.paths
+                        .first()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Item")
+                        .to_string()
+                });
+            let name_w = gfx.measure_text(&label_str, FontKey::Ui12).clamp(44.0, 178.0);
+            let cnt_txt = format!("{count}");
+            let cnt_w = if count > 1 {
+                (gfx.measure_text(&cnt_txt, FontKey::Ui11) + 12.0).max(20.0)
             } else {
-                format!("{} item(s)", fd.paths.len())
+                0.0
             };
-            let w = (gfx.measure_text(&msg, FontKey::Ui12) + 24.0).clamp(96.0, 260.0);
-            let pill = Rect::new((fd.cur_x + 14.0).min(layout.window.w - w - 8.0), (fd.cur_y + 14.0).min(layout.window.h - 36.0), w, 28.0);
-            gfx.fill_rounded_rect(pill, 8.0, pal.bg_menu);
-            gfx.stroke_rounded_rect(pill, 8.0, if dest.is_some() { pal.border_focus } else { pal.border_menu }, 1.0);
-            gfx.draw_text(&msg, pill, FontKey::Ui12, pal.text_primary, TextAlign::Center);
+            let card_w = (10.0 + 22.0 + 8.0 + name_w + 12.0 + if count > 1 { cnt_w + 6.0 } else { 0.0 }).clamp(108.0, 268.0);
+            let card_h = 34.0;
+
+            let action_info = action_pill_spec(&drop, accent);
+            let (pill_w, pill_h, pill_gap) = if let Some((ref atxt, _, _)) = action_info {
+                let pw = (gfx.measure_text(atxt, FontKey::Ui115) + 30.0).clamp(92.0, 268.0);
+                (pw, 22.0, 4.0)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+
+            let stack_off = if count > 2 { 6.0 } else if count > 1 { 3.0 } else { 0.0 };
+            let bound_w = card_w.max(pill_w) + stack_off;
+            let bound_h = card_h + stack_off + if action_info.is_some() { pill_gap + pill_h } else { 0.0 };
+            let gx = (fd.cur_x + 16.0).clamp(8.0, (layout.window.w - bound_w - 8.0).max(8.0));
+            let gy = (fd.cur_y + 14.0).clamp(8.0, (layout.window.h - bound_h - 8.0).max(8.0));
+            let ghost_alpha = if drop.is_some() { 0.96 } else { 0.88 };
+
+            if count > 2 {
+                let back2 = Rect::new(gx + 6.0, gy + 5.0, card_w, card_h);
+                gfx.fill_rounded_rect(back2, 8.0, pal.bg_menu.with_alpha(0.70));
+                gfx.stroke_rounded_rect(back2, 8.0, pal.border_menu, 1.0);
+            }
+            if count > 1 {
+                let back1 = Rect::new(gx + 3.0, gy + 2.5, card_w, card_h);
+                gfx.fill_rounded_rect(back1, 8.0, pal.bg_menu.with_alpha(0.84));
+                gfx.stroke_rounded_rect(back1, 8.0, pal.border_menu, 1.0);
+            }
+
+            let card = Rect::new(gx, gy, card_w, card_h);
+            gfx.fill_rounded_rect(
+                Rect::new(card.x, card.y + 2.0, card.w, card.h),
+                8.0,
+                pal.shadow.with_alpha(if pal.is_dark { 0.42 } else { 0.16 }),
+            );
+            gfx.fill_rounded_rect(card, 8.0, pal.bg_menu.with_alpha(ghost_alpha));
+            gfx.stroke_rounded_rect(
+                card,
+                8.0,
+                if drop.is_some() { pal.border_focus } else { pal.border_menu },
+                1.0,
+            );
+
+            let icon_box = Rect::new(card.x + 8.0, card.y + (card_h - 22.0) * 0.5, 22.0, 22.0);
+            if let Some(entry) = fd.items.first() {
+                draw_entry_icon_px(app, gfx, entry, icon_box, 20.0, 48, pal);
+            } else {
+                gfx.draw_text(theme::icons::FILE, icon_box, FontKey::Icon14, pal.text_secondary, TextAlign::Center);
+            }
+
+            let tx = card.x + 36.0;
+            let badge_reserve = if count > 1 { cnt_w + 14.0 } else { 10.0 };
+            let tw = (card.x + card.w - tx - badge_reserve).max(20.0);
+            gfx.draw_text(
+                &label_str,
+                Rect::new(tx, card.y, tw, card_h),
+                FontKey::Ui12,
+                if drop.is_some() { pal.text_primary } else { pal.text_secondary },
+                TextAlign::Left,
+            );
+
+            if count > 1 {
+                let br = Rect::new(card.x + card.w - cnt_w - 8.0, card.y + (card_h - 18.0) * 0.5, cnt_w, 18.0);
+                gfx.fill_rounded_rect(br, 9.0, accent);
+                gfx.draw_text(&cnt_txt, br, FontKey::Ui11, contrast_fg(accent), TextAlign::Center);
+            }
+
+            if let Some((ref atxt, acol, akind)) = action_info {
+                let py = card.y + card_h + stack_off + pill_gap;
+                let pill = Rect::new(gx, py, pill_w, pill_h);
+                draw_action_badge(pill, atxt, acol, akind);
+            }
+        }
+    } else if let Some(ref ed) = app.external_drag {
+        let drop = app.resolve_drop_target_for_paths(&ed.paths, None, ed.x, ed.y, ed.ctrl_held);
+        let accent = app.settings.selection_accent.swatch_color(pal.is_dark);
+        if let Some((ref atxt, acol, akind)) = action_pill_spec(&drop, accent) {
+            let pw = (gfx.measure_text(atxt, FontKey::Ui115) + 30.0).clamp(96.0, 268.0);
+            let px = (ed.x + 16.0).clamp(8.0, (layout.window.w - pw - 8.0).max(8.0));
+            let py = (ed.y + 18.0).clamp(8.0, (layout.window.h - 30.0).max(8.0));
+            draw_action_badge(Rect::new(px, py, pw, 22.0), atxt, acol, akind);
         }
     }
 }
@@ -1726,10 +1994,15 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
         let is_sel = app.panes[pane_idx].selected.contains(&entry.path);
         let is_hov = ui_hovered(app, row_r);
+        let drag_active = active_drag_info(app).is_some();
+        let is_drop_dir = is_drag_drop_target(app, row_r, &entry.path, entry.is_dir);
 
-        if is_sel {
+        if is_drop_dir {
+            gfx.fill_rounded_rect(row_r, 6.0, pal.selection_fill);
+            gfx.stroke_rounded_rect(row_r, 6.0, pal.border_focus, 1.2);
+        } else if is_sel {
             gfx.fill_rounded_rect(row_r, 6.0, pal.bg_selected);
-        } else if is_hov {
+        } else if is_hov && !drag_active {
             gfx.fill_rounded_rect(row_r, 6.0, pal.bg_hover);
         }
         gfx.draw_line(
@@ -2080,11 +2353,16 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
         let is_sel = app.panes[pane_idx].selected.contains(&entry.path);
         let is_hov = ui_hovered(app, card);
+        let drag_active = active_drag_info(app).is_some();
+        let is_drop_dir = is_drag_drop_target(app, card, &entry.path, entry.is_dir);
 
-        if is_sel {
+        if is_drop_dir {
+            gfx.fill_rounded_rect(card, 8.0, pal.selection_fill);
+            gfx.stroke_rounded_rect(card, 8.0, pal.border_focus, 1.4);
+        } else if is_sel {
             gfx.fill_rounded_rect(card, 8.0, pal.bg_grid_selected);
             gfx.stroke_rounded_rect(card, 8.0, pal.border_selected, 1.0);
-        } else if is_hov {
+        } else if is_hov && !drag_active {
             gfx.fill_rounded_rect(card, 8.0, pal.bg_hover);
             if !matches!(view_mode, ViewMode::SmallIcons) {
                 gfx.stroke_rounded_rect(card, 8.0, pal.border_subtle, 1.0);
@@ -2332,9 +2610,14 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
 
         let is_sel = app.panes[pane_idx].selected.contains(&entry.path);
         let is_hov = ui_hovered(app, row_r);
-        if is_sel {
+        let drag_active = active_drag_info(app).is_some();
+        let is_drop_dir = is_drag_drop_target(app, row_r, &entry.path, entry.is_dir);
+        if is_drop_dir {
+            gfx.fill_rounded_rect(row_r, 8.0, pal.selection_fill);
+            gfx.stroke_rounded_rect(row_r, 8.0, pal.border_focus, 1.2);
+        } else if is_sel {
             gfx.fill_rounded_rect(row_r, 8.0, pal.bg_selected);
-        } else if is_hov {
+        } else if is_hov && !drag_active {
             gfx.fill_rounded_rect(row_r, 8.0, pal.bg_hover);
         }
         gfx.draw_line(row_r.x + 8.0, y + row_h - 0.5, row_r.x + row_r.w - 8.0, y + row_h - 0.5, pal.border_row, 1.0);
@@ -2853,10 +3136,15 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                 if card.y + card.h >= rect.y && card.y <= rect.y + rect.h {
                     let is_sel = selected_home.as_ref() == Some(path);
                     let is_hov = ui_hovered(app, card);
-                    if is_sel {
+                    let drag_active = active_drag_info(app).is_some();
+                    let is_drop_dir = is_drag_drop_dir(app, card, path);
+                    if is_drop_dir {
+                        gfx.fill_rounded_rect(card, 8.0, pal.selection_fill);
+                        gfx.stroke_rounded_rect(card, 8.0, pal.border_focus, 1.3);
+                    } else if is_sel {
                         gfx.fill_rounded_rect(card, 8.0, pal.bg_selected);
                         gfx.stroke_rounded_rect(card, 8.0, pal.border_selected, 1.0);
-                    } else if is_hov {
+                    } else if is_hov && !drag_active {
                         gfx.fill_rounded_rect(card, 8.0, pal.bg_hover);
                     }
 
@@ -2904,10 +3192,14 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                 if card.y + card.h >= rect.y && card.y <= rect.y + rect.h {
                     let is_sel = selected_home.as_ref() == Some(&d.path);
                     let is_hov = ui_hovered(app, card);
-                    if is_sel {
+                    let drag_active = active_drag_info(app).is_some();
+                    if is_drag_drop_dir(app, card, &d.path) {
+                        gfx.fill_rounded_rect(card, 8.0, pal.selection_fill);
+                        gfx.stroke_rounded_rect(card, 8.0, pal.border_focus, 1.3);
+                    } else if is_sel {
                         gfx.fill_rounded_rect(card, 8.0, pal.bg_selected);
                         gfx.stroke_rounded_rect(card, 8.0, pal.border_selected, 1.0);
-                    } else if is_hov {
+                    } else if is_hov && !drag_active {
                         gfx.fill_rounded_rect(card, 8.0, pal.bg_hover);
                     }
 
@@ -3784,40 +4076,6 @@ fn draw_status_bar(app: &mut VelumApp, gfx: &Renderer, bar: Rect, pal: &Palette)
             Some("Left-click: Toggle Git View · Right-click: Branches & Sync"),
         );
         rx -= bw + 4.0;
-
-        if bar.w >= 540.0 {
-            let mut parts: Vec<String> = Vec::new();
-            if git.ahead > 0 {
-                parts.push(format!("↑{}", git.ahead));
-            }
-            if git.behind > 0 {
-                parts.push(format!("↓{}", git.behind));
-            }
-            if git.modified_count > 0 {
-                parts.push(format!("M{}", git.modified_count));
-            }
-            if git.untracked_count > 0 {
-                parts.push(format!("?{}", git.untracked_count));
-            }
-            if !parts.is_empty() {
-                let stats = parts.join(" ");
-                let sw = gfx.measure_text(&stats, FontKey::Ui11) + 12.0;
-                let sr = Rect::new(rx - sw, bar.y + 3.0, sw, bar.h - 6.0);
-                let shov = ui_hovered(app, sr);
-                if shov {
-                    gfx.fill_rounded_rect(sr, 4.0, pal.bg_hover);
-                }
-                gfx.draw_text(
-                    &stats,
-                    sr,
-                    FontKey::Ui11,
-                    if shov { pal.text_primary } else { pal.text_muted },
-                    TextAlign::Center,
-                );
-                push_hit(app, sr, HitAction::StatusGitBranchMenu, CursorKind::Pointer, Some("Git Branches & Sync"));
-                rx -= sw + 4.0;
-            }
-        }
     }
 
     let left_max_w = (rx - (bar.x + 20.0)).max(40.0);
@@ -4202,7 +4460,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
         }
         ActiveMenu::GitBranch { .. } => unreachable!(),
         ActiveMenu::Context { x, y, pane_id, show_more, show_new_sub } => {
-            let (has_sel, is_recycle, primary_sel, sel_paths, pane_dir, is_ftp) = {
+            let (has_sel, is_recycle, primary_sel, sel_paths, pane_dir, is_ftp, is_search) = {
                 let pane = &app.panes[*pane_id];
                 let sel_paths: Vec<PathBuf> = pane.selected.iter().cloned().collect();
                 (
@@ -4212,6 +4470,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     sel_paths,
                     pane.dir.clone(),
                     pane.ftp.is_some(),
+                    pane.is_search_mode,
                 )
             };
             let has_zip = primary_sel
@@ -4238,13 +4497,30 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                 items.push(MenuEntry::Sep);
                 items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), None, "Open", "Enter", HitAction::CtxOpen)));
                 if let Some(ref p) = primary_sel {
+                    let ext = p
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
                     if p.is_dir() && !is_ftp {
                         items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::OPEN_NEW_WINDOW), None, "Open in new tab", "", HitAction::CtxOpenInNewTab(p.clone()))));
                         if app.settings.ctx_open_in_new_pane {
                             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SPLIT), None, "Open in new pane", "", HitAction::CtxOpenInNewPane(p.clone()))));
                         }
                     } else if !is_ftp {
+                        if matches!(ext.as_str(), "exe" | "msi" | "bat" | "cmd" | "ps1" | "msc") {
+                            items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SHIELD), None, "Run as administrator", "", HitAction::CtxRunAsAdmin(p.clone()))));
+                        }
+                        if matches!(ext.as_str(), "iso" | "img" | "vhd" | "vhdx") {
+                            items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::DRIVE), None, "Mount", "", HitAction::CtxMountImage(p.clone()))));
+                        }
+                        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
+                            items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::IMAGE), None, "Set as desktop background", "", HitAction::CtxSetWallpaper(p.clone()))));
+                        }
                         items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::OPEN_WITH), None, "Open with...", "", HitAction::CtxOpenWith)));
+                    }
+                    if !is_ftp && (is_search || ext == "lnk") {
+                        items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), None, "Open file location", "", HitAction::CtxOpenFileLocation(p.clone()))));
                     }
                     if !is_ftp {
                         if has_zip {
@@ -4328,6 +4604,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                             }
                         }
                         more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::OPEN_WITH), None, "Open with...", "", HitAction::CtxOpenWith)));
+                        more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::LINK), None, "Create shortcut", "", HitAction::CtxCreateShortcut(target.clone()))));
                         more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::LINK), None, "Copy quoted path", "Ctrl+Alt+C", HitAction::CtxCopyQuotedPath(target.clone()))));
                         more_items.push(MenuEntry::Row(MenuRow::bmp("app:powershell", Some(theme::icons::CODE), None, "Open PowerShell here", "", HitAction::CtxOpenPowerShell(target.clone()))));
                         more_items.push(MenuEntry::Row(MenuRow::bmp("app:explorer", Some(theme::icons::FOLDER), None, "Reveal in Explorer", "", HitAction::CtxRevealExplorer)));
@@ -4341,6 +4618,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
             } else {
                 if crate::platform::has_clipboard_files() {
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::PASTE), None, "Paste", "Ctrl+V", HitAction::CtxPaste)));
+                    items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::LINK), None, "Paste shortcut", "", HitAction::CtxPasteShortcut)));
                 }
                 items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::REFRESH), None, "Refresh", "F5", HitAction::NavRefresh)));
                 if !is_ftp {
@@ -4406,9 +4684,32 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SPLIT), None, "Open in new pane", "", HitAction::CtxOpenInNewPane(p.clone()))));
                 }
                 if *is_recent {
+                    items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), None, "Open file location", "", HitAction::CtxOpenFileLocation(p.clone()))));
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::CLOSE), None, "Remove from Recent", "", HitAction::CtxRemoveRecent(p.clone()))));
                 } else if !*is_drive {
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::UNPIN), None, "Unpin from Quick access", "", HitAction::CtxUnpinQuickAccess(p.clone()))));
+                }
+                let drive_info = if *is_drive {
+                    let p_trim = p.to_string_lossy();
+                    let p_clean = p_trim.trim_end_matches(['\\', '/']);
+                    app.places
+                        .drives
+                        .iter()
+                        .find(|d| {
+                            d.path.to_string_lossy().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(p_clean)
+                        })
+                        .map(|d| (d.is_ejectable, d.kind))
+                } else {
+                    None
+                };
+                if let Some((is_ejectable, kind)) = drive_info {
+                    if is_ejectable {
+                        items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::DRIVE), None, "Eject", "", HitAction::CtxEjectDrive(p.clone()))));
+                    }
+                    if kind == crate::fs::DriveKind::Network {
+                        let letter = p.to_string_lossy().trim_end_matches('\\').to_string();
+                        items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::CLOSE), None, "Disconnect", "", HitAction::NetworkDisconnect(letter))));
+                    }
                 }
                 if !*is_drive {
                     items.push(MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Compress to ZIP", "", HitAction::CtxCompressZip(vec![p.clone()]))));
@@ -4426,6 +4727,16 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                 items.push(MenuEntry::Sep);
                 if *show_more {
                     let mut more_items = Vec::new();
+                    if let Some((_is_ejectable, kind)) = drive_info {
+                        more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::REFRESH), None, "Disk Cleanup...", "", HitAction::CtxDiskCleanup(p.clone()))));
+                        if !crate::fs::ops::is_system_drive(&p)
+                            && kind != crate::fs::DriveKind::Optical
+                            && kind != crate::fs::DriveKind::Network
+                        {
+                            more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::DRIVE), None, "Format...", "", HitAction::CtxFormatDrive(p.clone()))));
+                        }
+                        more_items.push(MenuEntry::Sep);
+                    }
                     if !*is_drive && p.is_dir() {
                         if is_pinned_in_sidebar(&app.places, &app.settings, &p) {
                             let sb_id = default_sidebar_id_for_path(&app.places, &p).unwrap_or("pin-sb-").to_string();
@@ -4466,9 +4777,31 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     let is_pinned_sb = id.starts_with("pin-sb-");
                     let remove_lbl = if is_pinned_sb { "Unpin from sidebar" } else { "Remove from sidebar" };
                     let remove_icon = if is_pinned_sb { theme::icons::UNPIN } else { theme::icons::CLOSE };
+                    let drive_info = if is_drive {
+                        let p_trim = p.to_string_lossy();
+                        let p_clean = p_trim.trim_end_matches(['\\', '/']);
+                        app.places
+                            .drives
+                            .iter()
+                            .find(|d| {
+                                d.path.to_string_lossy().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(p_clean)
+                            })
+                            .map(|d| (d.is_ejectable, d.kind))
+                    } else {
+                        None
+                    };
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), None, "Open", "", HitAction::SidebarSelect(id.clone()))));
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::OPEN_NEW_WINDOW), None, "Open in new tab", "", HitAction::CtxOpenInNewTab(p.clone()))));
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SPLIT), None, "Open in new pane", "", HitAction::CtxOpenInNewPane(p.clone()))));
+                    if let Some((is_ejectable, kind)) = drive_info {
+                        if is_ejectable {
+                            items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::DRIVE), None, "Eject", "", HitAction::CtxEjectDrive(p.clone()))));
+                        }
+                        if kind == crate::fs::DriveKind::Network {
+                            let letter = p.to_string_lossy().trim_end_matches('\\').to_string();
+                            items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::CLOSE), None, "Disconnect", "", HitAction::NetworkDisconnect(letter))));
+                        }
+                    }
                     items.push(MenuEntry::Row(MenuRow::simple(Some(remove_icon), None, remove_lbl, "", HitAction::CtxRemoveSidebar { id, path: Some(p.clone()) })));
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::LINK), None, "Copy as path", "", HitAction::CtxHomeCopyPath(p.clone()))));
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::INFO), None, "Properties", "", HitAction::CtxHomeProperties(p.clone()))));
@@ -4485,12 +4818,21 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                         } else {
                             MenuEntry::Row(MenuRow::simple(Some(theme::icons::PIN), None, "Pin to Quick access", "", HitAction::CtxPinQuickAccess(p.clone())))
                         };
-                        let more_items = vec![
-                            MenuEntry::Row(MenuRow::simple(Some(theme::icons::LINK), None, "Copy quoted path", "", HitAction::CtxCopyQuotedPath(p.clone()))),
-                            MenuEntry::Row(MenuRow::bmp("app:powershell", Some(theme::icons::CODE), None, "Open PowerShell here", "", HitAction::CtxOpenPowerShell(p.clone()))),
-                            qa_row,
-                            MenuEntry::Row(MenuRow::simple(Some(theme::icons::INFO), None, "Properties", "", HitAction::CtxHomeProperties(p))),
-                        ];
+                        let mut more_items = Vec::new();
+                        if let Some((_is_ejectable, kind)) = drive_info {
+                            more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::REFRESH), None, "Disk Cleanup...", "", HitAction::CtxDiskCleanup(p.clone()))));
+                            if !crate::fs::ops::is_system_drive(&p)
+                                && kind != crate::fs::DriveKind::Optical
+                                && kind != crate::fs::DriveKind::Network
+                            {
+                                more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::DRIVE), None, "Format...", "", HitAction::CtxFormatDrive(p.clone()))));
+                            }
+                            more_items.push(MenuEntry::Sep);
+                        }
+                        more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::LINK), None, "Copy quoted path", "", HitAction::CtxCopyQuotedPath(p.clone()))));
+                        more_items.push(MenuEntry::Row(MenuRow::bmp("app:powershell", Some(theme::icons::CODE), None, "Open PowerShell here", "", HitAction::CtxOpenPowerShell(p.clone()))));
+                        more_items.push(qa_row);
+                        more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::INFO), None, "Properties", "", HitAction::CtxHomeProperties(p))));
                         flyout = Some((items.len(), more_items));
                     }
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::MORE), None, "More options", "›", HitAction::CtxToggleMoreMenu)));
@@ -4693,6 +5035,9 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                         HitAction::MenuGitCloneModal => {
                             draw_git_branch_icon(gfx, Rect::new(icon_box.x + 1.0, icon_box.y + (icon_box.h - 14.0) * 0.5, 14.0, 14.0), icol);
                         }
+                        HitAction::CtxEjectDrive(_) => {
+                            draw_eject_icon(gfx, Rect::new(icon_box.x + 1.0, icon_box.y + (icon_box.h - 14.0) * 0.5, 14.0, 14.0), icol);
+                        }
                         _ => {
                             if let Some(bmp) = row.icon_bmp.as_deref().and_then(|k| app.icon_cache.get(k)) {
                                 let dst = Rect::new(icon_box.x, icon_box.y + (icon_box.h - 16.0) * 0.5, 16.0, 16.0);
@@ -4816,26 +5161,72 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
         })
         .unwrap_or_default();
 
+    let mut foot_btns: Vec<(&str, &str, HitAction)> = vec![
+        (theme::icons::SYNC, "Fetch", HitAction::StatusGitFetch),
+        (theme::icons::DOWNLOAD, "Pull", HitAction::StatusGitPull),
+        (theme::icons::UPLOAD, "Push", HitAction::StatusGitPush),
+    ];
+    let mut status_summary = String::new();
+    if let Some(ref git) = git_opt {
+        let mut s_parts = Vec::new();
+        if git.staged_count > 0 {
+            s_parts.push(format!("{} staged", git.staged_count));
+        }
+        if git.modified_count > 0 {
+            s_parts.push(format!("{} modified", git.modified_count));
+        }
+        if git.untracked_count > 0 {
+            s_parts.push(format!("{} untracked", git.untracked_count));
+        }
+        if git.ahead > 0 {
+            s_parts.push(format!("↑{}", git.ahead));
+        }
+        if git.behind > 0 {
+            s_parts.push(format!("↓{}", git.behind));
+        }
+        status_summary = s_parts.join(" · ");
+        if git.modified_count + git.untracked_count > 0 {
+            foot_btns.push((theme::icons::PLUS, "Stage", HitAction::StatusGitStageAll));
+        }
+        if git.staged_count + git.modified_count + git.untracked_count > 0 {
+            foot_btns.push((theme::icons::CHECK, "Commit", HitAction::StatusGitCommitModal));
+        }
+    }
+
+    let foot_btn_widths: Vec<f32> = foot_btns
+        .iter()
+        .map(|(_, lbl, _)| gfx.measure_text(lbl, FontKey::Ui115) + 26.0)
+        .collect();
+    let foot_req_w = foot_btn_widths.iter().sum::<f32>()
+        + (foot_btn_widths.len().saturating_sub(1) as f32) * 4.0
+        + 18.0;
+
     let visible_rows = branches.len().clamp(1, 9);
-    let menu_w = 296.0;
+    let menu_w = foot_req_w.max(308.0).min((win.w - 16.0).max(240.0));
     let header_h = 36.0;
     let row_h = 30.0;
-    let footer_h = 36.0;
-    let total_h = header_h + 6.0 + visible_rows as f32 * row_h + 6.0 + footer_h;
+    let summary_h = if status_summary.is_empty() { 0.0 } else { 24.0 };
+    let footer_h = 38.0;
+    let total_h = header_h + 6.0 + visible_rows as f32 * row_h + 6.0 + summary_h + footer_h;
 
     let mx = (anchor.x + anchor.w - menu_w).clamp(8.0, (win.w - menu_w - 8.0).max(8.0));
     let my = (anchor.y - total_h - 6.0).clamp(8.0, (win.h - total_h - 8.0).max(8.0));
     let menu_r = Rect::new(mx, my, menu_w, total_h);
 
     push_hit(app, win, HitAction::MenuDismiss, CursorKind::Arrow, None);
+    gfx.fill_rounded_rect(
+        Rect::new(menu_r.x, menu_r.y + 3.0, menu_r.w, menu_r.h),
+        10.0,
+        pal.shadow.with_alpha(if pal.is_dark { 0.35 } else { 0.14 }),
+    );
     gfx.fill_rounded_rect(menu_r, 10.0, pal.bg_menu);
     gfx.stroke_rounded_rect(menu_r, 10.0, pal.border_menu, 1.0);
     push_hit(app, menu_r, HitAction::Noop, CursorKind::Arrow, None);
 
-    let locals_w = gfx.measure_text("Locals", FontKey::Ui12) + 12.0;
-    let remotes_w = gfx.measure_text("Remotes", FontKey::Ui12) + 12.0;
+    let locals_w = gfx.measure_text("Locals", FontKey::Ui12) + 14.0;
+    let remotes_w = gfx.measure_text("Remotes", FontKey::Ui12) + 14.0;
     let locals_r = Rect::new(menu_r.x + 10.0, menu_r.y + 4.0, locals_w, header_h - 4.0);
-    let remotes_r = Rect::new(locals_r.x + locals_w + 6.0, menu_r.y + 4.0, remotes_w, header_h - 4.0);
+    let remotes_r = Rect::new(locals_r.x + locals_w + 4.0, menu_r.y + 4.0, remotes_w, header_h - 4.0);
 
     let loc_active = !app.git_branch_tab_remotes;
     let rem_active = app.git_branch_tab_remotes;
@@ -4850,8 +5241,8 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
     );
     if loc_active {
         gfx.fill_rect(
-            Rect::new(locals_r.x + 6.0, menu_r.y + header_h - 1.0, locals_r.w - 12.0, 1.0),
-            pal.text_primary.with_alpha(0.75),
+            Rect::new(locals_r.x + 6.0, menu_r.y + header_h - 1.5, locals_r.w - 12.0, 1.5),
+            pal.text_primary.with_alpha(0.82),
         );
     }
     push_hit(app, locals_r, HitAction::MenuGitTab(false), CursorKind::Pointer, None);
@@ -4865,14 +5256,14 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
     );
     if rem_active {
         gfx.fill_rect(
-            Rect::new(remotes_r.x + 6.0, menu_r.y + header_h - 1.0, remotes_r.w - 12.0, 1.0),
-            pal.text_primary.with_alpha(0.75),
+            Rect::new(remotes_r.x + 6.0, menu_r.y + header_h - 1.5, remotes_r.w - 12.0, 1.5),
+            pal.text_primary.with_alpha(0.82),
         );
     }
     push_hit(app, remotes_r, HitAction::MenuGitTab(true), CursorKind::Pointer, None);
 
     let create_lbl = "New branch";
-    let create_w = gfx.measure_text(create_lbl, FontKey::Ui115) + 28.0;
+    let create_w = gfx.measure_text(create_lbl, FontKey::Ui115) + 26.0;
     let create_r = Rect::new(menu_r.x + menu_r.w - create_w - 8.0, menu_r.y + 6.0, create_w, 24.0);
     let create_hov = menu_hovered(app, create_r);
     if create_hov {
@@ -4951,13 +5342,27 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
         }
     }
 
+    if !status_summary.is_empty() {
+        let sum_y = menu_r.y + menu_r.h - footer_h - summary_h;
+        gfx.draw_line(menu_r.x + 1.0, sum_y, menu_r.x + menu_r.w - 1.0, sum_y, pal.border_subtle, 1.0);
+        gfx.draw_text(
+            &status_summary,
+            Rect::new(menu_r.x + 12.0, sum_y, menu_r.w - 24.0, summary_h),
+            FontKey::Ui11,
+            pal.text_muted,
+            TextAlign::Left,
+        );
+    }
+
     let foot_y = menu_r.y + menu_r.h - footer_h;
     gfx.draw_line(menu_r.x + 1.0, foot_y, menu_r.x + menu_r.w - 1.0, foot_y, pal.border_subtle, 1.0);
 
-    let mut fx = menu_r.x + 8.0;
-    let draw_foot_btn = |app: &mut VelumApp, fx: &mut f32, icon: &str, label: &str, act: HitAction| {
-        let w = gfx.measure_text(label, FontKey::Ui115) + 28.0;
-        let r = Rect::new(*fx, foot_y + 6.0, w, footer_h - 12.0);
+    let mut fx = menu_r.x + 9.0;
+    for ((icon, label, act), w) in foot_btns.into_iter().zip(foot_btn_widths.into_iter()) {
+        if fx + w > menu_r.x + menu_r.w - 6.0 {
+            break;
+        }
+        let r = Rect::new(fx, foot_y + 6.0, w, footer_h - 12.0);
         let hov = menu_hovered(app, r);
         if hov {
             gfx.fill_rounded_rect(r, 5.0, pal.bg_hover);
@@ -4966,19 +5371,7 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
         gfx.draw_text(icon, Rect::new(r.x + 6.0, r.y, 12.0, r.h), FontKey::Icon10, col, TextAlign::Center);
         gfx.draw_text(label, Rect::new(r.x + 20.0, r.y, r.w - 24.0, r.h), FontKey::Ui115, col, TextAlign::Left);
         push_hit(app, r, act, CursorKind::Pointer, None);
-        *fx += w + 4.0;
-    };
-
-    draw_foot_btn(app, &mut fx, theme::icons::SYNC, "Fetch", HitAction::StatusGitFetch);
-    draw_foot_btn(app, &mut fx, theme::icons::DOWNLOAD, "Pull", HitAction::StatusGitPull);
-    draw_foot_btn(app, &mut fx, theme::icons::UPLOAD, "Push", HitAction::StatusGitPush);
-    if let Some(ref git) = git_opt {
-        if git.modified_count + git.untracked_count > 0 {
-            draw_foot_btn(app, &mut fx, theme::icons::PLUS, "Stage", HitAction::StatusGitStageAll);
-        }
-        if git.staged_count > 0 {
-            draw_foot_btn(app, &mut fx, theme::icons::CHECK, "Commit", HitAction::StatusGitCommitModal);
-        }
+        fx += w + 4.0;
     }
 }
 
@@ -5066,49 +5459,127 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 }
             }
         }
-        ActiveModal::GitCommit { input, .. } => {
-            let mw = 420.0f32.min(win.w - 32.0);
-            let mh = 152.0;
+        ActiveModal::GitCommit { repo_root: _, input, stage_all, staged_count, unstaged_count } => {
+            let mw = 440.0f32.min(win.w - 32.0);
+            let show_stage_toggle = *unstaged_count > 0;
+            let mh = if show_stage_toggle { 196.0 } else { 166.0 };
             let mr = Rect::new((win.w - mw) * 0.5, (win.h - mh) * 0.5, mw, mh);
+            gfx.fill_rounded_rect(
+                Rect::new(mr.x, mr.y + 4.0, mr.w, mr.h),
+                12.0,
+                pal.shadow.with_alpha(if pal.is_dark { 0.42 } else { 0.16 }),
+            );
             gfx.fill_rounded_rect(mr, 12.0, pal.bg_menu);
             gfx.stroke_rounded_rect(mr, 12.0, pal.border_menu, 1.0);
             push_hit(app, mr, HitAction::Noop, CursorKind::Arrow, None);
-            gfx.draw_text("Commit Staged Changes", Rect::new(mr.x + 18.0, mr.y + 14.0, mr.w - 36.0, 22.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
-            let box_r = Rect::new(mr.x + 18.0, mr.y + 48.0, mr.w - 36.0, 32.0);
+
+            gfx.draw_text("Commit Changes", Rect::new(mr.x + 18.0, mr.y + 14.0, mr.w - 58.0, 22.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
+            let close_r = Rect::new(mr.x + mr.w - 36.0, mr.y + 12.0, 24.0, 24.0);
+            if modal_hovered(app, close_r) {
+                gfx.fill_rounded_rect(close_r, 6.0, pal.bg_hover);
+            }
+            gfx.draw_text(theme::icons::CLOSE, close_r, FontKey::Icon10, pal.text_muted, TextAlign::Center);
+            push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, None);
+
+            let sub = if *staged_count > 0 && *unstaged_count > 0 {
+                format!("{staged_count} staged · {unstaged_count} unstaged")
+            } else if *staged_count > 0 {
+                format!("{staged_count} staged file(s) ready")
+            } else {
+                format!("{unstaged_count} changed file(s)")
+            };
+            gfx.draw_text(&sub, Rect::new(mr.x + 18.0, mr.y + 38.0, mr.w - 36.0, 16.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+
+            let box_r = Rect::new(mr.x + 18.0, mr.y + 64.0, mr.w - 36.0, 34.0);
             gfx.fill_rounded_rect(box_r, 6.0, pal.bg_input_focus);
             gfx.stroke_rounded_rect(box_r, 6.0, pal.border_focus, 1.0);
-            input.draw(gfx, box_r.inset(8.0, 0.0), FontKey::Ui125, pal);
+            input.draw(gfx, box_r.inset(10.0, 0.0), FontKey::Ui125, pal);
 
-            let cancel_r = Rect::new(mr.x + mr.w - 178.0, mr.y + mh - 44.0, 74.0, 28.0);
-            let ok_r = Rect::new(mr.x + mr.w - 96.0, mr.y + mh - 44.0, 78.0, 28.0);
-            gfx.fill_rounded_rect(cancel_r, 6.0, pal.bg_input);
-            gfx.draw_text("Cancel", cancel_r, FontKey::Ui12, pal.text_secondary, TextAlign::Center);
-            gfx.fill_rounded_rect(ok_r, 6.0, pal.bg_selected);
-            gfx.draw_text("Commit", ok_r, FontKey::Ui125Semi, pal.text_primary, TextAlign::Center);
+            if show_stage_toggle {
+                let tg_r = Rect::new(mr.x + 18.0, mr.y + 108.0, mr.w - 36.0, 24.0);
+                let tg_hov = modal_hovered(app, tg_r);
+                let cb_r = Rect::new(tg_r.x, tg_r.y + 4.0, 16.0, 16.0);
+                let accent = app.settings.selection_accent.swatch_color(pal.is_dark);
+                if *stage_all {
+                    gfx.fill_rounded_rect(cb_r, 4.0, accent);
+                    gfx.draw_text(theme::icons::CHECK, cb_r, FontKey::Icon10, contrast_fg(accent), TextAlign::Center);
+                } else {
+                    gfx.fill_rounded_rect(cb_r, 4.0, pal.bg_input);
+                    gfx.stroke_rounded_rect(cb_r, 4.0, if tg_hov { pal.border_focus } else { pal.border_subtle }, 1.0);
+                }
+                gfx.draw_text(
+                    "Stage all modified & untracked changes",
+                    Rect::new(tg_r.x + 24.0, tg_r.y, tg_r.w - 24.0, tg_r.h),
+                    FontKey::Ui12,
+                    if tg_hov { pal.text_primary } else { pal.text_secondary },
+                    TextAlign::Left,
+                );
+                push_hit(app, tg_r, HitAction::GitCommitToggleStageAll, CursorKind::Pointer, None);
+            }
+
+            let can_submit = !input.text.trim().is_empty() && (*staged_count > 0 || (*stage_all && *unstaged_count > 0));
+            let cancel_r = Rect::new(mr.x + mr.w - 180.0, mr.y + mh - 46.0, 74.0, 30.0);
+            let ok_r = Rect::new(mr.x + mr.w - 98.0, mr.y + mh - 46.0, 80.0, 30.0);
+            let c_hov = modal_hovered(app, cancel_r);
+            let o_hov = can_submit && modal_hovered(app, ok_r);
+            gfx.fill_rounded_rect(cancel_r, 6.0, if c_hov { pal.bg_hover } else { pal.bg_input });
+            gfx.draw_text("Cancel", cancel_r, FontKey::Ui12, if c_hov { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+
+            let accent = app.settings.selection_accent.swatch_color(pal.is_dark);
+            if can_submit {
+                gfx.fill_rounded_rect(ok_r, 6.0, if o_hov { accent } else { accent.with_alpha(0.90) });
+                gfx.draw_text("Commit", ok_r, FontKey::Ui125Semi, contrast_fg(accent), TextAlign::Center);
+            } else {
+                gfx.fill_rounded_rect(ok_r, 6.0, pal.bg_input);
+                gfx.draw_text("Commit", ok_r, FontKey::Ui125, pal.text_dim, TextAlign::Center);
+            }
             push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
-            push_hit(app, ok_r, HitAction::GitCommitSubmit, CursorKind::Pointer, None);
+            push_hit(app, ok_r, if can_submit { HitAction::GitCommitSubmit } else { HitAction::Noop }, if can_submit { CursorKind::Pointer } else { CursorKind::Arrow }, None);
         }
         ActiveModal::GitClone { url_input, .. } => {
             let mw = 460.0f32.min(win.w - 32.0);
-            let mh = 152.0;
+            let mh = 166.0;
             let mr = Rect::new((win.w - mw) * 0.5, (win.h - mh) * 0.5, mw, mh);
+            gfx.fill_rounded_rect(
+                Rect::new(mr.x, mr.y + 4.0, mr.w, mr.h),
+                12.0,
+                pal.shadow.with_alpha(if pal.is_dark { 0.42 } else { 0.16 }),
+            );
             gfx.fill_rounded_rect(mr, 12.0, pal.bg_menu);
             gfx.stroke_rounded_rect(mr, 12.0, pal.border_menu, 1.0);
             push_hit(app, mr, HitAction::Noop, CursorKind::Arrow, None);
-            gfx.draw_text("Clone Git Repository", Rect::new(mr.x + 18.0, mr.y + 14.0, mr.w - 36.0, 22.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
-            let box_r = Rect::new(mr.x + 18.0, mr.y + 48.0, mr.w - 36.0, 32.0);
+            gfx.draw_text("Clone Git Repository", Rect::new(mr.x + 18.0, mr.y + 14.0, mr.w - 58.0, 22.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
+            let close_r = Rect::new(mr.x + mr.w - 36.0, mr.y + 12.0, 24.0, 24.0);
+            if modal_hovered(app, close_r) {
+                gfx.fill_rounded_rect(close_r, 6.0, pal.bg_hover);
+            }
+            gfx.draw_text(theme::icons::CLOSE, close_r, FontKey::Icon10, pal.text_muted, TextAlign::Center);
+            push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, None);
+
+            gfx.draw_text("Enter HTTPS or SSH repository URL", Rect::new(mr.x + 18.0, mr.y + 38.0, mr.w - 36.0, 16.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+            let box_r = Rect::new(mr.x + 18.0, mr.y + 64.0, mr.w - 36.0, 34.0);
             gfx.fill_rounded_rect(box_r, 6.0, pal.bg_input_focus);
             gfx.stroke_rounded_rect(box_r, 6.0, pal.border_focus, 1.0);
-            url_input.draw(gfx, box_r.inset(8.0, 0.0), FontKey::Mono12, pal);
+            url_input.draw(gfx, box_r.inset(10.0, 0.0), FontKey::Mono12, pal);
 
-            let cancel_r = Rect::new(mr.x + mr.w - 178.0, mr.y + mh - 44.0, 74.0, 28.0);
-            let ok_r = Rect::new(mr.x + mr.w - 96.0, mr.y + mh - 44.0, 78.0, 28.0);
-            gfx.fill_rounded_rect(cancel_r, 6.0, pal.bg_input);
-            gfx.draw_text("Cancel", cancel_r, FontKey::Ui12, pal.text_secondary, TextAlign::Center);
-            gfx.fill_rounded_rect(ok_r, 6.0, pal.bg_selected);
-            gfx.draw_text("Clone", ok_r, FontKey::Ui125Semi, pal.text_primary, TextAlign::Center);
+            let can_submit = !url_input.text.trim().is_empty();
+            let cancel_r = Rect::new(mr.x + mr.w - 180.0, mr.y + mh - 46.0, 74.0, 30.0);
+            let ok_r = Rect::new(mr.x + mr.w - 98.0, mr.y + mh - 46.0, 80.0, 30.0);
+            let c_hov = modal_hovered(app, cancel_r);
+            let o_hov = can_submit && modal_hovered(app, ok_r);
+            gfx.fill_rounded_rect(cancel_r, 6.0, if c_hov { pal.bg_hover } else { pal.bg_input });
+            gfx.draw_text("Cancel", cancel_r, FontKey::Ui12, if c_hov { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+
+            let accent = app.settings.selection_accent.swatch_color(pal.is_dark);
+            if can_submit {
+                gfx.fill_rounded_rect(ok_r, 6.0, if o_hov { accent } else { accent.with_alpha(0.90) });
+                gfx.draw_text("Clone", ok_r, FontKey::Ui125Semi, contrast_fg(accent), TextAlign::Center);
+            } else {
+                gfx.fill_rounded_rect(ok_r, 6.0, pal.bg_input);
+                gfx.draw_text("Clone", ok_r, FontKey::Ui125, pal.text_dim, TextAlign::Center);
+            }
             push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
-            push_hit(app, ok_r, HitAction::GitCloneSubmit, CursorKind::Pointer, None);
+            push_hit(app, ok_r, if can_submit { HitAction::GitCloneSubmit } else { HitAction::Noop }, if can_submit { CursorKind::Pointer } else { CursorKind::Arrow }, None);
         }
         ActiveModal::NetworkConnect { unc_input, drive_letters, drive_idx } => {
             let mw = 460.0f32.min(win.w - 32.0);
@@ -5218,25 +5689,48 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
         }
         ActiveModal::GitCreateBranch { input, .. } => {
             let mw = 420.0f32.min(win.w - 32.0);
-            let mh = 152.0;
+            let mh = 166.0;
             let mr = Rect::new((win.w - mw) * 0.5, (win.h - mh) * 0.5, mw, mh);
+            gfx.fill_rounded_rect(
+                Rect::new(mr.x, mr.y + 4.0, mr.w, mr.h),
+                12.0,
+                pal.shadow.with_alpha(if pal.is_dark { 0.42 } else { 0.16 }),
+            );
             gfx.fill_rounded_rect(mr, 12.0, pal.bg_menu);
             gfx.stroke_rounded_rect(mr, 12.0, pal.border_menu, 1.0);
             push_hit(app, mr, HitAction::Noop, CursorKind::Arrow, None);
-            gfx.draw_text("Create Git Branch", Rect::new(mr.x + 18.0, mr.y + 14.0, mr.w - 36.0, 22.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
-            let box_r = Rect::new(mr.x + 18.0, mr.y + 48.0, mr.w - 36.0, 32.0);
+            gfx.draw_text("Create Git Branch", Rect::new(mr.x + 18.0, mr.y + 14.0, mr.w - 58.0, 22.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
+            let close_r = Rect::new(mr.x + mr.w - 36.0, mr.y + 12.0, 24.0, 24.0);
+            if modal_hovered(app, close_r) {
+                gfx.fill_rounded_rect(close_r, 6.0, pal.bg_hover);
+            }
+            gfx.draw_text(theme::icons::CLOSE, close_r, FontKey::Icon10, pal.text_muted, TextAlign::Center);
+            push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, None);
+
+            gfx.draw_text("Creates and switches to the new local branch", Rect::new(mr.x + 18.0, mr.y + 38.0, mr.w - 36.0, 16.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+            let box_r = Rect::new(mr.x + 18.0, mr.y + 64.0, mr.w - 36.0, 34.0);
             gfx.fill_rounded_rect(box_r, 6.0, pal.bg_input_focus);
             gfx.stroke_rounded_rect(box_r, 6.0, pal.border_focus, 1.0);
-            input.draw(gfx, box_r.inset(8.0, 0.0), FontKey::Mono12, pal);
+            input.draw(gfx, box_r.inset(10.0, 0.0), FontKey::Mono12, pal);
 
-            let cancel_r = Rect::new(mr.x + mr.w - 196.0, mr.y + mh - 44.0, 74.0, 28.0);
-            let ok_r = Rect::new(mr.x + mr.w - 114.0, mr.y + mh - 44.0, 96.0, 28.0);
-            gfx.fill_rounded_rect(cancel_r, 6.0, pal.bg_input);
-            gfx.draw_text("Cancel", cancel_r, FontKey::Ui12, pal.text_secondary, TextAlign::Center);
-            gfx.fill_rounded_rect(ok_r, 6.0, pal.bg_selected);
-            gfx.draw_text("Create", ok_r, FontKey::Ui125Semi, pal.text_primary, TextAlign::Center);
+            let can_submit = !input.text.trim().is_empty();
+            let cancel_r = Rect::new(mr.x + mr.w - 196.0, mr.y + mh - 46.0, 74.0, 30.0);
+            let ok_r = Rect::new(mr.x + mr.w - 114.0, mr.y + mh - 46.0, 96.0, 30.0);
+            let c_hov = modal_hovered(app, cancel_r);
+            let o_hov = can_submit && modal_hovered(app, ok_r);
+            gfx.fill_rounded_rect(cancel_r, 6.0, if c_hov { pal.bg_hover } else { pal.bg_input });
+            gfx.draw_text("Cancel", cancel_r, FontKey::Ui12, if c_hov { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+
+            let accent = app.settings.selection_accent.swatch_color(pal.is_dark);
+            if can_submit {
+                gfx.fill_rounded_rect(ok_r, 6.0, if o_hov { accent } else { accent.with_alpha(0.90) });
+                gfx.draw_text("Create", ok_r, FontKey::Ui125Semi, contrast_fg(accent), TextAlign::Center);
+            } else {
+                gfx.fill_rounded_rect(ok_r, 6.0, pal.bg_input);
+                gfx.draw_text("Create", ok_r, FontKey::Ui125, pal.text_dim, TextAlign::Center);
+            }
             push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
-            push_hit(app, ok_r, HitAction::GitCreateBranchSubmit, CursorKind::Pointer, None);
+            push_hit(app, ok_r, if can_submit { HitAction::GitCreateBranchSubmit } else { HitAction::Noop }, if can_submit { CursorKind::Pointer } else { CursorKind::Arrow }, None);
         }
         ActiveModal::Settings { custom_hex_input } => {
             use crate::theme::{IconSizePreset, IconStyle, RowDensity, SelectionAccent};
