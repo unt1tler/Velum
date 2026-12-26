@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
-use windows::Win32::Foundation::{GENERIC_READ, HMODULE, HWND};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED,
     D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
@@ -14,8 +14,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -42,9 +42,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
-    IDXGISurface, IDXGISwapChain1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGISurface,
+    IDXGISwapChain1, IDXGISwapChain2,
 };
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     GetDIBits, GetObjectW, HBITMAP,
@@ -134,11 +136,38 @@ pub struct FontNames {
     pub icon: Vec<u16>,
 }
 
+struct MeasureCacheBucket {
+    active: HashMap<String, f32>,
+    prev: HashMap<String, f32>,
+}
+
+impl MeasureCacheBucket {
+    fn new() -> Self {
+        Self {
+            active: HashMap::new(),
+            prev: HashMap::new(),
+        }
+    }
+
+    fn get(&self, text: &str) -> Option<f32> {
+        self.active.get(text).copied().or_else(|| self.prev.get(text).copied())
+    }
+
+    fn insert(&mut self, text: &str, width: f32) {
+        if self.active.len() >= 512 {
+            self.prev = std::mem::take(&mut self.active);
+        }
+        self.active.insert(text.to_string(), width);
+    }
+}
+
 pub struct Renderer {
     hwnd: HWND,
     d3d_device: ID3D11Device,
     _d3d_ctx: ID3D11DeviceContext,
     swapchain: IDXGISwapChain1,
+    frame_waitable: Option<HANDLE>,
+    waitable_enabled: bool,
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
@@ -149,15 +178,27 @@ pub struct Renderer {
     wic: IWICImagingFactory,
     brush: ID2D1SolidColorBrush,
     _stroke_round: ID2D1StrokeStyle,
+    corner_spandrel: ID2D1PathGeometry,
+    velum_logo_body: ID2D1PathGeometry,
     fonts: HashMap<FontKey, IDWriteTextFormat>,
     font_states: RefCell<HashMap<FontKey, (i32, i32, i32)>>,
     wide_buf: RefCell<Vec<u16>>,
-    measure_cache: RefCell<HashMap<(FontKey, String), f32>>,
+    measure_buckets: RefCell<[MeasureCacheBucket; 20]>,
     pub font_names: FontNames,
     pub device_generation: u64,
     width_px: u32,
     height_px: u32,
     dpi: f32,
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        if let Some(h) = self.frame_waitable.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
 }
 
 impl Renderer {
@@ -171,8 +212,18 @@ impl Renderer {
 
             let font_names = detect_fonts(&dwrite);
 
-            let (d3d_device, d3d_ctx, swapchain, dcomp_device, dcomp_target, dcomp_visual, d2d_device, d2d_ctx) =
-                create_device_resources(hwnd, &d2d_factory, width_px.max(1), height_px.max(1), dpi)?;
+            let (
+                d3d_device,
+                d3d_ctx,
+                swapchain,
+                frame_waitable,
+                waitable_enabled,
+                dcomp_device,
+                dcomp_target,
+                dcomp_visual,
+                d2d_device,
+                d2d_ctx,
+            ) = create_device_resources(hwnd, &d2d_factory, width_px.max(1), height_px.max(1), dpi)?;
 
             let rt: ID2D1RenderTarget = d2d_ctx.cast()?;
             let brush = rt.CreateSolidColorBrush(
@@ -192,12 +243,16 @@ impl Renderer {
                 ..Default::default()
             };
             let stroke_round: ID2D1StrokeStyle = d2d_factory.CreateStrokeStyle(&stroke_props, None)?.into();
+            let corner_spandrel = build_unit_corner_spandrel(&d2d_factory)?;
+            let velum_logo_body = build_velum_logo_body(&d2d_factory)?;
 
             let mut renderer = Self {
                 hwnd,
                 d3d_device,
                 _d3d_ctx: d3d_ctx,
                 swapchain,
+                frame_waitable,
+                waitable_enabled,
                 dcomp_device,
                 _dcomp_target: dcomp_target,
                 _dcomp_visual: dcomp_visual,
@@ -208,10 +263,12 @@ impl Renderer {
                 wic,
                 brush,
                 _stroke_round: stroke_round,
+                corner_spandrel,
+                velum_logo_body,
                 fonts: HashMap::new(),
                 font_states: RefCell::new(HashMap::new()),
                 wide_buf: RefCell::new(Vec::with_capacity(128)),
-                measure_cache: RefCell::new(HashMap::with_capacity(128)),
+                measure_buckets: RefCell::new(std::array::from_fn(|_| MeasureCacheBucket::new())),
                 font_names,
                 device_generation: 0,
                 width_px: width_px.max(1),
@@ -238,7 +295,7 @@ impl Renderer {
             (Mono11, true, false, 11.0, DWRITE_FONT_WEIGHT_NORMAL),
             (Mono115, true, false, 11.5, DWRITE_FONT_WEIGHT_NORMAL),
             (Mono12, true, false, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Mono13, true, false, 12.5, DWRITE_FONT_WEIGHT_NORMAL),
+            (Mono13, true, false, 13.0, DWRITE_FONT_WEIGHT_NORMAL),
             (Icon10, false, true, 10.0, DWRITE_FONT_WEIGHT_NORMAL),
             (Icon12, false, true, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
             (Icon14, false, true, 14.0, DWRITE_FONT_WEIGHT_NORMAL),
@@ -295,9 +352,14 @@ impl Renderer {
         self.height_px = h;
         unsafe {
             self.d2d_ctx.SetTarget(None);
+            let flags = if self.waitable_enabled {
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32
+            } else {
+                0
+            };
             if self
                 .swapchain
-                .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())
+                .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(flags as i32))
                 .is_ok()
             {
                 if bind_swapchain_target(&self.swapchain, &self.d2d_ctx, dpi).is_ok() {
@@ -311,8 +373,34 @@ impl Renderer {
         }
     }
 
+    pub fn wait_frame_ready(&self) {
+        if let Some(h) = self.frame_waitable {
+            unsafe {
+                let _ = WaitForSingleObjectEx(h, 50, false);
+            }
+        }
+    }
+
+    pub fn has_waitable_frame(&self) -> bool {
+        self.frame_waitable.is_some()
+    }
+
     pub fn recreate(&mut self) {
-        if let Ok((d3d_device, d3d_ctx, swapchain, dcomp_device, dcomp_target, dcomp_visual, d2d_device, d2d_ctx)) = create_device_resources(
+        unsafe {
+            self.d2d_ctx.SetTarget(None);
+        }
+        if let Ok((
+            d3d_device,
+            d3d_ctx,
+            swapchain,
+            frame_waitable,
+            waitable_enabled,
+            dcomp_device,
+            dcomp_target,
+            dcomp_visual,
+            d2d_device,
+            d2d_ctx,
+        )) = create_device_resources(
             self.hwnd,
             &self.d2d_factory,
             self.width_px,
@@ -321,6 +409,9 @@ impl Renderer {
         ) {
             unsafe {
                 let Ok(rt) = d2d_ctx.cast::<ID2D1RenderTarget>() else {
+                    if let Some(h) = frame_waitable {
+                        let _ = CloseHandle(h);
+                    }
                     return;
                 };
                 let Ok(b) = rt.CreateSolidColorBrush(
@@ -332,13 +423,23 @@ impl Renderer {
                     },
                     None,
                 ) else {
+                    if let Some(h) = frame_waitable {
+                        let _ = CloseHandle(h);
+                    }
                     return;
                 };
                 self.brush = b;
             }
+            if let Some(old) = self.frame_waitable.take() {
+                unsafe {
+                    let _ = CloseHandle(old);
+                }
+            }
             self.d3d_device = d3d_device;
             self._d3d_ctx = d3d_ctx;
             self.swapchain = swapchain;
+            self.frame_waitable = frame_waitable;
+            self.waitable_enabled = waitable_enabled;
             self.dcomp_device = dcomp_device;
             self._dcomp_target = dcomp_target;
             self._dcomp_visual = dcomp_visual;
@@ -507,6 +608,9 @@ impl Renderer {
     }
 
     pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) {
+        if color.a <= 0.0 || width <= 0.0 {
+            return;
+        }
         unsafe {
             self.set_color(color);
             self.d2d_ctx.DrawLine(
@@ -698,85 +802,19 @@ impl Renderer {
         self.fill_rounded_rect(r(4.0, 7.0, 16.0, 3.0), 1.5 * s, color.with_alpha(color.a * 0.58));
 
         unsafe {
-            let Ok(geom) = self.d2d_factory.CreatePathGeometry() else {
-                self.fill_rounded_rect(r(2.0, 11.0, 20.0, 10.0), 3.0 * s, color);
-                return;
-            };
-            let Ok(sink) = geom.Open() else {
-                return;
-            };
-            sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-
-            let bx = ox + 2.0 * s;
-            let by = oy + 11.0 * s;
-            let bw = 20.0 * s;
-            let bh = 10.0 * s;
-            let tr = 2.0 * s;
-            let br = 4.0 * s;
-            let kt = tr * 0.55228;
-            let kb = br * 0.55228;
-
-            sink.BeginFigure(D2D_POINT_2F { x: bx, y: by + tr }, D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: D2D_POINT_2F { x: bx, y: by + tr - kt },
-                point2: D2D_POINT_2F { x: bx + tr - kt, y: by },
-                point3: D2D_POINT_2F { x: bx + tr, y: by },
-            });
-            sink.AddLine(D2D_POINT_2F { x: bx + bw - tr, y: by });
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: D2D_POINT_2F { x: bx + bw - tr + kt, y: by },
-                point2: D2D_POINT_2F { x: bx + bw, y: by + tr - kt },
-                point3: D2D_POINT_2F { x: bx + bw, y: by + tr },
-            });
-            sink.AddLine(D2D_POINT_2F { x: bx + bw, y: by + bh - br });
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: D2D_POINT_2F { x: bx + bw, y: by + bh - br + kb },
-                point2: D2D_POINT_2F { x: bx + bw - br + kb, y: by + bh },
-                point3: D2D_POINT_2F { x: bx + bw - br, y: by + bh },
-            });
-            sink.AddLine(D2D_POINT_2F { x: bx + br, y: by + bh });
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: D2D_POINT_2F { x: bx + br - kb, y: by + bh },
-                point2: D2D_POINT_2F { x: bx, y: by + bh - br + kb },
-                point3: D2D_POINT_2F { x: bx, y: by + bh - br },
-            });
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-
-            let px = ox + 8.0 * s;
-            let py = oy + 15.25 * s;
-            let pw = 8.0 * s;
-            let ph = 1.5 * s;
-            let pr = 0.75 * s;
-            let kp = pr * 0.55228;
-            sink.BeginFigure(D2D_POINT_2F { x: px, y: py + pr }, D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: D2D_POINT_2F { x: px, y: py + pr - kp },
-                point2: D2D_POINT_2F { x: px + pr - kp, y: py },
-                point3: D2D_POINT_2F { x: px + pr, y: py },
-            });
-            sink.AddLine(D2D_POINT_2F { x: px + pw - pr, y: py });
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: D2D_POINT_2F { x: px + pw - pr + kp, y: py },
-                point2: D2D_POINT_2F { x: px + pw, y: py + pr - kp },
-                point3: D2D_POINT_2F { x: px + pw, y: py + pr },
-            });
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: D2D_POINT_2F { x: px + pw, y: py + ph - pr + kp },
-                point2: D2D_POINT_2F { x: px + pw - pr + kp, y: py + ph },
-                point3: D2D_POINT_2F { x: px + pw - pr, y: py + ph },
-            });
-            sink.AddLine(D2D_POINT_2F { x: px + pr, y: py + ph });
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: D2D_POINT_2F { x: px + pr - kp, y: py + ph },
-                point2: D2D_POINT_2F { x: px, y: py + ph - pr + kp },
-                point3: D2D_POINT_2F { x: px, y: py + pr },
-            });
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-
-            if sink.Close().is_ok() {
-                self.set_color(color);
-                self.d2d_ctx.FillGeometry(&geom, &self.brush, None);
-            }
+            let mut prev = Default::default();
+            self.d2d_ctx.GetTransform(&mut prev);
+            let mut m = prev;
+            m.M11 = s;
+            m.M12 = 0.0;
+            m.M21 = 0.0;
+            m.M22 = s;
+            m.M31 = ox;
+            m.M32 = oy;
+            self.d2d_ctx.SetTransform(&m);
+            self.set_color(color);
+            self.d2d_ctx.FillGeometry(&self.velum_logo_body, &self.brush, None);
+            self.d2d_ctx.SetTransform(&prev);
         }
     }
 
@@ -793,7 +831,57 @@ impl Renderer {
         }
     }
 
-    pub fn draw_text(&self, text: &str, rect: Rect, font: FontKey, color: Color, align: TextAlign) {
+    pub fn fill_corner_spandrel(&self, corner_x: f32, corner_y: f32, sx: f32, sy: f32, color: Color) {
+        if sx.abs() <= 0.1 || sy.abs() <= 0.1 || color.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            let mat = windows::Foundation::Numerics::Matrix3x2 {
+                M11: sx,
+                M12: 0.0,
+                M21: 0.0,
+                M22: sy,
+                M31: corner_x,
+                M32: corner_y,
+            };
+            self.set_color(color);
+            self.d2d_ctx.SetTransform(&mat);
+            self.d2d_ctx.FillGeometry(&self.corner_spandrel, &self.brush, None);
+            self.d2d_ctx
+                .SetTransform(&windows::Foundation::Numerics::Matrix3x2::identity());
+        }
+    }
+
+    pub fn mask_rounded_corners(&self, rect: Rect, radius: f32, color: Color) {
+        self.mask_split_rounded_corners(rect, radius, color, color);
+    }
+
+    pub fn mask_split_rounded_corners(&self, rect: Rect, radius: f32, top_color: Color, bottom_color: Color) {
+        let r = radius.min(rect.w * 0.5).min(rect.h * 0.5);
+        if r <= 0.25 {
+            return;
+        }
+        let x0 = rect.x;
+        let x1 = rect.x + rect.w;
+        let y0 = rect.y;
+        let y1 = rect.y + rect.h;
+        self.fill_corner_spandrel(x0, y0, r, r, top_color);
+        self.fill_corner_spandrel(x1, y0, -r, r, top_color);
+        self.fill_corner_spandrel(x0, y1, r, -r, bottom_color);
+        self.fill_corner_spandrel(x1, y1, -r, -r, bottom_color);
+    }
+
+    fn draw_text_impl(
+        &self,
+        text: &str,
+        rect: Rect,
+        font: FontKey,
+        color: Color,
+        align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+        para: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
+        wrap: windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING,
+        opts: windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS,
+    ) {
         if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 || color.a <= 0.0 {
             return;
         }
@@ -801,18 +889,7 @@ impl Renderer {
             return;
         };
         unsafe {
-            let d_align = match align {
-                TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            };
-            self.apply_font_state(
-                font,
-                fmt,
-                d_align,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                DWRITE_WORD_WRAPPING_NO_WRAP,
-            );
+            self.apply_font_state(font, fmt, align, para, wrap);
             let mut wide = self.wide_buf.borrow_mut();
             wide.clear();
             wide.extend(text.encode_utf16());
@@ -822,40 +899,41 @@ impl Renderer {
                 fmt,
                 &rect.to_d2d(),
                 &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                opts,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
         }
     }
 
-    pub fn draw_text_wrapped(&self, text: &str, rect: Rect, font: FontKey, color: Color) {
-        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 || color.a <= 0.0 {
-            return;
-        }
-        let Some(fmt) = self.fonts.get(&font) else {
-            return;
+    pub fn draw_text(&self, text: &str, rect: Rect, font: FontKey, color: Color, align: TextAlign) {
+        let d_align = match align {
+            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
         };
-        unsafe {
-            self.apply_font_state(
-                font,
-                fmt,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                DWRITE_WORD_WRAPPING_WRAP,
-            );
-            let mut wide = self.wide_buf.borrow_mut();
-            wide.clear();
-            wide.extend(text.encode_utf16());
-            self.set_color(color);
-            self.d2d_ctx.DrawText(
-                &wide,
-                fmt,
-                &rect.to_d2d(),
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
+        self.draw_text_impl(
+            text,
+            rect,
+            font,
+            color,
+            d_align,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            DWRITE_WORD_WRAPPING_NO_WRAP,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+        );
+    }
+
+    pub fn draw_text_wrapped(&self, text: &str, rect: Rect, font: FontKey, color: Color) {
+        self.draw_text_impl(
+            text,
+            rect,
+            font,
+            color,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            DWRITE_WORD_WRAPPING_WRAP,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
     }
 
     unsafe fn apply_font_state(
@@ -888,10 +966,11 @@ impl Renderer {
         if text.is_empty() {
             return 0.0;
         }
-        let cacheable = text.len() <= 160;
+        let bucket_idx = font as usize;
+        let cacheable = text.len() <= 160 && bucket_idx < 20;
         if cacheable {
-            let cache = self.measure_cache.borrow();
-            if let Some(&w) = cache.get(&(font, text.to_string())) {
+            let buckets = self.measure_buckets.borrow();
+            if let Some(w) = buckets[bucket_idx].get(text) {
                 return w;
             }
         }
@@ -918,11 +997,8 @@ impl Renderer {
             }
         }
         if cacheable {
-            let mut cache = self.measure_cache.borrow_mut();
-            if cache.len() >= 1024 {
-                cache.clear();
-            }
-            cache.insert((font, text.to_string()), result);
+            let mut buckets = self.measure_buckets.borrow_mut();
+            buckets[bucket_idx].insert(text, result);
         }
         result
     }
@@ -966,6 +1042,59 @@ impl Renderer {
             let mut m = DWRITE_HIT_TEST_METRICS::default();
             if layout
                 .HitTestPoint(x.max(0.0), 8.0, &mut trailing, &mut inside, &mut m)
+                .is_ok()
+            {
+                return if trailing.as_bool() {
+                    m.textPosition + m.length
+                } else {
+                    m.textPosition
+                };
+            }
+        }
+        0
+    }
+
+    pub fn create_wrapped_layout(&self, text: &str, font: FontKey, max_w: f32, max_h: f32) -> Option<IDWriteTextLayout> {
+        let fmt = self.fonts.get(&font)?;
+        unsafe {
+            self.apply_font_state(
+                font,
+                fmt,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                DWRITE_WORD_WRAPPING_WRAP,
+            );
+            let mut wide = self.wide_buf.borrow_mut();
+            wide.clear();
+            wide.extend(text.encode_utf16());
+            self.dwrite
+                .CreateTextLayout(&wide, fmt, max_w.max(20.0), max_h.max(20.0))
+                .ok()
+        }
+    }
+
+    pub fn caret_pos_in_layout(layout: &IDWriteTextLayout, utf16_pos: u32) -> (f32, f32, f32) {
+        unsafe {
+            let mut x = 0.0;
+            let mut y = 0.0;
+            let mut m = DWRITE_HIT_TEST_METRICS::default();
+            if layout
+                .HitTestTextPosition(utf16_pos, false, &mut x, &mut y, &mut m)
+                .is_ok()
+            {
+                return (x, m.top, m.height.max(14.0));
+            }
+        }
+        (0.0, 0.0, 14.0)
+    }
+
+    pub fn hit_test_layout_pt(layout: &IDWriteTextLayout, x: f32, y: f32) -> u32 {
+        unsafe {
+            let mut trailing = false.into();
+            let mut inside = false.into();
+            let mut m = DWRITE_HIT_TEST_METRICS::default();
+            if layout
+                .HitTestPoint(x.max(0.0), y.max(0.0), &mut trailing, &mut inside, &mut m)
                 .is_ok()
             {
                 return if trailing.as_bool() {
@@ -1035,6 +1164,91 @@ impl Renderer {
                 .CreateDecoderFromStream(&istream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
                 .ok()?;
             self.decode_wic_to_d2d(&decoder, max_dim)
+        }
+    }
+
+    pub fn load_circle_bitmap_from_bytes(&self, bytes: &[u8], size_px: u32) -> Option<ID2D1Bitmap1> {
+        if bytes.is_empty() || size_px == 0 {
+            return None;
+        }
+        unsafe {
+            let wic_stream = self.wic.CreateStream().ok()?;
+            wic_stream.InitializeFromMemory(bytes).ok()?;
+            let istream: IStream = wic_stream.cast().ok()?;
+            let decoder = self
+                .wic
+                .CreateDecoderFromStream(&istream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+                .ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            let scaler = self.wic.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(
+                    &frame,
+                    size_px,
+                    size_px,
+                    windows::Win32::Graphics::Imaging::WICBitmapInterpolationModeFant,
+                )
+                .ok()?;
+            let converter = self.wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &scaler,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+            let stride = size_px * 4;
+            let mut pixels = vec![0u8; (stride * size_px) as usize];
+            converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+
+            let center = (size_px as f32 - 1.0) * 0.5;
+            let radius = size_px as f32 * 0.5 - 0.5;
+            for py in 0..size_px {
+                for px in 0..size_px {
+                    let dx = px as f32 - center;
+                    let dy = py as f32 - center;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                    if cov < 1.0 {
+                        let off = ((py * size_px + px) * 4) as usize;
+                        if cov <= 0.0 {
+                            pixels[off] = 0;
+                            pixels[off + 1] = 0;
+                            pixels[off + 2] = 0;
+                            pixels[off + 3] = 0;
+                        } else {
+                            pixels[off] = ((pixels[off] as f32) * cov).round() as u8;
+                            pixels[off + 1] = ((pixels[off + 1] as f32) * cov).round() as u8;
+                            pixels[off + 2] = ((pixels[off + 2] as f32) * cov).round() as u8;
+                            pixels[off + 3] = ((pixels[off + 3] as f32) * cov).round() as u8;
+                        }
+                    }
+                }
+            }
+
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            self.d2d_ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: size_px,
+                        height: size_px,
+                    },
+                    Some(pixels.as_ptr() as *const _),
+                    stride,
+                    &props,
+                )
+                .ok()
         }
     }
 
@@ -1126,16 +1340,23 @@ impl Renderer {
                 return None;
             }
 
-            for px in pixels.chunks_exact_mut(4) {
-                let a = px[3] as u16;
-                if a == 0 {
-                    px[0] = 0;
-                    px[1] = 0;
-                    px[2] = 0;
-                } else if a < 255 {
-                    px[0] = ((px[0] as u16 * a) / 255) as u8;
-                    px[1] = ((px[1] as u16 * a) / 255) as u8;
-                    px[2] = ((px[2] as u16 * a) / 255) as u8;
+            let any_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+            if !any_alpha {
+                for px in pixels.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            } else {
+                for px in pixels.chunks_exact_mut(4) {
+                    let a = px[3] as u16;
+                    if a == 0 {
+                        px[0] = 0;
+                        px[1] = 0;
+                        px[2] = 0;
+                    } else if a < 255 {
+                        px[0] = ((px[0] as u16 * a) / 255) as u8;
+                        px[1] = ((px[1] as u16 * a) / 255) as u8;
+                        px[2] = ((px[2] as u16 * a) / 255) as u8;
+                    }
                 }
             }
 
@@ -1318,6 +1539,105 @@ fn detect_fonts(dwrite: &IDWriteFactory) -> FontNames {
     }
 }
 
+fn build_velum_logo_body(
+    d2d_factory: &ID2D1Factory1,
+) -> Result<ID2D1PathGeometry, windows::core::Error> {
+    unsafe {
+        let geom = d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+
+        let bx = 2.0_f32;
+        let by = 11.0_f32;
+        let bw = 20.0_f32;
+        let bh = 10.0_f32;
+        let tr = 2.0_f32;
+        let br = 4.0_f32;
+        let kt = tr * 0.55228;
+        let kb = br * 0.55228;
+
+        sink.BeginFigure(D2D_POINT_2F { x: bx, y: by + tr }, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: bx, y: by + tr - kt },
+            point2: D2D_POINT_2F { x: bx + tr - kt, y: by },
+            point3: D2D_POINT_2F { x: bx + tr, y: by },
+        });
+        sink.AddLine(D2D_POINT_2F { x: bx + bw - tr, y: by });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: bx + bw - tr + kt, y: by },
+            point2: D2D_POINT_2F { x: bx + bw, y: by + tr - kt },
+            point3: D2D_POINT_2F { x: bx + bw, y: by + tr },
+        });
+        sink.AddLine(D2D_POINT_2F { x: bx + bw, y: by + bh - br });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: bx + bw, y: by + bh - br + kb },
+            point2: D2D_POINT_2F { x: bx + bw - br + kb, y: by + bh },
+            point3: D2D_POINT_2F { x: bx + bw - br, y: by + bh },
+        });
+        sink.AddLine(D2D_POINT_2F { x: bx + br, y: by + bh });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: bx + br - kb, y: by + bh },
+            point2: D2D_POINT_2F { x: bx, y: by + bh - br + kb },
+            point3: D2D_POINT_2F { x: bx, y: by + bh - br },
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+        let px = 8.0_f32;
+        let py = 15.25_f32;
+        let pw = 8.0_f32;
+        let ph = 1.5_f32;
+        let pr = 0.75_f32;
+        let kp = pr * 0.55228;
+        sink.BeginFigure(D2D_POINT_2F { x: px, y: py + pr }, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: px, y: py + pr - kp },
+            point2: D2D_POINT_2F { x: px + pr - kp, y: py },
+            point3: D2D_POINT_2F { x: px + pr, y: py },
+        });
+        sink.AddLine(D2D_POINT_2F { x: px + pw - pr, y: py });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: px + pw - pr + kp, y: py },
+            point2: D2D_POINT_2F { x: px + pw, y: py + pr - kp },
+            point3: D2D_POINT_2F { x: px + pw, y: py + pr },
+        });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: px + pw, y: py + ph - pr + kp },
+            point2: D2D_POINT_2F { x: px + pw - pr + kp, y: py + ph },
+            point3: D2D_POINT_2F { x: px + pw - pr, y: py + ph },
+        });
+        sink.AddLine(D2D_POINT_2F { x: px + pr, y: py + ph });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: px + pr - kp, y: py + ph },
+            point2: D2D_POINT_2F { x: px, y: py + ph - pr + kp },
+            point3: D2D_POINT_2F { x: px, y: py + pr },
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+        sink.Close()?;
+        Ok(geom.into())
+    }
+}
+
+fn build_unit_corner_spandrel(
+    d2d_factory: &ID2D1Factory1,
+) -> Result<ID2D1PathGeometry, windows::core::Error> {
+    unsafe {
+        let geom = d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        let kp = 0.552_284_8_f32;
+        sink.BeginFigure(D2D_POINT_2F { x: 0.0, y: 0.0 }, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLine(D2D_POINT_2F { x: 1.0, y: 0.0 });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: 1.0 - kp, y: 0.0 },
+            point2: D2D_POINT_2F { x: 0.0, y: 1.0 - kp },
+            point3: D2D_POINT_2F { x: 0.0, y: 1.0 },
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(geom.into())
+    }
+}
+
 fn create_device_resources(
     hwnd: HWND,
     d2d_factory: &ID2D1Factory1,
@@ -1329,6 +1649,8 @@ fn create_device_resources(
         ID3D11Device,
         ID3D11DeviceContext,
         IDXGISwapChain1,
+        Option<HANDLE>,
+        bool,
         IDCompositionDevice,
         IDCompositionTarget,
         IDCompositionVisual,
@@ -1372,10 +1694,13 @@ fn create_device_resources(
         let d3d_ctx = d3d_ctx.ok_or_else(windows::core::Error::from_win32)?;
 
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
+        if let Ok(dxgi1) = dxgi_device.cast::<IDXGIDevice1>() {
+            let _ = dxgi1.SetMaximumFrameLatency(1);
+        }
         let adapter = dxgi_device.GetAdapter()?;
         let factory: IDXGIFactory2 = adapter.GetParent()?;
 
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
+        let mut desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width_px,
             Height: height_px,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1387,10 +1712,31 @@ fn create_device_resources(
             BufferCount: 2,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             ..Default::default()
         };
 
-        let swapchain = factory.CreateSwapChainForComposition(&d3d_device, &desc, None)?;
+        let mut waitable_enabled = true;
+        let swapchain = match factory.CreateSwapChainForComposition(&d3d_device, &desc, None) {
+            Ok(sc) => sc,
+            Err(_) => {
+                waitable_enabled = false;
+                desc.Flags = 0;
+                factory.CreateSwapChainForComposition(&d3d_device, &desc, None)?
+            }
+        };
+        let frame_waitable = if waitable_enabled {
+            swapchain
+                .cast::<IDXGISwapChain2>()
+                .ok()
+                .and_then(|sc2| {
+                    let _ = sc2.SetMaximumFrameLatency(1);
+                    let h = sc2.GetFrameLatencyWaitableObject();
+                    if h.is_invalid() { None } else { Some(h) }
+                })
+        } else {
+            None
+        };
         let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
         let dcomp_target = dcomp_device.CreateTargetForHwnd(hwnd, true)?;
         let dcomp_visual = dcomp_device.CreateVisual()?;
@@ -1408,6 +1754,8 @@ fn create_device_resources(
             d3d_device,
             d3d_ctx,
             swapchain,
+            frame_waitable,
+            waitable_enabled,
             dcomp_device,
             dcomp_target,
             dcomp_visual,

@@ -82,7 +82,7 @@ pub unsafe fn extract_hdrop_paths(data_obj: &IDataObject) -> Vec<PathBuf> {
             for i in 0..count {
                 let len = DragQueryFileW(hdrop, i, None);
                 if len > 0 {
-                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let mut buf = vec![0u16; len.saturating_add(1) as usize];
                     DragQueryFileW(hdrop, i, Some(&mut buf));
                     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
                     paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..end])));
@@ -378,12 +378,19 @@ fn attach_shell_drag_image(path: &Path, data_obj: &IDataObject) {
     }
 }
 
+fn is_unc_or_slow_network(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("\\\\") || s.starts_with("//")
+}
+
 pub fn start_ole_file_drag(hwnd: HWND, paths: &[PathBuf]) -> bool {
     if paths.is_empty() {
         return false;
     }
     let data_obj: IDataObject = VelumDataObject::new(paths.to_vec()).into();
-    attach_shell_drag_image(&paths[0], &data_obj);
+    if !is_unc_or_slow_network(&paths[0]) {
+        attach_shell_drag_image(&paths[0], &data_obj);
+    }
     let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
     let effect = unsafe {
         SHDoDragDrop(Some(hwnd), &data_obj, None, allowed).unwrap_or(DROPEFFECT(0))

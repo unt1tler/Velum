@@ -129,6 +129,9 @@ impl FtpLocation {
 
 pub fn parse_ftp_url(raw: &str) -> Option<FtpLocation> {
     let trimmed = raw.trim();
+    if trimmed.contains(['\r', '\n', '\0']) {
+        return None;
+    }
     let lower = trimmed.to_ascii_lowercase();
     let (scheme, rest) = if lower.starts_with("ftps://") {
         (FtpScheme::Ftps, &trimmed[7..])
@@ -170,9 +173,15 @@ pub fn parse_ftp_url(raw: &str) -> Option<FtpLocation> {
         (host_port.to_string(), scheme.default_port())
     };
 
-    if host.trim().is_empty() {
+    let host_clean = host.trim().to_string();
+    if host_clean.is_empty()
+        || host_clean.starts_with('-')
+        || host_clean.chars().any(char::is_whitespace)
+        || host_clean.contains(['@', '/', '\\', '\r', '\n', '\0'])
+    {
         return None;
     }
+    let host = host_clean;
 
     let (username, password) = match user_pass {
         Some(up) => match up.split_once(':') {
@@ -181,6 +190,9 @@ pub fn parse_ftp_url(raw: &str) -> Option<FtpLocation> {
         },
         None => (String::new(), String::new()),
     };
+    if username.contains([':', '\r', '\n', '\0']) || password.contains(['\r', '\n', '\0']) {
+        return None;
+    }
 
     let remote_path = if path_part.is_empty() || path_part == "/" {
         "/".to_string()
@@ -205,6 +217,7 @@ pub enum FtpCommand {
         loc: FtpLocation,
     },
     Download {
+        pane_id: usize,
         loc: FtpLocation,
         remote_name: String,
         dest_dir: PathBuf,
@@ -309,10 +322,10 @@ impl FtpEngine {
                             }
                         }
                     }
-                    FtpCommand::Download { loc, remote_name, dest_dir, open_after } => {
-                        if !is_safe_remote_name(&remote_name) {
+                    FtpCommand::Download { pane_id, loc, remote_name, dest_dir, open_after } => {
+                        if !is_safe_remote_name(&remote_name) || !is_safe_windows_filename(&remote_name) {
                             let _ = evt_tx.send(FtpEvent::ActionFinished {
-                                pane_id: 0,
+                                pane_id,
                                 loc,
                                 ok: false,
                                 message: "Invalid remote file name".to_string(),
@@ -334,7 +347,7 @@ impl FtpEngine {
                                     let _ = ops::open_item(&local_target);
                                 }
                                 let _ = evt_tx.send(FtpEvent::ActionFinished {
-                                    pane_id: 0,
+                                    pane_id,
                                     loc,
                                     ok: true,
                                     message: if open_after {
@@ -347,7 +360,7 @@ impl FtpEngine {
                             }
                             Ok(o) => {
                                 let _ = evt_tx.send(FtpEvent::ActionFinished {
-                                    pane_id: 0,
+                                    pane_id,
                                     loc,
                                     ok: false,
                                     message: first_err(&o.stderr),
@@ -356,7 +369,7 @@ impl FtpEngine {
                             }
                             Err(e) => {
                                 let _ = evt_tx.send(FtpEvent::ActionFinished {
-                                    pane_id: 0,
+                                    pane_id,
                                     loc,
                                     ok: false,
                                     message: e.to_string(),
@@ -512,6 +525,39 @@ fn is_safe_remote_name(name: &str) -> bool {
         && !name.contains(['/', '\\', '\r', '\n', '\0'])
 }
 
+fn is_safe_windows_filename(name: &str) -> bool {
+    if name.contains([':', '*', '?', '"', '<', '>', '|']) || name.ends_with([' ', '.']) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    let upper = stem.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn encode_url_path_segment(seg: &str) -> String {
     let mut out = String::with_capacity(seg.len());
     for b in seg.bytes() {
@@ -555,7 +601,18 @@ fn escape_curl_config_value(s: &str) -> String {
 
 fn run_curl(loc: &FtpLocation, args: &[String]) -> std::io::Result<std::process::Output> {
     let mut cmd = Command::new("curl.exe");
-    cmd.args(["-sS", "--fail", "--connect-timeout", "15", "--config", "-"]);
+    cmd.args([
+        "-sS",
+        "--fail",
+        "--connect-timeout",
+        "15",
+        "--speed-limit",
+        "1",
+        "--speed-time",
+        "30",
+        "--config",
+        "-",
+    ]);
     if loc.scheme == FtpScheme::Ftps {
         cmd.arg("--ssl-reqd");
     }
@@ -641,7 +698,7 @@ pub fn parse_ftp_list_output(output: &str, remote_dir: &str) -> Vec<FileEntry> {
             continue;
         }
         if let Some(entry) = parse_unix_ftp_line(line, remote_dir).or_else(|| parse_dos_ftp_line(line, remote_dir)) {
-            if entry.name == "." || entry.name == ".." {
+            if !is_safe_remote_name(&entry.name) {
                 continue;
             }
             entries.push(entry);

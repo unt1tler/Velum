@@ -5,9 +5,7 @@ use std::sync::Arc;
 use crossbeam_channel::{Sender, unbounded};
 use parking_lot::RwLock;
 use windows::Win32::Foundation::MAX_PATH;
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey,
     RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
@@ -79,9 +77,7 @@ impl ShellVerbEngine {
         let cat_bg = Arc::clone(&catalog);
 
         std::thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
+            let _com = super::init_sta();
             let discovered = discover_all_shell_verbs();
             *cat_bg.write() = discovered;
             post_wake();
@@ -787,6 +783,17 @@ fn split_exe_and_args(cmd: &str) -> (String, String) {
         if let Some(end_q) = after_q.find('"') {
             return (after_q[..end_q].to_string(), after_q[end_q + 1..].trim().to_string());
         }
+    }
+    for (idx, ch) in s.char_indices() {
+        if ch == ' ' {
+            let cand = s[..idx].trim();
+            if Path::new(cand).is_file() {
+                return (cand.to_string(), s[idx + 1..].trim().to_string());
+            }
+        }
+    }
+    if Path::new(s).is_file() {
+        return (s.to_string(), String::new());
     }
     if let Some(sp) = s.find(' ') {
         (s[..sp].to_string(), s[sp + 1..].trim().to_string())

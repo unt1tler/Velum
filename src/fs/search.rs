@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{FileKind, FileTag, classify_ext_lower, format_relative_time_with_day, format_size};
@@ -276,6 +276,7 @@ pub fn contains_text_in_file(path: &Path, file_size: u64, needle_lower: &[u8]) -
     let mut buf = [0u8; 64 * 1024];
     let overlap = needle_lower.len().saturating_sub(1).min(4096);
     let mut carry = Vec::with_capacity(overlap);
+    let mut combined = Vec::with_capacity(overlap + buf.len());
     let mut first_chunk = true;
     loop {
         let Ok(n) = file.read(&mut buf) else {
@@ -296,7 +297,7 @@ pub fn contains_text_in_file(path: &Path, file_size: u64, needle_lower: &[u8]) -
                 return true;
             }
         } else {
-            let mut combined = Vec::with_capacity(carry.len() + chunk.len());
+            combined.clear();
             combined.extend_from_slice(&carry);
             combined.extend_from_slice(chunk);
             if find_ascii_ci(&combined, needle_lower) {
@@ -469,10 +470,13 @@ fn build_seed_spec(roots: &[PathBuf], multi_root: bool, include_system_deep: boo
                 if prof.is_dir() {
                     if let Ok(rd) = std::fs::read_dir(prof) {
                         for entry in rd.flatten() {
-                            let p = entry.path();
-                            if !p.is_dir() {
+                            let Ok(ft) = entry.file_type() else {
+                                continue;
+                            };
+                            if !ft.is_dir() || ft.is_symlink() {
                                 continue;
                             }
+                            let p = entry.path();
                             let name = entry.file_name().to_string_lossy().to_string();
                             if should_skip_search_dir(&name, true) {
                                 continue;
@@ -522,10 +526,13 @@ fn build_seed_spec(roots: &[PathBuf], multi_root: bool, include_system_deep: boo
 
         if let Ok(rd) = std::fs::read_dir(r) {
             for entry in rd.flatten() {
-                let p = entry.path();
-                if !p.is_dir() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() || ft.is_symlink() {
                     continue;
                 }
+                let p = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
                 if should_skip_search_dir(&name, true) {
                     continue;
@@ -898,8 +905,12 @@ impl PcSearchIndex {
         let mut items = Vec::with_capacity(total_items);
 
         for s in shards {
-            let dir_base = dirs.len() as u32;
-            let name_base = names.len() as u32;
+            let Ok(dir_base) = u32::try_from(dirs.len()) else {
+                return None;
+            };
+            let Ok(name_base) = u32::try_from(names.len()) else {
+                return None;
+            };
             for d in s.dirs {
                 dirs_lower.push(d.to_ascii_lowercase());
                 dirs.push(d);
@@ -907,8 +918,8 @@ impl PcSearchIndex {
             names.extend_from_slice(&s.names);
             lower_names.extend_from_slice(&s.lower_names);
             for mut it in s.items {
-                it.dir_idx += dir_base;
-                it.name_off += name_base;
+                it.dir_idx = it.dir_idx.checked_add(dir_base)?;
+                it.name_off = it.name_off.checked_add(name_base)?;
                 items.push(it);
             }
         }
@@ -1129,6 +1140,7 @@ pub fn recursive_search_roots(
         .unwrap_or(8)
         .clamp(4, 12);
     let sent_count = AtomicUsize::new(0);
+    let stop_flag = AtomicBool::new(false);
     let (tx, rx) = crossbeam_channel::bounded::<super::FileEntry>(512);
 
     let mut results = Vec::new();
@@ -1145,6 +1157,7 @@ pub fn recursive_search_roots(
             let fast_needle = &fast_needle;
             let needle_lower = &needle_lower;
             let sent_count = &sent_count;
+            let stop_flag = &stop_flag;
             scope.spawn(move || {
                 let mut batch = Vec::with_capacity(4);
                 let mut new_dirs: [Vec<WalkItem>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -1152,7 +1165,8 @@ pub fn recursive_search_roots(
                 let mut wide_buf = Vec::<u16>::with_capacity(260);
 
                 while pop_work_batch(lock, cv, &mut batch, max_dirs) {
-                    let mut stop_now = current_gen.load(Ordering::Relaxed) != gen_id
+                    let mut stop_now = stop_flag.load(Ordering::Relaxed)
+                        || current_gen.load(Ordering::Relaxed) != gen_id
                         || sent_count.load(Ordering::Relaxed) >= max_results;
 
                     if !stop_now {
@@ -1184,7 +1198,8 @@ pub fn recursive_search_roots(
                                 }
 
                                 loop {
-                                    if current_gen.load(Ordering::Relaxed) != gen_id
+                                    if stop_flag.load(Ordering::Relaxed)
+                                        || current_gen.load(Ordering::Relaxed) != gen_id
                                         || sent_count.load(Ordering::Relaxed) >= max_results
                                     {
                                         stop_now = true;
@@ -1444,6 +1459,7 @@ pub fn recursive_search_roots(
 
         while let Ok(entry) = rx.recv() {
             if current_gen.load(Ordering::Relaxed) != gen_id {
+                stop_flag.store(true, Ordering::Relaxed);
                 break;
             }
             results.push(entry);
@@ -1454,9 +1470,11 @@ pub fn recursive_search_roots(
                 last_emit_len = results.len();
             }
             if results.len() >= max_results {
+                stop_flag.store(true, Ordering::Relaxed);
                 break;
             }
         }
+        drop(rx);
     });
 
     results

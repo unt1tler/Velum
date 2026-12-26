@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -7,7 +8,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use crate::fs::{DriveInfo, FileEntry, FileTag, KnownPlaces, QuickPreviewData};
 use crate::ftp::FtpLocation;
 use crate::gfx::Rect;
-use crate::git::GitRepoSummary;
+use crate::git::{DiffLine, GitCommitDetail, GitHistoryEntry, GitRefBadge, GitRepoSummary, GitWorkingFileDiff};
 
 use super::text_input::TextInput;
 
@@ -117,9 +118,41 @@ pub struct TabState {
     pub is_recycle_view: bool,
     pub is_network_view: bool,
     pub is_cloud_view: bool,
+    pub network_container: Option<String>,
     pub ftp: Option<FtpLocation>,
+    pub view_mode: ViewMode,
+    pub sort_by: SortBy,
+    pub sort_asc: bool,
+    pub group_by: GroupBy,
+    pub git_mode: bool,
+    pub scroll_y: f32,
+    pub search_query: String,
     pub back: Vec<PathBuf>,
     pub forward: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollTarget {
+    PaneVertical(usize),
+    MillerCol(usize, usize),
+    MillerHoriz(usize),
+    Sidebar,
+    PreviewDiff,
+    PreviewPdf,
+    GitGraph(usize),
+    GitCommitDiff(usize),
+    GitWorkingDiff(usize),
+    SettingsModal,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollbarDragState {
+    pub target: ScrollTarget,
+    pub track_rect: Rect,
+    pub thumb_span: f32,
+    pub grab_offset: f32,
+    pub content_h: f32,
+    pub view_h: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +161,159 @@ pub struct MillerColumn {
     pub entries: Vec<FileEntry>,
     pub selected: Option<usize>,
     pub scroll_y: f32,
+    pub target_scroll_y: f32,
+    pub max_scroll: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitTreeResizeKind {
+    GraphSplit,
+    ColRefs,
+    ColGraph,
+    ColDate,
+    ColAuthor,
+    ColCommit,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DiffCollapseAnim {
+    pub started_at: Instant,
+    pub duration_s: f32,
+    pub from: f32,
+    pub to: f32,
+    pub value: f32,
+}
+
+impl DiffCollapseAnim {
+    pub fn start(now: Instant, from: f32, to: f32) -> Self {
+        let dist = (to - from).abs().clamp(0.15, 1.0);
+        Self {
+            started_at: now,
+            duration_s: 0.145 * dist.sqrt(),
+            from,
+            to,
+            value: from,
+        }
+    }
+
+    pub fn advance(&mut self, now: Instant) -> bool {
+        let t = (now.saturating_duration_since(self.started_at).as_secs_f32() / self.duration_s.max(0.01)).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(3);
+        self.value = self.from + (self.to - self.from) * ease;
+        t >= 1.0
+    }
+}
+
+pub struct GitTreeState {
+    pub loading_history: bool,
+    pub history_gen: u64,
+    pub repo_root: Option<PathBuf>,
+    pub entries: Vec<GitHistoryEntry>,
+    pub max_lanes: usize,
+    pub selected_sha: Option<String>,
+    pub detail_gen: u64,
+    pub loading_detail: bool,
+    pub details_cache: HashMap<String, Arc<GitCommitDetail>>,
+    pub collapsed_files: HashSet<String>,
+    pub graph_split_w: f32,
+    pub col_refs_w: f32,
+    pub col_graph_w: f32,
+    pub col_date_w: f32,
+    pub col_author_w: f32,
+    pub col_commit_w: f32,
+    pub drag_resize: Option<(GitTreeResizeKind, f32, f32)>,
+    pub graph_scroll_y: f32,
+    pub graph_target_scroll_y: f32,
+    pub graph_max_scroll: f32,
+    pub graph_rect: Rect,
+    pub diff_scroll_y: f32,
+    pub diff_target_scroll_y: f32,
+    pub diff_max_scroll: f32,
+    pub diff_rect: Rect,
+    pub diff_split: bool,
+    pub working_diffs_gen: u64,
+    pub working_diffs_loading: bool,
+    pub working_diffs_repo: Option<PathBuf>,
+    pub working_diffs: Arc<Vec<GitWorkingFileDiff>>,
+    pub working_collapsed: HashSet<PathBuf>,
+    pub working_scroll_y: f32,
+    pub working_target_scroll_y: f32,
+    pub working_max_scroll: f32,
+    pub collapse_anim: HashMap<String, DiffCollapseAnim>,
+}
+
+impl Default for GitTreeState {
+    fn default() -> Self {
+        Self {
+            loading_history: false,
+            history_gen: 0,
+            repo_root: None,
+            entries: Vec::new(),
+            max_lanes: 1,
+            selected_sha: None,
+            detail_gen: 0,
+            loading_detail: false,
+            details_cache: HashMap::new(),
+            collapsed_files: HashSet::new(),
+            graph_split_w: 0.0,
+            col_refs_w: 142.0,
+            col_graph_w: 72.0,
+            col_date_w: 120.0,
+            col_author_w: 98.0,
+            col_commit_w: 68.0,
+            drag_resize: None,
+            graph_scroll_y: 0.0,
+            graph_target_scroll_y: 0.0,
+            graph_max_scroll: 0.0,
+            graph_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            diff_scroll_y: 0.0,
+            diff_target_scroll_y: 0.0,
+            diff_max_scroll: 0.0,
+            diff_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            diff_split: false,
+            working_diffs_gen: 0,
+            working_diffs_loading: false,
+            working_diffs_repo: None,
+            working_diffs: Arc::new(Vec::new()),
+            working_collapsed: HashSet::new(),
+            working_scroll_y: 0.0,
+            working_target_scroll_y: 0.0,
+            working_max_scroll: 0.0,
+            collapse_anim: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiffSelectionSide {
+    Unified,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffSelPos {
+    pub card_key: String,
+    pub row_idx: usize,
+    pub side: DiffSelectionSide,
+    pub char_idx: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiffLineHit {
+    pub card_key: String,
+    pub row_idx: usize,
+    pub side: DiffSelectionSide,
+    pub hit_rect: Rect,
+    pub text_x: f32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DiffSelectionState {
+    pub anchor: Option<DiffSelPos>,
+    pub focus: Option<DiffSelPos>,
+    pub dragging: bool,
 }
 
 pub struct PaneState {
@@ -164,6 +350,7 @@ pub struct PaneState {
     pub scan_gen: u64,
     pub is_search_mode: bool,
     pub search_gen: u64,
+    pub search_query: String,
     pub miller_cols: Vec<MillerColumn>,
     pub miller_scroll_x: f32,
     pub miller_target_scroll_x: f32,
@@ -171,6 +358,9 @@ pub struct PaneState {
     pub git: Option<GitRepoSummary>,
     pub git_gen: u64,
     pub git_mode: bool,
+    pub git_changes_only: bool,
+    pub git_tree_open: bool,
+    pub git_tree: GitTreeState,
     pub back: Vec<PathBuf>,
     pub forward: Vec<PathBuf>,
 }
@@ -211,6 +401,7 @@ impl PaneState {
             scan_gen: 0,
             is_search_mode: false,
             search_gen: 0,
+            search_query: String::new(),
             miller_cols: Vec::new(),
             miller_scroll_x: 0.0,
             miller_target_scroll_x: 0.0,
@@ -218,6 +409,9 @@ impl PaneState {
             git: None,
             git_gen: 0,
             git_mode: false,
+            git_changes_only: false,
+            git_tree_open: false,
+            git_tree: GitTreeState::default(),
             back: Vec::new(),
             forward: Vec::new(),
         }
@@ -253,6 +447,7 @@ pub enum ActiveMenu {
     SplitPane { anchor: Rect },
     More { anchor: Rect },
     GitBranch { anchor: Rect },
+    GitRefsPopup { anchor: Rect, refs: Vec<GitRefBadge> },
     Context { x: f32, y: f32, pane_id: usize, show_more: bool, show_new_sub: bool },
     HomeContext { x: f32, y: f32, pane_id: usize, path: Option<PathBuf>, is_drive: bool, is_recent: bool, show_more: bool },
     SidebarContext { x: f32, y: f32, item_id: Option<String>, show_more: bool },
@@ -323,6 +518,8 @@ pub enum ActiveModal {
     GitCommit {
         repo_root: PathBuf,
         input: TextInput,
+        desc_input: TextInput,
+        active_field: usize,
         stage_all: bool,
         staged_count: usize,
         unstaged_count: usize,
@@ -353,7 +550,25 @@ pub enum ActiveModal {
     },
     Settings {
         custom_hex_input: TextInput,
+        scroll_y: f32,
+        target_scroll_y: f32,
+        max_scroll: f32,
     },
+    Confirm {
+        title: String,
+        message: String,
+        confirm_label: &'static str,
+        danger: bool,
+        action: ConfirmAction,
+    },
+    InitialSetup,
+}
+
+#[derive(Clone, Debug)]
+pub enum ConfirmAction {
+    PermanentDelete(Vec<PathBuf>),
+    PermanentDeleteRecycle(Vec<PathBuf>),
+    EmptyRecycleBin,
 }
 
 #[derive(Clone, Debug)]
@@ -409,17 +624,46 @@ pub enum HitAction {
     HomeItem { pane_id: usize, path: PathBuf },
     FileRow { pane_id: usize, idx: usize },
     MillerRow { pane_id: usize, col_idx: usize, row_idx: usize },
+    ScrollbarDrag {
+        target: ScrollTarget,
+        track_rect: Rect,
+        thumb_span: f32,
+        content_h: f32,
+        view_h: f32,
+    },
     PreviewComputeHash(PathBuf),
     PreviewCopyHash(String),
     PreviewSetTag(PathBuf, Option<FileTag>),
-    ToastDismiss,
+    ToastDismiss(u64),
+    ToastCopyError(u64),
+    ConfirmSubmit,
     StatusGitToggleMode,
+    StatusGitToggleTree,
     StatusGitBranchMenu,
     StatusGitFetch,
     StatusGitPull,
     StatusGitPush,
     StatusGitStageAll,
     StatusGitCommitModal,
+    StatusGitChangesFilter(bool),
+    GitToggleStagePath(PathBuf),
+    GitStagePaths(Vec<PathBuf>),
+    GitUnstagePaths(Vec<PathBuf>),
+    GitDiscardPaths(Vec<PathBuf>),
+    GitStashPush,
+    GitStashPop,
+    GitOpenRemote,
+    GitCopySha(String),
+    GitTreeSelectCommit(String),
+    GitTreeToggleFile(String),
+    GitTreeOpenCommitRemote(String),
+    GitTreeResize(GitTreeResizeKind),
+    GitTreeShowRefs { anchor: Rect, refs: Vec<GitRefBadge> },
+    GitDiffToggleSplit(bool),
+    GitDiffCollapseToggleAll,
+    GitWorkingToggleFile(PathBuf),
+    DiffTextRegion,
+    PreviewToggleDiff(bool),
     MenuNewFolder,
     MenuNewText,
     MenuNewPs1,
@@ -466,7 +710,9 @@ pub enum HitAction {
     SettingsToggleSidebarDriveStorage,
     SettingsToggleOpenTabsDualPane,
     SettingsToggleCtxOpenInNewPane,
+    SettingsToggleReplaceWinE,
     SettingsApplyCustomHex,
+    InitialSetupDecision(bool),
     CtxOpen,
     CtxOpenInNewPane(PathBuf),
     CtxOpenWith,
@@ -519,6 +765,7 @@ pub enum HitAction {
     BatchRenameRegenIds,
     BatchRenameApply,
     BatchRenameCancel,
+    GitCommitField(usize),
     GitCommitSubmit,
     GitCommitToggleStageAll,
     GitCloneSubmit,
@@ -544,6 +791,8 @@ pub enum HitAction {
     CtxCreateShortcut(PathBuf),
     CtxPasteShortcut,
     CtxOpenFileLocation(PathBuf),
+    CtxDuplicate,
+    CtxTransferOtherPane(bool),
     MenuDismiss,
     Noop,
 }
@@ -616,7 +865,10 @@ pub enum PaletteCmd {
     OpenInNewPane,
     CutSelected,
     CopySelected,
+    DuplicateSelected,
     PasteItems,
+    CopyToOtherPane,
+    MoveToOtherPane,
     RenameSelected,
     BatchRename,
     DeleteSelected,
@@ -699,7 +951,10 @@ pub const PALETTE_COMMANDS: &[PaletteEntry] = &[
     PaletteEntry { label: "Open selected folder in new pane", shortcut: "", icon: crate::theme::icons::SPLIT, action: PaletteCmd::OpenInNewPane },
     PaletteEntry { label: "Cut selected items", shortcut: "Ctrl+X", icon: crate::theme::icons::CUT, action: PaletteCmd::CutSelected },
     PaletteEntry { label: "Copy selected items", shortcut: "Ctrl+C", icon: crate::theme::icons::COPY, action: PaletteCmd::CopySelected },
+    PaletteEntry { label: "Duplicate selected items", shortcut: "Ctrl+D", icon: crate::theme::icons::COPY, action: PaletteCmd::DuplicateSelected },
     PaletteEntry { label: "Paste items from clipboard", shortcut: "Ctrl+V", icon: crate::theme::icons::PASTE, action: PaletteCmd::PasteItems },
+    PaletteEntry { label: "Copy selected items to other pane", shortcut: "", icon: crate::theme::icons::COPY, action: PaletteCmd::CopyToOtherPane },
+    PaletteEntry { label: "Move selected items to other pane", shortcut: "", icon: crate::theme::icons::SPLIT, action: PaletteCmd::MoveToOtherPane },
     PaletteEntry { label: "Copy selected item path", shortcut: "Ctrl+Shift+C", icon: crate::theme::icons::LINK, action: PaletteCmd::CopyPath },
     PaletteEntry { label: "Copy selected item path with quotes", shortcut: "Ctrl+Alt+C", icon: crate::theme::icons::LINK, action: PaletteCmd::CopyPathQuoted },
     PaletteEntry { label: "Copy current directory path", shortcut: "", icon: crate::theme::icons::COPY, action: PaletteCmd::CopyCurrentDirPath },
@@ -744,10 +999,17 @@ pub struct PreviewCache {
     pub gen_id: u64,
     pub path: Option<PathBuf>,
     pub data: Option<QuickPreviewData>,
+    pub git_diff: Option<(PathBuf, bool, Vec<DiffLine>)>,
+    pub show_git_diff: bool,
+    pub diff_scroll_y: f32,
+    pub diff_target_scroll_y: f32,
+    pub diff_max_scroll: f32,
     pub image_bmp: Option<(PathBuf, ID2D1Bitmap1)>,
     pub pdf_pages: HashMap<u32, ID2D1Bitmap1>,
     pub pdf_requested: HashSet<u32>,
     pub pdf_scroll_y: f32,
+    pub pdf_target_scroll_y: f32,
+    pub pdf_max_scroll: f32,
     pub sha256: HashMap<PathBuf, String>,
 }
 
@@ -817,6 +1079,7 @@ pub enum DropSplitSide {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
     Success,
+    Warning,
     Error,
     Info,
 }
@@ -826,19 +1089,47 @@ impl ToastKind {
         let m = msg.to_ascii_lowercase();
         if m.contains("failed")
             || m.contains("error")
+            || m.contains("fatal:")
             || m.contains("cannot ")
-            || m.contains("invalid")
+            || m.contains("could not")
+            || m.contains("unable to")
+            || m.contains("denied")
+            || m.contains("rejected")
+            || m.contains("conflict")
+            || m.contains("timed out")
+            || m.contains("not found")
+            || m.contains("not allowed")
             || m.contains("does not exist")
-            || m.contains("enter a ")
+            || m.contains("invalid")
+            || m.contains("unsupported")
+            || m.contains("blocked")
+            || m.starts_with("fail ")
         {
             Self::Error
+        } else if m.contains("nothing to undo")
+            || m.contains("no local changes")
+            || m.contains("no file names")
+            || m.contains("select an item")
+            || m.contains("select item")
+            || m.contains("select a folder")
+            || m.contains("select an archive")
+            || m.contains("enter a ")
+            || m.contains("clipboard has no")
+            || m.contains("not inside a git")
+            || m.contains("skipped")
+            || m.contains("not supported")
+            || m.contains("duplicate ")
+        {
+            Self::Warning
         } else if m.contains("copied")
             || m.contains("moved")
             || m.contains("pasted")
+            || m.contains("duplicated")
             || m.contains("created")
             || m.contains("restored")
             || m.contains("emptied")
             || m.contains("pinned")
+            || m.contains("unpinned")
             || m.contains("removed")
             || m.contains("renamed")
             || m.contains("compressed")
@@ -846,9 +1137,22 @@ impl ToastKind {
             || m.contains("undid")
             || m.contains("deleted")
             || m.contains("connected")
+            || m.contains("disconnected")
             || m.contains("mounted")
             || m.contains("highlight color set")
             || m.contains("added")
+            || m.contains("updated")
+            || m.contains("ejected")
+            || m.contains("committed")
+            || m.contains("staged")
+            || m.contains("unstaged")
+            || m.contains("switched")
+            || m.contains("cloned")
+            || m.contains("pulled")
+            || m.contains("pushed")
+            || m.contains("fetched")
+            || m.contains("stashed")
+            || m.contains("applied")
         {
             Self::Success
         } else {
@@ -858,10 +1162,21 @@ impl ToastKind {
 }
 
 pub struct ToastState {
+    pub id: u64,
     pub message: String,
+    pub compact_msg: String,
     pub kind: ToastKind,
     pub created_at: Instant,
     pub expires_at: Instant,
+    pub rect: Rect,
+    pub hovered: bool,
+    pub anim_y: f32,
+    pub target_y: f32,
+    pub layout_cache_w: f32,
+    pub cached_text_w: f32,
+    pub cached_longest_w: f32,
+    pub cached_lines: Vec<String>,
+    pub cached_long_err: bool,
 }
 
 fn norm_path_key(path: &std::path::Path) -> String {

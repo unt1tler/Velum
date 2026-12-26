@@ -1,25 +1,32 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HWND, MAX_PATH, POINT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HWND, MAX_PATH,
+    POINT,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
     OPEN_EXISTING, SetFileAttributesW,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    IPersistFile, STGM_READ,
+    CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMINVOKECOMMANDINFOEX, CMF_NORMAL,
     FOLDERID_RecycleBinFolder, FileOperation, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR,
     FOF_RENAMEONCOLLISION, FOFX_RECYCLEONDELETE, IContextMenu, IEnumShellItems, IFileOperation,
     IShellFolder, IShellItem, IShellItemArray, IShellLinkW, KF_FLAG_DEFAULT, SHBindToParent,
-    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHEmptyRecycleBinW,
-    SHGetKnownFolderItem, SHParseDisplayName, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
-    SIGDN_FILESYSPATH, SLGP_RAWPATH, ShellExecuteExW, ShellLink,
+    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHCreateItemFromParsingName,
+    SHCreateShellItemArrayFromIDLists, SHEmptyRecycleBinW, SHGetKnownFolderItem, SHParseDisplayName,
+    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, SLGP_RAWPATH, ShellExecuteExW,
+    ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
@@ -37,12 +44,6 @@ pub enum UndoAction {
     BatchRename { pairs: Vec<(PathBuf, PathBuf)> },
     Create { path: PathBuf },
     Move { items: Vec<(PathBuf, PathBuf)> },
-}
-
-fn ensure_sta() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
 }
 
 fn create_shell_item(path: &Path) -> Result<IShellItem, windows::core::Error> {
@@ -72,7 +73,6 @@ fn create_shell_item_array(paths: &[PathBuf]) -> Result<IShellItemArray, windows
 }
 
 fn new_file_op(flags: u32) -> Result<IFileOperation, windows::core::Error> {
-    ensure_sta();
     unsafe {
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
         op.SetOperationFlags(windows::Win32::UI::Shell::FILEOPERATION_FLAGS(flags))?;
@@ -84,6 +84,7 @@ pub fn copy_items(sources: &[PathBuf], dest_dir: &Path) -> Result<(), String> {
     if sources.is_empty() {
         return Ok(());
     }
+    let _com = super::init_sta();
     let res = (|| -> Result<(), windows::core::Error> {
         let op = new_file_op((FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOF_RENAMEONCOLLISION).0)?;
         let arr = create_shell_item_array(sources)?;
@@ -101,6 +102,7 @@ pub fn move_items(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<(PathBuf, 
     if sources.is_empty() {
         return Ok(Vec::new());
     }
+    let _com = super::init_sta();
     let moved_pairs: Vec<(PathBuf, PathBuf)> = sources
         .iter()
         .filter_map(|s| {
@@ -131,6 +133,7 @@ pub fn rename_item(path: &Path, new_name: &str) -> Result<PathBuf, String> {
         return Err("Cannot rename root path".into());
     };
     let target = parent.join(trimmed);
+    let _com = super::init_sta();
     let res = (|| -> Result<(), windows::core::Error> {
         let op = new_file_op(FOF_ALLOWUNDO.0)?;
         let item = create_shell_item(path)?;
@@ -176,7 +179,7 @@ pub fn rename_batch(pairs: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, PathBuf
                 dst.file_name().and_then(|s| s.to_str()).unwrap_or("")
             ));
         }
-        if dst.exists() && !source_set.contains(&key) {
+        if dst.symlink_metadata().is_ok() && !source_set.contains(&key) {
             return Err(format!(
                 "Already exists: {}",
                 dst.file_name().and_then(|s| s.to_str()).unwrap_or("")
@@ -187,7 +190,12 @@ pub fn rename_batch(pairs: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, PathBuf
     let pid = std::process::id();
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(active.len());
     for (i, (src, dst)) in active.iter().enumerate() {
-        let parent = src.parent().unwrap();
+        let Some(parent) = src.parent() else {
+            for (orig, t, _) in staged.into_iter().rev() {
+                let _ = std::fs::rename(&t, &orig);
+            }
+            return Err("Cannot rename root path".into());
+        };
         let mut tmp = parent.join(format!(".__velum_br_{pid}_{i}"));
         let mut extra = 0usize;
         while tmp.exists() {
@@ -224,6 +232,7 @@ pub fn delete_items(paths: &[PathBuf], permanent: bool) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
+    let _com = super::init_sta();
     let res = (|| -> Result<(), windows::core::Error> {
         let flags = if permanent {
             FOF_NOCONFIRMMKDIR.0
@@ -288,8 +297,10 @@ pub fn open_item(path: &Path) -> Result<(), String> {
 }
 
 pub fn open_with_dialog(path: &Path) {
-    let arg = format!("shell32.dll,OpenAs_RunDLL \"{}\"", path.to_string_lossy());
-    let _ = Command::new("rundll32.exe").arg(arg).spawn();
+    let _ = Command::new("rundll32.exe")
+        .arg("shell32.dll,OpenAs_RunDLL")
+        .arg(path)
+        .spawn();
 }
 
 pub fn open_properties(path: &Path) {
@@ -309,7 +320,7 @@ pub fn open_properties(path: &Path) {
 }
 
 pub fn empty_recycle_bin(hwnd: HWND) -> Result<(), String> {
-    ensure_sta();
+    let _com = super::init_sta();
     unsafe { SHEmptyRecycleBinW(Some(hwnd), PCWSTR::null(), 0).map_err(|e| e.message()) }
 }
 
@@ -317,7 +328,7 @@ pub fn invoke_recycle_verb(hwnd: HWND, disk_paths: &[PathBuf], verb: PCSTR) -> R
     if disk_paths.is_empty() {
         return Ok(0);
     }
-    ensure_sta();
+    let _com = super::init_sta();
     unsafe {
         let rb_item: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
             .map_err(|e| e.message())?;
@@ -475,7 +486,7 @@ pub fn smart_extract(archive: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn show_native_context_menu(hwnd: HWND, path: &Path, screen_pt: POINT) {
-    ensure_sta();
+    let _com = super::init_sta();
     unsafe {
         let wide = to_wide_null(&path.to_string_lossy());
         let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
@@ -697,7 +708,7 @@ pub fn eject_drive(path: &Path) -> Result<String, String> {
         return Err("Cannot eject system drive".to_string());
     }
 
-    ensure_sta();
+    let _com = super::init_sta();
     let norm_root = format!("{letter}\\");
     let shell_ok = (|| -> Result<(), windows::core::Error> {
         let item = create_shell_item(Path::new(&norm_root))?;
@@ -889,7 +900,7 @@ pub fn set_as_wallpaper(path: &Path) -> Result<(), String> {
 }
 
 pub fn create_shortcut(target: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
-    ensure_sta();
+    let _com = super::init_sta();
     let stem = target
         .file_name()
         .and_then(|s| s.to_str())
@@ -930,7 +941,7 @@ pub fn resolve_shortcut_target(lnk: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    ensure_sta();
+    let _com = super::init_sta();
     let lnk_w = to_wide_null(&lnk.to_string_lossy());
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_ALL).ok()?;
@@ -997,6 +1008,99 @@ pub fn open_files_with_app(app_path: &Path, files: &[PathBuf]) -> Result<(), Str
     }
 }
 
+const WIN_E_CLSID_SUBKEY: &str = r"Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
+
+pub fn format_win_e_command(exe: &Path) -> String {
+    format!("\"{}\"", exe.to_string_lossy())
+}
+
+pub fn is_win_e_explorer_replaced() -> bool {
+    let subkey = to_wide_null(&format!(r"{WIN_E_CLSID_SUBKEY}\shell\opennewwindow\command"));
+    let mut buf = [0u16; 512];
+    let mut cb = (buf.len() * 2) as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut cb),
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return false;
+    }
+    let len = (cb as usize / 2).min(buf.len());
+    let val = String::from_utf16_lossy(&buf[..len])
+        .trim_end_matches('\0')
+        .to_ascii_lowercase();
+    val.contains("velum")
+}
+
+unsafe fn set_reg_sz_value(hkey: HKEY, name: PCWSTR, value: &str) -> Result<(), String> {
+    let wide = to_wide_null(value);
+    let bytes = unsafe {
+        std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)
+    };
+    let res = unsafe { RegSetValueExW(hkey, name, None, REG_SZ, Some(bytes)) };
+    if res == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("Registry write failed ({})", res.0))
+    }
+}
+
+pub fn set_win_e_explorer_replaced(enable: bool) -> Result<(), String> {
+    if !enable {
+        let subkey = to_wide_null(WIN_E_CLSID_SUBKEY);
+        let res = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr())) };
+        if res == ERROR_SUCCESS || res == ERROR_FILE_NOT_FOUND {
+            unsafe {
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+            }
+            return Ok(());
+        }
+        return Err(format!("Failed to restore shortcut ({})", res.0));
+    }
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cmd = format_win_e_command(&exe);
+    let delegate_w = to_wide_null("DelegateExecute");
+    for verb in ["opennewwindow", "open"] {
+        let subkey = to_wide_null(&format!(r"{WIN_E_CLSID_SUBKEY}\shell\{verb}\command"));
+        let mut hkey = HKEY::default();
+        let res = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        if res != ERROR_SUCCESS {
+            return Err(format!("Registry open failed ({})", res.0));
+        }
+        let write_res = unsafe {
+            let r1 = set_reg_sz_value(hkey, PCWSTR::null(), &cmd);
+            let r2 = set_reg_sz_value(hkey, PCWSTR(delegate_w.as_ptr()), "");
+            let _ = RegCloseKey(hkey);
+            r1.and(r2)
+        };
+        write_res?;
+    }
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,5 +1155,11 @@ mod tests {
             .eq_ignore_ascii_case(&target.to_string_lossy()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn win_e_command_quotes_executable_path() {
+        let cmd = format_win_e_command(Path::new(r"C:\Program Files\Velum\velum.exe"));
+        assert_eq!(cmd, r#""C:\Program Files\Velum\velum.exe""#);
     }
 }

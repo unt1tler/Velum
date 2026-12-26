@@ -26,12 +26,16 @@ pub struct ShellLayout {
 
 pub struct ShellLayoutEngine {
     tree: TaffyTree<()>,
+    last_key: Option<(u32, u32, u32, bool, bool, u32, bool)>,
+    last_layout: ShellLayout,
 }
 
 impl ShellLayoutEngine {
     pub fn new() -> Self {
         Self {
             tree: TaffyTree::with_capacity(32),
+            last_key: None,
+            last_layout: ShellLayout::default(),
         }
     }
 
@@ -45,6 +49,44 @@ impl ShellLayoutEngine {
         split_ratio: f32,
         preview_open: bool,
     ) -> ShellLayout {
+        let key = (
+            win_w.to_bits(),
+            win_h.to_bits(),
+            sidebar_w.to_bits(),
+            dual_pane,
+            split_vertical,
+            split_ratio.to_bits(),
+            preview_open,
+        );
+        if self.last_key == Some(key) {
+            return self.last_layout;
+        }
+        let Some(computed) = self.compute_taffy(
+            win_w,
+            win_h,
+            sidebar_w,
+            dual_pane,
+            split_vertical,
+            split_ratio,
+            preview_open,
+        ) else {
+            return self.last_layout;
+        };
+        self.last_key = Some(key);
+        self.last_layout = computed;
+        computed
+    }
+
+    fn compute_taffy(
+        &mut self,
+        win_w: f32,
+        win_h: f32,
+        sidebar_w: f32,
+        dual_pane: bool,
+        split_vertical: bool,
+        split_ratio: f32,
+        preview_open: bool,
+    ) -> Option<ShellLayout> {
         self.tree.clear();
 
         let effective_sidebar_w = if win_w < 500.0_f32 {
@@ -65,7 +107,7 @@ impl ShellLayoutEngine {
                 flex_shrink: 0.0_f32,
                 ..Default::default()
             })
-            .unwrap();
+            .ok()?;
 
         let tab_strip_node = self
             .tree
@@ -77,7 +119,7 @@ impl ShellLayoutEngine {
                 },
                 ..Default::default()
             })
-            .unwrap();
+            .ok()?;
         let win_controls_node = self
             .tree
             .new_leaf(Style {
@@ -88,7 +130,7 @@ impl ShellLayoutEngine {
                 flex_shrink: 0.0_f32,
                 ..Default::default()
             })
-            .unwrap();
+            .ok()?;
         let tab_bar_node = self
             .tree
             .new_with_children(
@@ -103,7 +145,7 @@ impl ShellLayoutEngine {
                 },
                 &[tab_strip_node, win_controls_node],
             )
-            .unwrap();
+            .ok()?;
 
         let nav_btns_node = self
             .tree
@@ -115,7 +157,7 @@ impl ShellLayoutEngine {
                 flex_shrink: 0.0_f32,
                 ..Default::default()
             })
-            .unwrap();
+            .ok()?;
         let address_node = self
             .tree
             .new_leaf(Style {
@@ -136,7 +178,7 @@ impl ShellLayoutEngine {
                 },
                 ..Default::default()
             })
-            .unwrap();
+            .ok()?;
         let search_w = if win_w > 1100.0_f32 {
             248.0_f32
         } else if win_w >= 640.0_f32 {
@@ -156,7 +198,7 @@ impl ShellLayoutEngine {
                 flex_shrink: 0.0_f32,
                 ..Default::default()
             })
-            .unwrap();
+            .ok()?;
         let toolbar_node = self
             .tree
             .new_with_children(
@@ -178,7 +220,7 @@ impl ShellLayoutEngine {
                 },
                 &[nav_btns_node, address_node, search_node],
             )
-            .unwrap();
+            .ok()?;
 
         let subtoolbar_node = self
             .tree
@@ -190,7 +232,7 @@ impl ShellLayoutEngine {
                 flex_shrink: 0.0_f32,
                 ..Default::default()
             })
-            .unwrap();
+            .ok()?;
 
         let ratio = if dual_pane { split_ratio.clamp(0.2_f32, 0.8_f32) } else { 1.0_f32 };
         let pane_style = |grow: f32| Style {
@@ -207,7 +249,7 @@ impl ShellLayoutEngine {
             ..Default::default()
         };
 
-        let pane_primary_node = self.tree.new_leaf(pane_style(ratio)).unwrap();
+        let pane_primary_node = self.tree.new_leaf(pane_style(ratio)).ok()?;
 
         let mut pane_children = vec![pane_primary_node];
         let (divider_node, pane_secondary_node) = if dual_pane {
@@ -221,8 +263,8 @@ impl ShellLayoutEngine {
                     flex_shrink: 0.0_f32,
                     ..Default::default()
                 })
-                .unwrap();
-            let sec = self.tree.new_leaf(pane_style(1.0_f32 - ratio)).unwrap();
+                .ok()?;
+            let sec = self.tree.new_leaf(pane_style(1.0_f32 - ratio)).ok()?;
             pane_children.push(div);
             pane_children.push(sec);
             (Some(div), Some(sec))
@@ -248,7 +290,7 @@ impl ShellLayoutEngine {
                 },
                 &pane_children,
             )
-            .unwrap();
+            .ok()?;
 
         let mut ws_children = vec![panes_container];
         let preview_node = if preview_open && win_w > 780.0_f32 {
@@ -262,7 +304,7 @@ impl ShellLayoutEngine {
                     flex_shrink: 0.0_f32,
                     ..Default::default()
                 })
-                .unwrap();
+                .ok()?;
             ws_children.push(n);
             Some(n)
         } else {
@@ -283,7 +325,7 @@ impl ShellLayoutEngine {
                 },
                 &ws_children,
             )
-            .unwrap();
+            .ok()?;
 
         let status_node = self
             .tree
@@ -295,7 +337,7 @@ impl ShellLayoutEngine {
                 flex_shrink: 0.0_f32,
                 ..Default::default()
             })
-            .unwrap();
+            .ok()?;
 
         let main_col_node = self
             .tree
@@ -321,7 +363,7 @@ impl ShellLayoutEngine {
                     status_node,
                 ],
             )
-            .unwrap();
+            .ok()?;
 
         let root = self
             .tree
@@ -336,40 +378,51 @@ impl ShellLayoutEngine {
                 },
                 &[sidebar_node, main_col_node],
             )
-            .unwrap();
+            .ok()?;
 
-        let _ = self.tree.compute_layout(
-            root,
-            Size {
-                width: AvailableSpace::Definite(win_w.max(1.0)),
-                height: AvailableSpace::Definite(win_h.max(1.0)),
-            },
-        );
+        self.tree
+            .compute_layout(
+                root,
+                Size {
+                    width: AvailableSpace::Definite(win_w.max(1.0)),
+                    height: AvailableSpace::Definite(win_h.max(1.0)),
+                },
+            )
+            .ok()?;
 
-        let abs = |node: NodeId, ox: f32, oy: f32| -> Rect {
-            let l = self.tree.layout(node).unwrap();
-            Rect::new(ox + l.location.x, oy + l.location.y, l.size.width, l.size.height)
+        let abs = |node: NodeId, ox: f32, oy: f32| -> Option<Rect> {
+            let l = self.tree.layout(node).ok()?;
+            Some(Rect::new(ox + l.location.x, oy + l.location.y, l.size.width, l.size.height))
         };
 
-        let sidebar = abs(sidebar_node, 0.0, 0.0);
-        let main_col = abs(main_col_node, 0.0, 0.0);
-        let tab_bar = abs(tab_bar_node, main_col.x, main_col.y);
-        let tab_strip = abs(tab_strip_node, tab_bar.x, tab_bar.y);
-        let win_controls = abs(win_controls_node, tab_bar.x, tab_bar.y);
-        let toolbar = abs(toolbar_node, main_col.x, main_col.y);
-        let nav_btns = abs(nav_btns_node, toolbar.x, toolbar.y);
-        let address_bar = abs(address_node, toolbar.x, toolbar.y);
-        let search_box = abs(search_node, toolbar.x, toolbar.y);
-        let subtoolbar = abs(subtoolbar_node, main_col.x, main_col.y);
-        let workspace = abs(workspace_node, main_col.x, main_col.y);
-        let panes_rect = abs(panes_container, workspace.x, workspace.y);
-        let pane_primary = abs(pane_primary_node, panes_rect.x, panes_rect.y);
-        let split_divider = divider_node.map(|n| abs(n, panes_rect.x, panes_rect.y));
-        let pane_secondary = pane_secondary_node.map(|n| abs(n, panes_rect.x, panes_rect.y));
-        let preview_pane = preview_node.map(|n| abs(n, workspace.x, workspace.y));
-        let status_bar = abs(status_node, main_col.x, main_col.y);
+        let sidebar = abs(sidebar_node, 0.0, 0.0)?;
+        let main_col = abs(main_col_node, 0.0, 0.0)?;
+        let tab_bar = abs(tab_bar_node, main_col.x, main_col.y)?;
+        let tab_strip = abs(tab_strip_node, tab_bar.x, tab_bar.y)?;
+        let win_controls = abs(win_controls_node, tab_bar.x, tab_bar.y)?;
+        let toolbar = abs(toolbar_node, main_col.x, main_col.y)?;
+        let nav_btns = abs(nav_btns_node, toolbar.x, toolbar.y)?;
+        let address_bar = abs(address_node, toolbar.x, toolbar.y)?;
+        let search_box = abs(search_node, toolbar.x, toolbar.y)?;
+        let subtoolbar = abs(subtoolbar_node, main_col.x, main_col.y)?;
+        let workspace = abs(workspace_node, main_col.x, main_col.y)?;
+        let panes_rect = abs(panes_container, workspace.x, workspace.y)?;
+        let pane_primary = abs(pane_primary_node, panes_rect.x, panes_rect.y)?;
+        let split_divider = match divider_node {
+            Some(n) => Some(abs(n, panes_rect.x, panes_rect.y)?),
+            None => None,
+        };
+        let pane_secondary = match pane_secondary_node {
+            Some(n) => Some(abs(n, panes_rect.x, panes_rect.y)?),
+            None => None,
+        };
+        let preview_pane = match preview_node {
+            Some(n) => Some(abs(n, workspace.x, workspace.y)?),
+            None => None,
+        };
+        let status_bar = abs(status_node, main_col.x, main_col.y)?;
 
-        ShellLayout {
+        Some(ShellLayout {
             window: Rect::new(0.0, 0.0, win_w, win_h),
             sidebar,
             main_col,
@@ -387,6 +440,6 @@ impl ShellLayoutEngine {
             pane_secondary,
             preview_pane,
             status_bar,
-        }
+        })
     }
 }

@@ -6,13 +6,13 @@ pub mod shell_verbs;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use parking_lot::RwLock;
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH, PROPERTYKEY, SIZE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, FreeLibrary, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH, PROPERTYKEY, SIZE, WAIT_OBJECT_0};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::Graphics::Gdi::HBITMAP;
@@ -34,8 +34,8 @@ use windows::Win32::Storage::FileSystem::{
     ReadDirectoryChangesW, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
-    STGM,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    IPersistFile, STGM,
 };
 use windows::Win32::System::IO::GetOverlappedResult;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -44,6 +44,22 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW,
 };
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects};
+
+pub(crate) struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+pub(crate) fn init_sta() -> ComGuard {
+    unsafe { ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()) }
+}
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_NetworkFolder, FOLDERID_RecycleBinFolder, IEnumShellItems, IShellItem,
@@ -710,9 +726,14 @@ impl TagStore {
             out.push('\n');
         }
         drop(guard);
-        let tmp = self.db_path.with_extension("tsv.tmp");
-        if std::fs::write(&tmp, out).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.db_path);
+        let mut tmp_os = self.db_path.as_os_str().to_os_string();
+        tmp_os.push(format!(".{}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp_os);
+        if std::fs::write(&tmp, out.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, &self.db_path).is_err() {
+                let _ = std::fs::write(&self.db_path, out.as_bytes());
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 }
@@ -1121,7 +1142,7 @@ impl FsEngine {
                     let max_results = if multi_root { 400 } else { 200 };
                     let idx_snap = pc_index.read().clone();
 
-                    if parsed.contains.is_none() {
+                    if parsed.contains.is_none() && parsed.tag_filter.is_none() {
                         if let Some(ref idx) = idx_snap {
                             let mut idx_hits = idx.query(
                                 &search_roots,
@@ -1223,6 +1244,115 @@ impl FsEngine {
             let tags = tags.clone();
             let scan_gen = scan_gen.clone();
             let preview_gen = preview_gen.clone();
+            let (slow_tx, slow_rx) = unbounded::<FsCommand>();
+            let hash_active = Arc::new(AtomicUsize::new(0));
+            {
+                let evt_tx = evt_tx.clone();
+                let tags = tags.clone();
+                let scan_gen = scan_gen.clone();
+                thread::spawn(move || {
+                    let _com = init_sta();
+                    while let Ok(cmd) = slow_rx.recv() {
+                        match cmd {
+                            FsCommand::HydrateCloudFile { path } => {
+                                let refresh_dir = path.parent().map(|p| p.to_path_buf());
+                                let message = match ops::hydrate_cloud_file(&path) {
+                                    Ok(()) => format!(
+                                        "Downloaded {}",
+                                        path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                                    ),
+                                    Err(e) => e,
+                                };
+                                let _ = evt_tx.send(FsEvent::OpToast {
+                                    message,
+                                    refresh_dir,
+                                    select_path: Some(path),
+                                });
+                                post_wake();
+                            }
+                            FsCommand::LoadNetwork {
+                                pane_id,
+                                gen_id,
+                                container,
+                            } => {
+                                let pane_slot = pane_id.min(1);
+                                if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
+                                    continue;
+                                }
+                                let entries = enumerate_network_resources(container.as_deref());
+                                if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                    let _ = evt_tx.send(FsEvent::NetworkLoaded {
+                                        pane_id,
+                                        gen_id,
+                                        container: container.clone(),
+                                        entries: entries.clone(),
+                                    });
+                                    post_wake();
+                                }
+                                if container.is_none() && scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                    let evt_tx_bg = evt_tx.clone();
+                                    let scan_gen_bg = scan_gen.clone();
+                                    thread::spawn(move || {
+                                        let _com_bg = init_sta();
+                                        let mut full = entries;
+                                        let mut seen: HashSet<String> = full
+                                            .iter()
+                                            .map(|e| e.display_rel.to_ascii_lowercase())
+                                            .collect();
+                                        collect_shell_network_devices(&mut seen, &mut full);
+                                        if scan_gen_bg[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                            let _ = evt_tx_bg.send(FsEvent::NetworkLoaded {
+                                                pane_id,
+                                                gen_id,
+                                                container: None,
+                                                entries: full,
+                                            });
+                                            post_wake();
+                                        }
+                                    });
+                                }
+                            }
+                            FsCommand::LoadHome {
+                                pane_id,
+                                gen_id,
+                                places,
+                            } => {
+                                let pane_slot = pane_id.min(1);
+                                if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
+                                    continue;
+                                }
+                                let drives = enumerate_drives();
+                                let recent = scan_recent_files(&places, &tags);
+                                if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                    let _ = evt_tx.send(FsEvent::HomeLoaded {
+                                        pane_id,
+                                        gen_id,
+                                        drives,
+                                        recent,
+                                    });
+                                    post_wake();
+                                }
+                            }
+                            FsCommand::LoadRecycleBin { pane_id, gen_id } => {
+                                let pane_slot = pane_id.min(1);
+                                if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
+                                    continue;
+                                }
+                                let entries = enumerate_recycle_bin();
+                                if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                    let _ = evt_tx.send(FsEvent::RecycleBinLoaded {
+                                        pane_id,
+                                        gen_id,
+                                        entries,
+                                    });
+                                    post_wake();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
             thread::spawn(move || {
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
@@ -1261,29 +1391,18 @@ impl FsEngine {
                             }
                         }
                         FsCommand::ComputeHash { path } => {
-                            let evt_tx = evt_tx.clone();
-                            thread::spawn(move || {
-                                if let Ok(sha256) = hash::sha256_file(&path) {
-                                    let _ = evt_tx.send(FsEvent::HashComputed { path, sha256 });
-                                    post_wake();
-                                }
-                            });
-                        }
-                        FsCommand::HydrateCloudFile { path } => {
-                            let refresh_dir = path.parent().map(|p| p.to_path_buf());
-                            let message = match ops::hydrate_cloud_file(&path) {
-                                Ok(()) => format!(
-                                    "Downloaded {}",
-                                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
-                                ),
-                                Err(e) => e,
-                            };
-                            let _ = evt_tx.send(FsEvent::OpToast {
-                                message,
-                                refresh_dir,
-                                select_path: Some(path),
-                            });
-                            post_wake();
+                            if hash_active.load(Ordering::Acquire) < 4 {
+                                hash_active.fetch_add(1, Ordering::AcqRel);
+                                let evt_tx = evt_tx.clone();
+                                let hash_active = hash_active.clone();
+                                thread::spawn(move || {
+                                    if let Ok(sha256) = hash::sha256_file(&path) {
+                                        let _ = evt_tx.send(FsEvent::HashComputed { path, sha256 });
+                                        post_wake();
+                                    }
+                                    hash_active.fetch_sub(1, Ordering::AcqRel);
+                                });
+                            }
                         }
                         FsCommand::EjectDrive { path } => {
                             let evt_tx_bg = evt_tx.clone();
@@ -1298,82 +1417,11 @@ impl FsEngine {
                                 wake_bg();
                             });
                         }
-                        FsCommand::LoadNetwork {
-                            pane_id,
-                            gen_id,
-                            container,
-                        } => {
-                            let pane_slot = pane_id.min(1);
-                            if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
-                                continue;
-                            }
-                            let entries = enumerate_network_resources(container.as_deref());
-                            if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
-                                let _ = evt_tx.send(FsEvent::NetworkLoaded {
-                                    pane_id,
-                                    gen_id,
-                                    container: container.clone(),
-                                    entries: entries.clone(),
-                                });
-                                post_wake();
-                            }
-                            if container.is_none() && scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
-                                let evt_tx_bg = evt_tx.clone();
-                                let scan_gen_bg = scan_gen.clone();
-                                thread::spawn(move || {
-                                    let mut full = entries;
-                                    let mut seen: HashSet<String> = full
-                                        .iter()
-                                        .map(|e| e.display_rel.to_ascii_lowercase())
-                                        .collect();
-                                    collect_shell_network_devices(&mut seen, &mut full);
-                                    if scan_gen_bg[pane_slot].load(Ordering::Relaxed) == gen_id {
-                                        let _ = evt_tx_bg.send(FsEvent::NetworkLoaded {
-                                            pane_id,
-                                            gen_id,
-                                            container: None,
-                                            entries: full,
-                                        });
-                                        post_wake();
-                                    }
-                                });
-                            }
-                        }
-                        FsCommand::LoadHome {
-                            pane_id,
-                            gen_id,
-                            places,
-                        } => {
-                            let pane_slot = pane_id.min(1);
-                            if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
-                                continue;
-                            }
-                            let drives = enumerate_drives();
-                            let recent = scan_recent_files(&places, &tags);
-                            if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
-                                let _ = evt_tx.send(FsEvent::HomeLoaded {
-                                    pane_id,
-                                    gen_id,
-                                    drives,
-                                    recent,
-                                });
-                                post_wake();
-                            }
-                        }
-                        FsCommand::LoadRecycleBin { pane_id, gen_id } => {
-                            let pane_slot = pane_id.min(1);
-                            if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
-                                continue;
-                            }
-                            let entries = enumerate_recycle_bin();
-                            if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
-                                let _ = evt_tx.send(FsEvent::RecycleBinLoaded {
-                                    pane_id,
-                                    gen_id,
-                                    entries,
-                                });
-                                post_wake();
-                            }
+                        other @ (FsCommand::HydrateCloudFile { .. }
+                        | FsCommand::LoadNetwork { .. }
+                        | FsCommand::LoadHome { .. }
+                        | FsCommand::LoadRecycleBin { .. }) => {
+                            let _ = slow_tx.send(other);
                         }
                     }
                 }
@@ -1384,9 +1432,7 @@ impl FsEngine {
             let icon_rx = icon_rx.clone();
             let evt_tx = evt_tx.clone();
             thread::spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                }
+                let _com = init_sta();
                 if let Some(h) = extract_folder_hicon(48, false) {
                     unsafe {
                         let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h);
@@ -2229,6 +2275,7 @@ fn read_google_drive_account_meta() -> (Option<String>, Option<u64>, Option<u64>
             GetProcAddress(lib, windows::core::s!("sqlite3_finalize")),
             GetProcAddress(lib, windows::core::s!("sqlite3_close")),
         ) else {
+            let _ = FreeLibrary(lib);
             return None;
         };
         Some(SqliteApi {
@@ -3027,9 +3074,7 @@ fn format_recent_location(path: &Path, home: &Path) -> String {
 }
 
 fn scan_recent_files(places: &KnownPlaces, tags: &TagStore) -> Vec<FileEntry> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _com = init_sta();
     let now = now_unix_secs();
     let mut out: Vec<FileEntry> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -3169,8 +3214,8 @@ const PKEY_DATE_DELETED: PROPERTYKEY = PROPERTYKEY {
 };
 
 pub fn enumerate_recycle_bin() -> Vec<FileEntry> {
+    let _com = init_sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(rb_item): Result<IShellItem, _> =
             SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
         else {
@@ -3813,7 +3858,7 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, evt_tx: Sender<FsEvent>) {
             if dir_handle == INVALID_HANDLE_VALUE {
                 continue;
             }
-            let Ok(io_event) = CreateEventW(None, true, false, w!("")) else {
+            let Ok(io_event) = CreateEventW(None, true, false, None) else {
                 let _ = CloseHandle(dir_handle);
                 continue;
             };
@@ -3856,9 +3901,13 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, evt_tx: Sender<FsEvent>) {
                     let wait = WaitForMultipleObjects(&handles, false, 180);
                     if wait == WAIT_OBJECT_0 {
                         let mut bytes = 0u32;
-                        if GetOverlappedResult(dir_handle, &overlapped, &mut bytes, false).is_ok()
-                            && bytes > 0
-                        {
+                        if GetOverlappedResult(dir_handle, &overlapped, &mut bytes, false).is_ok() {
+                            if bytes == 0 {
+                                let _ = evt_tx.send(FsEvent::DirChanged {
+                                    dir: latest.clone(),
+                                });
+                                post_wake();
+                            } else {
                             let buf_len = (bytes as usize).min(buf.len());
                             let mut off = 0usize;
                             let mut relevant = false;
@@ -3901,6 +3950,7 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, evt_tx: Sender<FsEvent>) {
                                     dir: latest.clone(),
                                 });
                                 post_wake();
+                            }
                             }
                         }
                         break;
@@ -3973,8 +4023,8 @@ pub fn enumerate_network_resources(container_unc: Option<&str>) -> Vec<FileEntry
 }
 
 fn collect_shell_network_devices(seen: &mut HashSet<String>, out: &mut Vec<FileEntry>) {
+    let _com = init_sta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(net_item): Result<IShellItem, _> =
             SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)
         else {

@@ -12,7 +12,7 @@ impl Color {
             r: r as f32 / 255.0,
             g: g as f32 / 255.0,
             b: b as f32 / 255.0,
-            a,
+            a: a.clamp(0.0, 1.0),
         }
     }
 
@@ -21,7 +21,10 @@ impl Color {
     }
 
     pub const fn with_alpha(self, a: f32) -> Self {
-        Self { a, ..self }
+        Self {
+            a: a.clamp(0.0, 1.0),
+            ..self
+        }
     }
 }
 
@@ -46,6 +49,7 @@ pub struct Palette {
     pub bg_input: Color,
     pub bg_input_focus: Color,
     pub bg_hover: Color,
+    pub bg_pressed: Color,
     pub bg_nav_active: Color,
     pub bg_selected: Color,
     pub bg_grid_card: Color,
@@ -83,6 +87,7 @@ impl Palette {
             bg_input: Color::rgba(0, 0, 0, 0.045),
             bg_input_focus: Color::rgb(0xff, 0xff, 0xff),
             bg_hover: Color::rgba(0, 0, 0, 0.042),
+            bg_pressed: Color::rgba(0, 0, 0, 0.088),
             bg_nav_active: Color::rgba(0, 0, 0, 0.072),
             bg_selected: Color::rgba(0, 0, 0, 0.085),
             bg_grid_card: Color::rgba(0, 0, 0, 0.025),
@@ -120,6 +125,7 @@ impl Palette {
             bg_input: Color::rgba(255, 255, 255, 0.065),
             bg_input_focus: Color::rgba(255, 255, 255, 0.10),
             bg_hover: Color::rgba(255, 255, 255, 0.055),
+            bg_pressed: Color::rgba(255, 255, 255, 0.115),
             bg_nav_active: Color::rgba(255, 255, 255, 0.095),
             bg_selected: Color::rgba(255, 255, 255, 0.12),
             bg_grid_card: Color::rgba(255, 255, 255, 0.035),
@@ -144,38 +150,34 @@ impl Palette {
     }
 
     pub fn with_selection_accent(mut self, accent: SelectionAccent) -> Self {
-        match accent {
-            SelectionAccent::White => {
-                if self.is_dark {
-                    self.bg_selected = Color::rgba(255, 255, 255, 0.12);
-                    self.bg_grid_selected = Color::rgba(255, 255, 255, 0.12);
-                    self.border_selected = Color::rgba(255, 255, 255, 0.24);
-                    self.border_focus = Color::rgba(255, 255, 255, 0.42);
-                    self.selection_fill = Color::rgba(255, 255, 255, 0.20);
-                } else {
-                    self.bg_selected = Color::rgba(0, 0, 0, 0.085);
-                    self.bg_grid_selected = Color::rgba(0, 0, 0, 0.085);
-                    self.border_selected = Color::rgba(0, 0, 0, 0.20);
-                    self.border_focus = Color::rgba(0, 0, 0, 0.36);
-                    self.selection_fill = Color::rgba(0, 0, 0, 0.14);
-                }
+        let (r, g, b) = accent.rgb();
+        let is_near_white = r >= 235 && g >= 235 && b >= 235;
+        if matches!(accent, SelectionAccent::White) || (!self.is_dark && is_near_white) {
+            if self.is_dark {
+                self.bg_selected = Color::rgba(255, 255, 255, 0.12);
+                self.bg_grid_selected = Color::rgba(255, 255, 255, 0.12);
+                self.border_selected = Color::rgba(255, 255, 255, 0.24);
+                self.border_focus = Color::rgba(255, 255, 255, 0.42);
+                self.selection_fill = Color::rgba(255, 255, 255, 0.20);
+            } else {
+                self.bg_selected = Color::rgba(0, 0, 0, 0.085);
+                self.bg_grid_selected = Color::rgba(0, 0, 0, 0.085);
+                self.border_selected = Color::rgba(0, 0, 0, 0.20);
+                self.border_focus = Color::rgba(0, 0, 0, 0.36);
+                self.selection_fill = Color::rgba(0, 0, 0, 0.14);
             }
-            _ => {
-                let (r, g, b) = accent.rgb();
-                if self.is_dark {
-                    self.bg_selected = Color::rgba(r, g, b, 0.22);
-                    self.bg_grid_selected = Color::rgba(r, g, b, 0.20);
-                    self.border_selected = Color::rgba(r, g, b, 0.46);
-                    self.border_focus = Color::rgba(r, g, b, 0.72);
-                    self.selection_fill = Color::rgba(r, g, b, 0.28);
-                } else {
-                    self.bg_selected = Color::rgba(r, g, b, 0.14);
-                    self.bg_grid_selected = Color::rgba(r, g, b, 0.13);
-                    self.border_selected = Color::rgba(r, g, b, 0.38);
-                    self.border_focus = Color::rgba(r, g, b, 0.65);
-                    self.selection_fill = Color::rgba(r, g, b, 0.22);
-                }
-            }
+        } else if self.is_dark {
+            self.bg_selected = Color::rgba(r, g, b, 0.22);
+            self.bg_grid_selected = Color::rgba(r, g, b, 0.20);
+            self.border_selected = Color::rgba(r, g, b, 0.46);
+            self.border_focus = Color::rgba(r, g, b, 0.72);
+            self.selection_fill = Color::rgba(r, g, b, 0.28);
+        } else {
+            self.bg_selected = Color::rgba(r, g, b, 0.14);
+            self.bg_grid_selected = Color::rgba(r, g, b, 0.13);
+            self.border_selected = Color::rgba(r, g, b, 0.38);
+            self.border_focus = Color::rgba(r, g, b, 0.65);
+            self.selection_fill = Color::rgba(r, g, b, 0.22);
         }
         self
     }
@@ -218,10 +220,10 @@ impl SelectionAccent {
     }
 
     pub fn swatch_color(self, is_dark: bool) -> Color {
-        if matches!(self, Self::White) && !is_dark {
+        let (r, g, b) = self.rgb();
+        if !is_dark && (matches!(self, Self::White) || (r >= 235 && g >= 235 && b >= 235)) {
             Color::rgb(0x3f, 0x3f, 0x46)
         } else {
-            let (r, g, b) = self.rgb();
             Color::rgb(r, g, b)
         }
     }
@@ -373,6 +375,8 @@ pub struct AppSettings {
     pub show_sidebar_drive_storage: bool,
     pub open_tabs_in_dual_pane: bool,
     pub ctx_open_in_new_pane: bool,
+    pub replace_win_e: bool,
+    pub setup_prompted: bool,
     pub hidden_qa_paths: Vec<std::path::PathBuf>,
     pub pinned_qa_paths: Vec<std::path::PathBuf>,
     pub hidden_recent_paths: Vec<std::path::PathBuf>,
@@ -398,6 +402,8 @@ impl Default for AppSettings {
             show_sidebar_drive_storage: false,
             open_tabs_in_dual_pane: false,
             ctx_open_in_new_pane: true,
+            replace_win_e: false,
+            setup_prompted: false,
             hidden_qa_paths: Vec::new(),
             pinned_qa_paths: Vec::new(),
             hidden_recent_paths: Vec::new(),
@@ -423,9 +429,26 @@ impl AppSettings {
         let Ok(content) = std::fs::read_to_string(Self::path()) else {
             return s;
         };
+        let push_unique_path = |list: &mut Vec<std::path::PathBuf>, raw: &str| {
+            let trimmed_cr = raw.trim_end_matches('\r');
+            if trimmed_cr.is_empty() {
+                return;
+            }
+            let pb = std::path::PathBuf::from(trimmed_cr);
+            if !list.contains(&pb) {
+                list.push(pb);
+            }
+        };
+        let push_unique_str = |list: &mut Vec<String>, raw: &str| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !list.iter().any(|x| x == trimmed) {
+                list.push(trimmed.to_string());
+            }
+        };
         for line in content.lines() {
             if let Some((k, v)) = line.split_once('=') {
-                let val = v.trim();
+                let raw_val = v.trim_end_matches('\r');
+                let val = raw_val.trim();
                 match k.trim() {
                     "selection_accent" => s.selection_accent = SelectionAccent::parse(val),
                     "icon_style" => s.icon_style = IconStyle::parse(val),
@@ -440,13 +463,15 @@ impl AppSettings {
                     "show_sidebar_drive_storage" => s.show_sidebar_drive_storage = val == "1",
                     "open_tabs_in_dual_pane" => s.open_tabs_in_dual_pane = val == "1",
                     "ctx_open_in_new_pane" => s.ctx_open_in_new_pane = val != "0",
-                    "hidden_qa_path" if !val.is_empty() => s.hidden_qa_paths.push(std::path::PathBuf::from(val)),
-                    "pinned_qa_path" if !val.is_empty() => s.pinned_qa_paths.push(std::path::PathBuf::from(val)),
-                    "hidden_recent_path" if !val.is_empty() => s.hidden_recent_paths.push(std::path::PathBuf::from(val)),
-                    "hidden_sidebar_id" if !val.is_empty() => s.hidden_sidebar_ids.push(val.to_string()),
-                    "pinned_sidebar_path" if !val.is_empty() => s.pinned_sidebar_paths.push(std::path::PathBuf::from(val)),
-                    "saved_network" if !val.is_empty() => s.saved_network_locations.push(val.to_string()),
-                    "last_location" if !val.is_empty() => s.last_location = val.to_string(),
+                    "replace_win_e" => s.replace_win_e = val == "1",
+                    "setup_prompted" => s.setup_prompted = val == "1",
+                    "hidden_qa_path" => push_unique_path(&mut s.hidden_qa_paths, raw_val),
+                    "pinned_qa_path" => push_unique_path(&mut s.pinned_qa_paths, raw_val),
+                    "hidden_recent_path" => push_unique_path(&mut s.hidden_recent_paths, raw_val),
+                    "hidden_sidebar_id" => push_unique_str(&mut s.hidden_sidebar_ids, val),
+                    "pinned_sidebar_path" => push_unique_path(&mut s.pinned_sidebar_paths, raw_val),
+                    "saved_network" => push_unique_str(&mut s.saved_network_locations, val),
+                    "last_location" if !raw_val.is_empty() => s.last_location = raw_val.to_string(),
                     _ => {}
                 }
             }
@@ -455,69 +480,74 @@ impl AppSettings {
     }
 
     pub fn save(&self) {
+        use std::fmt::Write;
         let p = Self::path();
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let mut body = format!(
-            "selection_accent={}\nicon_style={}\nicon_size={}\nrow_density={}\nshow_thumbnails={}\nshow_hidden={}\nshow_extensions={}\nshow_file_sizes={}\nshow_folder_sizes={}\nshow_tags={}\nshow_sidebar_drive_storage={}\nopen_tabs_in_dual_pane={}\nctx_open_in_new_pane={}\n",
-            self.selection_accent.serialize(),
-            self.icon_style.serialize(),
-            self.icon_size.serialize(),
-            self.row_density.serialize(),
-            if self.show_thumbnails { 1 } else { 0 },
-            if self.show_hidden { 1 } else { 0 },
-            if self.show_extensions { 1 } else { 0 },
-            if self.show_file_sizes { 1 } else { 0 },
-            if self.show_folder_sizes { 1 } else { 0 },
-            if self.show_tags { 1 } else { 0 },
-            if self.show_sidebar_drive_storage { 1 } else { 0 },
-            if self.open_tabs_in_dual_pane { 1 } else { 0 },
-            if self.ctx_open_in_new_pane { 1 } else { 0 },
-        );
-        let sanitize = |s: &str| -> String {
-            if s.contains(['\r', '\n']) {
-                s.replace(['\r', '\n'], "")
-            } else {
-                s.to_string()
+        let mut body = String::with_capacity(1024);
+        let _ = writeln!(body, "selection_accent={}", self.selection_accent.serialize());
+        let _ = writeln!(body, "icon_style={}", self.icon_style.serialize());
+        let _ = writeln!(body, "icon_size={}", self.icon_size.serialize());
+        let _ = writeln!(body, "row_density={}", self.row_density.serialize());
+        let _ = writeln!(body, "show_thumbnails={}", u8::from(self.show_thumbnails));
+        let _ = writeln!(body, "show_hidden={}", u8::from(self.show_hidden));
+        let _ = writeln!(body, "show_extensions={}", u8::from(self.show_extensions));
+        let _ = writeln!(body, "show_file_sizes={}", u8::from(self.show_file_sizes));
+        let _ = writeln!(body, "show_folder_sizes={}", u8::from(self.show_folder_sizes));
+        let _ = writeln!(body, "show_tags={}", u8::from(self.show_tags));
+        let _ = writeln!(body, "show_sidebar_drive_storage={}", u8::from(self.show_sidebar_drive_storage));
+        let _ = writeln!(body, "open_tabs_in_dual_pane={}", u8::from(self.open_tabs_in_dual_pane));
+        let _ = writeln!(body, "ctx_open_in_new_pane={}", u8::from(self.ctx_open_in_new_pane));
+        let _ = writeln!(body, "replace_win_e={}", u8::from(self.replace_win_e));
+        let _ = writeln!(body, "setup_prompted={}", u8::from(self.setup_prompted));
+        let write_sanitized = |out: &mut String, key: &str, val: &str| {
+            let _ = write!(out, "{key}=");
+            for ch in val.chars() {
+                if ch != '\r' && ch != '\n' {
+                    out.push(ch);
+                }
             }
+            out.push('\n');
         };
-        for p in &self.hidden_qa_paths {
-            let s = p.to_string_lossy();
-            body.push_str(&format!("hidden_qa_path={}\n", sanitize(&s)));
+        for item in &self.hidden_qa_paths {
+            write_sanitized(&mut body, "hidden_qa_path", &item.to_string_lossy());
         }
-        for p in &self.pinned_qa_paths {
-            let s = p.to_string_lossy();
-            body.push_str(&format!("pinned_qa_path={}\n", sanitize(&s)));
+        for item in &self.pinned_qa_paths {
+            write_sanitized(&mut body, "pinned_qa_path", &item.to_string_lossy());
         }
-        for p in &self.hidden_recent_paths {
-            let s = p.to_string_lossy();
-            body.push_str(&format!("hidden_recent_path={}\n", sanitize(&s)));
+        for item in &self.hidden_recent_paths {
+            write_sanitized(&mut body, "hidden_recent_path", &item.to_string_lossy());
         }
         for id in &self.hidden_sidebar_ids {
-            body.push_str(&format!("hidden_sidebar_id={}\n", sanitize(id)));
+            write_sanitized(&mut body, "hidden_sidebar_id", id);
         }
-        for p in &self.pinned_sidebar_paths {
-            let s = p.to_string_lossy();
-            body.push_str(&format!("pinned_sidebar_path={}\n", sanitize(&s)));
+        for item in &self.pinned_sidebar_paths {
+            write_sanitized(&mut body, "pinned_sidebar_path", &item.to_string_lossy());
         }
         for net in &self.saved_network_locations {
-            body.push_str(&format!("saved_network={}\n", sanitize(net)));
+            write_sanitized(&mut body, "saved_network", net);
         }
         if !self.last_location.is_empty() {
-            body.push_str(&format!("last_location={}\n", sanitize(&self.last_location)));
+            write_sanitized(&mut body, "last_location", &self.last_location);
         }
         let tmp = p.with_extension("ini.tmp");
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
+        if std::fs::write(&tmp, &body).is_ok() {
+            if std::fs::rename(&tmp, &p).is_err() {
+                let _ = std::fs::write(&p, &body);
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 }
 
 pub const ACCENT_RED: Color = Color::rgb(0xef, 0x44, 0x44);
 pub const ACCENT_RED_BG: Color = Color::rgba(239, 68, 68, 0.15);
+pub const ACCENT_RED_PRESSED: Color = Color::rgba(239, 68, 68, 0.28);
 pub const ACCENT_AMBER: Color = Color::rgb(0xd9, 0x77, 0x06);
+pub const ACCENT_AMBER_BG: Color = Color::rgba(217, 119, 6, 0.16);
 pub const ACCENT_GREEN: Color = Color::rgb(0x16, 0xa3, 0x4a);
+pub const ACCENT_GREEN_BG: Color = Color::rgba(22, 163, 74, 0.16);
 pub const ACCENT_CYAN: Color = Color::rgb(0x02, 0x84, 0xc7);
 pub const ACCENT_PURPLE: Color = Color::rgb(0x93, 0x33, 0xea);
 
