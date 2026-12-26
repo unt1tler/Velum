@@ -4167,7 +4167,8 @@ fn draw_preview_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palet
             .map(|(_, _, lines)| lines.clone());
         match diff_lines {
             Some(lines) if !lines.is_empty() => {
-                let info_reserve = if app.show_tags { 142.0 } else { 112.0 };
+                let extra_hash = if e.is_dir { 0.0 } else { 24.0 };
+                let info_reserve = (if app.show_tags { 142.0 } else { 112.0 }) + extra_hash;
                 let avail_h = (rect.y + rect.h - y - info_reserve).clamp(84.0, 420.0);
                 let total_h = zed_diff_height(&lines, true);
                 let box_h = total_h.min(avail_h).max(60.0);
@@ -4230,7 +4231,8 @@ fn draw_preview_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palet
         Some(QuickPreviewData::Text { lines, .. }) => {
             let line_count = lines.len();
             let total_h = line_count.max(2) as f32 * 15.5 + 20.0;
-            let info_reserve = if app.show_tags { 142.0 } else { 112.0 };
+            let extra_hash = if e.is_dir { 0.0 } else { 24.0 };
+            let info_reserve = (if app.show_tags { 142.0 } else { 112.0 }) + extra_hash;
             let max_box_h = (rect.y + rect.h - y - info_reserve).clamp(80.0, 260.0);
             let box_h = total_h.min(max_box_h).max(52.0);
             let max_sc = (total_h - box_h).max(0.0);
@@ -4420,6 +4422,41 @@ fn draw_preview_info_block(
         gfx.draw_text(k, Rect::new(row_r.x, row_r.y, 72.0, row_r.h), FontKey::Ui115, pal.text_dim, TextAlign::Left);
         gfx.draw_text(&v, Rect::new(row_r.x + 74.0, row_r.y, (row_r.w - 74.0).max(40.0), row_r.h), FontKey::Ui115, pal.text_secondary, TextAlign::Right);
         *y += 21.0;
+    }
+
+    if !e.is_dir {
+        let row_r = Rect::new(rect.x + pad, *y, inner_w, 22.0);
+        gfx.draw_text("SHA-256", Rect::new(row_r.x, row_r.y, 72.0, row_r.h), FontKey::Ui115, pal.text_dim, TextAlign::Left);
+        if let Some(hash) = app.preview.sha256.get(&e.path).cloned() {
+            let short = if hash.len() > 14 {
+                format!("{}...{}", &hash[..8], &hash[hash.len() - 4..])
+            } else {
+                hash.clone()
+            };
+            let tw = gfx.measure_text(&short, FontKey::Mono11);
+            let pill_w = (tw + 26.0).min((row_r.w - 76.0).max(64.0));
+            let pill = Rect::new(row_r.x + row_r.w - pill_w, row_r.y + 1.0, pill_w, 20.0);
+            let hov = ui_hovered(app, pill);
+            let press = ui_pressed(app, pill);
+            if let Some(bg) = interactive_bg(hov, press, false, false, pal) {
+                gfx.fill_rounded_rect(pill, 4.0, bg);
+            }
+            let col = if hov || press { pal.text_primary } else { pal.text_secondary };
+            gfx.draw_text(&short, Rect::new(pill.x + 6.0, pill.y, (pill.w - 22.0).max(20.0), pill.h), FontKey::Mono11, col, TextAlign::Left);
+            gfx.draw_text(theme::icons::COPY, Rect::new(pill.x + pill.w - 18.0, pill.y, 14.0, pill.h), FontKey::Icon10, pal.text_muted, TextAlign::Center);
+            push_hit(app, pill, HitAction::PreviewCopyHash(hash), CursorKind::Pointer, Some("Copy full SHA-256"));
+        } else {
+            let pill_w = 64.0;
+            let pill = Rect::new(row_r.x + row_r.w - pill_w, row_r.y + 1.0, pill_w, 20.0);
+            let hov = ui_hovered(app, pill);
+            let press = ui_pressed(app, pill);
+            let bg = interactive_bg(hov, press, false, false, pal).unwrap_or(pal.bg_grid_card);
+            gfx.fill_rounded_rect(pill, 4.0, bg);
+            gfx.stroke_rounded_rect(pill, 4.0, pal.border_subtle, 1.0);
+            gfx.draw_text("Compute", pill, FontKey::Ui11, if hov || press { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+            push_hit(app, pill, HitAction::PreviewComputeHash(e.path.clone()), CursorKind::Pointer, Some("Compute SHA-256 checksum"));
+        }
+        *y += 23.0;
     }
 
     if app.show_tags {
@@ -4769,6 +4806,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                 MenuEntry::Row(MenuRow { dot: Some(app.show_extensions), icon: Some(theme::icons::RENAME), icon_bmp: None, icon_color: None, label: "File name extensions".into(), right: "", action: HitAction::MenuToggleExtensions, danger: false }),
                 MenuEntry::Row(MenuRow { dot: Some(app.show_hidden), icon: Some(theme::icons::MORE), icon_bmp: None, icon_color: None, label: "Hidden items".into(), right: "Ctrl+H", action: HitAction::MenuToggleHidden, danger: false }),
                 MenuEntry::Row(MenuRow { dot: Some(app.show_file_sizes), icon: Some(theme::icons::DOCUMENT), icon_bmp: None, icon_color: None, label: "File sizes".into(), right: "", action: HitAction::MenuToggleFileSizes, danger: false }),
+                MenuEntry::Row(MenuRow { dot: Some(app.show_folder_sizes), icon: Some(theme::icons::FOLDER), icon_bmp: None, icon_color: None, label: "Folder sizes".into(), right: "", action: HitAction::MenuToggleFolderSizes, danger: false }),
                 MenuEntry::Row(MenuRow { dot: Some(app.show_tags), icon: Some(theme::icons::TAG), icon_bmp: None, icon_color: None, label: "Color tags".into(), right: "", action: HitAction::MenuToggleTags, danger: false }),
                 MenuEntry::Row(MenuRow { dot: Some(p.group_by == GroupBy::Date), icon: Some(theme::icons::SORT), icon_bmp: None, icon_color: None, label: "Group by date".into(), right: "", action: HitAction::MenuGroupByDate, danger: false }),
                 MenuEntry::Sep,

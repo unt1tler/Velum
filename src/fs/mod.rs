@@ -1920,7 +1920,7 @@ pub const SUPPORTED_CLOUD_PROVIDERS: &[CloudProviderSpec] = &[
     CloudProviderSpec { name: "Proton Drive", info_url: "https://proton.me/drive/download" },
     CloudProviderSpec { name: "MagentaCLOUD", info_url: "https://cloud.telekom-dienste.de/software-apps" },
     CloudProviderSpec { name: "Sync.com", info_url: "https://www.sync.com/install/" },
-    CloudProviderSpec { name: "OX Drive", info_url: "https://files.community/docs/features/cloud-drives" },
+    CloudProviderSpec { name: "OX Drive", info_url: "https://www.open-xchange.com/products/ox-drive" },
 ];
 
 fn is_onedrive_installed() -> bool {

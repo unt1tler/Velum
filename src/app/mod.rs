@@ -3418,7 +3418,7 @@ impl VelumApp {
                     self.show_toast_kind(ToastKind::Error, format!("Failed to open settings: {e}"));
                 }
             }
-            PaletteCmd::OpenHelpDocs => ops::open_url("https://files.community/docs"),
+            PaletteCmd::OpenHelpDocs => ops::open_url("https://github.com/unt1tler/Velum"),
             PaletteCmd::NewTab => self.handle_hit_action(HitAction::TabNew, win, Modifiers::default(), MouseButton::Left),
             PaletteCmd::CloseTab => {
                 let id = self.active_tab_id;
@@ -8066,13 +8066,7 @@ impl VelumApp {
                     self.search_input.focus(true);
                     return;
                 }
-                VK_L => {
-                    let s = self.active_pane().dir.to_string_lossy().to_string();
-                    self.path_input.set_text(s, true);
-                    self.path_input.focus(true);
-                    self.focus = FocusField::PathInput;
-                    return;
-                }
+                VK_L => return self.execute_palette_cmd(PaletteCmd::EditPath, win),
                 VK_N if mods.shift => return self.create_new_item(true, "New folder", "", ""),
                 VK_M if mods.shift => return self.toggle_mica_theme(win),
                 VK_T => return self.handle_hit_action(HitAction::TabNew, win, mods, MouseButton::Left),
@@ -8149,13 +8143,7 @@ impl VelumApp {
                     }
                     return;
                 }
-                VK_D => {
-                    let s = self.active_pane().dir.to_string_lossy().to_string();
-                    self.path_input.set_text(s, true);
-                    self.path_input.focus(true);
-                    self.focus = FocusField::PathInput;
-                    return;
-                }
+                VK_D => return self.execute_palette_cmd(PaletteCmd::EditPath, win),
                 _ => {}
             }
         }
@@ -8178,7 +8166,7 @@ impl VelumApp {
                 self.relayout(win);
                 self.trigger_preview_for_selection();
             }
-            VK_F1 => ops::open_url("https://files.community/docs"),
+            VK_F1 => ops::open_url("https://github.com/unt1tler/Velum"),
             VK_F2 => self.begin_rename(),
             VK_F3 => {
                 self.focus = FocusField::SearchInput;
