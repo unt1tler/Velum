@@ -918,6 +918,11 @@ pub enum FsEvent {
         dir: PathBuf,
         entries: Vec<FileEntry>,
     },
+    ExtractDirLoaded {
+        gen_id: u64,
+        dir: PathBuf,
+        entries: Vec<FileEntry>,
+    },
     SearchResults {
         pane_id: usize,
         gen_id: u64,
@@ -1035,6 +1040,11 @@ pub enum FsCommand {
         dir: PathBuf,
         show_hidden: bool,
     },
+    LoadExtractDir {
+        gen_id: u64,
+        dir: PathBuf,
+        show_hidden: bool,
+    },
     Search {
         pane_id: usize,
         gen_id: u64,
@@ -1121,6 +1131,7 @@ pub struct FsEngine {
     pub rx: Receiver<FsEvent>,
     pub tags: Arc<TagStore>,
     pub scan_gen: Arc<[AtomicU64; 2]>,
+    pub extract_gen: Arc<AtomicU64>,
     pub search_gen: Arc<AtomicU64>,
     pub preview_gen: Arc<AtomicU64>,
     pub folder_size_gen: Arc<AtomicU64>,
@@ -1146,6 +1157,7 @@ impl FsEngine {
 
         let tags = TagStore::load();
         let scan_gen = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let extract_gen = Arc::new(AtomicU64::new(0));
         let search_gen = Arc::new(AtomicU64::new(0));
         let preview_gen = Arc::new(AtomicU64::new(0));
         let folder_size_gen = Arc::new(AtomicU64::new(0));
@@ -1314,6 +1326,7 @@ impl FsEngine {
             let evt_tx = evt_tx.clone();
             let tags = tags.clone();
             let scan_gen = scan_gen.clone();
+            let extract_gen = extract_gen.clone();
             let preview_gen = preview_gen.clone();
             let (slow_tx, slow_rx) = unbounded::<FsCommand>();
             let hash_active = Arc::new(AtomicUsize::new(0));
@@ -1652,6 +1665,37 @@ impl FsEngine {
                                 entries,
                             });
                             post_wake();
+                        }
+                        FsCommand::LoadExtractDir {
+                            gen_id,
+                            dir,
+                            show_hidden,
+                        } => {
+                            if extract_gen.load(Ordering::Relaxed) != gen_id {
+                                continue;
+                            }
+                            let mut entries = scan_directory_raw(&dir, show_hidden);
+                            entries.sort_by(|a, b| {
+                                b.is_dir.cmp(&a.is_dir).then_with(|| {
+                                    let ab = a.name.as_bytes();
+                                    let bb = b.name.as_bytes();
+                                    for i in 0..ab.len().min(bb.len()) {
+                                        let o = ab[i].to_ascii_lowercase().cmp(&bb[i].to_ascii_lowercase());
+                                        if o != std::cmp::Ordering::Equal {
+                                            return o;
+                                        }
+                                    }
+                                    ab.len().cmp(&bb.len())
+                                })
+                            });
+                            if extract_gen.load(Ordering::Relaxed) == gen_id {
+                                let _ = evt_tx.send(FsEvent::ExtractDirLoaded {
+                                    gen_id,
+                                    dir,
+                                    entries,
+                                });
+                                post_wake();
+                            }
                         }
                         FsCommand::Search { .. } | FsCommand::WatchDir { .. } | FsCommand::LoadIcon { .. } => {}
                         FsCommand::LoadPreview {
@@ -2056,6 +2100,7 @@ impl FsEngine {
             rx: evt_rx,
             tags,
             scan_gen,
+            extract_gen,
             search_gen,
             preview_gen,
             folder_size_gen,
@@ -2079,6 +2124,16 @@ impl FsEngine {
         let _ = self.watch_tx.send(dir.clone());
         let _ = self.tx.send(FsCommand::LoadDir {
             pane_id,
+            gen_id,
+            dir,
+            show_hidden,
+        });
+        gen_id
+    }
+
+    pub fn request_extract_dir(&self, dir: PathBuf, show_hidden: bool) -> u64 {
+        let gen_id = self.extract_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.tx.send(FsCommand::LoadExtractDir {
             gen_id,
             dir,
             show_hidden,

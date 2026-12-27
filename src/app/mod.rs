@@ -3452,6 +3452,46 @@ impl VelumApp {
         }
     }
 
+    fn navigate_extract_modal_dir(&mut self, next_dir: PathBuf, push_history: bool, sync_dest: bool) {
+        let show_hidden = self.show_hidden;
+        let gen_id = self.fs.request_extract_dir(next_dir.clone(), show_hidden);
+        if let Some(ActiveModal::ExtractTo {
+            ref mut browse_dir,
+            ref mut entries,
+            ref mut selected_idx,
+            ref mut back_stack,
+            ref mut dest_input,
+            ref mut new_folder_input,
+            ref mut scroll_y,
+            ref mut target_scroll_y,
+            ref mut max_scroll,
+            ref mut load_gen,
+            ref mut loading,
+            ..
+        }) = self.active_modal
+        {
+            if push_history && *browse_dir != next_dir {
+                back_stack.push(browse_dir.clone());
+                if back_stack.len() > 32 {
+                    back_stack.remove(0);
+                }
+            }
+            *browse_dir = next_dir.clone();
+            entries.clear();
+            *selected_idx = None;
+            *new_folder_input = None;
+            *scroll_y = 0.0;
+            *target_scroll_y = 0.0;
+            *max_scroll = 0.0;
+            *load_gen = gen_id;
+            *loading = true;
+            if sync_dest {
+                dest_input.set_text(next_dir.to_string_lossy().as_ref(), false);
+            }
+            dest_input.focus(false);
+        }
+    }
+
     fn start_extract(&mut self, target: PathBuf, mode: crate::fs::archive::ExtractMode, custom_dest: Option<PathBuf>, open_after: bool) {
         let name = target
             .file_name()
@@ -4382,6 +4422,10 @@ impl VelumApp {
                         Some(ActiveModal::Settings { scroll_y, .. }) => scroll_y,
                         _ => 0.0,
                     },
+                    ScrollTarget::ExtractModal => match self.active_modal {
+                        Some(ActiveModal::ExtractTo { scroll_y, .. }) => scroll_y,
+                        _ => 0.0,
+                    },
                 };
                 let track_span = if is_horiz { track_rect.w } else { track_rect.h };
                 let track_start = if is_horiz { track_rect.x } else { track_rect.y };
@@ -5105,9 +5149,20 @@ impl VelumApp {
                 let mut dest_input = TextInput::new("Destination folder path...");
                 dest_input.set_text(default_dest.to_string_lossy().as_ref(), false);
                 dest_input.focus(false);
+                let load_gen = self.fs.request_extract_dir(init_dir.clone(), self.show_hidden);
                 self.active_modal = Some(ActiveModal::ExtractTo {
                     archive: target,
+                    browse_dir: init_dir,
+                    entries: Vec::new(),
+                    selected_idx: None,
+                    back_stack: Vec::new(),
                     dest_input,
+                    new_folder_input: None,
+                    scroll_y: 0.0,
+                    target_scroll_y: 0.0,
+                    max_scroll: 0.0,
+                    load_gen,
+                    loading: true,
                     open_after: false,
                 });
                 self.focus = FocusField::Modal;
@@ -6087,30 +6142,130 @@ impl VelumApp {
                     self.navigate_ftp(pane_id, loc, false);
                 }
             }
-            HitAction::ExtractModalBrowse => {
-                let seed = if let Some(ActiveModal::ExtractTo { ref dest_input, ref archive, .. }) = self.active_modal {
-                    let typed = PathBuf::from(dest_input.text.trim());
-                    if typed.is_dir() {
-                        Some(typed)
-                    } else if let Some(p) = typed.parent().filter(|p| p.is_dir()) {
-                        Some(p.to_path_buf())
-                    } else {
-                        archive.parent().map(|p| p.to_path_buf())
-                    }
+            HitAction::ExtractModalBack => {
+                let prev = if let Some(ActiveModal::ExtractTo { ref mut back_stack, .. }) = self.active_modal {
+                    back_stack.pop()
                 } else {
                     None
                 };
-                if let Some(picked) = ops::pick_folder_dialog(self.hwnd, seed.as_deref(), "Select destination folder") {
-                    if let Some(ActiveModal::ExtractTo { ref mut dest_input, .. }) = self.active_modal {
-                        dest_input.set_text(picked.to_string_lossy().as_ref(), false);
+                if let Some(dir) = prev {
+                    self.navigate_extract_modal_dir(dir, false, true);
+                }
+            }
+            HitAction::ExtractModalUp => {
+                let parent = if let Some(ActiveModal::ExtractTo { ref browse_dir, .. }) = self.active_modal {
+                    browse_dir.parent().map(|p| p.to_path_buf())
+                } else {
+                    None
+                };
+                if let Some(dir) = parent {
+                    self.navigate_extract_modal_dir(dir, true, true);
+                }
+            }
+            HitAction::ExtractModalNavigate(path) => {
+                self.navigate_extract_modal_dir(path, true, true);
+            }
+            HitAction::ExtractModalSelectEntry(idx) => {
+                if let Some(ActiveModal::ExtractTo {
+                    ref entries,
+                    ref mut selected_idx,
+                    ref mut dest_input,
+                    ref mut new_folder_input,
+                    ..
+                }) = self.active_modal
+                {
+                    if let Some(entry) = entries.get(idx) {
+                        *selected_idx = Some(idx);
+                        *new_folder_input = None;
+                        if entry.is_dir {
+                            dest_input.set_text(entry.path.to_string_lossy().as_ref(), false);
+                        }
                         dest_input.focus(false);
                     }
                 }
             }
-            HitAction::ExtractModalPreset(path) => {
-                if let Some(ActiveModal::ExtractTo { ref mut dest_input, .. }) = self.active_modal {
-                    dest_input.set_text(path.to_string_lossy().as_ref(), false);
+            HitAction::ExtractModalNewFolderStart => {
+                if let Some(ActiveModal::ExtractTo {
+                    ref mut new_folder_input,
+                    ref mut dest_input,
+                    ref mut scroll_y,
+                    ref mut target_scroll_y,
+                    ..
+                }) = self.active_modal
+                {
+                    dest_input.blur();
+                    let mut inp = TextInput::new("New folder name");
+                    inp.set_text("New folder", true);
+                    inp.focus(true);
+                    *new_folder_input = Some(inp);
+                    *scroll_y = 0.0;
+                    *target_scroll_y = 0.0;
+                }
+            }
+            HitAction::ExtractModalNewFolderCancel => {
+                if let Some(ActiveModal::ExtractTo { ref mut new_folder_input, ref mut dest_input, .. }) = self.active_modal {
+                    *new_folder_input = None;
                     dest_input.focus(false);
+                }
+            }
+            HitAction::ExtractModalNewFolderCreate => {
+                let creation = if let Some(ActiveModal::ExtractTo {
+                    ref browse_dir,
+                    ref mut new_folder_input,
+                    ref mut dest_input,
+                    ..
+                }) = self.active_modal
+                {
+                    let name = new_folder_input
+                        .as_ref()
+                        .map(|i| i.text.trim().to_string())
+                        .unwrap_or_default();
+                    if name.is_empty() {
+                        *new_folder_input = None;
+                        dest_input.focus(false);
+                        None
+                    } else {
+                        let target = browse_dir.join(&name);
+                        Some((browse_dir.clone(), target))
+                    }
+                } else {
+                    None
+                };
+                if let Some((parent, target)) = creation {
+                    match std::fs::create_dir_all(&target) {
+                        Ok(()) => {
+                            if let Some(ActiveModal::ExtractTo { ref mut dest_input, ref mut new_folder_input, .. }) = self.active_modal {
+                                *new_folder_input = None;
+                                dest_input.set_text(target.to_string_lossy().as_ref(), false);
+                                dest_input.focus(false);
+                            }
+                            self.navigate_extract_modal_dir(parent, false, false);
+                        }
+                        Err(e) => {
+                            self.show_toast_kind(ToastKind::Error, format!("Cannot create folder: {e}"));
+                        }
+                    }
+                }
+            }
+            HitAction::ExtractModalFocusDest => {
+                let mouse_x = self.mouse_x;
+                let dest_hit = self
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| matches!(h.action, HitAction::ExtractModalFocusDest))
+                    .map(|h| h.rect);
+                if let Some(ActiveModal::ExtractTo {
+                    ref mut dest_input,
+                    ref mut new_folder_input,
+                    ..
+                }) = self.active_modal
+                {
+                    *new_folder_input = None;
+                    dest_input.focused = true;
+                    if let (Some(gfx), Some(r)) = (&self.gfx, dest_hit) {
+                        dest_input.on_mouse_down(gfx, FontKey::Mono115, r.inset(11.0, 0.0), mouse_x, Modifiers::default());
+                    }
                 }
             }
             HitAction::ExtractModalToggleOpenAfter => {
@@ -6119,17 +6274,24 @@ impl VelumApp {
                 }
             }
             HitAction::ExtractModalSubmit => {
-                if let Some(ActiveModal::ExtractTo { archive, mut dest_input, open_after }) = self.active_modal.take() {
+                let mut err_toast = false;
+                let mut submitted = None;
+                if let Some(ActiveModal::ExtractTo { ref archive, ref mut dest_input, open_after, .. }) = self.active_modal {
                     let trimmed = dest_input.text.trim().to_string();
                     if trimmed.is_empty() {
                         dest_input.focus(false);
-                        self.active_modal = Some(ActiveModal::ExtractTo { archive, dest_input, open_after });
-                        self.focus = FocusField::Modal;
-                        self.show_toast_kind(ToastKind::Error, "Enter a destination folder");
+                        err_toast = true;
                     } else {
-                        self.focus = FocusField::Pane(self.active_pane_idx);
-                        self.start_extract(archive, crate::fs::archive::ExtractMode::Here, Some(PathBuf::from(trimmed)), open_after);
+                        submitted = Some((archive.clone(), PathBuf::from(trimmed), open_after));
                     }
+                }
+                if err_toast {
+                    self.focus = FocusField::Modal;
+                    self.show_toast_kind(ToastKind::Error, "Enter a destination folder");
+                } else if let Some((archive, dest, open_after)) = submitted {
+                    self.active_modal = None;
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                    self.start_extract(archive, crate::fs::archive::ExtractMode::Here, Some(dest), open_after);
                 }
             }
             HitAction::CloudOpenDownload(idx) => {
@@ -6162,6 +6324,28 @@ impl VelumApp {
         }
         while let Ok(evt) = self.fs.rx.try_recv() {
             match evt {
+                FsEvent::ExtractDirLoaded { gen_id, dir, entries } => {
+                    let preload_list: Vec<FileEntry> = entries.iter().take(24).cloned().collect();
+                    if let Some(ActiveModal::ExtractTo {
+                        browse_dir: ref mut bdir,
+                        entries: ref mut modal_entries,
+                        load_gen,
+                        loading: ref mut modal_loading,
+                        selected_idx: ref mut sel_idx,
+                        ..
+                    }) = self.active_modal
+                    {
+                        if load_gen == gen_id {
+                            *bdir = dir;
+                            *modal_entries = entries;
+                            *modal_loading = false;
+                            *sel_idx = None;
+                        }
+                    }
+                    for entry in &preload_list {
+                        self.queue_entry_icon(entry, 48);
+                    }
+                }
                 FsEvent::DirLoaded { pane_id, gen_id, dir, entries } => {
                     if let Some(pane) = self.panes.get_mut(pane_id) {
                         if pane.scan_gen == gen_id && !pane.is_search_mode {
@@ -6781,13 +6965,17 @@ impl VelumApp {
             self.preview.pdf_scroll_y = self.preview.pdf_target_scroll_y;
         }
 
-        if let Some(ActiveModal::Settings { ref mut scroll_y, target_scroll_y, .. }) = self.active_modal {
-            if (*scroll_y - target_scroll_y).abs() > 0.25 {
-                *scroll_y += (target_scroll_y - *scroll_y) * k_scroll;
-                self.scroll_active_at = Some(now);
-            } else {
-                *scroll_y = target_scroll_y;
+        match self.active_modal {
+            Some(ActiveModal::Settings { ref mut scroll_y, target_scroll_y, .. })
+            | Some(ActiveModal::ExtractTo { ref mut scroll_y, target_scroll_y, .. }) => {
+                if (*scroll_y - target_scroll_y).abs() > 0.25 {
+                    *scroll_y += (target_scroll_y - *scroll_y) * k_scroll;
+                    self.scroll_active_at = Some(now);
+                } else {
+                    *scroll_y = target_scroll_y;
+                }
             }
+            _ => {}
         }
 
         for p in &mut self.panes {
@@ -6927,6 +7115,17 @@ impl VelumApp {
             }
             ScrollTarget::SettingsModal => {
                 if let Some(ActiveModal::Settings {
+                    ref mut scroll_y,
+                    ref mut target_scroll_y,
+                    ..
+                }) = self.active_modal
+                {
+                    *scroll_y = next;
+                    *target_scroll_y = next;
+                }
+            }
+            ScrollTarget::ExtractModal => {
+                if let Some(ActiveModal::ExtractTo {
                     ref mut scroll_y,
                     ref mut target_scroll_y,
                     ..
@@ -7360,6 +7559,7 @@ impl WindowHandler for VelumApp {
         let st = matches!(
             self.active_modal,
             Some(ActiveModal::Settings { scroll_y, target_scroll_y, .. })
+            | Some(ActiveModal::ExtractTo { scroll_y, target_scroll_y, .. })
                 if (scroll_y - target_scroll_y).abs() > 0.25
         );
         let sc = self.panes.iter().any(|p| {
@@ -7984,6 +8184,16 @@ impl WindowHandler for VelumApp {
                                 self.active_pane_idx = pane_id;
                                 self.navigate_to(pane_id, path, true);
                             }
+                            HitAction::ExtractModalSelectEntry(idx) => {
+                                let open_dir = if let Some(ActiveModal::ExtractTo { ref entries, .. }) = self.active_modal {
+                                    entries.get(idx).filter(|e| e.is_dir).map(|e| e.path.clone())
+                                } else {
+                                    None
+                                };
+                                if let Some(dir) = open_dir {
+                                    self.navigate_extract_modal_dir(dir, true, true);
+                                }
+                            }
                             HitAction::ToggleDateGroup { .. }
                             | HitAction::HomeToggleSection(_)
                             | HitAction::SidebarToggle
@@ -8000,7 +8210,6 @@ impl WindowHandler for VelumApp {
                             | HitAction::GitUnstagePaths(_)
                             | HitAction::GitCommitToggleStageAll
                             | HitAction::ExtractModalToggleOpenAfter
-                            | HitAction::ExtractModalPreset(_)
                             | HitAction::PreviewToggleDiff(_)
                             | HitAction::SettingsSelectAccent(_)
                             | HitAction::SettingsSetIconStyle(_)
@@ -8145,6 +8354,11 @@ impl WindowHandler for VelumApp {
                 if let Some(ref mut modal) = self.active_modal {
                     match modal {
                         ActiveModal::Settings {
+                            target_scroll_y,
+                            max_scroll,
+                            ..
+                        }
+                        | ActiveModal::ExtractTo {
                             target_scroll_y,
                             max_scroll,
                             ..
@@ -8399,6 +8613,13 @@ impl VelumApp {
 
         if self.focus == FocusField::Modal {
             if vk == VK_ESCAPE {
+                if let Some(ActiveModal::ExtractTo { ref mut new_folder_input, ref mut dest_input, .. }) = self.active_modal {
+                    if new_folder_input.is_some() {
+                        *new_folder_input = None;
+                        dest_input.focus(false);
+                        return;
+                    }
+                }
                 if matches!(self.active_modal, Some(ActiveModal::InitialSetup)) {
                     self.settings.setup_prompted = true;
                     self.settings.save();
@@ -8539,7 +8760,23 @@ impl VelumApp {
                     input.on_key_down(vk, mods);
                     return;
                 }
-                Some(ActiveModal::ExtractTo { ref mut dest_input, .. }) => {
+                Some(ActiveModal::ExtractTo { ref mut dest_input, ref mut new_folder_input, .. }) => {
+                    if let Some(ref mut nf) = *new_folder_input {
+                        if vk == VK_RETURN {
+                            self.handle_hit_action(HitAction::ExtractModalNewFolderCreate, win, mods, MouseButton::Left);
+                            return;
+                        }
+                        nf.on_key_down(vk, mods);
+                        return;
+                    }
+                    if mods.alt && vk == VK_LEFT {
+                        self.handle_hit_action(HitAction::ExtractModalBack, win, mods, MouseButton::Left);
+                        return;
+                    }
+                    if mods.alt && vk == VK_UP {
+                        self.handle_hit_action(HitAction::ExtractModalUp, win, mods, MouseButton::Left);
+                        return;
+                    }
                     if vk == VK_RETURN {
                         self.handle_hit_action(HitAction::ExtractModalSubmit, win, mods, MouseButton::Left);
                         return;
@@ -8946,8 +9183,12 @@ impl VelumApp {
                 Some(ActiveModal::GitCreateBranch { ref mut input, .. }) => {
                     input.on_char(ch, mods);
                 }
-                Some(ActiveModal::ExtractTo { ref mut dest_input, .. }) => {
-                    dest_input.on_char(ch, mods);
+                Some(ActiveModal::ExtractTo { ref mut dest_input, ref mut new_folder_input, .. }) => {
+                    if let Some(ref mut nf) = *new_folder_input {
+                        nf.on_char(ch, mods);
+                    } else {
+                        dest_input.on_char(ch, mods);
+                    }
                 }
                 Some(ActiveModal::Settings { ref mut custom_hex_input, .. }) => {
                     custom_hex_input.on_char(ch, mods);

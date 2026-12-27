@@ -145,6 +145,7 @@ pub enum ScrollTarget {
     GitCommitDiff(usize),
     GitWorkingDiff(usize),
     SettingsModal,
+    ExtractModal,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -559,7 +560,17 @@ pub enum ActiveModal {
     },
     ExtractTo {
         archive: PathBuf,
+        browse_dir: PathBuf,
+        entries: Vec<FileEntry>,
+        selected_idx: Option<usize>,
+        back_stack: Vec<PathBuf>,
         dest_input: TextInput,
+        new_folder_input: Option<TextInput>,
+        scroll_y: f32,
+        target_scroll_y: f32,
+        max_scroll: f32,
+        load_gen: u64,
+        loading: bool,
         open_after: bool,
     },
     Settings {
@@ -799,8 +810,14 @@ pub enum HitAction {
     FtpConnectSubmit,
     FtpAuthField(usize),
     FtpAuthSubmit,
-    ExtractModalBrowse,
-    ExtractModalPreset(PathBuf),
+    ExtractModalBack,
+    ExtractModalUp,
+    ExtractModalNavigate(PathBuf),
+    ExtractModalSelectEntry(usize),
+    ExtractModalNewFolderStart,
+    ExtractModalNewFolderCancel,
+    ExtractModalNewFolderCreate,
+    ExtractModalFocusDest,
     ExtractModalToggleOpenAfter,
     ExtractModalSubmit,
     CloudOpenDownload(usize),
