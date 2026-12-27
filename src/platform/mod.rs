@@ -60,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
     KillTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
     SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE,
     WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
@@ -366,7 +366,7 @@ impl Window {
         unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }
 
-    pub fn show_spotlight_centered(&self, dip_w: f32, dip_h: f32) {
+    pub fn position_spotlight_hidden(&self, dip_w: f32, dip_h: f32) {
         unsafe {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -392,43 +392,16 @@ impl Window {
                 y,
                 px_w,
                 px_h,
-                SWP_SHOWWINDOW,
+                SWP_NOACTIVATE,
             );
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(Some(self.hwnd));
         }
     }
 
-    pub fn resize_spotlight(&self, dip_w: f32, dip_h: f32) {
-        let rc = self.window_rect_px();
-        let cur_w = (rc.right - rc.left).max(1);
-        let scale = self.dpi / 96.0;
-        let px_w = (dip_w * scale).round() as i32;
-        let px_h = (dip_h * scale).round() as i32;
-        let new_x = rc.left + (cur_w - px_w) / 2;
-        let pt = POINT { x: rc.left + cur_w / 2, y: rc.top + 10 };
+    pub fn reveal_spotlight(&self) {
         unsafe {
-            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let work = if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                mi.rcWork
-            } else {
-                RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
-            };
-            let clamped_x = new_x.clamp(work.left + 8, (work.right - px_w - 8).max(work.left + 8));
-            let clamped_y = rc.top.clamp(work.top + 8, (work.bottom - px_h - 8).max(work.top + 8));
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                clamped_x,
-                clamped_y,
-                px_w,
-                px_h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
         }
     }
 

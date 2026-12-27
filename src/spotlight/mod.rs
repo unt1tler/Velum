@@ -52,6 +52,8 @@ const CARD_PAD_X: f32 = 6.0;
 const CARD_INNER_PAD_Y: f32 = 6.0;
 const MAX_BODY_H: f32 = 380.0;
 const FOOTER_H: f32 = 38.0;
+const CANVAS_W: f32 = PREVIEW_W;
+const CANVAS_H: f32 = HEADER_H + MAX_BODY_H + FOOTER_H;
 
 fn result_group_name(category: &'static str) -> &'static str {
     match category {
@@ -636,22 +638,17 @@ impl SpotlightApp {
     }
 
     fn target_window_size(&self) -> (f32, f32) {
-        let has_rows = !self.results.is_empty();
-        let expanded = has_rows && self.is_preview_layout_open();
-        let inner_w = if expanded { PREVIEW_W } else { BASE_W };
-        let raw = self.body_raw_height();
-        let inner_h = if expanded { raw.max(356.0) } else { raw };
-        (inner_w + SHELL_PAD * 2.0, inner_h + SHELL_PAD * 2.0)
+        (CANVAS_W + SHELL_PAD * 2.0, CANVAS_H + SHELL_PAD * 2.0)
     }
 
     fn set_preview_open(&mut self, win: &Window, open: bool) {
         self.show_preview = open;
         self.preview_target = if open { 1.0 } else { 0.0 };
-        if (self.preview_anim - self.preview_target).abs() > 0.005 {
+        if (self.preview_anim - self.preview_target).abs() > 0.004 {
             self.last_anim_at = Instant::now();
         }
         self.refresh_preview_cache();
-        self.sync_window_size(win);
+        win.request_paint();
     }
 
     fn body_view_height(&self) -> f32 {
@@ -672,18 +669,6 @@ impl SpotlightApp {
             } else if bot_y + CARD_INNER_PAD_Y > self.target_scroll_y + view_h {
                 self.target_scroll_y = (bot_y + CARD_INNER_PAD_Y - view_h).clamp(0.0, max_scroll);
                 self.scroll_y = self.target_scroll_y;
-            }
-        }
-    }
-
-    fn sync_window_size(&mut self, win: &Window) {
-        let next = self.target_window_size();
-        if (next.0.round() - self.visible_size.0.round()).abs() >= 1.0
-            || (next.1.round() - self.visible_size.1.round()).abs() >= 1.0
-        {
-            self.visible_size = next;
-            if win.is_visible() {
-                win.resize_spotlight(next.0, next.1);
             }
         }
     }
@@ -716,8 +701,9 @@ impl SpotlightApp {
         self.actions_menu = None;
         let (w, h) = self.target_window_size();
         self.visible_size = (w, h);
-        win.show_spotlight_centered(w, h);
+        win.position_spotlight_hidden(w, h);
         self.render(win);
+        win.reveal_spotlight();
     }
 
     fn hide_bar(&mut self, win: &Window) {
@@ -739,12 +725,6 @@ impl SpotlightApp {
         self.shell_output = None;
         self.actions_menu = None;
         win.hide_window();
-        let idle_w = BASE_W + SHELL_PAD * 2.0;
-        let idle_h = HEADER_H + SHELL_PAD * 2.0;
-        if (self.visible_size.0 - idle_w).abs() > 0.5 || (self.visible_size.1 - idle_h).abs() > 0.5 {
-            self.visible_size = (idle_w, idle_h);
-            win.resize_spotlight(idle_w, idle_h);
-        }
     }
 
     fn rebuild_results(&mut self, win: &Window) {
@@ -764,7 +744,7 @@ impl SpotlightApp {
             self.preview_anim = 0.0;
             self.preview_target = 0.0;
             self.preview_cache = None;
-            self.sync_window_size(win);
+            win.request_paint();
             return;
         }
 
@@ -1096,7 +1076,7 @@ impl SpotlightApp {
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
         self.refresh_preview_cache();
-        self.sync_window_size(win);
+        win.request_paint();
     }
 
     fn refresh_preview_cache(&mut self) {
@@ -1510,7 +1490,6 @@ impl SpotlightApp {
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
         self.hovered_row = None;
-        self.sync_window_size(win);
         win.request_paint();
     }
 
@@ -1523,7 +1502,6 @@ impl SpotlightApp {
             self.hovered_row = None;
             self.ensure_selected_visible();
             self.refresh_preview_cache();
-            self.sync_window_size(win);
             win.request_paint();
         }
     }
@@ -2265,14 +2243,10 @@ impl WindowHandler for SpotlightApp {
                     self.preview_anim += pdiff * k;
                     if (self.preview_target - self.preview_anim).abs() <= 0.004 {
                         self.preview_anim = self.preview_target;
-                        if self.preview_anim <= 0.001 {
-                            self.sync_window_size(win);
-                        }
                     }
                     need_paint = true;
                 } else if (self.preview_anim - self.preview_target).abs() > 0.0001 {
                     self.preview_anim = self.preview_target;
-                    self.sync_window_size(win);
                     need_paint = true;
                 }
                 if let Some(ts) = self.scroll_active_at {
