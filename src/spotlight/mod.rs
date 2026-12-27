@@ -1387,6 +1387,9 @@ impl SpotlightApp {
             }
         }
 
+        gfx.mask_rounded_corners(panel_r, PANEL_RADIUS, card_bg);
+        gfx.stroke_rounded_rect(panel_r, PANEL_RADIUS, pal.border_subtle, 1.0);
+
         let fy = oy + h - FOOTER_H;
         if !self.index_complete && has_rows {
             gfx.draw_text(

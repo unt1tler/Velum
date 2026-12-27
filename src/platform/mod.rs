@@ -12,9 +12,10 @@ use windows::Win32::Foundation::{
     LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMWCP_DONOTROUND,
-    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE,
+    DWMSBT_TABBEDWINDOW, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
@@ -291,6 +292,13 @@ impl Window {
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 &val as *const i32 as *const _,
                 std::mem::size_of::<i32>() as u32,
+            );
+            let ncrp = DWMNCRP_DISABLED;
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &ncrp as *const _ as *const _,
+                std::mem::size_of_val(&ncrp) as u32,
             );
             let corner = DWMWCP_DONOTROUND;
             let _ = DwmSetWindowAttribute(
@@ -695,6 +703,13 @@ fn run_window<H: WindowHandler + 'static>(
             std::mem::size_of_val(&backdrop) as u32,
         );
         if is_spotlight {
+            let ncrp = DWMNCRP_DISABLED;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &ncrp as *const _ as *const _,
+                std::mem::size_of_val(&ncrp) as u32,
+            );
             let no_border: u32 = 0xFFFF_FFFE;
             let _ = DwmSetWindowAttribute(
                 hwnd,
