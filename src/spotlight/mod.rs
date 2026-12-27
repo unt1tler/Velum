@@ -35,14 +35,81 @@ use eval::{
     url_encode,
 };
 
-const BASE_W: f32 = 640.0;
-const PREVIEW_W: f32 = 900.0;
+const BASE_W: f32 = 600.0;
+const PREVIEW_W: f32 = 860.0;
 const HEADER_H: f32 = 52.0;
 const ROW_H: f32 = 44.0;
-const CARD_PAD_X: f32 = 8.0;
+const ROW_GAP: f32 = 2.0;
+const GROUP_HDR_H: f32 = 24.0;
+const GROUP_DIV_H: f32 = 11.0;
+const CARD_PAD_X: f32 = 6.0;
 const CARD_INNER_PAD_Y: f32 = 6.0;
-const FOOTER_H: f32 = 40.0;
-const MAX_VIS_ROWS: usize = 8;
+const MAX_BODY_H: f32 = 380.0;
+const FOOTER_H: f32 = 38.0;
+
+fn result_group_name(category: &'static str) -> &'static str {
+    match category {
+        "Application" => "Applications",
+        "Command" => "Commands",
+        "File" | "Folder" => "Files",
+        _ => category,
+    }
+}
+
+enum LayoutSlot {
+    Divider { y: f32 },
+    Header { y: f32, label: &'static str },
+    Item { y: f32, idx: usize },
+}
+
+struct SpotlightLayout {
+    slots: Vec<LayoutSlot>,
+    item_bounds: Vec<(f32, f32)>,
+    total_h: f32,
+}
+
+fn build_spotlight_layout(results: &[SpotlightResult]) -> SpotlightLayout {
+    let mut slots = Vec::with_capacity(results.len() + 8);
+    let mut item_bounds = Vec::with_capacity(results.len());
+    if results.is_empty() {
+        return SpotlightLayout {
+            slots,
+            item_bounds,
+            total_h: 0.0,
+        };
+    }
+
+    let mut y = CARD_INNER_PAD_Y;
+    let mut prev_group: Option<&'static str> = None;
+    for (idx, item) in results.iter().enumerate() {
+        let grp = result_group_name(item.category);
+        let top_bound;
+        if prev_group != Some(grp) {
+            if prev_group.is_some() {
+                slots.push(LayoutSlot::Divider { y });
+                y += GROUP_DIV_H;
+            }
+            top_bound = y;
+            slots.push(LayoutSlot::Header { y, label: grp });
+            y += GROUP_HDR_H;
+            prev_group = Some(grp);
+        } else {
+            top_bound = y;
+        }
+        slots.push(LayoutSlot::Item { y, idx });
+        y += ROW_H;
+        item_bounds.push((top_bound, y));
+        if idx + 1 < results.len() && result_group_name(results[idx + 1].category) == grp {
+            y += ROW_GAP;
+        }
+    }
+    let total_h = y + CARD_INNER_PAD_Y;
+    SpotlightLayout {
+        slots,
+        item_bounds,
+        total_h,
+    }
+}
 
 #[derive(Clone)]
 enum ResultAction {
@@ -141,7 +208,7 @@ pub struct SpotlightApp {
     input: TextInput,
     results: Vec<SpotlightResult>,
     selected_idx: usize,
-    scroll_offset: usize,
+    scroll_y: f32,
     show_preview: bool,
     visible_size: (f32, f32),
     hovered_row: Option<usize>,
@@ -299,7 +366,7 @@ impl SpotlightApp {
             input,
             results: Vec::new(),
             selected_idx: 0,
-            scroll_offset: 0,
+            scroll_y: 0.0,
             show_preview: false,
             visible_size: (BASE_W, HEADER_H),
             hovered_row: None,
@@ -411,11 +478,33 @@ impl SpotlightApp {
                 HEADER_H + 64.0 + FOOTER_H
             }
         } else {
-            let vis = self.results.len().min(MAX_VIS_ROWS) as f32;
-            let raw = HEADER_H + vis * ROW_H + CARD_INNER_PAD_Y * 2.0 + FOOTER_H;
+            let layout = build_spotlight_layout(&self.results);
+            let body_h = layout.total_h.min(MAX_BODY_H);
+            let raw = HEADER_H + body_h + FOOTER_H;
             if self.show_preview { raw.max(320.0) } else { raw }
         };
         (w, h)
+    }
+
+    fn body_view_height(&self) -> f32 {
+        (self.visible_size.1 - HEADER_H - FOOTER_H).max(32.0)
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        let layout = build_spotlight_layout(&self.results);
+        let view_h = layout.total_h.min(MAX_BODY_H).max(self.body_view_height());
+        let max_scroll = (layout.total_h - view_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+        if let Some(&(top_y, bot_y)) = layout.item_bounds.get(self.selected_idx) {
+            if top_y - CARD_INNER_PAD_Y < self.scroll_y {
+                self.scroll_y = (top_y - CARD_INNER_PAD_Y).clamp(0.0, max_scroll);
+            } else if bot_y + CARD_INNER_PAD_Y > self.scroll_y + view_h {
+                self.scroll_y = (bot_y + CARD_INNER_PAD_Y - view_h).clamp(0.0, max_scroll);
+            }
+            if max_scroll > 0.5 {
+                self.scroll_active_at = Some(Instant::now());
+            }
+        }
     }
 
     fn sync_window_size(&mut self, win: &Window) {
@@ -439,7 +528,7 @@ impl SpotlightApp {
         self.input.focus(false);
         self.results.clear();
         self.selected_idx = 0;
-        self.scroll_offset = 0;
+        self.scroll_y = 0.0;
         self.scroll_active_at = None;
         self.show_preview = false;
         self.preview_cache = None;
@@ -469,7 +558,7 @@ impl SpotlightApp {
             self.cached_file_hits.clear();
             self.results = out;
             self.selected_idx = 0;
-            self.scroll_offset = 0;
+            self.scroll_y = 0.0;
             self.preview_cache = None;
             self.sync_window_size(win);
             return;
@@ -505,7 +594,7 @@ impl SpotlightApp {
             out.push(SpotlightResult {
                 title: format!("Open {url}"),
                 subtitle: "Open URL in default browser".into(),
-                category: "Web",
+                category: "Link",
                 icon_glyph: theme::icons::GLOBE,
                 vector_icon: ResultVectorIcon::None,
                 icon_key: None,
@@ -764,7 +853,7 @@ impl SpotlightApp {
 
         self.results = out;
         self.selected_idx = 0;
-        self.scroll_offset = 0;
+        self.scroll_y = 0.0;
         self.refresh_preview_cache();
         self.sync_window_size(win);
     }
@@ -1019,17 +1108,18 @@ impl SpotlightApp {
             (w - CARD_PAD_X * 2.0).max(80.0),
             (h - HEADER_H - FOOTER_H).max(32.0),
         );
-        gfx.fill_rounded_rect(panel_r, 8.0, panel_bg);
-        gfx.stroke_rounded_rect(panel_r, 8.0, pal.border_subtle, 1.0);
+        gfx.fill_rounded_rect(panel_r, 10.0, panel_bg);
+        gfx.stroke_rounded_rect(panel_r, 10.0, pal.border_subtle, 1.0);
 
         let list_x = panel_r.x;
         let list_w = if self.show_preview && has_rows {
-            (panel_r.w - 300.0).max(310.0)
+            (panel_r.w - 300.0).max(290.0)
         } else {
             panel_r.w
         };
-        let list_top = panel_r.y + CARD_INNER_PAD_Y;
-        let list_bottom = (panel_r.y + panel_r.h - CARD_INNER_PAD_Y).max(list_top);
+        let list_top = panel_r.y + 1.0;
+        let list_bottom = (panel_r.y + panel_r.h - 1.0).max(list_top);
+        let view_h = (list_bottom - list_top).max(1.0);
 
         if !has_rows {
             gfx.draw_text(
@@ -1040,109 +1130,141 @@ impl SpotlightApp {
                 TextAlign::Center,
             );
         } else {
-            gfx.push_clip(Rect::new(list_x, list_top, list_w, list_bottom - list_top));
-            let vis_count = self.results.len().min(MAX_VIS_ROWS);
-            let start = self.scroll_offset.min(self.results.len().saturating_sub(1));
-            for i in 0..vis_count {
-                let idx = start + i;
-                let Some(item) = self.results.get(idx) else {
-                    break;
-                };
-                let ry = list_top + (i as f32) * ROW_H;
-                let rr = Rect::new(list_x + 6.0, ry, list_w - 12.0, ROW_H - 2.0);
-                let selected = idx == self.selected_idx;
-                let hovered = self.hovered_row == Some(idx);
-                if selected {
-                    gfx.fill_rounded_rect(rr, 7.0, pal.bg_selected);
-                    gfx.stroke_rounded_rect(rr, 7.0, pal.border_selected, 0.8);
-                } else if hovered {
-                    gfx.fill_rounded_rect(rr, 7.0, pal.bg_hover);
-                }
+            let layout = build_spotlight_layout(&self.results);
+            let max_scroll = (layout.total_h - view_h).max(0.0);
+            let scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+            self.scroll_y = scroll_y;
 
-                let icon_box = Rect::new(rr.x + 10.0, rr.y + 9.0, 24.0, 24.0);
-                let icon_col = if selected { pal.text_primary } else { pal.text_secondary };
-                if let Some(ref c) = item.color {
-                    let sw = Color::rgb(c.r, c.g, c.b);
-                    gfx.fill_rounded_rect(Rect::new(icon_box.x + 2.0, icon_box.y + 2.0, 20.0, 20.0), 5.0, sw);
-                    gfx.stroke_rounded_rect(Rect::new(icon_box.x + 2.0, icon_box.y + 2.0, 20.0, 20.0), 5.0, pal.border_subtle, 1.0);
-                } else if item.vector_icon != ResultVectorIcon::None {
-                    match item.vector_icon {
-                        ResultVectorIcon::CurrencyExchange => gfx.draw_currency_exchange_icon(icon_box, icon_col),
-                        ResultVectorIcon::GitHub => gfx.draw_github_icon(icon_box, icon_col),
-                        ResultVectorIcon::YouTube => gfx.draw_youtube_icon(icon_box, icon_col),
-                        ResultVectorIcon::None => {}
+            gfx.push_clip(Rect::new(list_x + 1.0, list_top, list_w - 2.0, view_h));
+            for slot in &layout.slots {
+                match *slot {
+                    LayoutSlot::Divider { y } => {
+                        let sy = list_top + y - scroll_y;
+                        if sy + GROUP_DIV_H < list_top || sy > list_bottom {
+                            continue;
+                        }
+                        let ly = sy + GROUP_DIV_H * 0.5;
+                        gfx.draw_line(list_x + 10.0, ly, list_x + list_w - 10.0, ly, pal.border_subtle, 1.0);
                     }
-                } else if self.settings.icon_style == IconStyle::Windows {
-                    let bmp = item
-                        .icon_key
-                        .as_ref()
-                        .and_then(|k| self.icon_cache.get(k));
-                    if let Some(b) = bmp {
-                        let (bw, bh) = Renderer::bitmap_size(b);
-                        let sc = (20.0 / bw.max(1.0)).min(20.0 / bh.max(1.0));
-                        let dw = bw * sc;
-                        let dh = bh * sc;
-                        gfx.draw_bitmap(
-                            b,
-                            Rect::new(icon_box.x + (24.0 - dw) * 0.5, icon_box.y + (24.0 - dh) * 0.5, dw, dh),
-                            1.0,
-                        );
-                    } else {
+                    LayoutSlot::Header { y, label } => {
+                        let sy = list_top + y - scroll_y;
+                        if sy + GROUP_HDR_H < list_top || sy > list_bottom {
+                            continue;
+                        }
                         gfx.draw_text(
-                            item.icon_glyph,
-                            icon_box,
-                            FontKey::Icon14,
-                            icon_col,
-                            TextAlign::Center,
+                            label,
+                            Rect::new(list_x + 16.0, sy + 2.0, list_w - 32.0, GROUP_HDR_H - 2.0),
+                            FontKey::Ui115,
+                            pal.text_dim,
+                            TextAlign::Left,
                         );
                     }
-                } else {
-                    gfx.draw_text(
-                        item.icon_glyph,
-                        icon_box,
-                        FontKey::Icon14,
-                        icon_col,
-                        TextAlign::Center,
-                    );
+                    LayoutSlot::Item { y, idx } => {
+                        let sy = list_top + y - scroll_y;
+                        if sy + ROW_H < list_top || sy > list_bottom {
+                            continue;
+                        }
+                        let Some(item) = self.results.get(idx) else {
+                            continue;
+                        };
+                        let rr = Rect::new(list_x + 6.0, sy, list_w - 12.0, ROW_H);
+                        let selected = idx == self.selected_idx;
+                        let hovered = self.hovered_row == Some(idx);
+                        if selected {
+                            gfx.fill_rounded_rect(rr, 8.0, pal.bg_selected);
+                            gfx.stroke_rounded_rect(rr, 8.0, pal.border_selected, 0.7);
+                        } else if hovered {
+                            gfx.fill_rounded_rect(rr, 8.0, pal.bg_hover);
+                        }
+
+                        let icon_box = Rect::new(rr.x + 10.0, rr.y + 10.0, 24.0, 24.0);
+                        let icon_col = if selected { pal.text_primary } else { pal.text_secondary };
+                        if let Some(ref c) = item.color {
+                            let sw = Color::rgb(c.r, c.g, c.b);
+                            gfx.fill_rounded_rect(Rect::new(icon_box.x + 2.0, icon_box.y + 2.0, 20.0, 20.0), 5.0, sw);
+                            gfx.stroke_rounded_rect(Rect::new(icon_box.x + 2.0, icon_box.y + 2.0, 20.0, 20.0), 5.0, pal.border_subtle, 1.0);
+                        } else if item.vector_icon != ResultVectorIcon::None {
+                            match item.vector_icon {
+                                ResultVectorIcon::CurrencyExchange => gfx.draw_currency_exchange_icon(icon_box, icon_col),
+                                ResultVectorIcon::GitHub => gfx.draw_github_icon(icon_box, icon_col),
+                                ResultVectorIcon::YouTube => gfx.draw_youtube_icon(icon_box, icon_col),
+                                ResultVectorIcon::None => {}
+                            }
+                        } else if self.settings.icon_style == IconStyle::Windows {
+                            let bmp = item
+                                .icon_key
+                                .as_ref()
+                                .and_then(|k| self.icon_cache.get(k));
+                            if let Some(b) = bmp {
+                                let (bw, bh) = Renderer::bitmap_size(b);
+                                let sc = (20.0 / bw.max(1.0)).min(20.0 / bh.max(1.0));
+                                let dw = bw * sc;
+                                let dh = bh * sc;
+                                gfx.draw_bitmap(
+                                    b,
+                                    Rect::new(icon_box.x + (24.0 - dw) * 0.5, icon_box.y + (24.0 - dh) * 0.5, dw, dh),
+                                    1.0,
+                                );
+                            } else {
+                                gfx.draw_text(
+                                    item.icon_glyph,
+                                    icon_box,
+                                    FontKey::Icon14,
+                                    icon_col,
+                                    TextAlign::Center,
+                                );
+                            }
+                        } else {
+                            gfx.draw_text(
+                                item.icon_glyph,
+                                icon_box,
+                                FontKey::Icon14,
+                                icon_col,
+                                TextAlign::Center,
+                            );
+                        }
+
+                        let cat_w = (gfx.measure_text(item.category, FontKey::Ui11) + 16.0).clamp(48.0, 96.0);
+                        let text_x = rr.x + 44.0;
+                        let text_w = (rr.w - 44.0 - cat_w - 8.0).max(80.0);
+                        gfx.draw_text(
+                            &item.title,
+                            Rect::new(text_x, rr.y + 5.0, text_w, 18.0),
+                            FontKey::Ui125Semi,
+                            if selected { pal.text_primary } else { pal.text_body },
+                            TextAlign::Left,
+                        );
+                        gfx.draw_text(
+                            &item.subtitle,
+                            Rect::new(text_x, rr.y + 23.0, text_w, 15.0),
+                            FontKey::Ui11,
+                            pal.text_muted,
+                            TextAlign::Left,
+                        );
+                        gfx.draw_text(
+                            item.category,
+                            Rect::new(rr.x + rr.w - cat_w - 10.0, rr.y, cat_w, rr.h),
+                            FontKey::Ui11,
+                            pal.text_dim,
+                            TextAlign::Right,
+                        );
+
+                        if sy + ROW_H > list_top + 4.0 && sy < list_bottom - 4.0 {
+                            self.hits.push(HitBox {
+                                rect: rr,
+                                kind: HitKind::Row(idx),
+                                cursor: CursorKind::Pointer,
+                            });
+                        }
+                    }
                 }
-
-                let cat_w = (gfx.measure_text(item.category, FontKey::Ui11) + 16.0).clamp(48.0, 96.0);
-                let text_x = rr.x + 44.0;
-                let text_w = (rr.w - 44.0 - cat_w - 8.0).max(80.0);
-                gfx.draw_text(
-                    &item.title,
-                    Rect::new(text_x, rr.y + 5.0, text_w, 18.0),
-                    FontKey::Ui125Semi,
-                    if selected { pal.text_primary } else { pal.text_body },
-                    TextAlign::Left,
-                );
-                gfx.draw_text(
-                    &item.subtitle,
-                    Rect::new(text_x, rr.y + 23.0, text_w, 15.0),
-                    FontKey::Ui11,
-                    pal.text_muted,
-                    TextAlign::Left,
-                );
-                gfx.draw_text(
-                    item.category,
-                    Rect::new(rr.x + rr.w - cat_w - 10.0, rr.y, cat_w, rr.h),
-                    FontKey::Ui11,
-                    pal.text_dim,
-                    TextAlign::Right,
-                );
-
-                self.hits.push(HitBox {
-                    rect: rr,
-                    kind: HitKind::Row(idx),
-                    cursor: CursorKind::Pointer,
-                });
             }
 
-            if self.results.len() > start + MAX_VIS_ROWS {
-                let fade_h = 20.0_f32;
+            if scroll_y + view_h < layout.total_h - 1.0 {
+                let fade_h = 22.0_f32;
                 let step_h = fade_h * 0.25;
                 let base_y = list_bottom - fade_h;
-                let alphas = [0.16_f32, 0.36, 0.62, 0.88];
+                let alphas = [0.16_f32, 0.36, 0.64, 0.90];
                 for (si, a) in alphas.iter().enumerate() {
                     gfx.fill_rect(
                         Rect::new(list_x + 2.0, base_y + (si as f32) * step_h, list_w - 4.0, step_h + 0.5),
@@ -1152,7 +1274,7 @@ impl SpotlightApp {
             }
             gfx.pop_clip();
 
-            if self.results.len() > MAX_VIS_ROWS {
+            if max_scroll > 0.5 {
                 let sb_right = list_x + list_w;
                 let near_sb = self.mouse_x >= sb_right - 16.0
                     && self.mouse_x <= sb_right
@@ -1173,12 +1295,11 @@ impl SpotlightApp {
                     0.0
                 };
                 if sb_alpha > 0.01 {
-                    let track_h = (list_bottom - list_top - 4.0).max(20.0);
-                    let ratio = MAX_VIS_ROWS as f32 / self.results.len() as f32;
+                    let track_h = (view_h - 12.0).max(20.0);
+                    let ratio = (view_h / layout.total_h).clamp(0.08, 1.0);
                     let thumb_h = (track_h * ratio).max(22.0);
-                    let max_off = self.results.len().saturating_sub(MAX_VIS_ROWS).max(1) as f32;
-                    let prog = (start as f32 / max_off).clamp(0.0, 1.0);
-                    let ty = list_top + prog * (track_h - thumb_h);
+                    let prog = (scroll_y / max_scroll).clamp(0.0, 1.0);
+                    let ty = list_top + 6.0 + prog * (track_h - thumb_h);
                     gfx.fill_rounded_rect(
                         Rect::new(sb_right - 6.0, ty, 3.0, thumb_h),
                         1.5,
@@ -1392,20 +1513,21 @@ impl WindowHandler for SpotlightApp {
             PlatformEvent::MouseMove { x, y, .. } => {
                 let panel_w = (self.visible_size.0 - CARD_PAD_X * 2.0).max(80.0);
                 let sb_right = CARD_PAD_X + if self.show_preview && !self.results.is_empty() {
-                    (panel_w - 300.0).max(310.0)
+                    (panel_w - 300.0).max(290.0)
                 } else {
                     panel_w
                 };
-                let list_top = HEADER_H + CARD_INNER_PAD_Y;
-                let list_bottom = (self.visible_size.1 - FOOTER_H - CARD_INNER_PAD_Y).max(list_top);
+                let list_top = HEADER_H + 1.0;
+                let list_bottom = (self.visible_size.1 - FOOTER_H - 1.0).max(list_top);
                 let near_sb = |mx: f32, my: f32| {
                     mx >= sb_right - 16.0 && mx <= sb_right && my >= list_top && my <= list_bottom
                 };
-                let sb_changed = self.results.len() > MAX_VIS_ROWS
+                let can_scroll = build_spotlight_layout(&self.results).total_h > (list_bottom - list_top) + 0.5;
+                let sb_changed = can_scroll
                     && (near_sb(self.mouse_x, self.mouse_y) != near_sb(x, y));
                 self.mouse_x = x;
                 self.mouse_y = y;
-                if near_sb(x, y) && self.results.len() > MAX_VIS_ROWS {
+                if near_sb(x, y) && can_scroll {
                     self.scroll_active_at = Some(Instant::now());
                 }
                 let mut next_row = None;
@@ -1484,11 +1606,12 @@ impl WindowHandler for SpotlightApp {
                 }
             }
             PlatformEvent::MouseWheel { delta_y, .. } => {
-                if self.results.len() > MAX_VIS_ROWS {
-                    let step = if delta_y > 0.0 { -1isize } else if delta_y < 0.0 { 1isize } else { 0 };
-                    if step != 0 {
-                        let max_off = self.results.len().saturating_sub(MAX_VIS_ROWS) as isize;
-                        self.scroll_offset = ((self.scroll_offset as isize) + step * 2).clamp(0, max_off) as usize;
+                if !self.results.is_empty() && delta_y.abs() > 0.001 {
+                    let layout = build_spotlight_layout(&self.results);
+                    let view_h = layout.total_h.min(MAX_BODY_H).max(self.body_view_height());
+                    let max_scroll = (layout.total_h - view_h).max(0.0);
+                    if max_scroll > 0.5 {
+                        self.scroll_y = (self.scroll_y - delta_y * (ROW_H * 1.5)).clamp(0.0, max_scroll);
                         self.scroll_active_at = Some(Instant::now());
                         win.request_paint();
                     }
@@ -1517,12 +1640,7 @@ impl WindowHandler for SpotlightApp {
                 if vk == VK_UP {
                     if !self.results.is_empty() {
                         self.selected_idx = self.selected_idx.saturating_sub(1);
-                        if self.selected_idx < self.scroll_offset {
-                            self.scroll_offset = self.selected_idx;
-                            if self.results.len() > MAX_VIS_ROWS {
-                                self.scroll_active_at = Some(Instant::now());
-                            }
-                        }
+                        self.ensure_selected_visible();
                         self.refresh_preview_cache();
                         win.request_paint();
                     }
@@ -1531,37 +1649,24 @@ impl WindowHandler for SpotlightApp {
                 if vk == VK_DOWN {
                     if !self.results.is_empty() {
                         self.selected_idx = (self.selected_idx + 1).min(self.results.len() - 1);
-                        if self.selected_idx >= self.scroll_offset + MAX_VIS_ROWS {
-                            self.scroll_offset = self.selected_idx + 1 - MAX_VIS_ROWS;
-                            if self.results.len() > MAX_VIS_ROWS {
-                                self.scroll_active_at = Some(Instant::now());
-                            }
-                        }
+                        self.ensure_selected_visible();
                         self.refresh_preview_cache();
                         win.request_paint();
                     }
                     return;
                 }
                 if vk == VK_PRIOR {
-                    self.selected_idx = self.selected_idx.saturating_sub(MAX_VIS_ROWS);
-                    if self.selected_idx < self.scroll_offset {
-                        self.scroll_offset = self.selected_idx;
-                        if self.results.len() > MAX_VIS_ROWS {
-                            self.scroll_active_at = Some(Instant::now());
-                        }
+                    if !self.results.is_empty() {
+                        self.selected_idx = self.selected_idx.saturating_sub(6);
+                        self.ensure_selected_visible();
+                        self.refresh_preview_cache();
+                        win.request_paint();
                     }
-                    self.refresh_preview_cache();
-                    win.request_paint();
                     return;
                 }
                 if vk == VK_NEXT && !self.results.is_empty() {
-                    self.selected_idx = (self.selected_idx + MAX_VIS_ROWS).min(self.results.len() - 1);
-                    if self.selected_idx >= self.scroll_offset + MAX_VIS_ROWS {
-                        self.scroll_offset = self.selected_idx + 1 - MAX_VIS_ROWS;
-                        if self.results.len() > MAX_VIS_ROWS {
-                            self.scroll_active_at = Some(Instant::now());
-                        }
-                    }
+                    self.selected_idx = (self.selected_idx + 6).min(self.results.len() - 1);
+                    self.ensure_selected_visible();
                     self.refresh_preview_cache();
                     win.request_paint();
                     return;
@@ -1625,14 +1730,12 @@ impl WindowHandler for SpotlightApp {
     }
 
     fn next_wakeup_ms(&self) -> Option<u32> {
-        if self.results.len() > MAX_VIS_ROWS {
-            if let Some(ts) = self.scroll_active_at {
-                let el = ts.elapsed().as_secs_f32();
-                if el < 0.85 {
-                    return Some(((0.85 - el) * 1000.0).max(16.0) as u32);
-                } else if el < 1.25 {
-                    return Some(16);
-                }
+        if let Some(ts) = self.scroll_active_at {
+            let el = ts.elapsed().as_secs_f32();
+            if el < 0.85 {
+                return Some(((0.85 - el) * 1000.0).max(16.0) as u32);
+            } else if el < 1.25 {
+                return Some(16);
             }
         }
         None
