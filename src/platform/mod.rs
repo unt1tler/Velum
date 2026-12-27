@@ -41,24 +41,25 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture,
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_MENU,
-    VK_SHIFT,
+    GetKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SendInput, SetCapture, SetFocus,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL,
+    VK_MENU, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::{
     DragFinish, DragQueryFileW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIM_MODIFY, NOTIFYICONDATAW, SHELLEXECUTEINFOW, ShellExecuteExW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, CS_DBLCLKS, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, HCURSOR, HICON, IMAGE_ICON, IsIconic, IsWindowVisible,
-    IsZoomed, LR_SHARED, LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, NCCALCSIZE_PARAMS,
-    PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWHEELSCROLLLINES,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer, KillTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HCURSOR, HICON, IMAGE_ICON, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, LR_SHARED, LoadCursorW, LoadImageW, MF_SEPARATOR,
+    MF_STRING, NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
+    KillTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE,
     WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
@@ -1777,5 +1778,160 @@ pub fn set_spotlight_autostart(enabled: bool) {
             }
         }
         let _ = RegCloseKey(key);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSnap {
+    LeftHalf,
+    RightHalf,
+    TopHalf,
+    BottomHalf,
+    Maximize,
+    Center,
+    Minimize,
+}
+
+pub fn foreground_hwnd() -> Option<HWND> {
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_invalid() { None } else { Some(h) }
+    }
+}
+
+pub fn snap_foreground_window(hwnd: HWND, snap: WindowSnap) -> bool {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        match snap {
+            WindowSnap::Minimize => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                return true;
+            }
+            WindowSnap::Maximize => {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = SetForegroundWindow(hwnd);
+                return true;
+            }
+            _ => {}
+        }
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        let rc = mi.rcWork;
+        let x0 = rc.left;
+        let y0 = rc.top;
+        let w = (rc.right - rc.left).max(320);
+        let h = (rc.bottom - rc.top).max(240);
+        let (tx, ty, tw, th) = match snap {
+            WindowSnap::LeftHalf => (x0, y0, w / 2, h),
+            WindowSnap::RightHalf => (x0 + w / 2, y0, w - w / 2, h),
+            WindowSnap::TopHalf => (x0, y0, w, h / 2),
+            WindowSnap::BottomHalf => (x0, y0 + h / 2, w, h - h / 2),
+            WindowSnap::Center => {
+                let cw = (w * 72 / 100).clamp(640, w);
+                let ch = (h * 78 / 100).clamp(480, h);
+                (x0 + (w - cw) / 2, y0 + (h - ch) / 2, cw, ch)
+            }
+            WindowSnap::Maximize | WindowSnap::Minimize => unreachable!(),
+        };
+        let _ = SetWindowPos(hwnd, None, tx, ty, tw, th, SWP_NOZORDER);
+        let _ = SetForegroundWindow(hwnd);
+        true
+    }
+}
+
+fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+pub fn send_media_vk(vk: u16) {
+    unsafe {
+        let k = VIRTUAL_KEY(vk);
+        let inputs = [make_key_input(k, false), make_key_input(k, true)];
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn paste_to_hwnd(hwnd: Option<HWND>, text: &str) {
+    set_clipboard_text(text);
+    let Some(target) = hwnd else {
+        return;
+    };
+    let raw = target.0 as isize;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        unsafe {
+            let h = HWND(raw as *mut std::ffi::c_void);
+            if !IsWindow(Some(h)).as_bool() {
+                return;
+            }
+            let _ = SetForegroundWindow(h);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let inputs = [
+                make_key_input(VK_CONTROL, false),
+                make_key_input(VK_V, false),
+                make_key_input(VK_V, true),
+                make_key_input(VK_CONTROL, true),
+            ];
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    });
+}
+
+pub fn run_as_admin(path: &std::path::Path, args: Option<&str>) -> bool {
+    let verb = to_wide_null("runas");
+    let file = to_wide_null(&path.to_string_lossy());
+    let params = args.map(to_wide_null);
+    let dir = path
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(|p| to_wide_null(&p.to_string_lossy()));
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            lpVerb: windows::core::PCWSTR(verb.as_ptr()),
+            lpFile: windows::core::PCWSTR(file.as_ptr()),
+            lpParameters: params
+                .as_ref()
+                .map_or(windows::core::PCWSTR::null(), |w| {
+                    windows::core::PCWSTR(w.as_ptr())
+                }),
+            lpDirectory: dir
+                .as_ref()
+                .map_or(windows::core::PCWSTR::null(), |w| {
+                    windows::core::PCWSTR(w.as_ptr())
+                }),
+            nShow: SW_SHOW.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut sei).is_ok()
     }
 }

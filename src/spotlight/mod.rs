@@ -22,17 +22,19 @@ use crate::fs::search::{PcSearchIndex, parse_query, recv_debounced};
 use crate::fs::{FileEntry, IconPayload, enumerate_drives, format_size};
 use crate::gfx::{FontKey, Rect, Renderer, TextAlign};
 use crate::platform::{
-    self, CursorKind, Modifiers, MouseButton, PlatformEvent, Window, WindowHandler, post_wake,
+    self, CursorKind, Modifiers, MouseButton, PlatformEvent, Window, WindowHandler,
+    foreground_hwnd, paste_to_hwnd, post_wake, run_as_admin,
 };
 use crate::theme::{self, AppSettings, Color, IconStyle, Palette};
 
 use apps::{
-    InstalledApp, discover_installed_apps, execute_system_command, extract_app_icon_payload,
-    launch_installed_app, launch_velum_at, open_url_in_browser,
+    InstalledApp, ShellRunOutput, discover_installed_apps, execute_system_command,
+    extract_app_icon_payload, launch_in_windows_terminal, launch_installed_app,
+    launch_velum_at, open_url_in_browser, run_shell_command_captured,
 };
 use eval::{
-    ColorSwatch, FxRates, SYSTEM_COMMANDS, SystemCmdKind, evaluate_instant_with_fx, looks_like_url,
-    url_encode,
+    ColorSwatch, FxRates, SYSTEM_COMMANDS, ShellCommandSpec, SystemCmdKind,
+    detect_shell_command, evaluate_instant_with_fx, looks_like_url, url_encode,
 };
 
 const BASE_W: f32 = 600.0;
@@ -57,6 +59,70 @@ fn result_group_name(category: &'static str) -> &'static str {
         "File" | "Folder" => "Files",
         _ => category,
     }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn filter_and_rank_file_hits(mut hits: Vec<FileEntry>, raw_query: &str) -> Vec<FileEntry> {
+    let q_low = raw_query.trim().to_ascii_lowercase();
+    let allow_mui = q_low.contains("mui");
+    let allow_winsxs = q_low.contains("winsxs");
+
+    hits.retain(|e| {
+        let p_low = e.path.to_string_lossy().to_ascii_lowercase();
+        if !allow_mui && p_low.ends_with(".mui") {
+            return false;
+        }
+        if !allow_winsxs && p_low.contains("\\windows\\winsxs\\") {
+            return false;
+        }
+        true
+    });
+
+    let sys32_names: HashSet<String> = hits
+        .iter()
+        .filter_map(|e| {
+            let p_low = e.path.to_string_lossy().to_ascii_lowercase();
+            if p_low.starts_with("c:\\windows\\system32\\") {
+                Some(e.name.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    hits.retain(|e| {
+        let p_low = e.path.to_string_lossy().to_ascii_lowercase();
+        if p_low.starts_with("c:\\windows\\syswow64\\") {
+            return !sys32_names.contains(&e.name.to_ascii_lowercase());
+        }
+        true
+    });
+
+    let q_stem = q_low.strip_suffix(".exe").unwrap_or(&q_low);
+    let score = |e: &FileEntry| -> (u8, usize) {
+        let n_low = e.name.to_ascii_lowercase();
+        let n_stem = n_low.strip_suffix(".exe").unwrap_or(&n_low);
+        let p_low = e.path.to_string_lossy().to_ascii_lowercase();
+        let in_win = p_low.starts_with("c:\\windows\\");
+        let tier = if n_low == q_low || n_stem == q_stem {
+            if in_win { 1 } else { 0 }
+        } else if n_low.starts_with(q_stem) {
+            if in_win { 3 } else { 2 }
+        } else if !in_win {
+            4
+        } else {
+            5
+        };
+        (tier, p_low.len())
+    };
+
+    hits.sort_by(|a, b| score(a).cmp(&score(b)).then_with(|| a.name.cmp(&b.name)));
+    hits.truncate(8);
+    hits
 }
 
 enum LayoutSlot {
@@ -122,6 +188,18 @@ enum ResultAction {
     OpenFolderInVelum(PathBuf),
     OpenUrl(String),
     RunCommand(SystemCmdKind),
+    RunShellInline(ShellCommandSpec),
+    OpenShellTerminal {
+        spec: ShellCommandSpec,
+        cwd: Option<PathBuf>,
+        as_admin: bool,
+    },
+    RevealInVelum(PathBuf),
+    RunAsAdmin(PathBuf),
+    OpenWith(PathBuf),
+    CopyPath(PathBuf),
+    PasteText(String),
+    CopyLastShellOutput,
 }
 
 fn primary_action_label(res: &SpotlightResult) -> &'static str {
@@ -137,6 +215,15 @@ fn primary_action_label(res: &SpotlightResult) -> &'static str {
         ResultAction::OpenFolderInVelum(_) => "Open folder",
         ResultAction::OpenUrl(_) => "Open page",
         ResultAction::RunCommand(_) => "Run command",
+        ResultAction::RunShellInline(_) => "Run command",
+        ResultAction::OpenShellTerminal { as_admin: true, .. } => "Run as admin",
+        ResultAction::OpenShellTerminal { .. } => "Open terminal",
+        ResultAction::RevealInVelum(_) => "Reveal in Velum",
+        ResultAction::RunAsAdmin(_) => "Run as admin",
+        ResultAction::OpenWith(_) => "Open with",
+        ResultAction::CopyPath(_) => "Copy path",
+        ResultAction::PasteText(_) => "Paste",
+        ResultAction::CopyLastShellOutput => "Copy output",
     }
 }
 
@@ -177,6 +264,7 @@ enum HitKind {
     ClearQuery,
     Row(usize),
     TogglePreview,
+    ToggleActions,
     ActivatePrimary,
 }
 
@@ -186,12 +274,31 @@ struct HitBox {
     cursor: CursorKind,
 }
 
+#[derive(Clone)]
+struct ShellOutputState {
+    command: String,
+    shell_label: &'static str,
+    running: bool,
+    output: String,
+    exit_code: Option<i32>,
+    elapsed_ms: u64,
+    scroll_y: f32,
+}
+
+struct ActionMenuState {
+    target_title: String,
+    saved_results: Vec<SpotlightResult>,
+    saved_selected: usize,
+    saved_scroll: f32,
+}
+
 enum BgEvent {
     AppsReady(Vec<InstalledApp>),
     IndexReady { complete: bool },
     FxReady(FxRates),
     FileResults { gen_id: u64, query: String, hits: Vec<FileEntry> },
     IconReady { key: String, payload: IconPayload },
+    ShellOutputReady { gen_id: u64, result: ShellRunOutput },
 }
 
 enum IconJob {
@@ -224,6 +331,7 @@ pub struct SpotlightApp {
     hovered_row: Option<usize>,
     hovered_clear: bool,
     hovered_preview_toggle: bool,
+    hovered_actions_toggle: bool,
     hovered_primary_action: bool,
     hits: Vec<HitBox>,
 
@@ -241,8 +349,15 @@ pub struct SpotlightApp {
     icon_cache: HashMap<String, ID2D1Bitmap1>,
     requested_icons: HashSet<String>,
     icon_tx: Sender<IconJob>,
+    bg_tx: Sender<BgEvent>,
     bg_rx: Receiver<BgEvent>,
     preview_cache: Option<PreviewData>,
+    preview_anim: f32,
+    preview_target: f32,
+    shell_gen: Arc<AtomicU64>,
+    shell_output: Option<ShellOutputState>,
+    actions_menu: Option<ActionMenuState>,
+    prev_foreground_hwnd: Option<HWND>,
     matcher: Matcher,
     last_device_gen: u64,
     native_dwm_border: bool,
@@ -290,7 +405,7 @@ impl SpotlightApp {
                         continue;
                     };
                     let parsed = parse_query(raw_query.trim());
-                    let hits = idx.query(&[], true, &parsed, 6, gen_id, &sgen);
+                    let hits = idx.query(&[], true, &parsed, 48, gen_id, &sgen);
                     if sgen.load(Ordering::Relaxed) == gen_id {
                         let _ = tx.send(BgEvent::FileResults {
                             gen_id,
@@ -385,6 +500,7 @@ impl SpotlightApp {
             hovered_row: None,
             hovered_clear: false,
             hovered_preview_toggle: false,
+            hovered_actions_toggle: false,
             hovered_primary_action: false,
             hits: Vec::with_capacity(16),
             apps: Vec::new(),
@@ -400,8 +516,15 @@ impl SpotlightApp {
             icon_cache: HashMap::new(),
             requested_icons: HashSet::new(),
             icon_tx,
+            bg_tx,
             bg_rx,
             preview_cache: None,
+            preview_anim: 0.0,
+            preview_target: 0.0,
+            shell_gen: Arc::new(AtomicU64::new(0)),
+            shell_output: None,
+            actions_menu: None,
+            prev_foreground_hwnd: None,
             matcher: Matcher::new(Config::DEFAULT),
             last_device_gen: 0,
             native_dwm_border,
@@ -484,7 +607,12 @@ impl SpotlightApp {
 
     fn target_window_size(&self) -> (f32, f32) {
         let has_rows = !self.results.is_empty();
-        let inner_w = if self.show_preview && has_rows { PREVIEW_W } else { BASE_W };
+        let t = ease_out_cubic(self.preview_anim);
+        let inner_w = if has_rows && t > 0.001 {
+            BASE_W + (PREVIEW_W - BASE_W) * t
+        } else {
+            BASE_W
+        };
         let inner_h = if !has_rows {
             if self.input.text.trim().is_empty() {
                 HEADER_H
@@ -495,9 +623,24 @@ impl SpotlightApp {
             let layout = build_spotlight_layout(&self.results);
             let body_h = (layout.total_h + 8.0).min(MAX_BODY_H);
             let raw = HEADER_H + body_h + FOOTER_H;
-            if self.show_preview { raw.max(320.0) } else { raw }
+            if t > 0.001 {
+                let min_p = 356.0;
+                raw.max(raw + (min_p - raw).max(0.0) * t)
+            } else {
+                raw
+            }
         };
         (inner_w + SHELL_PAD * 2.0, inner_h + SHELL_PAD * 2.0)
+    }
+
+    fn set_preview_open(&mut self, win: &Window, open: bool) {
+        self.show_preview = open;
+        self.preview_target = if open { 1.0 } else { 0.0 };
+        if (self.preview_anim - self.preview_target).abs() > 0.005 {
+            self.last_anim_at = Instant::now();
+        }
+        self.refresh_preview_cache();
+        self.sync_window_size(win);
     }
 
     fn body_view_height(&self) -> f32 {
@@ -523,7 +666,9 @@ impl SpotlightApp {
 
     fn sync_window_size(&mut self, win: &Window) {
         let next = self.target_window_size();
-        if (next.0 - self.visible_size.0).abs() > 0.5 || (next.1 - self.visible_size.1).abs() > 0.5 {
+        if (next.0.round() - self.visible_size.0.round()).abs() >= 1.0
+            || (next.1.round() - self.visible_size.1.round()).abs() >= 1.0
+        {
             self.visible_size = next;
             if win.is_visible() {
                 win.resize_spotlight(next.0, next.1);
@@ -532,9 +677,14 @@ impl SpotlightApp {
     }
 
     fn show_bar(&mut self, win: &Window) {
+        let fg = foreground_hwnd();
+        if fg != Some(self.hwnd) {
+            self.prev_foreground_hwnd = fg;
+        }
         self.refresh_theme(win);
         self.capture_clipboard();
         self.search_gen.fetch_add(1, Ordering::Relaxed);
+        self.shell_gen.fetch_add(1, Ordering::Relaxed);
         self.dispatched_file_query.clear();
         self.cached_file_query.clear();
         self.cached_file_hits.clear();
@@ -547,7 +697,11 @@ impl SpotlightApp {
         self.last_anim_at = Instant::now();
         self.scroll_active_at = None;
         self.show_preview = false;
+        self.preview_anim = 0.0;
+        self.preview_target = 0.0;
         self.preview_cache = None;
+        self.shell_output = None;
+        self.actions_menu = None;
         let (w, h) = self.target_window_size();
         self.visible_size = (w, h);
         win.show_spotlight_centered(w, h);
@@ -556,15 +710,22 @@ impl SpotlightApp {
 
     fn hide_bar(&mut self, win: &Window) {
         self.search_gen.fetch_add(1, Ordering::Relaxed);
+        self.shell_gen.fetch_add(1, Ordering::Relaxed);
         self.dispatched_file_query.clear();
         self.cached_file_query.clear();
         self.cached_file_hits.clear();
         self.scroll_active_at = None;
+        self.show_preview = false;
+        self.preview_anim = 0.0;
+        self.preview_target = 0.0;
         self.preview_cache = None;
+        self.shell_output = None;
+        self.actions_menu = None;
         win.hide_window();
     }
 
     fn rebuild_results(&mut self, win: &Window) {
+        self.actions_menu = None;
         let raw = self.input.text.trim();
         let mut out = Vec::with_capacity(20);
         if raw.is_empty() {
@@ -581,6 +742,41 @@ impl SpotlightApp {
             return;
         }
 
+        if let Some(shell_spec) = detect_shell_command(raw) {
+            out.push(SpotlightResult {
+                title: format!("Run \"{}\"", shell_spec.display),
+                subtitle: format!("Execute via {} & view live output", shell_spec.shell_label),
+                category: "Terminal",
+                icon_glyph: theme::icons::TERMINAL,
+                vector_icon: ResultVectorIcon::None,
+                icon_key: None,
+                color: None,
+                action: ResultAction::RunShellInline(shell_spec.clone()),
+                preview_path: None,
+                preview_is_dir: false,
+                preview_size: 0,
+                preview_text: None,
+            });
+            out.push(SpotlightResult {
+                title: format!("Open \"{}\" in Terminal", shell_spec.display),
+                subtitle: "Launch interactive Windows Terminal window".into(),
+                category: "Terminal",
+                icon_glyph: theme::icons::TERMINAL,
+                vector_icon: ResultVectorIcon::None,
+                icon_key: None,
+                color: None,
+                action: ResultAction::OpenShellTerminal {
+                    spec: shell_spec,
+                    cwd: None,
+                    as_admin: false,
+                },
+                preview_path: None,
+                preview_is_dir: false,
+                preview_size: 0,
+                preview_text: None,
+            });
+        }
+
         if let Some(ev) = evaluate_instant_with_fx(raw, &self.fx_rates) {
             let (icon_glyph, vector_icon) = match ev.kind {
                 eval::EvalKind::Currency => (theme::icons::SWITCH, ResultVectorIcon::CurrencyExchange),
@@ -590,6 +786,7 @@ impl SpotlightApp {
                 eval::EvalKind::DateTime => (theme::icons::CLOCK, ResultVectorIcon::None),
                 eval::EvalKind::Utility => (theme::icons::CODE, ResultVectorIcon::None),
                 eval::EvalKind::Password => (theme::icons::KEY, ResultVectorIcon::None),
+                eval::EvalKind::ShellCommand => (theme::icons::TERMINAL, ResultVectorIcon::None),
             };
             out.push(SpotlightResult {
                 title: ev.title,
@@ -965,9 +1162,343 @@ impl SpotlightApp {
                 self.hide_bar(win);
             }
             ResultAction::RunCommand(cmd) => {
+                let prev = self.prev_foreground_hwnd;
                 self.hide_bar(win);
-                let _ = execute_system_command(cmd, self.hwnd);
+                let _ = execute_system_command(cmd, self.hwnd, prev);
             }
+            ResultAction::RunShellInline(spec) => {
+                let cwd = crate::fs::discover_places().home;
+                self.run_shell_inline(win, spec, cwd);
+            }
+            ResultAction::OpenShellTerminal { spec, cwd, as_admin } => {
+                let dir = cwd.unwrap_or_else(|| crate::fs::discover_places().home);
+                self.hide_bar(win);
+                launch_in_windows_terminal(&spec, &dir, as_admin);
+            }
+            ResultAction::RevealInVelum(p) => {
+                let target = if p.is_dir() {
+                    p.clone()
+                } else {
+                    p.parent().map(|pp| pp.to_path_buf()).unwrap_or(p)
+                };
+                launch_velum_at(Some(&target));
+                self.hide_bar(win);
+            }
+            ResultAction::RunAsAdmin(p) => {
+                self.hide_bar(win);
+                let _ = run_as_admin(&p, None);
+            }
+            ResultAction::OpenWith(p) => {
+                self.hide_bar(win);
+                let _ = std::process::Command::new("rundll32.exe")
+                    .args(["shell32.dll,OpenAs_RunDLL", &p.to_string_lossy()])
+                    .spawn();
+            }
+            ResultAction::CopyPath(p) => {
+                platform::set_clipboard_text(&p.to_string_lossy());
+                self.hide_bar(win);
+            }
+            ResultAction::PasteText(txt) => {
+                let prev = self.prev_foreground_hwnd;
+                self.hide_bar(win);
+                paste_to_hwnd(prev, &txt);
+            }
+            ResultAction::CopyLastShellOutput => {
+                if let Some(ref st) = self.shell_output {
+                    platform::set_clipboard_text(&st.output);
+                }
+                self.hide_bar(win);
+            }
+        }
+    }
+
+    fn run_shell_inline(&mut self, win: &Window, spec: ShellCommandSpec, cwd: PathBuf) {
+        let gen_id = self.shell_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.shell_output = Some(ShellOutputState {
+            command: spec.command.clone(),
+            shell_label: spec.shell_label,
+            running: true,
+            output: "Running command...".into(),
+            exit_code: None,
+            elapsed_ms: 0,
+            scroll_y: 0.0,
+        });
+        if self.actions_menu.is_some() {
+            self.close_actions_menu(win);
+        }
+        self.set_preview_open(win, true);
+        win.request_paint();
+
+        let tx = self.bg_tx.clone();
+        let sgen = self.shell_gen.clone();
+        thread::spawn(move || {
+            let result = run_shell_command_captured(&spec, &cwd);
+            if sgen.load(Ordering::Relaxed) == gen_id {
+                let _ = tx.send(BgEvent::ShellOutputReady { gen_id, result });
+                post_wake();
+            }
+        });
+    }
+
+    fn open_actions_menu(&mut self, win: &Window, idx: usize) {
+        if self.actions_menu.is_some() {
+            return;
+        }
+        let Some(target) = self.results.get(idx).cloned() else {
+            return;
+        };
+        let mut actions: Vec<SpotlightResult> = Vec::with_capacity(8);
+        let mk = |title: String,
+                  subtitle: String,
+                  glyph: &'static str,
+                  action: ResultAction| SpotlightResult {
+            title,
+            subtitle,
+            category: "Actions",
+            icon_glyph: glyph,
+            vector_icon: ResultVectorIcon::None,
+            icon_key: None,
+            color: target.color.clone(),
+            action,
+            preview_path: target.preview_path.clone(),
+            preview_is_dir: target.preview_is_dir,
+            preview_size: target.preview_size,
+            preview_text: target.preview_text.clone(),
+        };
+
+        match &target.action {
+            ResultAction::RunShellInline(spec) | ResultAction::OpenShellTerminal { spec, .. } => {
+                actions.push(mk(
+                    format!("Run \"{}\" & View Output", spec.display),
+                    format!("Execute via {} inside Spotlight", spec.shell_label),
+                    theme::icons::TERMINAL,
+                    ResultAction::RunShellInline(spec.clone()),
+                ));
+                actions.push(mk(
+                    format!("Open \"{}\" in Windows Terminal", spec.display),
+                    "Keep terminal open after command finishes".into(),
+                    theme::icons::TERMINAL,
+                    ResultAction::OpenShellTerminal {
+                        spec: spec.clone(),
+                        cwd: None,
+                        as_admin: false,
+                    },
+                ));
+                actions.push(mk(
+                    format!("Run \"{}\" as Administrator", spec.display),
+                    "Launch elevated Windows Terminal prompt".into(),
+                    theme::icons::TERMINAL,
+                    ResultAction::OpenShellTerminal {
+                        spec: spec.clone(),
+                        cwd: None,
+                        as_admin: true,
+                    },
+                ));
+                if let Some(ref st) = self.shell_output {
+                    if st.command == spec.command && !st.running {
+                        actions.push(mk(
+                            "Copy Command Output".into(),
+                            format!("{} chars captured", st.output.len()),
+                            theme::icons::COPY,
+                            ResultAction::CopyLastShellOutput,
+                        ));
+                    }
+                }
+                actions.push(mk(
+                    "Copy Command".into(),
+                    spec.command.clone(),
+                    theme::icons::COPY,
+                    ResultAction::CopyText(spec.command.clone()),
+                ));
+            }
+            ResultAction::CopyText(txt) => {
+                actions.push(mk(
+                    "Copy to Clipboard".into(),
+                    txt.clone(),
+                    theme::icons::COPY,
+                    ResultAction::CopyText(txt.clone()),
+                ));
+                actions.push(mk(
+                    "Paste into Active App".into(),
+                    "Send directly to previous window".into(),
+                    theme::icons::PASTE,
+                    ResultAction::PasteText(txt.clone()),
+                ));
+                if let Some(ref c) = target.color {
+                    actions.push(mk(
+                        format!("Copy RGB ({})", c.rgb_str),
+                        c.rgb_str.clone(),
+                        theme::icons::TAG,
+                        ResultAction::CopyText(c.rgb_str.clone()),
+                    ));
+                    actions.push(mk(
+                        format!("Copy HSL ({})", c.hsl_str),
+                        c.hsl_str.clone(),
+                        theme::icons::TAG,
+                        ResultAction::CopyText(c.hsl_str.clone()),
+                    ));
+                }
+            }
+            ResultAction::LaunchApp(app_idx) => {
+                actions.push(mk(
+                    format!("Open {}", target.title),
+                    "Launch application".into(),
+                    theme::icons::CHEVRON_RIGHT,
+                    ResultAction::LaunchApp(*app_idx),
+                ));
+                if let Some(p) = self.apps.get(*app_idx).and_then(|a| a.path.clone()) {
+                    actions.push(mk(
+                        "Run as Administrator".into(),
+                        p.to_string_lossy().into(),
+                        theme::icons::KEY,
+                        ResultAction::RunAsAdmin(p.clone()),
+                    ));
+                    actions.push(mk(
+                        "Reveal in Velum".into(),
+                        p.to_string_lossy().into(),
+                        theme::icons::FOLDER,
+                        ResultAction::RevealInVelum(p.clone()),
+                    ));
+                    actions.push(mk(
+                        "Copy App Path".into(),
+                        p.to_string_lossy().into(),
+                        theme::icons::COPY,
+                        ResultAction::CopyPath(p),
+                    ));
+                }
+            }
+            ResultAction::OpenFile(p) | ResultAction::OpenFolderInVelum(p) => {
+                let p_str = p.to_string_lossy().into_owned();
+                actions.push(mk(
+                    if target.preview_is_dir {
+                        "Open Folder in Velum".into()
+                    } else {
+                        "Open File".into()
+                    },
+                    p_str.clone(),
+                    theme::icons::CHEVRON_RIGHT,
+                    target.action.clone(),
+                ));
+                actions.push(mk(
+                    "Reveal in Velum".into(),
+                    "Open parent folder in Velum".into(),
+                    theme::icons::FOLDER,
+                    ResultAction::RevealInVelum(p.clone()),
+                ));
+                let dir = if target.preview_is_dir {
+                    p.clone()
+                } else {
+                    p.parent().map(|pp| pp.to_path_buf()).unwrap_or_else(|| p.clone())
+                };
+                actions.push(mk(
+                    "Open Folder in Terminal".into(),
+                    dir.to_string_lossy().into_owned(),
+                    theme::icons::TERMINAL,
+                    ResultAction::OpenShellTerminal {
+                        spec: ShellCommandSpec {
+                            shell: eval::ShellKind::PowerShell,
+                            command: String::new(),
+                            display: dir.to_string_lossy().into_owned(),
+                            shell_label: "PowerShell",
+                        },
+                        cwd: Some(dir),
+                        as_admin: false,
+                    },
+                ));
+                let ext_low = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if matches!(ext_low.as_str(), "exe" | "bat" | "cmd" | "ps1" | "msi" | "lnk") {
+                    actions.push(mk(
+                        "Run as Administrator".into(),
+                        "Launch with UAC elevation".into(),
+                        theme::icons::KEY,
+                        ResultAction::RunAsAdmin(p.clone()),
+                    ));
+                }
+                if !target.preview_is_dir {
+                    actions.push(mk(
+                        "Open With...".into(),
+                        "Choose an application".into(),
+                        theme::icons::MORE,
+                        ResultAction::OpenWith(p.clone()),
+                    ));
+                }
+                actions.push(mk(
+                    "Copy Full Path".into(),
+                    p_str.clone(),
+                    theme::icons::COPY,
+                    ResultAction::CopyPath(p.clone()),
+                ));
+                actions.push(mk(
+                    "Paste Path into Active App".into(),
+                    "Insert path at cursor in previous window".into(),
+                    theme::icons::PASTE,
+                    ResultAction::PasteText(p_str),
+                ));
+            }
+            ResultAction::OpenUrl(url) => {
+                actions.push(mk(
+                    "Open in Browser".into(),
+                    url.clone(),
+                    theme::icons::GLOBE,
+                    ResultAction::OpenUrl(url.clone()),
+                ));
+                actions.push(mk(
+                    "Copy URL".into(),
+                    url.clone(),
+                    theme::icons::COPY,
+                    ResultAction::CopyText(url.clone()),
+                ));
+                actions.push(mk(
+                    "Paste URL into Active App".into(),
+                    "Send directly to previous window".into(),
+                    theme::icons::PASTE,
+                    ResultAction::PasteText(url.clone()),
+                ));
+            }
+            ResultAction::RunCommand(cmd) => {
+                actions.push(mk(
+                    target.title.clone(),
+                    target.subtitle.clone(),
+                    theme::icons::TERMINAL,
+                    ResultAction::RunCommand(*cmd),
+                ));
+            }
+            _ => {}
+        }
+
+        if actions.is_empty() {
+            return;
+        }
+        let saved_results = std::mem::replace(&mut self.results, actions);
+        self.actions_menu = Some(ActionMenuState {
+            target_title: target.title,
+            saved_results,
+            saved_selected: idx,
+            saved_scroll: self.scroll_y,
+        });
+        self.selected_idx = 0;
+        self.scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
+        self.hovered_row = None;
+        self.sync_window_size(win);
+        win.request_paint();
+    }
+
+    fn close_actions_menu(&mut self, win: &Window) {
+        if let Some(menu) = self.actions_menu.take() {
+            self.results = menu.saved_results;
+            self.selected_idx = menu.saved_selected.min(self.results.len().saturating_sub(1));
+            self.scroll_y = menu.saved_scroll;
+            self.target_scroll_y = menu.saved_scroll;
+            self.hovered_row = None;
+            self.ensure_selected_visible();
+            self.refresh_preview_cache();
+            self.sync_window_size(win);
+            win.request_paint();
         }
     }
 
@@ -990,7 +1521,20 @@ impl SpotlightApp {
                     }
                 }
             }
-            ResultAction::RunCommand(_) => {}
+            ResultAction::RunCommand(_)
+            | ResultAction::RevealInVelum(_)
+            | ResultAction::RunAsAdmin(_)
+            | ResultAction::OpenWith(_) => {}
+            ResultAction::RunShellInline(spec) | ResultAction::OpenShellTerminal { spec, .. } => {
+                platform::set_clipboard_text(&spec.command);
+            }
+            ResultAction::CopyPath(p) => platform::set_clipboard_text(&p.to_string_lossy()),
+            ResultAction::PasteText(t) => platform::set_clipboard_text(t),
+            ResultAction::CopyLastShellOutput => {
+                if let Some(ref st) = self.shell_output {
+                    platform::set_clipboard_text(&st.output);
+                }
+            }
         }
     }
 
@@ -1023,8 +1567,8 @@ impl SpotlightApp {
                     if self.search_gen.load(Ordering::Relaxed) == gen_id
                         && self.input.text.trim() == query.as_str()
                     {
+                        self.cached_file_hits = filter_and_rank_file_hits(hits, &query);
                         self.cached_file_query = query;
-                        self.cached_file_hits = hits;
                         need_rebuild = true;
                     }
                 }
@@ -1032,9 +1576,23 @@ impl SpotlightApp {
                     self.upload_icon(key, payload);
                     need_paint = true;
                 }
+                BgEvent::ShellOutputReady { gen_id, result } => {
+                    if self.shell_gen.load(Ordering::Relaxed) == gen_id {
+                        self.shell_output = Some(ShellOutputState {
+                            command: result.command,
+                            shell_label: result.shell_label,
+                            running: false,
+                            output: result.stdout_stderr,
+                            exit_code: Some(result.exit_code),
+                            elapsed_ms: result.elapsed_ms,
+                            scroll_y: 0.0,
+                        });
+                        need_paint = true;
+                    }
+                }
             }
         }
-        if need_rebuild {
+        if need_rebuild && self.actions_menu.is_none() {
             self.rebuild_results(win);
             need_paint = true;
         }
@@ -1128,9 +1686,11 @@ impl SpotlightApp {
         gfx.fill_rounded_rect(panel_r, PANEL_RADIUS, panel_bg);
         gfx.stroke_rounded_rect(panel_r, PANEL_RADIUS, pal.border_subtle, 1.0);
 
+        let preview_t = ease_out_cubic(self.preview_anim);
         let list_x = panel_r.x;
-        let list_w = if self.show_preview && has_rows {
-            (panel_r.w - 300.0).max(290.0)
+        let preview_panel_w = 300.0 * preview_t;
+        let list_w = if has_rows && preview_t > 0.001 {
+            (panel_r.w - preview_panel_w).max(290.0)
         } else {
             panel_r.w
         };
@@ -1340,24 +1900,110 @@ impl SpotlightApp {
                 }
             }
 
-            if self.show_preview {
+            if preview_t > 0.02 {
                 let px = list_x + list_w;
-                let pw = ((panel_r.x + panel_r.w) - px).max(120.0);
-                let pr = Rect::new(px + 1.0, panel_r.y + 4.0, (pw - 2.0).max(40.0), (panel_r.h - 8.0).max(20.0));
-                gfx.draw_line(px, panel_r.y + 8.0, px, panel_r.y + panel_r.h - 8.0, pal.border_subtle, 1.0);
+                let pw = ((panel_r.x + panel_r.w) - px).max(1.0);
+                let pr = Rect::new(px + 1.0, panel_r.y + 4.0, (pw - 2.0).max(1.0), (panel_r.h - 8.0).max(20.0));
+                gfx.draw_line(
+                    px,
+                    panel_r.y + 8.0,
+                    px,
+                    panel_r.y + panel_r.h - 8.0,
+                    pal.border_subtle.with_alpha(preview_t),
+                    1.0,
+                );
                 gfx.push_clip(pr);
-                if let Some(sel) = self.results.get(self.selected_idx) {
-                    let inner = Rect::new(pr.x + 16.0, pr.y + 14.0, (pr.w - 32.0).max(60.0), pr.h - 28.0);
+                let slide_x = (1.0 - preview_t) * 14.0;
+                let content_w = (300.0_f32 - 34.0).max(120.0);
+                let inner = Rect::new(pr.x + 16.0 + slide_x, pr.y + 14.0, content_w, pr.h - 28.0);
+                let sel_is_shell = self.results.get(self.selected_idx).is_some_and(|r| {
+                    matches!(r.action, ResultAction::RunShellInline(_) | ResultAction::OpenShellTerminal { .. })
+                });
+                let matching_shell = if let Some(ref st) = self.shell_output {
+                    let sel_cmd = self.results.get(self.selected_idx).and_then(|r| match &r.action {
+                        ResultAction::RunShellInline(s) | ResultAction::OpenShellTerminal { spec: s, .. } => {
+                            Some(s.command.as_str())
+                        }
+                        _ => None,
+                    });
+                    sel_cmd.is_some_and(|c| c == st.command) || sel_is_shell
+                } else {
+                    false
+                };
+
+                if matching_shell {
+                    if let Some(ref st) = self.shell_output {
+                        let cmd_hdr = format!("$ {}", st.command);
+                        gfx.draw_text(
+                            &cmd_hdr,
+                            Rect::new(inner.x, inner.y, inner.w, 18.0),
+                            FontKey::Mono115,
+                            pal.text_primary.with_alpha(preview_t),
+                            TextAlign::Left,
+                        );
+                        let (status_lbl, status_col, badge_bg) = if st.running {
+                            (
+                                format!("{} · Running...", st.shell_label),
+                                theme::ACCENT_AMBER.with_alpha(preview_t),
+                                theme::ACCENT_AMBER_BG.with_alpha(preview_t * 0.8),
+                            )
+                        } else if st.exit_code == Some(0) {
+                            (
+                                format!("{} · Exit 0 · {} ms", st.shell_label, st.elapsed_ms),
+                                theme::ACCENT_GREEN.with_alpha(preview_t),
+                                theme::ACCENT_GREEN_BG.with_alpha(preview_t * 0.8),
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "{} · Exit {} · {} ms",
+                                    st.shell_label,
+                                    st.exit_code.unwrap_or(-1),
+                                    st.elapsed_ms
+                                ),
+                                theme::ACCENT_RED.with_alpha(preview_t),
+                                theme::ACCENT_RED_BG.with_alpha(preview_t * 0.8),
+                            )
+                        };
+                        let badge_r = Rect::new(inner.x, inner.y + 22.0, inner.w.min(200.0), 20.0);
+                        gfx.fill_rounded_rect(badge_r, 5.0, badge_bg);
+                        gfx.draw_text(
+                            &status_lbl,
+                            badge_r.inset(7.0, 0.0),
+                            FontKey::Ui105Semi,
+                            status_col,
+                            TextAlign::Left,
+                        );
+                        let out_box = Rect::new(inner.x, inner.y + 50.0, inner.w, (inner.h - 54.0).max(40.0));
+                        gfx.fill_rounded_rect(out_box, 6.0, pal.bg_input.with_alpha(preview_t));
+                        gfx.stroke_rounded_rect(out_box, 6.0, pal.border_subtle.with_alpha(preview_t), 0.8);
+                        let out_clip = out_box.inset(8.0, 6.0);
+                        gfx.push_clip(out_clip);
+                        let scrolled_rect = Rect::new(
+                            out_clip.x,
+                            out_clip.y - st.scroll_y,
+                            out_clip.w,
+                            (out_clip.h + st.scroll_y + 1600.0).max(out_clip.h),
+                        );
+                        gfx.draw_text_wrapped(
+                            &st.output,
+                            scrolled_rect,
+                            FontKey::Mono11,
+                            pal.text_body.with_alpha(preview_t),
+                        );
+                        gfx.pop_clip();
+                    }
+                } else if let Some(sel) = self.results.get(self.selected_idx) {
                     if let Some(ref c) = sel.color {
                         let sw_r = Rect::new(inner.x, inner.y, inner.w, 84.0);
-                        gfx.fill_rounded_rect(sw_r, 8.0, Color::rgb(c.r, c.g, c.b));
-                        gfx.stroke_rounded_rect(sw_r, 8.0, pal.border_subtle, 1.0);
-                        gfx.draw_text(&c.hex, Rect::new(inner.x, inner.y + 96.0, inner.w, 20.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
-                        gfx.draw_text(&c.rgb_str, Rect::new(inner.x, inner.y + 120.0, inner.w, 18.0), FontKey::Mono115, pal.text_secondary, TextAlign::Left);
-                        gfx.draw_text(&c.hsl_str, Rect::new(inner.x, inner.y + 140.0, inner.w, 18.0), FontKey::Mono115, pal.text_secondary, TextAlign::Left);
+                        gfx.fill_rounded_rect(sw_r, 8.0, Color::rgb(c.r, c.g, c.b).with_alpha(preview_t));
+                        gfx.stroke_rounded_rect(sw_r, 8.0, pal.border_subtle.with_alpha(preview_t), 1.0);
+                        gfx.draw_text(&c.hex, Rect::new(inner.x, inner.y + 96.0, inner.w, 20.0), FontKey::Ui14Semi, pal.text_primary.with_alpha(preview_t), TextAlign::Left);
+                        gfx.draw_text(&c.rgb_str, Rect::new(inner.x, inner.y + 120.0, inner.w, 18.0), FontKey::Mono115, pal.text_secondary.with_alpha(preview_t), TextAlign::Left);
+                        gfx.draw_text(&c.hsl_str, Rect::new(inner.x, inner.y + 140.0, inner.w, 18.0), FontKey::Mono115, pal.text_secondary.with_alpha(preview_t), TextAlign::Left);
                     } else if let Some(ref clip_txt) = sel.preview_text {
-                        gfx.draw_text("Clipboard Text", Rect::new(inner.x, inner.y, inner.w, 18.0), FontKey::Ui125Semi, pal.text_primary, TextAlign::Left);
-                        gfx.draw_text_wrapped(clip_txt, Rect::new(inner.x, inner.y + 26.0, inner.w, (inner.h - 32.0).max(40.0)), FontKey::Mono11, pal.text_body);
+                        gfx.draw_text("Clipboard Text", Rect::new(inner.x, inner.y, inner.w, 18.0), FontKey::Ui125Semi, pal.text_primary.with_alpha(preview_t), TextAlign::Left);
+                        gfx.draw_text_wrapped(clip_txt, Rect::new(inner.x, inner.y + 26.0, inner.w, (inner.h - 32.0).max(40.0)), FontKey::Mono11, pal.text_body.with_alpha(preview_t));
                     } else if let Some(ref p) = sel.preview_path {
                         let mut y_cur = inner.y;
                         if let Some(ref cache) = self.preview_cache {
@@ -1370,19 +2016,19 @@ impl SpotlightApp {
                                     let dw = bw * sc;
                                     let dh = bh * sc;
                                     let dst = Rect::new(inner.x + (inner.w - dw) * 0.5, y_cur, dw, dh);
-                                    gfx.draw_bitmap(img, dst, 1.0);
+                                    gfx.draw_bitmap(img, dst, preview_t);
                                     y_cur += dh + 12.0;
                                 } else if let Some(ref snip) = cache.snippet {
                                     let box_r = Rect::new(inner.x, y_cur, inner.w, 132.0);
-                                    gfx.fill_rounded_rect(box_r, 6.0, pal.bg_input);
-                                    gfx.stroke_rounded_rect(box_r, 6.0, pal.border_subtle, 0.8);
-                                    gfx.draw_text_wrapped(snip, box_r.inset(8.0, 6.0), FontKey::Mono11, pal.text_body);
+                                    gfx.fill_rounded_rect(box_r, 6.0, pal.bg_input.with_alpha(preview_t));
+                                    gfx.stroke_rounded_rect(box_r, 6.0, pal.border_subtle.with_alpha(preview_t), 0.8);
+                                    gfx.draw_text_wrapped(snip, box_r.inset(8.0, 6.0), FontKey::Mono11, pal.text_body.with_alpha(preview_t));
                                     y_cur += 142.0;
                                 }
                             }
                         }
                         let _ = self.preview_cache.as_ref().map(|c| c.image_attempted);
-                        gfx.draw_text(&sel.title, Rect::new(inner.x, y_cur, inner.w, 20.0), FontKey::Ui13, pal.text_primary, TextAlign::Left);
+                        gfx.draw_text(&sel.title, Rect::new(inner.x, y_cur, inner.w, 20.0), FontKey::Ui13, pal.text_primary.with_alpha(preview_t), TextAlign::Left);
                         y_cur += 24.0;
                         let meta_lbl = if sel.preview_is_dir {
                             "Folder".to_string()
@@ -1391,13 +2037,27 @@ impl SpotlightApp {
                         } else {
                             sel.category.to_string()
                         };
-                        gfx.draw_text(&meta_lbl, Rect::new(inner.x, y_cur, inner.w, 16.0), FontKey::Ui115, pal.text_secondary, TextAlign::Left);
+                        gfx.draw_text(&meta_lbl, Rect::new(inner.x, y_cur, inner.w, 16.0), FontKey::Ui115, pal.text_secondary.with_alpha(preview_t), TextAlign::Left);
                         y_cur += 20.0;
-                        gfx.draw_text_wrapped(&p.to_string_lossy(), Rect::new(inner.x, y_cur, inner.w, 48.0), FontKey::Mono11, pal.text_dim);
+                        gfx.draw_text_wrapped(&p.to_string_lossy(), Rect::new(inner.x, y_cur, inner.w, 48.0), FontKey::Mono11, pal.text_dim.with_alpha(preview_t));
+                    } else if let ResultAction::RunShellInline(ref spec) | ResultAction::OpenShellTerminal { ref spec, .. } = sel.action {
+                        gfx.draw_text(
+                            &format!("$ {}", spec.command),
+                            Rect::new(inner.x, inner.y, inner.w, 20.0),
+                            FontKey::Mono115,
+                            pal.text_primary.with_alpha(preview_t),
+                            TextAlign::Left,
+                        );
+                        gfx.draw_text_wrapped(
+                            "Press Enter to run inline and capture stdout/stderr, or choose Open in Terminal to run interactively.\n\nTip: Press Ctrl+K for Actions.",
+                            Rect::new(inner.x, inner.y + 30.0, inner.w, 120.0),
+                            FontKey::Ui12,
+                            pal.text_secondary.with_alpha(preview_t),
+                        );
                     } else {
-                        gfx.draw_text(&sel.title, Rect::new(inner.x, inner.y + 8.0, inner.w, 26.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
-                        gfx.draw_text_wrapped(&sel.subtitle, Rect::new(inner.x, inner.y + 40.0, inner.w, 48.0), FontKey::Ui12, pal.text_secondary);
-                        gfx.draw_text(sel.category, Rect::new(inner.x, inner.y + 92.0, inner.w, 18.0), FontKey::Ui11, pal.text_dim, TextAlign::Left);
+                        gfx.draw_text(&sel.title, Rect::new(inner.x, inner.y + 8.0, inner.w, 26.0), FontKey::Ui14Semi, pal.text_primary.with_alpha(preview_t), TextAlign::Left);
+                        gfx.draw_text_wrapped(&sel.subtitle, Rect::new(inner.x, inner.y + 40.0, inner.w, 48.0), FontKey::Ui12, pal.text_secondary.with_alpha(preview_t));
+                        gfx.draw_text(sel.category, Rect::new(inner.x, inner.y + 92.0, inner.w, 18.0), FontKey::Ui11, pal.text_dim.with_alpha(preview_t), TextAlign::Left);
                     }
                 }
                 gfx.pop_clip();
@@ -1408,14 +2068,50 @@ impl SpotlightApp {
         gfx.stroke_rounded_rect(panel_r, PANEL_RADIUS, pal.border_subtle, 1.0);
 
         let fy = oy + h - FOOTER_H;
-        if !self.index_complete && has_rows {
+        if let Some(ref menu) = self.actions_menu {
+            let back_r = Rect::new(ox + 10.0, fy + (FOOTER_H - 26.0) * 0.5, 190.0, 26.0);
+            if self.hovered_actions_toggle {
+                gfx.fill_rounded_rect(back_r, 6.0, pal.bg_hover);
+            }
+            let back_txt = format!("← Actions · {}", menu.target_title);
             gfx.draw_text(
-                "Indexing PC…",
-                Rect::new(ox + 16.0, fy, 140.0, FOOTER_H),
-                FontKey::Ui11,
-                pal.text_dim,
+                &back_txt,
+                back_r.inset(6.0, 0.0),
+                FontKey::Ui115,
+                if self.hovered_actions_toggle { pal.text_primary } else { pal.text_secondary },
                 TextAlign::Left,
             );
+            self.hits.push(HitBox {
+                rect: back_r,
+                kind: HitKind::ToggleActions,
+                cursor: CursorKind::Pointer,
+            });
+        } else if has_rows {
+            let act_btn_lbl = if !self.index_complete { "Indexing… · Actions" } else { "Actions" };
+            let btn_lbl_w = (gfx.measure_text(act_btn_lbl, FontKey::Ui115) + 2.0).ceil();
+            let k_w = 40.0_f32;
+            let k_h = 20.0_f32;
+            let btn_w = 8.0 + btn_lbl_w + 6.0 + k_w + 4.0;
+            let acts_r = Rect::new(ox + 10.0, fy + (FOOTER_H - 26.0) * 0.5, btn_w, 26.0);
+            if self.hovered_actions_toggle {
+                gfx.fill_rounded_rect(acts_r, 6.0, pal.bg_hover);
+            }
+            gfx.draw_text(
+                act_btn_lbl,
+                Rect::new(acts_r.x + 8.0, acts_r.y, btn_lbl_w, acts_r.h),
+                FontKey::Ui115,
+                if self.hovered_actions_toggle { pal.text_primary } else { pal.text_muted },
+                TextAlign::Left,
+            );
+            let ctrl_cap = Rect::new(acts_r.x + 8.0 + btn_lbl_w + 6.0, acts_r.y + (acts_r.h - k_h) * 0.5, k_w, k_h);
+            gfx.fill_rounded_rect(ctrl_cap, 5.0, pal.bg_input);
+            gfx.stroke_rounded_rect(ctrl_cap, 5.0, pal.border_subtle, 1.0);
+            gfx.draw_text("Ctrl+K", ctrl_cap, FontKey::Ui105Semi, pal.text_dim, TextAlign::Center);
+            self.hits.push(HitBox {
+                rect: acts_r,
+                kind: HitKind::ToggleActions,
+                cursor: CursorKind::Pointer,
+            });
         }
 
         if let Some(sel) = self.results.get(self.selected_idx) {
@@ -1492,6 +2188,7 @@ impl WindowHandler for SpotlightApp {
         const VK_PRIOR: u16 = 0x21;
         const VK_NEXT: u16 = 0x22;
         const VK_C: u16 = 0x43;
+        const VK_K: u16 = 0x4B;
 
         match event {
             PlatformEvent::Resize { width, height, dpi } => {
@@ -1549,6 +2246,20 @@ impl WindowHandler for SpotlightApp {
                     self.scroll_y = self.target_scroll_y;
                     need_paint = true;
                 }
+                let pdiff = self.preview_target - self.preview_anim;
+                if pdiff.abs() > 0.005 {
+                    let k = 1.0 - (-34.0 * dt).exp();
+                    self.preview_anim += pdiff * k;
+                    if (self.preview_target - self.preview_anim).abs() <= 0.005 {
+                        self.preview_anim = self.preview_target;
+                    }
+                    self.sync_window_size(win);
+                    need_paint = true;
+                } else if (self.preview_anim - self.preview_target).abs() > 0.0001 {
+                    self.preview_anim = self.preview_target;
+                    self.sync_window_size(win);
+                    need_paint = true;
+                }
                 if let Some(ts) = self.scroll_active_at {
                     let el = now.duration_since(ts).as_secs_f32();
                     if el >= 1.25 {
@@ -1572,11 +2283,12 @@ impl WindowHandler for SpotlightApp {
             PlatformEvent::MouseMove { x, y, .. } => {
                 let shell_w = (self.visible_size.0 - SHELL_PAD * 2.0).max(80.0);
                 let panel_w = (shell_w - CARD_PAD_X * 2.0).max(80.0);
-                let sb_right = SHELL_PAD + CARD_PAD_X + if self.show_preview && !self.results.is_empty() {
-                    (panel_w - 300.0).max(290.0)
+                let sb_right = SHELL_PAD + CARD_PAD_X + if preview_t_w(self.preview_anim) > 0.01 && !self.results.is_empty() {
+                    (panel_w - 300.0 * ease_out_cubic(self.preview_anim)).max(290.0)
                 } else {
                     panel_w
                 };
+                fn preview_t_w(p: f32) -> f32 { p }
                 let list_top = SHELL_PAD + HEADER_H + 4.0;
                 let list_bottom = (self.visible_size.1 - SHELL_PAD - FOOTER_H - 4.0).max(list_top);
                 let near_sb = |mx: f32, my: f32| {
@@ -1593,24 +2305,28 @@ impl WindowHandler for SpotlightApp {
                 let mut next_row = None;
                 let mut next_clr = false;
                 let mut next_tab = false;
+                let mut next_acts = false;
                 let mut next_act = false;
                 if let Some(kind) = self.hit_at(x, y) {
                     match kind {
                         HitKind::Row(idx) => next_row = Some(idx),
                         HitKind::ClearQuery => next_clr = true,
                         HitKind::TogglePreview => next_tab = true,
+                        HitKind::ToggleActions => next_acts = true,
                         HitKind::ActivatePrimary => next_act = true,
                     }
                 }
                 if next_row != self.hovered_row
                     || next_clr != self.hovered_clear
                     || next_tab != self.hovered_preview_toggle
+                    || next_acts != self.hovered_actions_toggle
                     || next_act != self.hovered_primary_action
                     || sb_changed
                 {
                     self.hovered_row = next_row;
                     self.hovered_clear = next_clr;
                     self.hovered_preview_toggle = next_tab;
+                    self.hovered_actions_toggle = next_acts;
                     self.hovered_primary_action = next_act;
                     win.request_paint();
                 }
@@ -1621,12 +2337,23 @@ impl WindowHandler for SpotlightApp {
                 self.hovered_row = None;
                 self.hovered_clear = false;
                 self.hovered_preview_toggle = false;
+                self.hovered_actions_toggle = false;
                 self.hovered_primary_action = false;
                 win.request_paint();
+            }
+            PlatformEvent::MouseDown { x, y, button: MouseButton::Right, .. } => {
+                if let Some(HitKind::Row(idx)) = self.hit_at(x, y) {
+                    if self.actions_menu.is_none() {
+                        self.open_actions_menu(win, idx);
+                    } else {
+                        self.close_actions_menu(win);
+                    }
+                }
             }
             PlatformEvent::MouseDown { x, y, button: MouseButton::Left, mods } => {
                 match self.hit_at(x, y) {
                     Some(HitKind::ClearQuery) => {
+                        self.actions_menu = None;
                         self.input.set_text("", false);
                         self.rebuild_results(win);
                         win.request_paint();
@@ -1639,10 +2366,15 @@ impl WindowHandler for SpotlightApp {
                         self.activate_selected(win, mods);
                     }
                     Some(HitKind::TogglePreview) => {
-                        self.show_preview = !self.show_preview;
-                        self.refresh_preview_cache();
-                        self.sync_window_size(win);
+                        self.set_preview_open(win, !self.show_preview);
                         win.request_paint();
+                    }
+                    Some(HitKind::ToggleActions) => {
+                        if self.actions_menu.is_some() {
+                            self.close_actions_menu(win);
+                        } else {
+                            self.open_actions_menu(win, self.selected_idx);
+                        }
                     }
                     None => {
                         let shell_r = Rect::new(
@@ -1674,7 +2406,16 @@ impl WindowHandler for SpotlightApp {
                     }
                 }
             }
-            PlatformEvent::MouseWheel { delta_y, .. } => {
+            PlatformEvent::MouseWheel { x, y, delta_y, .. } => {
+                let panel_w = (self.visible_size.0 - SHELL_PAD * 2.0 - CARD_PAD_X * 2.0).max(80.0);
+                let prev_split = SHELL_PAD + CARD_PAD_X + (panel_w - 300.0 * ease_out_cubic(self.preview_anim)).max(290.0);
+                if self.preview_anim > 0.5 && x >= prev_split && y > SHELL_PAD + HEADER_H {
+                    if let Some(ref mut st) = self.shell_output {
+                        st.scroll_y = (st.scroll_y - delta_y * 42.0).clamp(0.0, 2400.0);
+                        win.request_paint();
+                        return;
+                    }
+                }
                 if !self.results.is_empty() && delta_y.abs() > 0.001 {
                     let layout = build_spotlight_layout(&self.results);
                     let view_h = layout.total_h.min(MAX_BODY_H - 8.0).max(self.body_view_height());
@@ -1696,7 +2437,9 @@ impl WindowHandler for SpotlightApp {
             }
             PlatformEvent::KeyDown { vk, mods } => {
                 if vk == VK_ESCAPE {
-                    if !self.input.text.is_empty() {
+                    if self.actions_menu.is_some() {
+                        self.close_actions_menu(win);
+                    } else if !self.input.text.is_empty() {
                         self.input.set_text("", false);
                         self.rebuild_results(win);
                         win.request_paint();
@@ -1705,11 +2448,17 @@ impl WindowHandler for SpotlightApp {
                     }
                     return;
                 }
+                if mods.ctrl && vk == VK_K {
+                    if self.actions_menu.is_some() {
+                        self.close_actions_menu(win);
+                    } else if !self.results.is_empty() {
+                        self.open_actions_menu(win, self.selected_idx);
+                    }
+                    return;
+                }
                 if vk == VK_TAB {
                     if !self.results.is_empty() {
-                        self.show_preview = !self.show_preview;
-                        self.refresh_preview_cache();
-                        self.sync_window_size(win);
+                        self.set_preview_open(win, !self.show_preview);
                         win.request_paint();
                     }
                     return;
@@ -1761,6 +2510,7 @@ impl WindowHandler for SpotlightApp {
                 }
                 let (handled, changed) = self.input.on_key_down(vk, mods);
                 if changed {
+                    self.actions_menu = None;
                     self.rebuild_results(win);
                     win.request_paint();
                 } else if handled {
@@ -1769,6 +2519,7 @@ impl WindowHandler for SpotlightApp {
             }
             PlatformEvent::Char { ch, mods } => {
                 if self.input.on_char(ch, mods) {
+                    self.actions_menu = None;
                     self.rebuild_results(win);
                     win.request_paint();
                 }
@@ -1807,7 +2558,9 @@ impl WindowHandler for SpotlightApp {
     }
 
     fn next_wakeup_ms(&self) -> Option<u32> {
-        if (self.target_scroll_y - self.scroll_y).abs() > 0.25 {
+        if (self.target_scroll_y - self.scroll_y).abs() > 0.25
+            || (self.preview_target - self.preview_anim).abs() > 0.005
+        {
             return Some(16);
         }
         let mut best: Option<u32> = None;

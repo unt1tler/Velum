@@ -1,6 +1,8 @@
 use std::collections::HashSet;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HBITMAP;
@@ -18,9 +20,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, Interface, PCWSTR, w};
 
-use super::eval::SystemCmdKind;
+use super::eval::{ShellCommandSpec, ShellKind, SystemCmdKind};
 use crate::fs::IconPayload;
-use crate::platform::{set_clipboard_text, to_wide_null};
+use crate::platform::{
+    WindowSnap, send_media_vk, set_clipboard_text, snap_foreground_window, to_wide_null,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[derive(Clone, Debug)]
+pub struct ShellRunOutput {
+    pub command: String,
+    pub shell_label: &'static str,
+    pub stdout_stderr: String,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct InstalledApp {
@@ -227,7 +242,7 @@ pub fn primary_local_ipv4() -> Option<String> {
     Some(ip.to_string())
 }
 
-pub fn execute_system_command(kind: SystemCmdKind, hwnd: HWND) -> Option<String> {
+pub fn execute_system_command(kind: SystemCmdKind, hwnd: HWND, prev_hwnd: Option<HWND>) -> Option<String> {
     let shell_open = |target: &str| {
         let wt = to_wide_null(target);
         unsafe {
@@ -336,6 +351,107 @@ pub fn execute_system_command(kind: SystemCmdKind, hwnd: HWND) -> Option<String>
             set_clipboard_text(&g);
             Some(format!("Copied {g}"))
         }
+        SystemCmdKind::OpenPowerShell => {
+            let places = crate::fs::discover_places();
+            let _ = Command::new("wt.exe")
+                .args(["-d", &places.home.to_string_lossy(), "powershell.exe", "-NoExit"])
+                .spawn()
+                .or_else(|_| {
+                    Command::new("powershell.exe")
+                        .arg("-NoExit")
+                        .current_dir(&places.home)
+                        .spawn()
+                });
+            None
+        }
+        SystemCmdKind::FlushDns => {
+            let out = Command::new("ipconfig.exe")
+                .arg("/flushdns")
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            match out {
+                Ok(o) if o.status.success() => Some("Flushed Windows DNS resolver cache".into()),
+                _ => Some("Failed to flush DNS cache".into()),
+            }
+        }
+        SystemCmdKind::PublicIp => {
+            let out = Command::new("curl.exe")
+                .args(["-fsS", "--max-time", "3", "https://api.ipify.org"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            if let Ok(o) = out {
+                if o.status.success() {
+                    let ip = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if !ip.is_empty() && ip.len() <= 48 {
+                        set_clipboard_text(&ip);
+                        return Some(format!("Copied public IP: {ip}"));
+                    }
+                }
+            }
+            Some("Could not fetch public IP".into())
+        }
+        SystemCmdKind::EnvVars => {
+            let _ = Command::new("rundll32.exe")
+                .arg("sysdm.cpl,EditEnvironmentVariables")
+                .spawn();
+            None
+        }
+        SystemCmdKind::HostsFile => {
+            let hosts = Path::new(r"C:\Windows\System32\drivers\etc\hosts");
+            if hosts.exists() {
+                let _ = crate::fs::ops::open_item(hosts);
+            }
+            None
+        }
+        SystemCmdKind::SnapLeft => {
+            if let Some(target) = prev_hwnd {
+                snap_foreground_window(target, WindowSnap::LeftHalf);
+            }
+            None
+        }
+        SystemCmdKind::SnapRight => {
+            if let Some(target) = prev_hwnd {
+                snap_foreground_window(target, WindowSnap::RightHalf);
+            }
+            None
+        }
+        SystemCmdKind::SnapMaximize => {
+            if let Some(target) = prev_hwnd {
+                snap_foreground_window(target, WindowSnap::Maximize);
+            }
+            None
+        }
+        SystemCmdKind::SnapCenter => {
+            if let Some(target) = prev_hwnd {
+                snap_foreground_window(target, WindowSnap::Center);
+            }
+            None
+        }
+        SystemCmdKind::SnapMinimize => {
+            if let Some(target) = prev_hwnd {
+                snap_foreground_window(target, WindowSnap::Minimize);
+            }
+            None
+        }
+        SystemCmdKind::VolumeMute => {
+            send_media_vk(0xAD);
+            Some("Toggled audio mute".into())
+        }
+        SystemCmdKind::MediaPlayPause => {
+            send_media_vk(0xB3);
+            None
+        }
+        SystemCmdKind::MediaNext => {
+            send_media_vk(0xB0);
+            None
+        }
+        SystemCmdKind::RestartExplorer => {
+            let _ = Command::new("cmd.exe")
+                .args(["/C", "taskkill /f /im explorer.exe & start explorer.exe"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            Some("Restarting Windows Explorer...".into())
+        }
         SystemCmdKind::QuitSpotlight => {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -346,6 +462,109 @@ pub fn execute_system_command(kind: SystemCmdKind, hwnd: HWND) -> Option<String>
                 );
             }
             None
+        }
+    }
+}
+
+pub fn run_shell_command_captured(spec: &ShellCommandSpec, cwd: &Path) -> ShellRunOutput {
+    let start = Instant::now();
+    let use_ps = matches!(spec.shell, ShellKind::PowerShell);
+    let mut cmd = if use_ps {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &spec.command]);
+        c
+    } else {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C", &spec.command]);
+        c
+    };
+    if cwd.is_dir() {
+        cmd.current_dir(cwd);
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let (stdout_stderr, exit_code) = match cmd.output() {
+        Ok(out) => {
+            let mut combined = String::new();
+            let s_out = String::from_utf8_lossy(&out.stdout);
+            let s_err = String::from_utf8_lossy(&out.stderr);
+            combined.push_str(&s_out);
+            if !s_err.trim().is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&s_err);
+            }
+            let normalized = combined.replace("\r\n", "\n");
+            let truncated = if normalized.len() > 65_536 {
+                let mut end = 65_536;
+                while !normalized.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}\n\n[Output truncated at 64 KB]", &normalized[..end])
+            } else if normalized.trim().is_empty() {
+                "(Command produced no output)".to_string()
+            } else {
+                normalized
+            };
+            (truncated, out.status.code().unwrap_or(0))
+        }
+        Err(e) => (format!("Failed to execute command: {e}"), -1),
+    };
+
+    ShellRunOutput {
+        command: spec.command.clone(),
+        shell_label: if use_ps { "PowerShell" } else { "CMD" },
+        stdout_stderr,
+        exit_code,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
+pub fn launch_in_windows_terminal(spec: &ShellCommandSpec, cwd: &Path, as_admin: bool) {
+    let dir = if cwd.is_dir() {
+        cwd.to_path_buf()
+    } else {
+        crate::fs::discover_places().home
+    };
+    let dir_str = dir.to_string_lossy().into_owned();
+    let use_ps = matches!(spec.shell, ShellKind::PowerShell);
+    if as_admin {
+        let exe = if use_ps {
+            Path::new("powershell.exe")
+        } else {
+            Path::new("cmd.exe")
+        };
+        let args = if use_ps {
+            format!("-NoExit -Command \"Set-Location '{}'; {}\"", dir_str.replace('\'', "''"), spec.command)
+        } else {
+            format!("/k cd /d \"{}\" && {}", dir_str, spec.command)
+        };
+        let _ = crate::platform::run_as_admin(exe, Some(&args));
+        return;
+    }
+
+    let launched = if use_ps {
+        Command::new("wt.exe")
+            .args(["-d", &dir_str, "powershell.exe", "-NoExit", "-Command", &spec.command])
+            .spawn()
+    } else {
+        Command::new("wt.exe")
+            .args(["-d", &dir_str, "cmd.exe", "/k", &spec.command])
+            .spawn()
+    };
+
+    if launched.is_err() {
+        if use_ps {
+            let _ = Command::new("powershell.exe")
+                .args(["-NoExit", "-Command", &spec.command])
+                .current_dir(&dir)
+                .spawn();
+        } else {
+            let _ = Command::new("cmd.exe")
+                .args(["/k", &spec.command])
+                .current_dir(&dir)
+                .spawn();
         }
     }
 }

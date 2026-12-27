@@ -11,6 +11,22 @@ pub enum EvalKind {
     DateTime,
     Utility,
     Password,
+    ShellCommand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellKind {
+    Auto,
+    Cmd,
+    PowerShell,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellCommandSpec {
+    pub shell: ShellKind,
+    pub command: String,
+    pub display: String,
+    pub shell_label: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +73,20 @@ pub enum SystemCmdKind {
     ToggleWindowsTheme,
     CopyLocalIp,
     NewGuid,
+    SnapLeft,
+    SnapRight,
+    SnapMaximize,
+    SnapCenter,
+    SnapMinimize,
+    VolumeMute,
+    MediaPlayPause,
+    MediaNext,
+    OpenPowerShell,
+    FlushDns,
+    PublicIp,
+    EnvVars,
+    HostsFile,
+    RestartExplorer,
     QuitSpotlight,
 }
 
@@ -70,7 +100,21 @@ pub struct SystemCommandSpec {
 
 pub const SYSTEM_COMMANDS: &[SystemCommandSpec] = &[
     SystemCommandSpec { name: "Open Velum File Explorer", subtitle: "Launch Velum window", keywords: "velum files explorer open", kind: SystemCmdKind::OpenVelum },
-    SystemCommandSpec { name: "Windows Terminal", subtitle: "Launch wt.exe or PowerShell", keywords: "terminal wt powershell cmd shell console", kind: SystemCmdKind::OpenTerminal },
+    SystemCommandSpec { name: "Windows Terminal", subtitle: "Launch wt.exe or PowerShell", keywords: "terminal wt cmd shell console", kind: SystemCmdKind::OpenTerminal },
+    SystemCommandSpec { name: "PowerShell Terminal", subtitle: "Open interactive PowerShell window", keywords: "powershell pwsh ps terminal shell", kind: SystemCmdKind::OpenPowerShell },
+    SystemCommandSpec { name: "Flush DNS Cache", subtitle: "Clear Windows DNS resolver cache silently", keywords: "flush dns cache network ipconfig reset", kind: SystemCmdKind::FlushDns },
+    SystemCommandSpec { name: "Copy Public IP Address", subtitle: "Fetch external IPv4 address and copy", keywords: "public external wan ip address copy", kind: SystemCmdKind::PublicIp },
+    SystemCommandSpec { name: "Copy Local IP Address", subtitle: "Copy primary IPv4 address", keywords: "ip network address ipv4 copy local", kind: SystemCmdKind::CopyLocalIp },
+    SystemCommandSpec { name: "Environment Variables", subtitle: "Open Windows System Environment Variables", keywords: "env environment variables path system", kind: SystemCmdKind::EnvVars },
+    SystemCommandSpec { name: "Open Hosts File", subtitle: "Open Windows hosts file for editing", keywords: "hosts dns etc file edit", kind: SystemCmdKind::HostsFile },
+    SystemCommandSpec { name: "Snap Window Left Half", subtitle: "Tile previous active window to left half", keywords: "window snap left half tile split", kind: SystemCmdKind::SnapLeft },
+    SystemCommandSpec { name: "Snap Window Right Half", subtitle: "Tile previous active window to right half", keywords: "window snap right half tile split", kind: SystemCmdKind::SnapRight },
+    SystemCommandSpec { name: "Maximize Active Window", subtitle: "Maximize previous active window", keywords: "window maximize full screen expand", kind: SystemCmdKind::SnapMaximize },
+    SystemCommandSpec { name: "Center Active Window", subtitle: "Resize and center previous active window", keywords: "window center resize middle", kind: SystemCmdKind::SnapCenter },
+    SystemCommandSpec { name: "Minimize Active Window", subtitle: "Minimize previous active window", keywords: "window minimize hide", kind: SystemCmdKind::SnapMinimize },
+    SystemCommandSpec { name: "Mute / Unmute Audio", subtitle: "Toggle system audio mute", keywords: "mute unmute volume sound audio speaker", kind: SystemCmdKind::VolumeMute },
+    SystemCommandSpec { name: "Play / Pause Media", subtitle: "Toggle media playback", keywords: "play pause media music spotify audio", kind: SystemCmdKind::MediaPlayPause },
+    SystemCommandSpec { name: "Next Media Track", subtitle: "Skip to next track", keywords: "next skip track media music", kind: SystemCmdKind::MediaNext },
     SystemCommandSpec { name: "Screenshot & Snip", subtitle: "Open Windows Snipping overlay", keywords: "snip capture screenshot clip", kind: SystemCmdKind::Screenshot },
     SystemCommandSpec { name: "Lock Screen", subtitle: "Lock this PC immediately", keywords: "lock screen workstation security", kind: SystemCmdKind::LockScreen },
     SystemCommandSpec { name: "Sleep PC", subtitle: "Put computer to sleep", keywords: "sleep suspend power", kind: SystemCmdKind::SleepPc },
@@ -88,8 +132,8 @@ pub const SYSTEM_COMMANDS: &[SystemCommandSpec] = &[
     SystemCommandSpec { name: "Device Manager", subtitle: "Hardware drivers & controllers", keywords: "device manager drivers hardware", kind: SystemCmdKind::DeviceManager },
     SystemCommandSpec { name: "Control Panel", subtitle: "Classic Windows Control Panel", keywords: "control panel", kind: SystemCmdKind::ControlPanel },
     SystemCommandSpec { name: "Toggle Windows Dark / Light Mode", subtitle: "Switch system app theme", keywords: "theme dark light mica mode", kind: SystemCmdKind::ToggleWindowsTheme },
+    SystemCommandSpec { name: "Restart Windows Explorer", subtitle: "Reload taskbar, tray and shell", keywords: "restart explorer taskbar shell reload", kind: SystemCmdKind::RestartExplorer },
     SystemCommandSpec { name: "Clear Clipboard", subtitle: "Empty current system clipboard", keywords: "clear clipboard copy wipe", kind: SystemCmdKind::ClearClipboard },
-    SystemCommandSpec { name: "Copy Local IP Address", subtitle: "Copy primary IPv4 address", keywords: "ip network address ipv4 copy", kind: SystemCmdKind::CopyLocalIp },
     SystemCommandSpec { name: "Generate UUID / GUID", subtitle: "Create and copy a fresh v4 UUID", keywords: "uuid guid random id", kind: SystemCmdKind::NewGuid },
     SystemCommandSpec { name: "Quit Velum Spotlight", subtitle: "Stop background Alt+Space daemon", keywords: "quit exit stop spotlight", kind: SystemCmdKind::QuitSpotlight },
 ];
@@ -717,7 +761,351 @@ fn try_datetime_or_util(raw: &str) -> Option<EvalMatch> {
             color: None,
         });
     }
-    try_world_time(raw)
+    let utc_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let (ly, lm, ld, _, _, _) = crate::fs::format_local_date_parts(utc_secs);
+    if let Some(m) = try_natural_date_on_date(raw, (ly as i32, lm as u32, ld as u32)) {
+        return Some(m);
+    }
+    try_world_time_at(raw, utc_secs)
+}
+
+fn try_natural_date_on_date(raw: &str, (ly, lm, ld): (i32, u32, u32)) -> Option<EvalMatch> {
+    const MONTHS: &[&str] = &[
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ];
+    const WDAYS: &[&str] = &[
+        "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+    ];
+
+    let s = raw.trim().trim_end_matches('?').trim();
+    let low = s.to_ascii_lowercase();
+    let today_days = crate::fs::civil_days(ly, lm, ld);
+
+    let format_day = |days: i64, sub: String| -> EvalMatch {
+        let (y, m, d) = civil_from_days(days);
+        let wd = weekday_from_days(days);
+        let iso = format!("{y:04}-{m:02}-{d:02}");
+        let m_name = MONTHS[(m as usize).saturating_sub(1).min(11)];
+        let w_name = WDAYS[wd.min(6)];
+        EvalMatch {
+            kind: EvalKind::DateTime,
+            title: format!("{w_name}, {m_name} {d}, {y}"),
+            subtitle: sub,
+            category: "Date & Time",
+            copy_value: iso,
+            color: None,
+        }
+    };
+
+    if low == "today" {
+        return Some(format_day(today_days, format!("Today · {ly:04}-{lm:02}-{ld:02}")));
+    }
+    if low == "tomorrow" {
+        let d = today_days + 1;
+        let (y, m, day) = civil_from_days(d);
+        return Some(format_day(d, format!("Tomorrow · {y:04}-{m:02}-{day:02}")));
+    }
+    if low == "yesterday" {
+        let d = today_days - 1;
+        let (y, m, day) = civil_from_days(d);
+        return Some(format_day(d, format!("Yesterday · {y:04}-{m:02}-{day:02}")));
+    }
+
+    let parse_offset_phrase = |expr: &str, sign: i64| -> Option<(i64, String)> {
+        let mut parts = expr.split_whitespace();
+        let n_str = parts.next()?;
+        let unit = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let n: i64 = n_str.parse().ok()?;
+        if n <= 0 || n > 10_000 {
+            return None;
+        }
+        let unit_trim = unit.trim_end_matches('s');
+        let delta = match unit_trim {
+            "day" => n * sign,
+            "week" => n * 7 * sign,
+            "month" => n * 30 * sign,
+            "year" => n * 365 * sign,
+            _ => return None,
+        };
+        let target = today_days + delta;
+        let (y, m, d) = civil_from_days(target);
+        let dir = if sign > 0 { "ahead" } else { "ago" };
+        Some((target, format!("{n} {unit} {dir} · {y:04}-{m:02}-{d:02}")))
+    };
+
+    if let Some(rest) = low.strip_prefix("in ") {
+        if let Some((target, sub)) = parse_offset_phrase(rest.trim(), 1) {
+            return Some(format_day(target, sub));
+        }
+    }
+    for suffix in [" from today", " from now"] {
+        if let Some(rest) = low.strip_suffix(suffix) {
+            if let Some((target, sub)) = parse_offset_phrase(rest.trim(), 1) {
+                return Some(format_day(target, sub));
+            }
+        }
+    }
+    if let Some(rest) = low.strip_suffix(" ago") {
+        if let Some((target, sub)) = parse_offset_phrase(rest.trim(), -1) {
+            return Some(format_day(target, sub));
+        }
+    }
+
+    for (prefix, allow_past) in [
+        ("how many days until ", false),
+        ("days until ", false),
+        ("days to ", false),
+        ("days since ", true),
+    ] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            let target_days = parse_named_date(rest.trim(), ly, today_days, allow_past)?;
+            let diff = target_days - today_days;
+            let (ty, tm, td) = civil_from_days(target_days);
+            let m_name = MONTHS[(tm as usize).saturating_sub(1).min(11)];
+            let abs_d = diff.abs();
+            let title = if diff == 0 {
+                "Today (0 days)".into()
+            } else if allow_past {
+                format!("{abs_d} days")
+            } else {
+                format!("{diff} days")
+            };
+            return Some(EvalMatch {
+                kind: EvalKind::DateTime,
+                title,
+                subtitle: format!("{m_name} {td}, {ty} · {ty:04}-{tm:02}-{td:02}"),
+                category: "Date & Time",
+                copy_value: abs_d.to_string(),
+                color: None,
+            });
+        }
+    }
+
+    None
+}
+
+fn parse_named_date(expr: &str, cur_year: i32, today_days: i64, allow_past: bool) -> Option<i64> {
+    let low = expr.trim();
+    if low.is_empty() {
+        return None;
+    }
+    if low == "christmas" || low == "xmas" {
+        let mut d = crate::fs::civil_days(cur_year, 12, 25);
+        if !allow_past && d < today_days {
+            d = crate::fs::civil_days(cur_year + 1, 12, 25);
+        }
+        return Some(d);
+    }
+    if low == "new year" || low == "new years" || low == "new year's" {
+        let mut d = crate::fs::civil_days(cur_year + 1, 1, 1);
+        if allow_past {
+            d = crate::fs::civil_days(cur_year, 1, 1);
+        }
+        return Some(d);
+    }
+    let iso_parts: Vec<&str> = low.split('-').collect();
+    if iso_parts.len() == 3 {
+        if let (Ok(y), Ok(m), Ok(d)) = (
+            iso_parts[0].parse::<i32>(),
+            iso_parts[1].parse::<u32>(),
+            iso_parts[2].parse::<u32>(),
+        ) {
+            if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                return Some(crate::fs::civil_days(y, m, d));
+            }
+        }
+    }
+    let toks: Vec<&str> = low.split_whitespace().collect();
+    let parse_month = |tok: &str| -> Option<u32> {
+        match tok.trim_end_matches('.') {
+            "jan" | "january" => Some(1),
+            "feb" | "february" => Some(2),
+            "mar" | "march" => Some(3),
+            "apr" | "april" => Some(4),
+            "may" => Some(5),
+            "jun" | "june" => Some(6),
+            "jul" | "july" => Some(7),
+            "aug" | "august" => Some(8),
+            "sep" | "sept" | "september" => Some(9),
+            "oct" | "october" => Some(10),
+            "nov" | "november" => Some(11),
+            "dec" | "december" => Some(12),
+            _ => None,
+        }
+    };
+    if toks.len() == 2 || toks.len() == 3 {
+        let m = parse_month(toks[0])?;
+        let day_clean = toks[1]
+            .trim_end_matches(',')
+            .trim_end_matches("st")
+            .trim_end_matches("nd")
+            .trim_end_matches("rd")
+            .trim_end_matches("th");
+        let day: u32 = day_clean.parse().ok()?;
+        if !(1..=31).contains(&day) {
+            return None;
+        }
+        if toks.len() == 3 {
+            let y: i32 = toks[2].parse().ok()?;
+            return Some(crate::fs::civil_days(y, m, day));
+        }
+        let mut d = crate::fs::civil_days(cur_year, m, day);
+        if !allow_past && d < today_days {
+            d = crate::fs::civil_days(cur_year + 1, m, day);
+        } else if allow_past && d > today_days {
+            d = crate::fs::civil_days(cur_year - 1, m, day);
+        }
+        return Some(d);
+    }
+    None
+}
+
+pub fn detect_shell_command(raw: &str) -> Option<ShellCommandSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('>').or_else(|| trimmed.strip_prefix('$')) {
+        let cmd = rest.trim();
+        if cmd.is_empty() {
+            return None;
+        }
+        let ps = looks_like_powershell_expr(cmd);
+        return Some(ShellCommandSpec {
+            shell: if ps { ShellKind::PowerShell } else { ShellKind::Auto },
+            command: cmd.to_string(),
+            display: cmd.to_string(),
+            shell_label: if ps { "PowerShell" } else { "Shell" },
+        });
+    }
+
+    let low = trimmed.to_ascii_lowercase();
+    for p in ["cmd ", "cmd: "] {
+        if low.starts_with(p) {
+            let cmd = trimmed[p.len()..].trim();
+            if !cmd.is_empty() {
+                return Some(ShellCommandSpec {
+                    shell: ShellKind::Cmd,
+                    command: cmd.to_string(),
+                    display: cmd.to_string(),
+                    shell_label: "CMD",
+                });
+            }
+        }
+    }
+    for p in ["pwsh ", "pwsh: ", "powershell ", "powershell: ", "ps ", "ps: "] {
+        if low.starts_with(p) {
+            let cmd = trimmed[p.len()..].trim();
+            if !cmd.is_empty() {
+                return Some(ShellCommandSpec {
+                    shell: ShellKind::PowerShell,
+                    command: cmd.to_string(),
+                    display: cmd.to_string(),
+                    shell_label: "PowerShell",
+                });
+            }
+        }
+    }
+
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next()?;
+    let second = parts.next();
+    let first_low = first.to_ascii_lowercase();
+    let tool = first_low.strip_suffix(".exe").unwrap_or(&first_low);
+
+    if first_low.contains('.') && !first_low.ends_with(".exe") {
+        return None;
+    }
+
+    if is_powershell_verb_noun(tool) {
+        return Some(ShellCommandSpec {
+            shell: ShellKind::PowerShell,
+            command: trimmed.to_string(),
+            display: trimmed.to_string(),
+            shell_label: "PowerShell",
+        });
+    }
+
+    const STANDALONE_CLI: &[&str] = &[
+        "ipconfig", "whoami", "hostname", "systeminfo", "tasklist", "getmac", "netstat",
+        "nslookup", "tracert", "pathping", "arp", "route", "netsh", "winget", "choco", "scoop",
+        "wsl", "git", "cargo", "rustc", "rustup", "npm", "npx", "pnpm", "yarn", "bun", "pip",
+        "pip3", "uv", "pytest", "pytest3", "node", "deno", "python", "python3", "docker",
+        "kubectl", "helm", "terraform", "ffmpeg", "ffprobe", "yt-dlp", "adb", "fastboot", "gh",
+        "curl", "ssh", "scp", "ping", "dotnet", "cmake", "ninja", "msbuild", "taskkill",
+        "sc", "reg", "wmic", "pnputil", "bcdedit", "sfc", "dism", "chkdsk", "diskpart",
+        "gpupdate", "gpresult", "quser", "qwinsta",
+    ];
+    if STANDALONE_CLI.contains(&tool) {
+        let shell = if looks_like_powershell_expr(trimmed) {
+            ShellKind::PowerShell
+        } else {
+            ShellKind::Cmd
+        };
+        return Some(ShellCommandSpec {
+            shell,
+            command: trimmed.to_string(),
+            display: trimmed.to_string(),
+            shell_label: if shell == ShellKind::PowerShell {
+                "PowerShell"
+            } else {
+                "CMD"
+            },
+        });
+    }
+
+    if let Some(arg1) = second {
+        let arg1_low = arg1.to_ascii_lowercase();
+        let multi_word_ok = match tool {
+            "dir" | "tree" | "where" | "echo" | "ver" => true,
+            "go" => matches!(
+                arg1_low.as_str(),
+                "version" | "test" | "build" | "run" | "mod" | "env" | "get" | "list" | "doc"
+                    | "fmt" | "vet"
+            ),
+            "py" => arg1.starts_with('-') || arg1.ends_with(".py"),
+            "az" | "aws" | "gcloud" => !arg1_low.contains("in "),
+            _ => false,
+        };
+        if multi_word_ok {
+            return Some(ShellCommandSpec {
+                shell: ShellKind::Cmd,
+                command: trimmed.to_string(),
+                display: trimmed.to_string(),
+                shell_label: "CMD",
+            });
+        }
+    }
+
+    None
+}
+
+fn looks_like_powershell_expr(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    let first = low.split_whitespace().next().unwrap_or("");
+    is_powershell_verb_noun(first)
+        || low.contains("$env:")
+        || low.contains("| select-")
+        || low.contains("| where-")
+        || low.contains("| format-")
+        || low.contains("| sort-")
+}
+
+fn is_powershell_verb_noun(tok: &str) -> bool {
+    for prefix in [
+        "get-", "set-", "new-", "remove-", "test-", "resolve-", "invoke-", "start-", "stop-",
+        "restart-", "measure-", "select-", "where-", "format-", "export-", "import-",
+    ] {
+        if let Some(rest) = tok.strip_prefix(prefix) {
+            return rest.len() >= 2 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        }
+    }
+    false
 }
 
 fn civil_from_days(days: i64) -> (i32, u32, u32) {
@@ -1582,5 +1970,41 @@ mod tests {
         assert_eq!(looks_like_url("github.com/rust-lang"), Some("https://github.com/rust-lang".into()));
         assert_eq!(looks_like_url("deadstream.exe"), None);
         assert_eq!(looks_like_url("hello world"), None);
+    }
+
+    #[test]
+    fn detects_cli_commands_without_false_positives() {
+        let c1 = detect_shell_command("ipconfig").expect("ipconfig");
+        assert_eq!(c1.command, "ipconfig");
+        assert_eq!(c1.shell_label, "CMD");
+
+        let c2 = detect_shell_command("> git status").expect("prefixed >");
+        assert_eq!(c2.command, "git status");
+
+        let c3 = detect_shell_command("ps Get-Process").expect("powershell prefix");
+        assert_eq!(c3.shell, ShellKind::PowerShell);
+        assert_eq!(c3.command, "Get-Process");
+
+        let c4 = detect_shell_command("Get-NetIPAddress").expect("cmdlet");
+        assert_eq!(c4.shell, ShellKind::PowerShell);
+
+        assert!(detect_shell_command("deadstream.exe").is_none());
+        assert!(detect_shell_command("time in dubai").is_none());
+        assert!(detect_shell_command("9pm usa in dubai").is_none());
+        assert!(detect_shell_command("convert 30k inr into usd").is_none());
+        assert!(detect_shell_command("go to downloads").is_none());
+    }
+
+    #[test]
+    fn calculates_natural_dates_without_false_positives() {
+        let t = try_natural_date_on_date("3 weeks from today", (2025, 12, 27)).expect("3 weeks");
+        assert_eq!(t.category, "Date & Time");
+        assert_eq!(t.title, "Saturday, January 17, 2026");
+
+        let d = try_natural_date_on_date("days until dec 31", (2025, 12, 27)).expect("days until");
+        assert_eq!(d.title, "4 days");
+        assert_eq!(d.copy_value, "4");
+
+        assert!(try_natural_date_on_date("report in dubai", (2025, 12, 27)).is_none());
     }
 }
