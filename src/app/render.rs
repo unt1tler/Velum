@@ -6424,11 +6424,19 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     cy += 36.0;
                 }
                 if total > 9 {
-                    let track_h = 9.0 * 36.0;
-                    let thumb_h = ((9.0 / total as f32) * track_h).max(24.0);
-                    let progress = start as f32 / (total - 9).max(1) as f32;
-                    let ty = mr.y + 58.0 + progress * (track_h - thumb_h);
-                    gfx.fill_rounded_rect(Rect::new(mr.x + mr.w - 10.0, ty, 4.0, thumb_h), 2.0, pal.scrollbar_thumb);
+                    let sb_rect = Rect::new(mr.x, mr.y + 58.0, mr.w, 9.0 * 36.0);
+                    let sb_alpha = scrollbar_alpha(app, sb_rect, None);
+                    if sb_alpha > 0.01 {
+                        let track_h = 9.0 * 36.0;
+                        let thumb_h = ((9.0 / total as f32) * track_h).max(24.0);
+                        let progress = start as f32 / (total - 9).max(1) as f32;
+                        let ty = mr.y + 58.0 + progress * (track_h - thumb_h);
+                        gfx.fill_rounded_rect(
+                            Rect::new(mr.x + mr.w - 10.0, ty, 4.0, thumb_h),
+                            2.0,
+                            pal.scrollbar_thumb.with_alpha(pal.scrollbar_thumb.a * sb_alpha),
+                        );
+                    }
                 }
             }
         }

@@ -136,6 +136,9 @@ pub struct SpotlightApp {
     matcher: Matcher,
     last_device_gen: u64,
     native_dwm_border: bool,
+    scroll_active_at: Option<Instant>,
+    mouse_x: f32,
+    mouse_y: f32,
 }
 
 impl SpotlightApp {
@@ -276,6 +279,9 @@ impl SpotlightApp {
             matcher: Matcher::new(Config::DEFAULT),
             last_device_gen: 0,
             native_dwm_border,
+            scroll_active_at: None,
+            mouse_x: -1.0,
+            mouse_y: -1.0,
         };
         app.seed_core_icons();
         app.capture_clipboard();
@@ -387,6 +393,7 @@ impl SpotlightApp {
         self.results.clear();
         self.selected_idx = 0;
         self.scroll_offset = 0;
+        self.scroll_active_at = None;
         self.show_preview = false;
         self.preview_cache = None;
         let (w, h) = self.target_window_size();
@@ -400,6 +407,7 @@ impl SpotlightApp {
         self.dispatched_file_query.clear();
         self.cached_file_query.clear();
         self.cached_file_hits.clear();
+        self.scroll_active_at = None;
         self.preview_cache = None;
         win.hide_window();
     }
@@ -912,8 +920,6 @@ impl SpotlightApp {
             &pal,
         );
         if !self.input.text.is_empty() {
-            let c_bg = if self.hovered_clear { pal.bg_hover } else { pal.bg_input };
-            gfx.fill_rounded_rect(clear_r, 10.0, c_bg);
             gfx.draw_text(
                 theme::icons::CLOSE,
                 clear_r,
@@ -1042,13 +1048,37 @@ impl SpotlightApp {
             gfx.pop_clip();
 
             if self.results.len() > MAX_VIS_ROWS {
-                let track_h = (list_bottom - list_top - 4.0).max(20.0);
-                let ratio = MAX_VIS_ROWS as f32 / self.results.len() as f32;
-                let thumb_h = (track_h * ratio).max(22.0);
-                let max_off = self.results.len().saturating_sub(MAX_VIS_ROWS).max(1) as f32;
-                let prog = (start as f32 / max_off).clamp(0.0, 1.0);
-                let ty = list_top + prog * (track_h - thumb_h);
-                gfx.fill_rounded_rect(Rect::new(list_w - 6.0, ty, 3.0, thumb_h), 1.5, pal.scrollbar_thumb);
+                let near_sb = self.mouse_x >= list_w - 16.0
+                    && self.mouse_x <= list_w
+                    && self.mouse_y >= list_top
+                    && self.mouse_y <= list_bottom;
+                let sb_alpha = if near_sb {
+                    1.0
+                } else if let Some(ts) = self.scroll_active_at {
+                    let el = ts.elapsed().as_secs_f32();
+                    if el < 0.85 {
+                        1.0
+                    } else if el < 1.25 {
+                        (1.0 - (el - 0.85) / 0.40).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                if sb_alpha > 0.01 {
+                    let track_h = (list_bottom - list_top - 4.0).max(20.0);
+                    let ratio = MAX_VIS_ROWS as f32 / self.results.len() as f32;
+                    let thumb_h = (track_h * ratio).max(22.0);
+                    let max_off = self.results.len().saturating_sub(MAX_VIS_ROWS).max(1) as f32;
+                    let prog = (start as f32 / max_off).clamp(0.0, 1.0);
+                    let ty = list_top + prog * (track_h - thumb_h);
+                    gfx.fill_rounded_rect(
+                        Rect::new(list_w - 6.0, ty, 3.0, thumb_h),
+                        1.5,
+                        pal.scrollbar_thumb.with_alpha(pal.scrollbar_thumb.a * sb_alpha),
+                    );
+                }
             }
 
             if self.show_preview {
@@ -1205,7 +1235,35 @@ impl WindowHandler for SpotlightApp {
                 self.drain_bg(win);
                 self.render(win);
             }
+            PlatformEvent::AnimTick => {
+                if let Some(ts) = self.scroll_active_at {
+                    let el = ts.elapsed().as_secs_f32();
+                    if el >= 1.25 {
+                        self.scroll_active_at = None;
+                        win.request_paint();
+                    } else if el >= 0.85 {
+                        win.request_paint();
+                    }
+                }
+            }
             PlatformEvent::MouseMove { x, y, .. } => {
+                let list_w = if self.show_preview && !self.results.is_empty() {
+                    (self.visible_size.0 - 300.0).max(320.0)
+                } else {
+                    self.visible_size.0
+                };
+                let list_top = HEADER_H + 5.0;
+                let list_bottom = (self.visible_size.1 - FOOTER_H).max(list_top);
+                let near_sb = |mx: f32, my: f32| {
+                    mx >= list_w - 16.0 && mx <= list_w && my >= list_top && my <= list_bottom
+                };
+                let sb_changed = self.results.len() > MAX_VIS_ROWS
+                    && (near_sb(self.mouse_x, self.mouse_y) != near_sb(x, y));
+                self.mouse_x = x;
+                self.mouse_y = y;
+                if near_sb(x, y) && self.results.len() > MAX_VIS_ROWS {
+                    self.scroll_active_at = Some(Instant::now());
+                }
                 let mut next_row = None;
                 let mut next_clr = false;
                 let mut next_tab = false;
@@ -1219,6 +1277,7 @@ impl WindowHandler for SpotlightApp {
                 if next_row != self.hovered_row
                     || next_clr != self.hovered_clear
                     || next_tab != self.hovered_preview_toggle
+                    || sb_changed
                 {
                     self.hovered_row = next_row;
                     self.hovered_clear = next_clr;
@@ -1227,6 +1286,8 @@ impl WindowHandler for SpotlightApp {
                 }
             }
             PlatformEvent::MouseLeave => {
+                self.mouse_x = -1.0;
+                self.mouse_y = -1.0;
                 self.hovered_row = None;
                 self.hovered_clear = false;
                 self.hovered_preview_toggle = false;
@@ -1276,6 +1337,7 @@ impl WindowHandler for SpotlightApp {
                     let max_off = self.results.len().saturating_sub(MAX_VIS_ROWS) as isize;
                     self.scroll_offset = ((self.scroll_offset as isize) + step * 2).clamp(0, max_off) as usize;
                     self.selected_idx = self.selected_idx.clamp(self.scroll_offset, (self.scroll_offset + MAX_VIS_ROWS - 1).min(self.results.len() - 1));
+                    self.scroll_active_at = Some(Instant::now());
                     self.refresh_preview_cache();
                     win.request_paint();
                 }
@@ -1305,6 +1367,9 @@ impl WindowHandler for SpotlightApp {
                         self.selected_idx = self.selected_idx.saturating_sub(1);
                         if self.selected_idx < self.scroll_offset {
                             self.scroll_offset = self.selected_idx;
+                            if self.results.len() > MAX_VIS_ROWS {
+                                self.scroll_active_at = Some(Instant::now());
+                            }
                         }
                         self.refresh_preview_cache();
                         win.request_paint();
@@ -1316,6 +1381,9 @@ impl WindowHandler for SpotlightApp {
                         self.selected_idx = (self.selected_idx + 1).min(self.results.len() - 1);
                         if self.selected_idx >= self.scroll_offset + MAX_VIS_ROWS {
                             self.scroll_offset = self.selected_idx + 1 - MAX_VIS_ROWS;
+                            if self.results.len() > MAX_VIS_ROWS {
+                                self.scroll_active_at = Some(Instant::now());
+                            }
                         }
                         self.refresh_preview_cache();
                         win.request_paint();
@@ -1326,6 +1394,9 @@ impl WindowHandler for SpotlightApp {
                     self.selected_idx = self.selected_idx.saturating_sub(MAX_VIS_ROWS);
                     if self.selected_idx < self.scroll_offset {
                         self.scroll_offset = self.selected_idx;
+                        if self.results.len() > MAX_VIS_ROWS {
+                            self.scroll_active_at = Some(Instant::now());
+                        }
                     }
                     self.refresh_preview_cache();
                     win.request_paint();
@@ -1335,6 +1406,9 @@ impl WindowHandler for SpotlightApp {
                     self.selected_idx = (self.selected_idx + MAX_VIS_ROWS).min(self.results.len() - 1);
                     if self.selected_idx >= self.scroll_offset + MAX_VIS_ROWS {
                         self.scroll_offset = self.selected_idx + 1 - MAX_VIS_ROWS;
+                        if self.results.len() > MAX_VIS_ROWS {
+                            self.scroll_active_at = Some(Instant::now());
+                        }
                     }
                     self.refresh_preview_cache();
                     win.request_paint();
@@ -1394,7 +1468,16 @@ impl WindowHandler for SpotlightApp {
     }
 
     fn next_wakeup_ms(&self) -> Option<u32> {
-        let _ = (Duration::from_millis(16), Instant::now());
+        if self.results.len() > MAX_VIS_ROWS {
+            if let Some(ts) = self.scroll_active_at {
+                let el = ts.elapsed().as_secs_f32();
+                if el < 0.85 {
+                    return Some(((0.85 - el) * 1000.0).max(16.0) as u32);
+                } else if el < 1.25 {
+                    return Some(16);
+                }
+            }
+        }
         None
     }
 }
