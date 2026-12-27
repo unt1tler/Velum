@@ -106,7 +106,7 @@ fn filter_and_rank_file_hits(mut hits: Vec<FileEntry>, raw_query: &str) -> Vec<F
     });
 
     let q_stem = q_low.strip_suffix(".exe").unwrap_or(&q_low);
-    let score = |e: &FileEntry| -> (u8, usize) {
+    hits.sort_by_cached_key(|e| {
         let n_low = e.name.to_ascii_lowercase();
         let n_stem = n_low.strip_suffix(".exe").unwrap_or(&n_low);
         let p_low = e.path.to_string_lossy().to_ascii_lowercase();
@@ -120,10 +120,8 @@ fn filter_and_rank_file_hits(mut hits: Vec<FileEntry>, raw_query: &str) -> Vec<F
         } else {
             5
         };
-        (tier, p_low.len())
-    };
-
-    hits.sort_by(|a, b| score(a).cmp(&score(b)).then_with(|| a.name.cmp(&b.name)));
+        (tier, p_low.len(), n_low)
+    });
     hits.truncate(8);
     hits
 }
@@ -325,6 +323,7 @@ pub struct SpotlightApp {
     palette: Palette,
     input: TextInput,
     results: Vec<SpotlightResult>,
+    cached_layout: SpotlightLayout,
     selected_idx: usize,
     scroll_y: f32,
     target_scroll_y: f32,
@@ -350,6 +349,7 @@ pub struct SpotlightApp {
     last_clip_seq: u32,
 
     icon_cache: HashMap<String, ID2D1Bitmap1>,
+    cat_widths: HashMap<&'static str, f32>,
     requested_icons: HashSet<String>,
     icon_tx: Sender<IconJob>,
     bg_tx: Sender<BgEvent>,
@@ -410,10 +410,11 @@ impl SpotlightApp {
                     let parsed = parse_query(raw_query.trim());
                     let hits = idx.query(&[], true, &parsed, 48, gen_id, &sgen);
                     if sgen.load(Ordering::Relaxed) == gen_id {
+                        let ranked = filter_and_rank_file_hits(hits, &raw_query);
                         let _ = tx.send(BgEvent::FileResults {
                             gen_id,
                             query: raw_query,
-                            hits,
+                            hits: ranked,
                         });
                         post_wake();
                     }
@@ -494,6 +495,11 @@ impl SpotlightApp {
             palette,
             input,
             results: Vec::new(),
+            cached_layout: SpotlightLayout {
+                slots: Vec::new(),
+                item_bounds: Vec::new(),
+                total_h: 0.0,
+            },
             selected_idx: 0,
             scroll_y: 0.0,
             target_scroll_y: 0.0,
@@ -517,6 +523,7 @@ impl SpotlightApp {
             clipboard_history: VecDeque::with_capacity(25),
             last_clip_seq: u32::MAX,
             icon_cache: HashMap::new(),
+            cat_widths: HashMap::new(),
             requested_icons: HashSet::new(),
             icon_tx,
             bg_tx,
@@ -620,10 +627,13 @@ impl SpotlightApp {
                 HEADER_H + 64.0 + FOOTER_H
             }
         } else {
-            let layout = build_spotlight_layout(&self.results);
-            let body_h = (layout.total_h + 8.0).min(MAX_BODY_H);
+            let body_h = (self.cached_layout.total_h + 8.0).min(MAX_BODY_H);
             HEADER_H + body_h + FOOTER_H
         }
+    }
+
+    fn sync_layout(&mut self) {
+        self.cached_layout = build_spotlight_layout(&self.results);
     }
 
     fn current_shell_rect(&self, cw: f32, ch: f32) -> Rect {
@@ -657,7 +667,7 @@ impl SpotlightApp {
     }
 
     fn ensure_selected_visible(&mut self) {
-        let layout = build_spotlight_layout(&self.results);
+        let layout = &self.cached_layout;
         let view_h = layout.total_h.min(MAX_BODY_H - 8.0).max(self.body_view_height());
         let max_scroll = (layout.total_h - view_h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
@@ -688,6 +698,7 @@ impl SpotlightApp {
         self.input.set_text("", false);
         self.input.focus(false);
         self.results.clear();
+        self.sync_layout();
         self.selected_idx = 0;
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
@@ -714,6 +725,7 @@ impl SpotlightApp {
         self.cached_file_hits.clear();
         self.input.set_text("", false);
         self.results.clear();
+        self.sync_layout();
         self.selected_idx = 0;
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
@@ -737,6 +749,7 @@ impl SpotlightApp {
             self.cached_file_query.clear();
             self.cached_file_hits.clear();
             self.results = out;
+            self.sync_layout();
             self.selected_idx = 0;
             self.scroll_y = 0.0;
             self.target_scroll_y = 0.0;
@@ -1072,6 +1085,7 @@ impl SpotlightApp {
         }
 
         self.results = out;
+        self.sync_layout();
         self.selected_idx = 0;
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
@@ -1107,13 +1121,17 @@ impl SpotlightApp {
                 image_attempted = true;
                 image = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(p, 240));
             } else if res.preview_size <= 256 * 1024 {
-                if let Ok(bytes) = std::fs::read(p) {
-                    let slice = &bytes[..bytes.len().min(2048)];
-                    if !slice.contains(&0) {
-                        if let Ok(text) = std::str::from_utf8(slice) {
-                            let lines: Vec<&str> = text.lines().take(12).collect();
-                            if !lines.is_empty() {
-                                snippet = Some(lines.join("\n"));
+                use std::io::Read;
+                if let Ok(f) = std::fs::File::open(p) {
+                    let mut buf = [0u8; 2048];
+                    if let Ok(n) = f.take(2048).read(&mut buf) {
+                        let slice = &buf[..n];
+                        if !slice.contains(&0) {
+                            if let Ok(text) = std::str::from_utf8(slice) {
+                                let lines: Vec<&str> = text.lines().take(12).collect();
+                                if !lines.is_empty() {
+                                    snippet = Some(lines.join("\n"));
+                                }
                             }
                         }
                     }
@@ -1480,6 +1498,7 @@ impl SpotlightApp {
             return;
         }
         let saved_results = std::mem::replace(&mut self.results, actions);
+        self.sync_layout();
         self.actions_menu = Some(ActionMenuState {
             target_title: target.title,
             saved_results,
@@ -1496,6 +1515,7 @@ impl SpotlightApp {
     fn close_actions_menu(&mut self, win: &Window) {
         if let Some(menu) = self.actions_menu.take() {
             self.results = menu.saved_results;
+            self.sync_layout();
             self.selected_idx = menu.saved_selected.min(self.results.len().saturating_sub(1));
             self.scroll_y = menu.saved_scroll;
             self.target_scroll_y = menu.saved_scroll;
@@ -1571,7 +1591,7 @@ impl SpotlightApp {
                     if self.search_gen.load(Ordering::Relaxed) == gen_id
                         && self.input.text.trim() == query.as_str()
                     {
-                        self.cached_file_hits = filter_and_rank_file_hits(hits, &query);
+                        self.cached_file_hits = hits;
                         self.cached_file_query = query;
                         need_rebuild = true;
                     }
@@ -1700,15 +1720,14 @@ impl SpotlightApp {
                 TextAlign::Center,
             );
         } else {
-            let layout = build_spotlight_layout(&self.results);
-            let max_scroll = (layout.total_h - view_h).max(0.0);
+            let max_scroll = (self.cached_layout.total_h - view_h).max(0.0);
             let row_right_pad = if max_scroll > 0.5 { 13.0 } else { 6.0 };
             self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_scroll);
             let scroll_y = self.scroll_y.clamp(0.0, max_scroll);
             self.scroll_y = scroll_y;
 
             gfx.push_clip(Rect::new(list_x + 1.0, list_top, list_w - 2.0, view_h));
-            for slot in &layout.slots {
+            for slot in &self.cached_layout.slots {
                 match *slot {
                     LayoutSlot::Divider { y } => {
                         let sy = list_top + y - scroll_y;
@@ -1796,7 +1815,9 @@ impl SpotlightApp {
                             );
                         }
 
-                        let cat_w = (gfx.measure_text(item.category, FontKey::Ui11) + 16.0).clamp(48.0, 96.0);
+                        let cat_w = *self.cat_widths.entry(item.category).or_insert_with(|| {
+                            (gfx.measure_text(item.category, FontKey::Ui11) + 16.0).clamp(48.0, 96.0)
+                        });
                         let text_x = rr.x + 44.0;
                         let text_w = (rr.w - 44.0 - cat_w - 8.0).max(80.0);
                         gfx.draw_text(
@@ -1844,8 +1865,8 @@ impl SpotlightApp {
                 );
             }
 
-            if scroll_y + view_h < layout.total_h - 0.5 {
-                let rem = (layout.total_h - (scroll_y + view_h)).max(0.0);
+            if scroll_y + view_h < self.cached_layout.total_h - 0.5 {
+                let rem = (self.cached_layout.total_h - (scroll_y + view_h)).max(0.0);
                 let bot_alpha = (rem / 24.0).clamp(0.0, 1.0);
                 gfx.fill_vertical_fade(
                     Rect::new(list_x + 1.0, list_bottom - fade_size, list_w - 2.0, fade_size),
@@ -1877,7 +1898,7 @@ impl SpotlightApp {
                 };
                 if sb_alpha > 0.01 {
                     let track_h = (view_h - 12.0).max(20.0);
-                    let ratio = (view_h / layout.total_h).clamp(0.08, 1.0);
+                    let ratio = (view_h / self.cached_layout.total_h).clamp(0.08, 1.0);
                     let thumb_h = (track_h * ratio).max(22.0);
                     let prog = (scroll_y / max_scroll).clamp(0.0, 1.0);
                     let ty = list_top + 6.0 + prog * (track_h - thumb_h);
@@ -2123,7 +2144,13 @@ impl SpotlightApp {
             let enter_cap = Rect::new(act_r.x + act_pad_l + act_lbl_w + 7.0, act_r.y + (act_r.h - key_h) * 0.5, key_w, key_h);
             gfx.fill_rounded_rect(enter_cap, 5.0, pal.bg_input);
             gfx.stroke_rounded_rect(enter_cap, 5.0, pal.border_subtle, 1.0);
-            gfx.draw_text("↵", enter_cap, FontKey::Ui12, pal.text_secondary, TextAlign::Center);
+            let ecx = enter_cap.x + enter_cap.w * 0.5;
+            let ecy = enter_cap.y + enter_cap.h * 0.5;
+            let ecol = pal.text_secondary;
+            gfx.draw_round_line(ecx + 4.2, ecy - 3.2, ecx + 4.2, ecy + 1.4, ecol, 1.35);
+            gfx.draw_round_line(ecx + 4.2, ecy + 1.4, ecx - 4.0, ecy + 1.4, ecol, 1.35);
+            gfx.draw_round_line(ecx - 4.0, ecy + 1.4, ecx - 1.5, ecy - 1.1, ecol, 1.35);
+            gfx.draw_round_line(ecx - 4.0, ecy + 1.4, ecx - 1.5, ecy + 3.9, ecol, 1.35);
             self.hits.push(HitBox {
                 rect: act_r,
                 kind: HitKind::ActivatePrimary,
@@ -2279,7 +2306,7 @@ impl WindowHandler for SpotlightApp {
                 let near_sb = |mx: f32, my: f32| {
                     mx >= sb_right - 16.0 && mx <= sb_right && my >= list_top && my <= list_bottom
                 };
-                let can_scroll = build_spotlight_layout(&self.results).total_h > (list_bottom - list_top) + 0.5;
+                let can_scroll = self.cached_layout.total_h > (list_bottom - list_top) + 0.5;
                 let sb_changed = can_scroll
                     && (near_sb(self.mouse_x, self.mouse_y) != near_sb(x, y));
                 self.mouse_x = x;
@@ -2400,9 +2427,8 @@ impl WindowHandler for SpotlightApp {
                     }
                 }
                 if !self.results.is_empty() && delta_y.abs() > 0.001 {
-                    let layout = build_spotlight_layout(&self.results);
-                    let view_h = layout.total_h.min(MAX_BODY_H - 8.0).max(self.body_view_height());
-                    let max_scroll = (layout.total_h - view_h).max(0.0);
+                    let view_h = self.cached_layout.total_h.min(MAX_BODY_H - 8.0).max(self.body_view_height());
+                    let max_scroll = (self.cached_layout.total_h - view_h).max(0.0);
                     if max_scroll > 0.5 {
                         let wheel_mul = (platform::wheel_scroll_lines() / 3.0).clamp(0.5, 4.0);
                         self.target_scroll_y = (self.target_scroll_y - delta_y * 88.0 * wheel_mul)
