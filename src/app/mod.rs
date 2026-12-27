@@ -382,6 +382,11 @@ impl VelumApp {
     }
 
     fn preload_shell_icons(&mut self) {
+        for (key, payload) in crate::fs::preload_core_icons_sync() {
+            self.requested_icons.insert(key.clone());
+            self.upload_icon_payload(key, payload);
+        }
+
         self.request_icon_key("__folder_sm__", IconRequest::Folder { key: "__folder_sm__".into(), size_px: 48, stuffed: false });
         self.request_icon_key("__folder_jumbo__", IconRequest::Folder { key: "__folder_jumbo__".into(), size_px: 256, stuffed: false });
         self.request_icon_key("__folder_full_sm__", IconRequest::Folder { key: "__folder_full_sm__".into(), size_px: 48, stuffed: true });
@@ -408,16 +413,16 @@ impl VelumApp {
             .map(|i| i.ext.clone())
             .collect();
         for ext in sn_exts {
-            let key = format!("ext_lg:{ext}");
-            self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext, size_px: 256 });
+            let key = format!("ext_sm:{ext}");
+            self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext, size_px: 48 });
         }
         let explorer_exe = PathBuf::from(r"C:\Windows\explorer.exe");
         if explorer_exe.is_file() {
-            self.request_icon_key("app:explorer", IconRequest::PathIconOnly { key: "app:explorer".into(), path: explorer_exe, size_px: 256 });
+            self.request_icon_key("app:explorer", IconRequest::PathIconOnly { key: "app:explorer".into(), path: explorer_exe, size_px: 64 });
         }
         let ps_exe = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
         if ps_exe.is_file() {
-            self.request_icon_key("app:powershell", IconRequest::PathIconOnly { key: "app:powershell".into(), path: ps_exe, size_px: 256 });
+            self.request_icon_key("app:powershell", IconRequest::PathIconOnly { key: "app:powershell".into(), path: ps_exe, size_px: 64 });
         }
 
         let items: Vec<(String, SidebarTarget)> = self
@@ -433,7 +438,7 @@ impl VelumApp {
                     IconRequest::ShellUri {
                         key: key.clone(),
                         uri: "shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}".into(),
-                        size_px: 256,
+                        size_px: 64,
                     },
                 );
                 continue;
@@ -462,7 +467,7 @@ impl VelumApp {
                             continue;
                         }
                     }
-                    self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path: p, size_px: 256 });
+                    self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path: p, size_px: 64 });
                 }
                 SidebarTarget::RecycleBin => {
                     self.request_icon_key(&key, IconRequest::RecycleBin { key: key.clone() });
@@ -517,12 +522,12 @@ impl VelumApp {
         ];
         for (key, path) in qa_dirs {
             if path.is_dir() {
-                self.request_icon_key(key, IconRequest::PathIconOnly { key: key.into(), path, size_px: 256 });
+                self.request_icon_key(key, IconRequest::PathIconOnly { key: key.into(), path, size_px: 64 });
             }
         }
         if let Some(ref repos) = self.places.repos.clone() {
             if repos.is_dir() {
-                self.request_icon_key("qa:repos", IconRequest::PathIconOnly { key: "qa:repos".into(), path: repos.clone(), size_px: 256 });
+                self.request_icon_key("qa:repos", IconRequest::PathIconOnly { key: "qa:repos".into(), path: repos.clone(), size_px: 64 });
             }
         }
         let drive_paths: Vec<(String, PathBuf)> = self
@@ -532,7 +537,7 @@ impl VelumApp {
             .map(|d| (format!("drive:{}", d.id), d.path.clone()))
             .collect();
         for (key, path) in drive_paths {
-            self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path, size_px: 256 });
+            self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path, size_px: 64 });
         }
     }
 
@@ -603,22 +608,41 @@ impl VelumApp {
                 }
             }
         } else {
-            let ext_cached = {
+            let sm_cached = {
                 let mut buf = self.icon_probe_buf.borrow_mut();
                 buf.clear();
-                let _ = write!(&mut buf, "ext_lg:{}", entry.ext);
+                let _ = write!(&mut buf, "ext_sm:{}", entry.ext);
                 self.requested_icons.contains(buf.as_str())
             };
-            if !ext_cached {
-                let ext_key = self.icon_probe_buf.borrow().clone();
+            if !sm_cached {
+                let sm_key = self.icon_probe_buf.borrow().clone();
                 self.request_icon_key(
-                    &ext_key,
+                    &sm_key,
                     IconRequest::Ext {
-                        key: ext_key.clone(),
+                        key: sm_key.clone(),
                         ext: entry.ext.clone(),
-                        size_px: 256,
+                        size_px: 48,
                     },
                 );
+            }
+            if size_px >= 64 {
+                let lg_cached = {
+                    let mut buf = self.icon_probe_buf.borrow_mut();
+                    buf.clear();
+                    let _ = write!(&mut buf, "ext_lg:{}", entry.ext);
+                    self.requested_icons.contains(buf.as_str())
+                };
+                if !lg_cached {
+                    let lg_key = self.icon_probe_buf.borrow().clone();
+                    self.request_icon_key(
+                        &lg_key,
+                        IconRequest::Ext {
+                            key: lg_key.clone(),
+                            ext: entry.ext.clone(),
+                            size_px: 256,
+                        },
+                    );
+                }
             }
 
             let ext_low = entry.ext.as_str();
@@ -6325,7 +6349,7 @@ impl VelumApp {
         while let Ok(evt) = self.fs.rx.try_recv() {
             match evt {
                 FsEvent::ExtractDirLoaded { gen_id, dir, entries } => {
-                    let preload_list: Vec<FileEntry> = entries.iter().take(24).cloned().collect();
+                    let preload_list: Vec<FileEntry> = entries.iter().take(48).cloned().collect();
                     if let Some(ActiveModal::ExtractTo {
                         browse_dir: ref mut bdir,
                         entries: ref mut modal_entries,
@@ -6342,8 +6366,15 @@ impl VelumApp {
                             *sel_idx = None;
                         }
                     }
+                    let mut to_probe = Vec::new();
                     for entry in &preload_list {
+                        if entry.is_dir && self.probed_dirs.insert(entry.path.clone()) {
+                            to_probe.push(entry.path.clone());
+                        }
                         self.queue_entry_icon(entry, 48);
+                    }
+                    if !to_probe.is_empty() {
+                        self.fs.request_icon_req(IconRequest::DirProbeBatch { paths: to_probe });
                     }
                 }
                 FsEvent::DirLoaded { pane_id, gen_id, dir, entries } => {
@@ -6880,49 +6911,53 @@ impl VelumApp {
             }
         }
         let mut uploaded = 0usize;
-        while uploaded < 8 {
+        while uploaded < 64 {
             let Some((key, payload)) = self.pending_icon_uploads.pop_front() else {
                 break;
             };
             uploaded += 1;
-            if key.starts_with("thumb:") && self.icon_cache.len() > 240 {
-                let mut evicted = Vec::new();
-                for k in self.icon_cache.keys() {
-                    if k.starts_with("thumb:") {
-                        evicted.push(k.clone());
-                        if evicted.len() >= 80 {
-                            break;
-                        }
+            self.upload_icon_payload(key, payload);
+        }
+    }
+
+    fn upload_icon_payload(&mut self, key: String, payload: IconPayload) {
+        if key.starts_with("thumb:") && self.icon_cache.len() > 240 {
+            let mut evicted = Vec::new();
+            for k in self.icon_cache.keys() {
+                if k.starts_with("thumb:") {
+                    evicted.push(k.clone());
+                    if evicted.len() >= 80 {
+                        break;
                     }
-                }
-                for k in evicted {
-                    self.icon_cache.remove(&k);
-                    self.requested_icons.remove(&k);
                 }
             }
-            match payload {
-                IconPayload::Bitmap(raw) => {
-                    let h = HBITMAP(raw as *mut _);
-                    if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h)) {
-                        self.icon_cache.insert(key, bmp);
-                    }
-                    unsafe {
-                        let _ = DeleteObject(h.into());
-                    }
+            for k in evicted {
+                self.icon_cache.remove(&k);
+                self.requested_icons.remove(&k);
+            }
+        }
+        match payload {
+            IconPayload::Bitmap(raw) => {
+                let h = HBITMAP(raw as *mut _);
+                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h)) {
+                    self.icon_cache.insert(key, bmp);
                 }
-                IconPayload::Icon(raw) => {
-                    let h = HICON(raw as *mut _);
-                    if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hicon(h)) {
-                        self.icon_cache.insert(key, bmp);
-                    }
-                    unsafe {
-                        let _ = DestroyIcon(h);
-                    }
+                unsafe {
+                    let _ = DeleteObject(h.into());
                 }
-                IconPayload::File(path) => {
-                    if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&path, 32)) {
-                        self.icon_cache.insert(key, bmp);
-                    }
+            }
+            IconPayload::Icon(raw) => {
+                let h = HICON(raw as *mut _);
+                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hicon(h)) {
+                    self.icon_cache.insert(key, bmp);
+                }
+                unsafe {
+                    let _ = DestroyIcon(h);
+                }
+            }
+            IconPayload::File(path) => {
+                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&path, 32)) {
+                    self.icon_cache.insert(key, bmp);
                 }
             }
         }
