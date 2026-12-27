@@ -1683,26 +1683,47 @@ impl VelumApp {
     }
 
     fn show_toast_kind(&mut self, kind: ToastKind, msg: impl Into<String>) {
-        let message = msg.into();
+        self.show_toast_inner(None, kind, msg.into());
+    }
+
+    fn show_toast_keyed(&mut self, key: impl Into<String>, kind: ToastKind, msg: impl Into<String>) {
+        self.show_toast_inner(Some(key.into()), kind, msg.into());
+    }
+
+    fn show_toast_inner(&mut self, key: Option<String>, kind: ToastKind, message: String) {
         let is_long_err = kind == ToastKind::Error && (message.len() > 54 || message.contains('\n'));
         let dur_ms = match kind {
+            ToastKind::Loading => 60_000,
             ToastKind::Error if is_long_err => 8500,
             ToastKind::Error => 5200,
             ToastKind::Warning => 3400,
             ToastKind::Success | ToastKind::Info => 2700,
         };
         let now = Instant::now();
-        if let Some(last) = self.toasts.last_mut() {
-            if last.kind == kind && last.message == message {
-                last.expires_at = now + Duration::from_millis(dur_ms);
+        let compact_msg = message.replace(['\r', '\n'], " ");
+        if let Some(ref k) = key {
+            if let Some(existing) = self.toasts.iter_mut().rev().find(|t| t.key.as_deref() == Some(k.as_str())) {
+                existing.kind = kind;
+                existing.message = message;
+                existing.compact_msg = compact_msg;
+                existing.expires_at = now + Duration::from_millis(dur_ms);
+                existing.layout_cache_w = 0.0;
                 return;
+            }
+        }
+        if key.is_none() {
+            if let Some(last) = self.toasts.last_mut() {
+                if last.key.is_none() && last.kind == kind && last.message == message {
+                    last.expires_at = now + Duration::from_millis(dur_ms);
+                    return;
+                }
             }
         }
         let id = self.next_toast_id;
         self.next_toast_id += 1;
-        let compact_msg = message.replace(['\r', '\n'], " ");
         self.toasts.push(ToastState {
             id,
+            key,
             message,
             compact_msg,
             kind,
@@ -3039,8 +3060,9 @@ impl VelumApp {
                 return;
             }
             let dest = crate::fs::archive::archive_temp_dir(&loc.archive_path).join("clip");
-            self.fs.request_archive_copy(loc.archive_path, rels.clone(), dest);
-            self.show_toast(format!("Preparing {} item(s) for clipboard...", rels.len()));
+            let tkey = crate::fs::archive_clip_toast_key(&loc.archive_path);
+            self.show_toast_keyed(tkey, ToastKind::Loading, format!("Preparing {} item(s)...", rels.len()));
+            self.fs.request_archive_copy(loc.archive_path, rels, dest);
             return;
         }
         let paths = self.selected_paths();
@@ -3430,6 +3452,22 @@ impl VelumApp {
         }
     }
 
+    fn start_extract(&mut self, target: PathBuf, mode: crate::fs::archive::ExtractMode, custom_dest: Option<PathBuf>) {
+        let name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive");
+        let msg = match (&custom_dest, mode) {
+            (Some(d), _) => format!("Extracting {name} to {}...", dir_title(d)),
+            (None, crate::fs::archive::ExtractMode::Here) => format!("Extracting {name} here..."),
+            (None, crate::fs::archive::ExtractMode::Subfolder) => format!("Extracting {name} to subfolder..."),
+            (None, crate::fs::archive::ExtractMode::Smart) => format!("Extracting {name}..."),
+        };
+        let tkey = crate::fs::archive_extract_toast_key(&target);
+        self.show_toast_keyed(tkey, ToastKind::Loading, msg);
+        self.fs.request_extract(target, mode, custom_dest);
+    }
+
     fn smart_extract_selected(&mut self) {
         let target = if let Some(ref arc) = self.active_pane().archive {
             arc.archive_path.clone()
@@ -3439,12 +3477,7 @@ impl VelumApp {
             self.show_toast("Select an archive first");
             return;
         };
-        let name = target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("archive");
-        self.show_toast(format!("Extracting {name}..."));
-        self.fs.request_smart_extract(target);
+        self.start_extract(target, crate::fs::archive::ExtractMode::Smart, None);
     }
 
     fn open_command_palette(&mut self) {
@@ -3835,7 +3868,8 @@ impl VelumApp {
                         .and_then(|s| s.to_str())
                         .unwrap_or("archive");
                     let zip_path = ops::unique_path_in_dir(&self.active_pane().dir, stem, Some("zip"));
-                    self.show_toast(format!("Compressing to {}...", dir_title(&zip_path)));
+                    let tkey = crate::fs::zip_toast_key(&zip_path);
+                    self.show_toast_keyed(tkey, ToastKind::Loading, format!("Compressing to {}...", dir_title(&zip_path)));
                     self.fs.request_compress_zip(paths, zip_path);
                 }
             }
@@ -5050,21 +5084,15 @@ impl VelumApp {
             }
             HitAction::MenuExtractSmart(target) => {
                 self.active_menu = None;
-                let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("archive");
-                self.show_toast(format!("Extracting {name}..."));
-                self.fs.request_extract(target, crate::fs::archive::ExtractMode::Smart, None);
+                self.start_extract(target, crate::fs::archive::ExtractMode::Smart, None);
             }
             HitAction::MenuExtractHere(target) => {
                 self.active_menu = None;
-                let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("archive");
-                self.show_toast(format!("Extracting {name} here..."));
-                self.fs.request_extract(target, crate::fs::archive::ExtractMode::Here, None);
+                self.start_extract(target, crate::fs::archive::ExtractMode::Here, None);
             }
             HitAction::MenuExtractSubfolder(target) => {
                 self.active_menu = None;
-                let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("archive");
-                self.show_toast(format!("Extracting {name} to subfolder..."));
-                self.fs.request_extract(target, crate::fs::archive::ExtractMode::Subfolder, None);
+                self.start_extract(target, crate::fs::archive::ExtractMode::Subfolder, None);
             }
             HitAction::MenuExtractChooseFolder(target) => {
                 self.active_menu = None;
@@ -5073,10 +5101,7 @@ impl VelumApp {
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| self.active_pane().dir.clone());
                 if let Some(dest) = ops::pick_folder_dialog(self.hwnd, Some(&init_dir), "Extract archive to...") {
-                    let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("archive");
-                    let dname = dir_title(&dest);
-                    self.show_toast(format!("Extracting {name} to {dname}..."));
-                    self.fs.request_extract(target, crate::fs::archive::ExtractMode::Here, Some(dest));
+                    self.start_extract(target, crate::fs::archive::ExtractMode::Here, Some(dest));
                 }
             }
             HitAction::MenuSortField(f) => {
@@ -5476,8 +5501,9 @@ impl VelumApp {
             HitAction::CtxEjectDrive(path) => {
                 self.active_menu = None;
                 let letter = path.to_string_lossy().trim_end_matches('\\').to_string();
+                let tkey = format!("eject:{}", letter.to_ascii_lowercase());
                 self.redirect_panes_under(&path);
-                self.show_toast(format!("Ejecting {letter}..."));
+                self.show_toast_keyed(tkey, ToastKind::Loading, format!("Ejecting {letter}..."));
                 self.fs.request_eject_drive(path);
             }
             HitAction::CtxFormatDrive(path) => {
@@ -5495,7 +5521,8 @@ impl VelumApp {
             HitAction::CtxMountImage(path) => {
                 self.active_menu = None;
                 let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("image").to_string();
-                self.show_toast(format!("Mounting {name}..."));
+                let tkey = format!("mount:{name}");
+                self.show_toast_keyed(tkey, ToastKind::Loading, format!("Mounting {name}..."));
                 self.fs.request_mount_image(self.active_pane_idx, path);
             }
             HitAction::CtxRunAsAdmin(path) => {
@@ -5642,7 +5669,8 @@ impl VelumApp {
                     let parent = paths[0].parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.active_pane().dir.clone());
                     let stem = paths[0].file_stem().and_then(|s| s.to_str()).unwrap_or("Archive");
                     let dest = ops::unique_path_in_dir(&parent, stem, Some("zip"));
-                    self.show_toast(format!("Compressing to {}...", dir_title(&dest)));
+                    let tkey = crate::fs::zip_toast_key(&dest);
+                    self.show_toast_keyed(tkey, ToastKind::Loading, format!("Compressing to {}...", dir_title(&dest)));
                     self.fs.request_compress_zip(paths, dest);
                 }
             }
@@ -6228,7 +6256,7 @@ impl VelumApp {
                 FsEvent::IconReady { key, payload } => {
                     self.pending_icon_uploads.push_back((key, payload));
                 }
-                FsEvent::OpToast { message, refresh_dir, select_path } => {
+                FsEvent::OpToast { message, toast_key, ok, refresh_dir, select_path } => {
                     if let Some(rdir) = refresh_dir {
                         if let Some(sel) = select_path {
                             let is_active_dir = self.active_pane().archive.is_none()
@@ -6251,7 +6279,14 @@ impl VelumApp {
                             }
                         }
                     }
-                    self.show_toast(message);
+                    let kind = ok
+                        .map(|b| if b { ToastKind::Success } else { ToastKind::Error })
+                        .unwrap_or_else(|| ToastKind::classify(&message));
+                    if let Some(k) = toast_key {
+                        self.show_toast_keyed(k, kind, message);
+                    } else {
+                        self.show_toast_kind(kind, message);
+                    }
                 }
                 FsEvent::ArchiveLoaded { pane_id, gen_id, archive_path, result } => {
                     let mut load_err: Option<String> = None;
@@ -6294,14 +6329,17 @@ impl VelumApp {
                     }
                     Err(e) => self.show_toast_kind(ToastKind::Error, format!("Open failed: {e}")),
                 },
-                FsEvent::ArchiveClipExtracted { result } => match result {
-                    Ok(paths) => {
-                        let n = paths.len();
-                        platform::set_clipboard_files(&paths, false);
-                        self.show_toast_kind(ToastKind::Success, format!("Copied {n} item(s) from archive"));
+                FsEvent::ArchiveClipExtracted { archive_path, result } => {
+                    let tkey = crate::fs::archive_clip_toast_key(&archive_path);
+                    match result {
+                        Ok(paths) => {
+                            let n = paths.len();
+                            platform::set_clipboard_files(&paths, false);
+                            self.show_toast_keyed(tkey, ToastKind::Success, format!("Copied {n} item(s) from archive"));
+                        }
+                        Err(e) => self.show_toast_keyed(tkey, ToastKind::Error, format!("Copy failed: {e}")),
                     }
-                    Err(e) => self.show_toast_kind(ToastKind::Error, format!("Copy failed: {e}")),
-                },
+                }
                 FsEvent::ArchivePreviewReady {
                     gen_id,
                     virtual_path: _,
@@ -6320,29 +6358,37 @@ impl VelumApp {
                         self.refresh_cloud_drives();
                         self.fs.invalidate_search_index();
                     }
-                    self.show_toast_kind(
+                    let tkey = format!(
+                        "eject:{}",
+                        path.to_string_lossy().trim_end_matches('\\').to_ascii_lowercase()
+                    );
+                    self.show_toast_keyed(
+                        tkey,
                         if ok { ToastKind::Success } else { ToastKind::Error },
                         message,
                     );
                 }
-                FsEvent::ImageMounted { pane_id, iso_name, result } => match result {
-                    Ok(Some(drive_root)) => {
-                        self.refresh_cloud_drives();
-                        self.fs.invalidate_search_index();
-                        let letter = drive_root.to_string_lossy().trim_end_matches('\\').to_string();
-                        self.show_toast_kind(ToastKind::Success, format!("Mounted {iso_name} ({letter})"));
-                        let target_pane = pane_id.min(self.panes.len().saturating_sub(1));
-                        self.navigate_to(target_pane, drive_root, true);
+                FsEvent::ImageMounted { pane_id, iso_name, result } => {
+                    let tkey = format!("mount:{iso_name}");
+                    match result {
+                        Ok(Some(drive_root)) => {
+                            self.refresh_cloud_drives();
+                            self.fs.invalidate_search_index();
+                            let letter = drive_root.to_string_lossy().trim_end_matches('\\').to_string();
+                            self.show_toast_keyed(tkey, ToastKind::Success, format!("Mounted {iso_name} ({letter})"));
+                            let target_pane = pane_id.min(self.panes.len().saturating_sub(1));
+                            self.navigate_to(target_pane, drive_root, true);
+                        }
+                        Ok(None) => {
+                            self.refresh_cloud_drives();
+                            self.fs.invalidate_search_index();
+                            self.show_toast_keyed(tkey, ToastKind::Success, format!("Mounted {iso_name}"));
+                        }
+                        Err(e) => {
+                            self.show_toast_keyed(tkey, ToastKind::Error, format!("Mount failed: {e}"));
+                        }
                     }
-                    Ok(None) => {
-                        self.refresh_cloud_drives();
-                        self.fs.invalidate_search_index();
-                        self.show_toast_kind(ToastKind::Success, format!("Mounted {iso_name}"));
-                    }
-                    Err(e) => {
-                        self.show_toast_kind(ToastKind::Error, format!("Mount failed: {e}"));
-                    }
-                },
+                }
             }
         }
 
@@ -7283,7 +7329,7 @@ impl WindowHandler for VelumApp {
             let now = Instant::now();
             let elapsed = (now - t.created_at).as_secs_f32();
             let moving = t.target_y >= 0.0 && (t.anim_y < 0.0 || (t.anim_y - t.target_y).abs() > 0.25);
-            if elapsed < 0.20 || moving {
+            if t.kind == ToastKind::Loading || elapsed < 0.20 || moving {
                 consider(16);
             } else if !t.hovered {
                 if now >= t.expires_at {
@@ -7964,13 +8010,22 @@ impl WindowHandler for VelumApp {
                             from_archive,
                         ) {
                             if let Some((arc_path, rels)) = drag.archive_source {
+                                let tkey = crate::fs::archive_drop_toast_key(&arc_path);
                                 match resolved {
                                     DropTarget::Dir { dir, label, .. } => {
-                                        self.show_toast(format!("Extracting {} item(s) to {label}...", rels.len()));
+                                        self.show_toast_keyed(
+                                            tkey,
+                                            ToastKind::Loading,
+                                            format!("Extracting {} item(s) to {label}...", rels.len()),
+                                        );
                                         self.fs.request_archive_drop(arc_path, rels, dir);
                                     }
                                     DropTarget::OpenWith { app_path, label } => {
-                                        self.show_toast(format!("Preparing {} item(s) for {label}...", rels.len()));
+                                        self.show_toast_keyed(
+                                            tkey,
+                                            ToastKind::Loading,
+                                            format!("Preparing {} item(s) for {label}...", rels.len()),
+                                        );
                                         self.fs.request_archive_drop_open_with(arc_path, rels, app_path, label);
                                     }
                                     DropTarget::RecycleBin => {}

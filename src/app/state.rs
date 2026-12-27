@@ -981,7 +981,7 @@ pub const PALETTE_COMMANDS: &[PaletteEntry] = &[
     PaletteEntry { label: "Permanently delete selected items", shortcut: "Shift+Del", icon: crate::theme::icons::TRASH, action: PaletteCmd::PermanentDeleteSelected },
     PaletteEntry { label: "Empty Recycle Bin", shortcut: "", icon: crate::theme::icons::TRASH, action: PaletteCmd::EmptyRecycleBin },
     PaletteEntry { label: "Compress selected items to ZIP", shortcut: "", icon: crate::theme::icons::ARCHIVE, action: PaletteCmd::CompressToZip },
-    PaletteEntry { label: "Smart extract archive", shortcut: "Ctrl+Shift+E", icon: crate::theme::icons::ARCHIVE, action: PaletteCmd::SmartExtract },
+    PaletteEntry { label: "Extract archive", shortcut: "Ctrl+Shift+E", icon: crate::theme::icons::ARCHIVE, action: PaletteCmd::SmartExtract },
     PaletteEntry { label: "Compute SHA-256 hash", shortcut: "", icon: crate::theme::icons::SHIELD, action: PaletteCmd::ComputeSha256 },
     PaletteEntry { label: "Reveal in File Explorer", shortcut: "", icon: crate::theme::icons::FOLDER, action: PaletteCmd::RevealInExplorer },
     PaletteEntry { label: "Open properties", shortcut: "Alt+Enter", icon: crate::theme::icons::INFO, action: PaletteCmd::OpenProperties },
@@ -1097,6 +1097,7 @@ pub enum ToastKind {
     Warning,
     Error,
     Info,
+    Loading,
 }
 
 impl ToastKind {
@@ -1178,6 +1179,7 @@ impl ToastKind {
 
 pub struct ToastState {
     pub id: u64,
+    pub key: Option<String>,
     pub message: String,
     pub compact_msg: String,
     pub kind: ToastKind,

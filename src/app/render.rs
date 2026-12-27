@@ -4773,11 +4773,10 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
             stem.to_string()
         };
         vec![
-            MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Smart Extract", "Ctrl+Shift+E", HitAction::MenuExtractSmart(target.clone()))),
-            MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), None, "Extract here", "", HitAction::MenuExtractHere(target.clone()))),
-            MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER), Some(theme::ACCENT_AMBER), format!("Extract to \"{short_stem}\\\""), "", HitAction::MenuExtractSubfolder(target.clone()))),
+            MenuEntry::Row(MenuRow::simple(Some(theme::icons::DOWNLOAD), None, "Extract here", "", HitAction::MenuExtractHere(target.clone()))),
+            MenuEntry::Row(MenuRow::bmp(folder_key, Some(theme::icons::FOLDER), Some(theme::ACCENT_AMBER), format!("Extract to \"{short_stem}\\\""), "", HitAction::MenuExtractSubfolder(target.clone()))),
             MenuEntry::Sep,
-            MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), Some(theme::ACCENT_CYAN), "Extract to...", "...", HitAction::MenuExtractChooseFolder(target.clone()))),
+            MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), None, "Extract to...", "", HitAction::MenuExtractChooseFolder(target.clone()))),
         ]
     };
 
@@ -4786,7 +4785,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
     let (mut mx, mut my, menu_w, is_context_menu) = match &menu {
         ActiveMenu::Extract { anchor, target } => {
             items = build_extract_items(target);
-            (anchor.x, anchor.y + anchor.h + 5.0, 268.0, false)
+            (anchor.x, anchor.y + anchor.h + 5.0, 238.0, false)
         }
         ActiveMenu::New { anchor } => {
             items.push(MenuEntry::Row(MenuRow::bmp(folder_key, Some(theme::icons::FOLDER), Some(theme::ACCENT_AMBER), "Folder", "Ctrl+Shift+N", HitAction::MenuNewFolder)));
@@ -7458,7 +7457,7 @@ fn draw_toasts(app: &mut VelumApp, gfx: &Renderer, workspace: Rect, win: Rect, p
                 ToastKind::Success => Color::rgb(0x34, 0xd3, 0x99),
                 ToastKind::Warning => Color::rgb(0xfb, 0xbf, 0x24),
                 ToastKind::Error => Color::rgb(0xf8, 0x71, 0x71),
-                ToastKind::Info => Color::rgb(0x38, 0xbd, 0xf8),
+                ToastKind::Info | ToastKind::Loading => Color::rgb(0x38, 0xbd, 0xf8),
             };
             let brd = if t.kind == ToastKind::Error {
                 acc.with_alpha(0.28)
@@ -7480,7 +7479,7 @@ fn draw_toasts(app: &mut VelumApp, gfx: &Renderer, workspace: Rect, win: Rect, p
                 ToastKind::Success => Color::rgb(0x10, 0xb9, 0x81),
                 ToastKind::Warning => Color::rgb(0xd9, 0x77, 0x06),
                 ToastKind::Error => Color::rgb(0xef, 0x44, 0x44),
-                ToastKind::Info => Color::rgb(0x02, 0x84, 0xc7),
+                ToastKind::Info | ToastKind::Loading => Color::rgb(0x02, 0x84, 0xc7),
             };
             let brd = if t.kind == ToastKind::Error {
                 acc.with_alpha(0.30)
@@ -7538,6 +7537,16 @@ fn draw_toasts(app: &mut VelumApp, gfx: &Renderer, workspace: Rect, win: Rect, p
                 gfx.stroke_ellipse(icx, icy, 5.8, 5.8, ring_col, 1.05);
                 gfx.fill_ellipse(icx, icy - 2.4, 0.85, 0.85, icon_col);
                 gfx.draw_round_line(icx, icy - 0.3, icx, icy + 3.0, icon_col, 1.25);
+            }
+            ToastKind::Loading => {
+                gfx.stroke_ellipse(icx, icy, 5.0, 5.0, icon_col.with_alpha(0.22 * alpha), 1.4);
+                let base_ang = elapsed * 7.2;
+                let mut arc_pts = [(0.0f32, 0.0f32); 9];
+                for (si, pt) in arc_pts.iter_mut().enumerate() {
+                    let a = base_ang + (si as f32 / 8.0) * 3.8;
+                    *pt = (icx + a.cos() * 5.0, icy + a.sin() * 5.0);
+                }
+                gfx.stroke_polyline(&arc_pts, icon_col, 1.55);
             }
         }
 

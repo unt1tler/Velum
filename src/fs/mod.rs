@@ -973,6 +973,8 @@ pub enum FsEvent {
     },
     OpToast {
         message: String,
+        toast_key: Option<String>,
+        ok: Option<bool>,
         refresh_dir: Option<PathBuf>,
         select_path: Option<PathBuf>,
     },
@@ -996,6 +998,7 @@ pub enum FsEvent {
         result: Result<PathBuf, String>,
     },
     ArchiveClipExtracted {
+        archive_path: PathBuf,
         result: Result<Vec<PathBuf>, String>,
     },
     ArchivePreviewReady {
@@ -1324,15 +1327,20 @@ impl FsEngine {
                         match cmd {
                             FsCommand::HydrateCloudFile { path } => {
                                 let refresh_dir = path.parent().map(|p| p.to_path_buf());
-                                let message = match ops::hydrate_cloud_file(&path) {
-                                    Ok(()) => format!(
-                                        "Downloaded {}",
-                                        path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                                let (message, ok) = match ops::hydrate_cloud_file(&path) {
+                                    Ok(()) => (
+                                        format!(
+                                            "Downloaded {}",
+                                            path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                                        ),
+                                        true,
                                     ),
-                                    Err(e) => e,
+                                    Err(e) => (e, false),
                                 };
                                 let _ = evt_tx.send(FsEvent::OpToast {
                                     message,
+                                    toast_key: None,
+                                    ok: Some(ok),
                                     refresh_dir,
                                     select_path: Some(path),
                                 });
@@ -1463,7 +1471,10 @@ impl FsEngine {
                                         post_wake();
                                     }
                                     ArchiveExtractAction::CopyToClipboard => {
-                                        let _ = evt_tx.send(FsEvent::ArchiveClipExtracted { result: res });
+                                        let _ = evt_tx.send(FsEvent::ArchiveClipExtracted {
+                                            archive_path,
+                                            result: res,
+                                        });
                                         post_wake();
                                     }
                                     ArchiveExtractAction::DropToDir { dest_dir } => {
@@ -1472,30 +1483,37 @@ impl FsEngine {
                                             .and_then(|s| s.to_str())
                                             .map(|s| s.to_string())
                                             .unwrap_or_else(|| dest_dir.to_string_lossy().to_string());
-                                        let (message, select_path) = match res {
+                                        let tkey = archive_drop_toast_key(&archive_path);
+                                        let (message, ok, select_path) = match res {
                                             Ok(paths) => (
-                                                format!("Copied {} item(s) to {dest_title}", paths.len()),
+                                                format!("Extracted {} item(s) to {dest_title}", paths.len()),
+                                                true,
                                                 paths.into_iter().next(),
                                             ),
-                                            Err(e) => (format!("Extract failed: {e}"), None),
+                                            Err(e) => (format!("Extract failed: {e}"), false, None),
                                         };
                                         let _ = evt_tx.send(FsEvent::OpToast {
                                             message,
+                                            toast_key: Some(tkey),
+                                            ok: Some(ok),
                                             refresh_dir: Some(dest_dir),
                                             select_path,
                                         });
                                         post_wake();
                                     }
                                     ArchiveExtractAction::DropOpenWith { app_path, label } => {
-                                        let message = match res {
+                                        let tkey = archive_drop_toast_key(&archive_path);
+                                        let (message, ok) = match res {
                                             Ok(paths) => match ops::open_files_with_app(&app_path, &paths) {
-                                                Ok(()) => format!("Opening {} item(s) with {label}", paths.len()),
-                                                Err(e) => e,
+                                                Ok(()) => (format!("Opening {} item(s) with {label}", paths.len()), true),
+                                                Err(e) => (e, false),
                                             },
-                                            Err(e) => format!("Extract failed: {e}"),
+                                            Err(e) => (format!("Extract failed: {e}"), false),
                                         };
                                         let _ = evt_tx.send(FsEvent::OpToast {
                                             message,
+                                            toast_key: Some(tkey),
+                                            ok: Some(ok),
                                             refresh_dir: None,
                                             select_path: None,
                                         });
@@ -1538,10 +1556,11 @@ impl FsEngine {
                                 }
                             }
                             FsCommand::SmartExtract { archive, mode, custom_dest } => {
+                                let tkey = archive_extract_toast_key(&archive);
                                 let refresh_dir = custom_dest
                                     .clone()
                                     .or_else(|| archive.parent().map(|p| p.to_path_buf()));
-                                let (message, select_path) = match archive::extract_all_with_mode(
+                                let (message, ok, select_path) = match archive::extract_all_with_mode(
                                     &archive,
                                     mode,
                                     custom_dest.as_deref(),
@@ -1551,12 +1570,15 @@ impl FsEngine {
                                             "Extracted to {}",
                                             out_dir.file_name().and_then(|s| s.to_str()).unwrap_or("folder")
                                         ),
+                                        true,
                                         Some(out_dir),
                                     ),
-                                    Err(e) => (format!("Extract failed: {e}"), None),
+                                    Err(e) => (format!("Extract failed: {e}"), false, None),
                                 };
                                 let _ = evt_tx.send(FsEvent::OpToast {
                                     message,
+                                    toast_key: Some(tkey),
+                                    ok: Some(ok),
                                     refresh_dir,
                                     select_path,
                                 });
@@ -1577,18 +1599,21 @@ impl FsEngine {
                                 post_wake();
                             }
                             FsCommand::CompressZip { paths, dest_zip } => {
+                                let tkey = zip_toast_key(&dest_zip);
                                 let refresh_dir = dest_zip.parent().map(|p| p.to_path_buf());
                                 let name = dest_zip
                                     .file_name()
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("archive.zip")
                                     .to_string();
-                                let (message, select_path) = match ops::compress_to_zip(&paths, &dest_zip) {
-                                    Ok(()) => (format!("Created {name}"), Some(dest_zip)),
-                                    Err(e) => (format!("Compress failed: {e}"), None),
+                                let (message, ok, select_path) = match ops::compress_to_zip(&paths, &dest_zip) {
+                                    Ok(()) => (format!("Created {name}"), true, Some(dest_zip)),
+                                    Err(e) => (format!("Compress failed: {e}"), false, None),
                                 };
                                 let _ = evt_tx.send(FsEvent::OpToast {
                                     message,
+                                    toast_key: Some(tkey),
+                                    ok: Some(ok),
                                     refresh_dir,
                                     select_path,
                                 });
@@ -2243,6 +2268,22 @@ impl FsEngine {
     pub fn request_mount_image(&self, pane_id: usize, path: PathBuf) {
         let _ = self.tx.send(FsCommand::MountImage { pane_id, path });
     }
+}
+
+pub fn archive_extract_toast_key(path: &Path) -> String {
+    format!("extract:{}", path.to_string_lossy().to_ascii_lowercase())
+}
+
+pub fn archive_drop_toast_key(path: &Path) -> String {
+    format!("drop:{}", path.to_string_lossy().to_ascii_lowercase())
+}
+
+pub fn archive_clip_toast_key(path: &Path) -> String {
+    format!("clip:{}", path.to_string_lossy().to_ascii_lowercase())
+}
+
+pub fn zip_toast_key(path: &Path) -> String {
+    format!("zip:{}", path.to_string_lossy().to_ascii_lowercase())
 }
 
 pub struct CloudProviderSpec {
