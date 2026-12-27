@@ -1234,4 +1234,149 @@ mod tests {
         assert!(smart_out.join("hello.txt").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    fn test_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn build_rar4_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"Rar!\x1a\x07\x00");
+        let mut arch_body = Vec::with_capacity(11);
+        arch_body.push(0x73);
+        arch_body.extend_from_slice(&0u16.to_le_bytes());
+        arch_body.extend_from_slice(&13u16.to_le_bytes());
+        arch_body.extend_from_slice(&0u16.to_le_bytes());
+        arch_body.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&((test_crc32(&arch_body) & 0xFFFF) as u16).to_le_bytes());
+        out.extend_from_slice(&arch_body);
+
+        for (name, data) in files {
+            let name_win = name.replace('/', "\\");
+            let nb = name_win.as_bytes();
+            let hsize = (32 + nb.len()) as u16;
+            let len_u32 = data.len() as u32;
+            let fcrc = test_crc32(data);
+            let mut body = Vec::with_capacity(30 + nb.len());
+            body.push(0x74);
+            body.extend_from_slice(&0x8000u16.to_le_bytes());
+            body.extend_from_slice(&hsize.to_le_bytes());
+            body.extend_from_slice(&len_u32.to_le_bytes());
+            body.extend_from_slice(&len_u32.to_le_bytes());
+            body.push(2);
+            body.extend_from_slice(&fcrc.to_le_bytes());
+            body.extend_from_slice(&0x5800_0000u32.to_le_bytes());
+            body.push(20);
+            body.push(0x30);
+            body.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            body.extend_from_slice(&0x20u32.to_le_bytes());
+            body.extend_from_slice(nb);
+            out.extend_from_slice(&((test_crc32(&body) & 0xFFFF) as u16).to_le_bytes());
+            out.extend_from_slice(&body);
+            out.extend_from_slice(data);
+        }
+
+        let mut end_body = Vec::with_capacity(5);
+        end_body.push(0x7b);
+        end_body.extend_from_slice(&0x4000u16.to_le_bytes());
+        end_body.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&((test_crc32(&end_body) & 0xFFFF) as u16).to_le_bytes());
+        out.extend_from_slice(&end_body);
+        out
+    }
+
+    #[test]
+    fn browses_and_extracts_real_iso_image() {
+        let base = std::env::temp_dir().join("velum_iso_roundtrip");
+        let _ = std::fs::remove_dir_all(&base);
+        let grub = base.join("src").join("boot").join("grub");
+        std::fs::create_dir_all(&grub).unwrap();
+        std::fs::write(grub.join("grub.cfg"), b"set default=0\n").unwrap();
+        std::fs::write(base.join("src").join("README.TXT"), b"velum iso payload").unwrap();
+
+        let iso_path = base.join("distro.iso");
+        let create_iso = Command::new("tar.exe")
+            .args(["-cf"])
+            .arg(&iso_path)
+            .args(["--format=iso9660", "-C"])
+            .arg(base.join("src"))
+            .arg(".")
+            .creation_flags_no_window()
+            .output()
+            .unwrap();
+        assert!(create_iso.status.success());
+
+        let tree = list_archive_tree(&iso_path).unwrap();
+        let root_items = entries_in_dir(&tree, &iso_path, "");
+        assert!(root_items.iter().any(|e| e.is_dir && e.name.eq_ignore_ascii_case("boot")));
+        assert!(root_items.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("README.TXT")));
+
+        let grub_items = entries_in_dir(&tree, &iso_path, "boot/grub");
+        assert!(grub_items.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("grub.cfg")));
+
+        let hits = search_entries_in_tree(&tree, &iso_path, "", "grub.cfg");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].display_rel, "boot/grub/grub.cfg");
+
+        let single_out = base.join("iso_single");
+        let ex_file = extract_items_to_dir(&iso_path, &["boot/grub/grub.cfg".into()], &single_out).unwrap();
+        assert_eq!(std::fs::read(&ex_file[0]).unwrap(), b"set default=0\n");
+
+        let ex_folder = extract_items_to_dir(&iso_path, &["boot".into()], &base.join("iso_folder")).unwrap();
+        assert!(ex_folder[0].join("grub").join("grub.cfg").is_file());
+
+        let smart_out = extract_all_smart(&iso_path).unwrap();
+        assert!(smart_out.join("README.TXT").is_file());
+        assert!(smart_out.join("boot").join("grub").join("grub.cfg").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn browses_and_extracts_real_rar_archive() {
+        let base = std::env::temp_dir().join("velum_rar_roundtrip");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let rar_path = base.join("pack.rar");
+        let bytes = build_rar4_bytes(&[
+            ("docs/hello rar.txt", b"hello from rar4"),
+            ("root.bin", b"12345"),
+        ]);
+        std::fs::write(&rar_path, bytes).unwrap();
+
+        let tree = list_archive_tree(&rar_path).unwrap();
+        let root_items = entries_in_dir(&tree, &rar_path, "");
+        assert!(root_items.iter().any(|e| e.is_dir && e.name == "docs"));
+        assert!(root_items.iter().any(|e| !e.is_dir && e.name == "root.bin" && e.size == 5));
+
+        let docs_items = entries_in_dir(&tree, &rar_path, "docs");
+        assert!(docs_items.iter().any(|e| !e.is_dir && e.name == "hello rar.txt"));
+
+        let hits = search_entries_in_tree(&tree, &rar_path, "", "hello rar");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].display_rel, "docs/hello rar.txt");
+
+        let single_out = base.join("rar_single");
+        let ex_file = extract_items_to_dir(&rar_path, &["docs/hello rar.txt".into()], &single_out).unwrap();
+        assert_eq!(std::fs::read(&ex_file[0]).unwrap(), b"hello from rar4");
+
+        let ex_dir = extract_items_to_dir(&rar_path, &["docs".into()], &base.join("rar_dir")).unwrap();
+        assert!(ex_dir[0].join("hello rar.txt").is_file());
+
+        let smart_out = extract_all_smart(&rar_path).unwrap();
+        assert_eq!(std::fs::read(smart_out.join("root.bin")).unwrap(), b"12345");
+        assert_eq!(
+            std::fs::read(smart_out.join("docs").join("hello rar.txt")).unwrap(),
+            b"hello from rar4"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
