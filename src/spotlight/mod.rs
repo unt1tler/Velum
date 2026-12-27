@@ -37,7 +37,7 @@ use eval::{
 
 const BASE_W: f32 = 600.0;
 const PREVIEW_W: f32 = 860.0;
-const SHELL_PAD: f32 = 10.0;
+const SHELL_PAD: f32 = 0.0;
 const SHELL_RADIUS: f32 = 16.0;
 const PANEL_RADIUS: f32 = 12.0;
 const HEADER_H: f32 = 52.0;
@@ -262,7 +262,6 @@ impl SpotlightApp {
         .with_selection_accent(settings.selection_accent);
         win.set_spotlight_theme_mode(palette.is_dark);
         let native_dwm_border = false;
-        let _ = win.set_spotlight_border_color(palette.is_dark);
 
         let (cw, ch) = win.client_size_px();
         let gfx = Renderer::new(win.hwnd, cw, ch, win.dpi).ok();
@@ -1053,14 +1052,14 @@ impl SpotlightApp {
         self.hits.clear();
         let pal = self.palette;
         let card_bg = if pal.is_dark {
-            Color::rgba(0x14, 0x16, 0x1A, 0.94)
+            Color::rgb(0x16, 0x18, 0x1C)
         } else {
-            Color::rgba(0xF6, 0xF8, 0xFB, 0.96)
+            Color::rgb(0xF3, 0xF5, 0xF8)
         };
         let panel_bg = if pal.is_dark {
-            Color::rgba(0x1B, 0x1D, 0x23, 0.92)
+            Color::rgb(0x1D, 0x1F, 0x25)
         } else {
-            Color::rgba(0xFF, 0xFF, 0xFF, 0.95)
+            Color::rgb(0xFF, 0xFF, 0xFF)
         };
         let border_col = pal.border_menu;
         let _ = self.native_dwm_border;
@@ -1072,15 +1071,8 @@ impl SpotlightApp {
             (cw - SHELL_PAD * 2.0).max(80.0),
             (ch - SHELL_PAD * 2.0).max(HEADER_H),
         );
-        for (expand, alpha) in [(6.0_f32, 0.05_f32), (3.5, 0.09), (1.5, 0.14)] {
-            gfx.fill_rounded_rect(
-                shell_r.inset(-expand, -expand),
-                SHELL_RADIUS + expand * 0.5,
-                Color::rgba(0, 0, 0, alpha),
-            );
-        }
         gfx.fill_rounded_rect(shell_r, SHELL_RADIUS, card_bg);
-        gfx.stroke_rounded_rect(shell_r, SHELL_RADIUS, border_col, 1.0);
+        gfx.stroke_rounded_rect(shell_r.inset(0.5, 0.5), SHELL_RADIUS, border_col, 1.0);
 
         let ox = shell_r.x;
         let oy = shell_r.y;
