@@ -249,6 +249,7 @@ pub struct SpotlightApp {
     scroll_active_at: Option<Instant>,
     mouse_x: f32,
     mouse_y: f32,
+    last_blink_on: bool,
     fx_rates: FxRates,
 }
 
@@ -407,6 +408,7 @@ impl SpotlightApp {
             scroll_active_at: None,
             mouse_x: -1.0,
             mouse_y: -1.0,
+            last_blink_on: true,
             fx_rates,
         };
         app.seed_core_icons();
@@ -1534,12 +1536,13 @@ impl WindowHandler for SpotlightApp {
             }
             PlatformEvent::AnimTick => {
                 let now = Instant::now();
-                let dt = now.duration_since(self.last_anim_at).as_secs_f32().clamp(0.001, 0.05);
+                let raw_dt = now.duration_since(self.last_anim_at).as_secs_f32();
+                let dt = if raw_dt > 0.08 { 1.0 / 120.0 } else { raw_dt.clamp(0.001, 0.035) };
                 self.last_anim_at = now;
                 let mut need_paint = false;
                 let diff = self.target_scroll_y - self.scroll_y;
                 if diff.abs() > 0.25 {
-                    let k = 1.0 - (-22.0 * dt).exp();
+                    let k = 1.0 - (-36.0 * dt).exp();
                     self.scroll_y += diff * k;
                     need_paint = true;
                 } else if diff.abs() > 0.001 {
@@ -1552,6 +1555,13 @@ impl WindowHandler for SpotlightApp {
                         self.scroll_active_at = None;
                         need_paint = true;
                     } else if el >= 0.85 {
+                        need_paint = true;
+                    }
+                }
+                if self.input.focused && win.is_visible() {
+                    let blink_on = (self.input.last_blink.elapsed().as_millis() / 530) % 2 == 0;
+                    if blink_on != self.last_blink_on {
+                        self.last_blink_on = blink_on;
                         need_paint = true;
                     }
                 }
@@ -1671,9 +1681,13 @@ impl WindowHandler for SpotlightApp {
                     let max_scroll = (layout.total_h - view_h).max(0.0);
                     if max_scroll > 0.5 {
                         let wheel_mul = (platform::wheel_scroll_lines() / 3.0).clamp(0.5, 4.0);
-                        self.target_scroll_y = (self.target_scroll_y - delta_y * (ROW_H * 1.45) * wheel_mul)
+                        let now = Instant::now();
+                        if (self.target_scroll_y - self.scroll_y).abs() <= 0.25 {
+                            self.last_anim_at = now;
+                        }
+                        self.target_scroll_y = (self.target_scroll_y - delta_y * 96.0 * wheel_mul)
                             .clamp(0.0, max_scroll);
-                        self.scroll_active_at = Some(Instant::now());
+                        self.scroll_active_at = Some(now);
                         if self.next_wakeup_ms().is_none_or(|ms| ms > 16) {
                             win.request_paint();
                         }
@@ -1796,14 +1810,26 @@ impl WindowHandler for SpotlightApp {
         if (self.target_scroll_y - self.scroll_y).abs() > 0.25 {
             return Some(16);
         }
+        let mut best: Option<u32> = None;
+        let mut consider = |ms: u32| {
+            best = Some(match best {
+                Some(b) => b.min(ms),
+                None => ms,
+            });
+        };
         if let Some(ts) = self.scroll_active_at {
             let el = ts.elapsed().as_secs_f32();
             if el < 0.85 {
-                return Some(((0.85 - el) * 1000.0).max(16.0) as u32);
+                consider(((0.85 - el) * 1000.0).max(16.0) as u32);
             } else if el < 1.25 {
-                return Some(16);
+                consider(16);
             }
         }
-        None
+        if self.input.focused {
+            let el_ms = self.input.last_blink.elapsed().as_millis() as u32;
+            let rem_ms = 530 - (el_ms % 530);
+            consider(rem_ms.max(16));
+        }
+        best
     }
 }
