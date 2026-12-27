@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod hash;
 pub mod ops;
 pub mod search;
@@ -980,6 +981,35 @@ pub enum FsEvent {
         ok: bool,
         message: String,
     },
+    ArchiveLoaded {
+        pane_id: usize,
+        gen_id: u64,
+        archive_path: PathBuf,
+        result: Result<Vec<archive::ArchiveEntry>, String>,
+    },
+    ArchiveOpenExtracted {
+        result: Result<PathBuf, String>,
+    },
+    ArchiveClipExtracted {
+        result: Result<Vec<PathBuf>, String>,
+    },
+    ArchivePreviewReady {
+        gen_id: u64,
+        virtual_path: PathBuf,
+        extracted_path: PathBuf,
+        kind: FileKind,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum ArchiveExtractAction {
+    OpenFile,
+    CopyToClipboard,
+    PreviewFile {
+        gen_id: u64,
+        virtual_path: PathBuf,
+        kind: FileKind,
+    },
 }
 
 pub enum FsCommand {
@@ -1030,6 +1060,24 @@ pub enum FsCommand {
     LoadIcon {
         path: PathBuf,
         size_px: i32,
+    },
+    LoadArchive {
+        pane_id: usize,
+        gen_id: u64,
+        archive_path: PathBuf,
+    },
+    ExtractArchiveItems {
+        archive_path: PathBuf,
+        inner_paths: Vec<String>,
+        dest_dir: PathBuf,
+        action: ArchiveExtractAction,
+    },
+    SmartExtract {
+        archive: PathBuf,
+    },
+    CompressZip {
+        paths: Vec<PathBuf>,
+        dest_zip: PathBuf,
     },
 }
 
@@ -1250,6 +1298,8 @@ impl FsEngine {
                 let evt_tx = evt_tx.clone();
                 let tags = tags.clone();
                 let scan_gen = scan_gen.clone();
+                let preview_gen = preview_gen.clone();
+                let pdf_tx = pdf_tx.clone();
                 thread::spawn(move || {
                     let _com = init_sta();
                     while let Ok(cmd) = slow_rx.recv() {
@@ -1348,6 +1398,121 @@ impl FsEngine {
                                     post_wake();
                                 }
                             }
+                            FsCommand::LoadArchive {
+                                pane_id,
+                                gen_id,
+                                archive_path,
+                            } => {
+                                let pane_slot = pane_id.min(1);
+                                if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
+                                    continue;
+                                }
+                                let result = archive::list_archive_tree(&archive_path);
+                                if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                    let _ = evt_tx.send(FsEvent::ArchiveLoaded {
+                                        pane_id,
+                                        gen_id,
+                                        archive_path,
+                                        result,
+                                    });
+                                    post_wake();
+                                }
+                            }
+                            FsCommand::ExtractArchiveItems {
+                                archive_path,
+                                inner_paths,
+                                dest_dir,
+                                action,
+                            } => {
+                                if let ArchiveExtractAction::PreviewFile { gen_id, .. } = &action {
+                                    if preview_gen.load(Ordering::Relaxed) != *gen_id {
+                                        continue;
+                                    }
+                                }
+                                let res = archive::extract_items_to_dir(&archive_path, &inner_paths, &dest_dir);
+                                match action {
+                                    ArchiveExtractAction::OpenFile => {
+                                        let single = res.map(|mut v| v.remove(0));
+                                        let _ = evt_tx.send(FsEvent::ArchiveOpenExtracted { result: single });
+                                        post_wake();
+                                    }
+                                    ArchiveExtractAction::CopyToClipboard => {
+                                        let _ = evt_tx.send(FsEvent::ArchiveClipExtracted { result: res });
+                                        post_wake();
+                                    }
+                                    ArchiveExtractAction::PreviewFile {
+                                        gen_id,
+                                        virtual_path,
+                                        kind,
+                                    } => {
+                                        if preview_gen.load(Ordering::Relaxed) != gen_id {
+                                            continue;
+                                        }
+                                        if let Ok(mut paths) = res {
+                                            if let Some(extracted_path) = paths.pop() {
+                                                let is_pdf = extracted_path
+                                                    .extension()
+                                                    .and_then(|e| e.to_str())
+                                                    .map(|e| e.eq_ignore_ascii_case("pdf"))
+                                                    .unwrap_or(false);
+                                                let _ = evt_tx.send(FsEvent::ArchivePreviewReady {
+                                                    gen_id,
+                                                    virtual_path,
+                                                    extracted_path: extracted_path.clone(),
+                                                    kind,
+                                                });
+                                                if is_pdf {
+                                                    let _ = pdf_tx.send(PdfCommand::OpenDoc {
+                                                        gen_id,
+                                                        path: extracted_path,
+                                                    });
+                                                } else {
+                                                    let data = build_preview(&extracted_path, false, kind);
+                                                    let _ = evt_tx.send(FsEvent::PreviewLoaded { gen_id, data });
+                                                }
+                                                post_wake();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            FsCommand::SmartExtract { archive } => {
+                                let refresh_dir = archive.parent().map(|p| p.to_path_buf());
+                                let (message, select_path) = match archive::extract_all_smart(&archive) {
+                                    Ok(out_dir) => (
+                                        format!(
+                                            "Extracted to {}",
+                                            out_dir.file_name().and_then(|s| s.to_str()).unwrap_or("folder")
+                                        ),
+                                        Some(out_dir),
+                                    ),
+                                    Err(e) => (format!("Extract failed: {e}"), None),
+                                };
+                                let _ = evt_tx.send(FsEvent::OpToast {
+                                    message,
+                                    refresh_dir,
+                                    select_path,
+                                });
+                                post_wake();
+                            }
+                            FsCommand::CompressZip { paths, dest_zip } => {
+                                let refresh_dir = dest_zip.parent().map(|p| p.to_path_buf());
+                                let name = dest_zip
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("archive.zip")
+                                    .to_string();
+                                let (message, select_path) = match ops::compress_to_zip(&paths, &dest_zip) {
+                                    Ok(()) => (format!("Created {name}"), Some(dest_zip)),
+                                    Err(e) => (format!("Compress failed: {e}"), None),
+                                };
+                                let _ = evt_tx.send(FsEvent::OpToast {
+                                    message,
+                                    refresh_dir,
+                                    select_path,
+                                });
+                                post_wake();
+                            }
                             _ => {}
                         }
                     }
@@ -1420,7 +1585,11 @@ impl FsEngine {
                         other @ (FsCommand::HydrateCloudFile { .. }
                         | FsCommand::LoadNetwork { .. }
                         | FsCommand::LoadHome { .. }
-                        | FsCommand::LoadRecycleBin { .. }) => {
+                        | FsCommand::LoadRecycleBin { .. }
+                        | FsCommand::LoadArchive { .. }
+                        | FsCommand::ExtractArchiveItems { .. }
+                        | FsCommand::SmartExtract { .. }
+                        | FsCommand::CompressZip { .. }) => {
                             let _ = slow_tx.send(other);
                         }
                     }
@@ -1891,6 +2060,64 @@ impl FsEngine {
 
     pub fn request_eject_drive(&self, path: PathBuf) {
         let _ = self.tx.send(FsCommand::EjectDrive { path });
+    }
+
+    pub fn request_archive(&self, pane_id: usize, archive_path: PathBuf) -> u64 {
+        let gen_id = self.scan_gen[pane_id.min(1)].fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.tx.send(FsCommand::LoadArchive {
+            pane_id,
+            gen_id,
+            archive_path,
+        });
+        gen_id
+    }
+
+    pub fn request_archive_open(&self, archive_path: PathBuf, inner_rel: String, dest_dir: PathBuf) {
+        let _ = self.tx.send(FsCommand::ExtractArchiveItems {
+            archive_path,
+            inner_paths: vec![inner_rel],
+            dest_dir,
+            action: ArchiveExtractAction::OpenFile,
+        });
+    }
+
+    pub fn request_archive_copy(&self, archive_path: PathBuf, inner_rels: Vec<String>, dest_dir: PathBuf) {
+        let _ = self.tx.send(FsCommand::ExtractArchiveItems {
+            archive_path,
+            inner_paths: inner_rels,
+            dest_dir,
+            action: ArchiveExtractAction::CopyToClipboard,
+        });
+    }
+
+    pub fn request_archive_preview(
+        &self,
+        archive_path: PathBuf,
+        inner_rel: String,
+        dest_dir: PathBuf,
+        virtual_path: PathBuf,
+        kind: FileKind,
+    ) -> u64 {
+        let gen_id = self.preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.tx.send(FsCommand::ExtractArchiveItems {
+            archive_path,
+            inner_paths: vec![inner_rel],
+            dest_dir,
+            action: ArchiveExtractAction::PreviewFile {
+                gen_id,
+                virtual_path,
+                kind,
+            },
+        });
+        gen_id
+    }
+
+    pub fn request_smart_extract(&self, archive: PathBuf) {
+        let _ = self.tx.send(FsCommand::SmartExtract { archive });
+    }
+
+    pub fn request_compress_zip(&self, paths: Vec<PathBuf>, dest_zip: PathBuf) {
+        let _ = self.tx.send(FsCommand::CompressZip { paths, dest_zip });
     }
 }
 

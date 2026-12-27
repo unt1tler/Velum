@@ -1224,10 +1224,7 @@ fn draw_subtoolbar(app: &mut VelumApp, gfx: &Renderer, bar: Rect, pal: &Palette)
         let has_zip = pane
             .primary_selected
             .as_ref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "zip" | "tar" | "gz" | "7z"))
-            .unwrap_or(false);
+            .is_some_and(|p| crate::fs::archive::is_extractable_archive(p));
         (has_sel, has_zip, pane.view_mode, pane.is_recycle_view, pane.is_network_view, !pane.visible_entries.is_empty())
     };
     let has_clip = app.cached_has_clipboard_files();
@@ -4839,10 +4836,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                 let has_zip = pane
                     .primary_selected
                     .as_ref()
-                    .and_then(|p| p.extension())
-                    .and_then(|e| e.to_str())
-                    .map(|e| matches!(e.to_ascii_lowercase().as_str(), "zip" | "tar" | "gz" | "7z"))
-                    .unwrap_or(false);
+                    .is_some_and(|p| crate::fs::archive::is_extractable_archive(p));
                 (!pane.selected.is_empty(), has_zip, pane.is_recycle_view, pane.is_network_view)
             };
             let fit = SubToolbarFit::compute(app.layout.subtoolbar.w, is_recycle, is_net);
@@ -4968,7 +4962,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
         }
         ActiveMenu::GitBranch { .. } | ActiveMenu::GitRefsPopup { .. } => unreachable!(),
         ActiveMenu::Context { x, y, pane_id, show_more, show_new_sub } => {
-            let (has_sel, is_recycle, primary_sel, sel_paths, pane_dir, is_ftp, is_search) = {
+            let (has_sel, is_recycle, primary_sel, sel_paths, pane_dir, is_ftp, is_archive, is_search) = {
                 let pane = &app.panes[*pane_id];
                 let sel_paths: Vec<PathBuf> = pane.selected.iter().cloned().collect();
                 (
@@ -4978,16 +4972,26 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     sel_paths,
                     pane.dir.clone(),
                     pane.ftp.is_some(),
+                    pane.archive.is_some(),
                     pane.is_search_mode,
                 )
             };
             let has_zip = primary_sel
                 .as_ref()
-                .and_then(|p| p.extension())
-                .and_then(|e| e.to_str())
-                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "zip" | "tar" | "gz" | "7z"))
-                .unwrap_or(false);
-            if is_recycle {
+                .is_some_and(|p| crate::fs::archive::is_extractable_archive(p));
+            if is_archive {
+                if has_sel {
+                    items.push(MenuEntry::ActionStrip(vec![
+                        StripBtn { icon: theme::icons::COPY, action: HitAction::CtxCopy, danger: false, tip: "Copy to Clipboard (Ctrl+C)" },
+                    ]));
+                    items.push(MenuEntry::Sep);
+                    items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), None, "Open", "Enter", HitAction::CtxOpen)));
+                    items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::COPY), None, "Copy", "Ctrl+C", HitAction::CtxCopy)));
+                    items.push(MenuEntry::Sep);
+                }
+                items.push(MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Extract All (Smart Extract)", "", HitAction::CtxExtract)));
+                items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::REFRESH), None, "Refresh", "F5", HitAction::NavRefresh)));
+            } else if is_recycle {
                 if has_sel {
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SYNC), Some(theme::ACCENT_CYAN), "Restore", "", HitAction::CtxRestoreRecycle)));
                     items.push(MenuEntry::Row(MenuRow { dot: None, icon: Some(theme::icons::TRASH), icon_bmp: None, icon_color: Some(theme::ACCENT_RED), label: "Delete Permanently".into(), right: "Del", action: HitAction::CtxDelete(true), danger: true }));

@@ -121,6 +121,29 @@ pub struct ZipEntryInfo {
     pub name: String,
     pub uncomp_size: u64,
     pub is_dir: bool,
+    pub modified_unix: u64,
+}
+
+fn dos_datetime_to_unix(dos_time: u16, dos_date: u16) -> u64 {
+    if dos_date == 0 {
+        return 0;
+    }
+    let sec = ((dos_time & 0x1f) * 2) as u64;
+    let min = ((dos_time >> 5) & 0x3f) as u64;
+    let hour = ((dos_time >> 11) & 0x1f) as u64;
+    let day = (dos_date & 0x1f).max(1) as i64;
+    let month = ((dos_date >> 5) & 0x0f).clamp(1, 12) as i64;
+    let year = ((dos_date >> 9) & 0x7f) as i64 + 1980;
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    if days < 0 {
+        return 0;
+    }
+    (days as u64) * 86400 + hour.min(23) * 3600 + min.min(59) * 60 + sec.min(59)
 }
 
 pub fn inspect_zip(path: &Path, limit: usize) -> Option<Vec<ZipEntryInfo>> {
@@ -199,6 +222,8 @@ pub fn inspect_zip(path: &Path, limit: usize) -> Option<Vec<ZipEntryInfo>> {
         if hdr[0..4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
         }
+        let dos_time = u16::from_le_bytes([hdr[12], hdr[13]]);
+        let dos_date = u16::from_le_bytes([hdr[14], hdr[15]]);
         let mut uncomp = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]) as u64;
         let name_len = u16::from_le_bytes([hdr[28], hdr[29]]) as usize;
         let extra_len = u16::from_le_bytes([hdr[30], hdr[31]]) as usize;
@@ -249,6 +274,7 @@ pub fn inspect_zip(path: &Path, limit: usize) -> Option<Vec<ZipEntryInfo>> {
             name,
             uncomp_size: uncomp,
             is_dir,
+            modified_unix: dos_datetime_to_unix(dos_time, dos_date),
         });
         cur = next_pos;
     }

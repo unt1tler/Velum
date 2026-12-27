@@ -36,8 +36,6 @@ use windows::core::{Interface, PCSTR, PCWSTR, s, w};
 
 use crate::platform::to_wide_null;
 
-use super::hash::inspect_zip;
-
 #[derive(Clone, Debug)]
 pub enum UndoAction {
     Rename { from: PathBuf, to: PathBuf },
@@ -382,12 +380,20 @@ pub fn delete_recycle_items(hwnd: HWND, disk_paths: &[PathBuf]) -> Result<usize,
 }
 
 pub fn open_terminal_at(dir: &Path) {
-    let wt = Command::new("wt.exe").arg("-d").arg(dir).spawn();
+    let target = if dir.is_file() {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+    let wt = Command::new("wt.exe").arg("-d").arg(target).spawn();
     if wt.is_err() {
         let _ = Command::new("powershell.exe")
             .arg("-NoExit")
             .arg("-Command")
-            .arg(format!("Set-Location -LiteralPath '{}'", dir.to_string_lossy().replace('\'', "''")))
+            .arg(format!(
+                "Set-Location -LiteralPath '{}'",
+                target.to_string_lossy().replace('\'', "''")
+            ))
             .spawn();
     }
 }
@@ -399,90 +405,7 @@ pub fn reveal_in_explorer(path: &Path) {
 }
 
 pub fn smart_extract(archive: &Path) -> Result<PathBuf, String> {
-    let parent = archive
-        .parent()
-        .ok_or_else(|| "Archive has no parent directory".to_string())?;
-    let stem = archive
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Extracted");
-
-    let mut single_root: Option<String> = None;
-    if let Some(entries) = inspect_zip(archive, 4096) {
-        let mut roots = std::collections::HashSet::new();
-        for e in &entries {
-            let trimmed = e.name.trim_start_matches(['/', '\\']);
-            if let Some(first) = trimmed.split(['/', '\\']).next() {
-                if !first.is_empty() {
-                    roots.insert(first.to_string());
-                }
-            }
-            if roots.len() > 1 {
-                break;
-            }
-        }
-        if roots.len() == 1 {
-            if let Some(only) = roots.into_iter().next() {
-                if only != "."
-                    && only != ".."
-                    && !only.contains(':')
-                    && entries.iter().all(|e| !e.name.split(['/', '\\']).any(|seg| seg == ".."))
-                    && entries.iter().any(|e| e.name.contains('/') || e.name.contains('\\'))
-                {
-                    single_root = Some(only);
-                }
-            }
-        }
-    }
-
-    let target_dir = if single_root.is_some() {
-        parent.to_path_buf()
-    } else {
-        let folder = unique_path_in_dir(parent, stem, None);
-        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-        folder
-    };
-
-    let status = Command::new("tar.exe")
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(&target_dir)
-        .creation_flags_no_window()
-        .output();
-
-    match status {
-        Ok(out) if out.status.success() => Ok(if let Some(r) = single_root {
-            parent.join(r)
-        } else {
-            target_dir
-        }),
-        _ => {
-            let ps = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!(
-                        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                        archive.to_string_lossy().replace('\'', "''"),
-                        target_dir.to_string_lossy().replace('\'', "''")
-                    ),
-                ])
-                .creation_flags_no_window()
-                .output()
-                .map_err(|e| e.to_string())?;
-            if ps.status.success() {
-                Ok(if let Some(r) = single_root {
-                    parent.join(r)
-                } else {
-                    target_dir
-                })
-            } else {
-                Err(String::from_utf8_lossy(&ps.stderr).trim().to_string())
-            }
-        }
-    }
+    super::archive::extract_all_smart(archive)
 }
 
 pub fn show_native_context_menu(hwnd: HWND, path: &Path, screen_pt: POINT) {

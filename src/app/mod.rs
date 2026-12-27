@@ -184,6 +184,7 @@ impl VelumApp {
                 is_cloud_view: false,
                 network_container: None,
                 ftp: None,
+                archive: None,
                 view_mode: ViewMode::List,
                 sort_by: SortBy::Name,
                 sort_asc: true,
@@ -205,6 +206,7 @@ impl VelumApp {
                 is_cloud_view: false,
                 network_container: None,
                 ftp: None,
+                archive: None,
                 view_mode: ViewMode::List,
                 sort_by: SortBy::Name,
                 sort_asc: true,
@@ -738,6 +740,7 @@ impl VelumApp {
             let p1_network = self.panes[1].is_network_view;
             let p1_net_cont = self.panes[1].network_container.clone();
             let p1_ftp = self.panes[1].ftp.clone();
+            let p1_arc = self.panes[1].archive.clone();
             let p1_tag = self.panes[1].active_tag_view;
             let p1_dir = self.panes[1].dir.clone();
             self.panes[0].view_mode = self.panes[1].view_mode;
@@ -755,6 +758,8 @@ impl VelumApp {
                 self.load_cloud_view(0, false);
             } else if let Some(loc) = p1_ftp {
                 self.navigate_ftp(0, loc, false);
+            } else if let Some(loc) = p1_arc {
+                self.navigate_archive(0, loc, false);
             } else if p1_network {
                 self.load_network_view(0, p1_net_cont);
             } else if let Some(tag) = p1_tag {
@@ -783,12 +788,14 @@ impl VelumApp {
         let p0_home = self.panes[0].is_home_view;
         let p0_recycle = self.panes[0].is_recycle_view;
         let p0_network = self.panes[0].is_network_view;
+        let p0_arc = self.panes[0].archive.clone();
         let p0_tag = self.panes[0].active_tag_view;
         if let Some(tab) = self.active_tab_mut() {
             tab.dir = p0_dir.clone();
             tab.is_home_view = p0_home;
             tab.is_recycle_view = p0_recycle;
             tab.is_network_view = p0_network;
+            tab.archive = p0_arc.clone();
             tab.active_tag_view = p0_tag;
             tab.title = if p0_home {
                 "Home".into()
@@ -796,6 +803,8 @@ impl VelumApp {
                 "Recycle Bin".into()
             } else if p0_network {
                 "Network".into()
+            } else if let Some(ref arc) = p0_arc {
+                arc.title()
             } else {
                 dir_title(&p0_dir)
             };
@@ -827,6 +836,7 @@ impl VelumApp {
             is_cloud_view: false,
             network_container: None,
             ftp: None,
+            archive: None,
             view_mode: ViewMode::List,
             sort_by: SortBy::Name,
             sort_asc: true,
@@ -852,6 +862,7 @@ impl VelumApp {
         let gm = p.git_mode;
         let sy = p.scroll_y;
         let nc = p.network_container.clone();
+        let arc = p.archive.clone();
         let sq = self.search_input.text.clone();
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == idx) {
             tab.view_mode = vm;
@@ -861,6 +872,7 @@ impl VelumApp {
             tab.git_mode = gm;
             tab.scroll_y = sy;
             tab.network_container = nc;
+            tab.archive = arc;
             tab.search_query = sq;
         }
     }
@@ -883,6 +895,8 @@ impl VelumApp {
             self.load_cloud_view(dest_pane, false);
         } else if let Some(ftp) = tab.ftp {
             self.navigate_ftp(dest_pane, ftp, false);
+        } else if let Some(arc) = tab.archive {
+            self.navigate_archive(dest_pane, arc, false);
         } else if tab.is_network_view {
             self.load_network_view(dest_pane, tab.network_container);
         } else if let Some(tag) = tab.active_tag_view {
@@ -1052,6 +1066,7 @@ impl VelumApp {
                     && !pane.is_cloud_view
                     && !pane.is_search_mode
                     && pane.ftp.is_none()
+                    && pane.archive.is_none()
                     && !paths.iter().any(|s| eq_path(s, &entry.path))
                     && !is_forbidden_dir(&pane.dir)
                 {
@@ -1068,6 +1083,7 @@ impl VelumApp {
                     && !pane.is_cloud_view
                     && !pane.is_search_mode
                     && pane.ftp.is_none()
+                    && pane.archive.is_none()
                     && !is_forbidden_dir(&pane.dir)
                 {
                     return Some(make_dir(Some(*pane_id), pane.dir.clone(), dir_title(&pane.dir)));
@@ -1185,35 +1201,7 @@ impl VelumApp {
         &mut self.panes[self.active_pane_idx]
     }
 
-    pub fn active_breadcrumb_segments(&self) -> Vec<(String, PathBuf)> {
-        let pane = self.active_pane();
-        let dir = &pane.dir;
-        if pane.is_home_view {
-            return vec![("Home".into(), self.places.home.clone())];
-        }
-        if pane.is_recycle_view {
-            return vec![("Recycle Bin".into(), self.places.home.clone())];
-        }
-        if pane.is_cloud_view {
-            return vec![("Cloud Drives".into(), self.places.home.clone())];
-        }
-        if let Some(ref ftp) = pane.ftp {
-            return ftp
-                .breadcrumb_segments()
-                .into_iter()
-                .map(|(lbl, rem)| (lbl, PathBuf::from(rem)))
-                .collect();
-        }
-        if pane.is_network_view {
-            let mut segs = vec![("Network".into(), dir.clone())];
-            if let Some(ref c) = pane.network_container {
-                segs.push((c.trim_start_matches('\\').to_string(), PathBuf::from(c)));
-            }
-            return segs;
-        }
-        if let Some(tag) = pane.active_tag_view {
-            return vec![("Tags".into(), dir.clone()), (tag.name().into(), dir.clone())];
-        }
+    fn disk_breadcrumb_segments(&self, dir: &Path) -> Vec<(String, PathBuf)> {
         let mut segs = Vec::new();
         let mut accum = PathBuf::new();
         for comp in dir.components() {
@@ -1245,9 +1233,63 @@ impl VelumApp {
             }
         }
         if segs.is_empty() {
-            segs.push((dir.to_string_lossy().to_string(), dir.clone()));
+            segs.push((dir.to_string_lossy().to_string(), dir.to_path_buf()));
         }
         segs
+    }
+
+    pub fn active_breadcrumb_segments(&self) -> Vec<(String, PathBuf)> {
+        let pane = self.active_pane();
+        let dir = &pane.dir;
+        if pane.is_home_view {
+            return vec![("Home".into(), self.places.home.clone())];
+        }
+        if pane.is_recycle_view {
+            return vec![("Recycle Bin".into(), self.places.home.clone())];
+        }
+        if pane.is_cloud_view {
+            return vec![("Cloud Drives".into(), self.places.home.clone())];
+        }
+        if let Some(ref ftp) = pane.ftp {
+            return ftp
+                .breadcrumb_segments()
+                .into_iter()
+                .map(|(lbl, rem)| (lbl, PathBuf::from(rem)))
+                .collect();
+        }
+        if let Some(ref arc) = pane.archive {
+            let mut segs = self.disk_breadcrumb_segments(&arc.archive_path);
+            if let Some(last) = segs.last_mut() {
+                last.1 = crate::fs::archive::ArchiveLocation::root(arc.archive_path.clone()).encode_history();
+            }
+            if !arc.inner_path.is_empty() {
+                let mut cur = String::new();
+                for part in arc.inner_path.split('/') {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(part);
+                    let hist = crate::fs::archive::ArchiveLocation::from_inner(arc.archive_path.clone(), &cur)
+                        .encode_history();
+                    segs.push((part.to_string(), hist));
+                }
+            }
+            return segs;
+        }
+        if pane.is_network_view {
+            let mut segs = vec![("Network".into(), dir.clone())];
+            if let Some(ref c) = pane.network_container {
+                segs.push((c.trim_start_matches('\\').to_string(), PathBuf::from(c)));
+            }
+            return segs;
+        }
+        if let Some(tag) = pane.active_tag_view {
+            return vec![("Tags".into(), dir.clone()), (tag.name().into(), dir.clone())];
+        }
+        self.disk_breadcrumb_segments(dir)
     }
 
     pub(crate) fn toggle_fullscreen(&mut self, win: &Window) {
@@ -1495,21 +1537,15 @@ impl VelumApp {
 
     pub(crate) fn navigate_ftp(&mut self, pane_idx: usize, loc: FtpLocation, push_history: bool) {
         self.record_saved_network(&loc.display_url());
-        let old_dir = self.panes[pane_idx].dir.clone();
+        let old_dir = self.pane_history_token(pane_idx);
         if push_history && self.panes[pane_idx].ftp.as_ref() != Some(&loc) {
-            if pane_idx == 0 {
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.back.push(old_dir);
-                    tab.forward.clear();
-                }
-            } else {
-                self.panes[pane_idx].back.push(old_dir);
-                self.panes[pane_idx].forward.clear();
-            }
+            self.push_pane_history(pane_idx, old_dir);
         }
         let gen_id = self.ftp.request_dir(pane_idx, loc.clone());
         let pane = &mut self.panes[pane_idx];
         pane.ftp = Some(loc.clone());
+        pane.archive = None;
+        pane.archive_tree = None;
         pane.ftp_gen = gen_id;
         pane.is_home_view = false;
         pane.is_recycle_view = false;
@@ -1526,6 +1562,7 @@ impl VelumApp {
         if pane_idx == 0 {
             if let Some(tab) = self.active_tab_mut() {
                 tab.ftp = Some(loc.clone());
+                tab.archive = None;
                 tab.title = loc.authority();
                 tab.is_home_view = false;
                 tab.is_recycle_view = false;
@@ -1565,6 +1602,8 @@ impl VelumApp {
             "Search Network".to_string()
         } else if let Some(ref loc) = pane.ftp {
             format!("Search {}", loc.host)
+        } else if let Some(ref arc) = pane.archive {
+            format!("Search inside {}", arc.title())
         } else if let Some(tag) = pane.active_tag_view {
             format!("Search {} files", tag.name())
         } else {
@@ -1672,6 +1711,128 @@ impl VelumApp {
         }
     }
 
+    fn pane_history_token(&self, pane_idx: usize) -> PathBuf {
+        let pane = &self.panes[pane_idx];
+        if pane.is_home_view {
+            PathBuf::from("velum://home")
+        } else if pane.is_recycle_view {
+            PathBuf::from("velum://recycle")
+        } else if pane.is_cloud_view {
+            PathBuf::from("velum://cloud")
+        } else if pane.is_network_view {
+            PathBuf::from("velum://network")
+        } else if let Some(ref arc) = pane.archive {
+            arc.encode_history()
+        } else {
+            pane.dir.clone()
+        }
+    }
+
+    fn push_pane_history(&mut self, pane_idx: usize, old_token: PathBuf) {
+        if pane_idx == 0 {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.back.push(old_token);
+                tab.forward.clear();
+            }
+        } else {
+            self.panes[pane_idx].back.push(old_token);
+            self.panes[pane_idx].forward.clear();
+        }
+    }
+
+    fn navigate_to_history_token(&mut self, pane_idx: usize, token: PathBuf) {
+        if token == std::path::Path::new("velum://home") {
+            self.load_home_view(pane_idx, false);
+        } else if token == std::path::Path::new("velum://recycle") {
+            self.load_recycle_bin_view(pane_idx, false);
+        } else if token == std::path::Path::new("velum://cloud") {
+            self.load_cloud_view(pane_idx, false);
+        } else if token == std::path::Path::new("velum://network") {
+            self.load_network_view(pane_idx, None);
+        } else if let Some(arc) = crate::fs::archive::ArchiveLocation::parse_history(&token) {
+            self.navigate_archive(pane_idx, arc, false);
+        } else {
+            self.navigate_to(pane_idx, token, false);
+        }
+    }
+
+    pub(crate) fn navigate_archive(
+        &mut self,
+        pane_idx: usize,
+        loc: crate::fs::archive::ArchiveLocation,
+        push_history: bool,
+    ) {
+        self.batch_rename = None;
+        if !loc.archive_path.is_file() {
+            self.show_toast_kind(ToastKind::Error, "Archive file not found");
+            return;
+        }
+        let was_same = self.panes[pane_idx].archive.as_ref() == Some(&loc);
+        let old_tok = self.pane_history_token(pane_idx);
+        if push_history && !was_same {
+            self.push_pane_history(pane_idx, old_tok);
+        }
+        self.search_input.set_text("", false);
+        if pane_idx == 0 {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.dir = loc.archive_path.clone();
+                tab.title = loc.title();
+                tab.archive = Some(loc.clone());
+                tab.ftp = None;
+                tab.active_tag_view = None;
+                tab.is_home_view = false;
+                tab.is_recycle_view = false;
+                tab.is_network_view = false;
+                tab.is_cloud_view = false;
+            }
+        }
+        let cached_tree = self.panes[pane_idx]
+            .archive_tree
+            .as_ref()
+            .filter(|(p, _)| *p == loc.archive_path)
+            .map(|(_, t)| t.clone());
+        {
+            let pane = &mut self.panes[pane_idx];
+            pane.dir = loc.archive_path.clone();
+            pane.archive = Some(loc.clone());
+            pane.ftp = None;
+            pane.active_tag_view = None;
+            pane.is_home_view = false;
+            pane.is_recycle_view = false;
+            pane.home_selected = None;
+            pane.is_network_view = false;
+            pane.is_cloud_view = false;
+            pane.network_container = None;
+            pane.is_search_mode = false;
+            pane.git = None;
+            pane.git_mode = false;
+            pane.git_changes_only = false;
+            pane.git_tree_open = false;
+            pane.scroll_y = 0.0;
+            pane.target_scroll_y = 0.0;
+            pane.selected.clear();
+            pane.primary_selected = None;
+            pane.anchor_idx = None;
+        }
+        if let Some(tree) = cached_tree {
+            let entries = crate::fs::archive::entries_in_dir(&tree, &loc.archive_path, &loc.inner_path);
+            let pane = &mut self.panes[pane_idx];
+            pane.raw_entries = entries;
+            pane.loading = false;
+            self.apply_filter_and_sort(pane_idx);
+        } else {
+            let gen_id = self.fs.request_archive(pane_idx, loc.archive_path.clone());
+            let pane = &mut self.panes[pane_idx];
+            pane.archive_gen = gen_id;
+            pane.scan_gen = gen_id;
+            pane.archive_tree = None;
+            pane.raw_entries.clear();
+            pane.visible_entries.clear();
+            pane.loading = true;
+        }
+        self.active_nav.clear();
+    }
+
     fn navigate_to(&mut self, pane_idx: usize, dir: PathBuf, push_history: bool) {
         self.batch_rename = None;
         if !dir.is_dir() {
@@ -1687,28 +1848,11 @@ impl VelumApp {
             || was_network
             || was_cloud
             || self.panes[pane_idx].ftp.is_some()
+            || self.panes[pane_idx].archive.is_some()
             || self.panes[pane_idx].active_tag_view.is_some();
-        let old_dir = if was_home {
-            PathBuf::from("velum://home")
-        } else if was_recycle {
-            PathBuf::from("velum://recycle")
-        } else if was_cloud {
-            PathBuf::from("velum://cloud")
-        } else if was_network {
-            PathBuf::from("velum://network")
-        } else {
-            self.panes[pane_idx].dir.clone()
-        };
+        let old_dir = self.pane_history_token(pane_idx);
         if push_history && (was_virtual || old_dir != dir) {
-            if pane_idx == 0 {
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.back.push(old_dir);
-                    tab.forward.clear();
-                }
-            } else {
-                self.panes[pane_idx].back.push(old_dir);
-                self.panes[pane_idx].forward.clear();
-            }
+            self.push_pane_history(pane_idx, old_dir);
         }
         if pane_idx == 0 {
             if let Some(tab) = self.active_tab_mut() {
@@ -1720,6 +1864,7 @@ impl VelumApp {
                 tab.is_network_view = false;
                 tab.is_cloud_view = false;
                 tab.ftp = None;
+                tab.archive = None;
             }
         }
         self.sync_sidebar_highlight(&dir);
@@ -1732,6 +1877,8 @@ impl VelumApp {
         self.panes[pane_idx].is_network_view = false;
         self.panes[pane_idx].is_cloud_view = false;
         self.panes[pane_idx].ftp = None;
+        self.panes[pane_idx].archive = None;
+        self.panes[pane_idx].archive_tree = None;
         self.panes[pane_idx].network_container = None;
         if self.panes[pane_idx].git_changes_only || self.panes[pane_idx].git_tree_open {
             let still_in_repo = self.panes[pane_idx]
@@ -1780,6 +1927,8 @@ impl VelumApp {
         pane.is_recycle_view = false;
         pane.is_cloud_view = false;
         pane.ftp = None;
+        pane.archive = None;
+        pane.archive_tree = None;
         pane.home_drives = drives_snapshot;
         pane.home_selected = None;
         pane.is_network_view = false;
@@ -1808,6 +1957,7 @@ impl VelumApp {
                 tab.is_cloud_view = false;
                 tab.is_network_view = false;
                 tab.ftp = None;
+                tab.archive = None;
                 tab.active_tag_view = None;
                 tab.title = "Home".into();
             }
@@ -1837,6 +1987,8 @@ impl VelumApp {
         let pane = &mut self.panes[pane_idx];
         pane.is_recycle_view = true;
         pane.is_home_view = false;
+        pane.archive = None;
+        pane.archive_tree = None;
         pane.home_selected = None;
         pane.is_network_view = false;
         pane.network_container = None;
@@ -1875,6 +2027,8 @@ impl VelumApp {
         pane.is_recycle_view = false;
         pane.is_cloud_view = false;
         pane.ftp = None;
+        pane.archive = None;
+        pane.archive_tree = None;
         pane.home_selected = None;
         pane.is_network_view = true;
         pane.network_container = container.clone();
@@ -2114,37 +2268,52 @@ impl VelumApp {
             sort_entries_with_group(&mut filtered, pane.sort_by, pane.sort_asc, GroupBy::None);
             pane.visible_entries = filtered;
 
-            let can_recurse = !pane.is_recycle_view
-                && !pane.is_cloud_view
-                && !pane.is_network_view
-                && pane.ftp.is_none()
-                && pane.active_tag_view.is_none();
-            if can_recurse && (parsed.has_filters() || query_str.len() >= 2) {
-                pane.is_search_mode = true;
-                let sg = if pane.is_home_view {
-                    pane.visible_entries.clear();
-                    pane.loading = true;
-                    let roots: Vec<PathBuf> = self.places.drives.iter().map(|d| d.path.clone()).collect();
-                    self.fs.request_search_roots(pane_idx, roots, query_str)
-                } else {
-                    pane.loading = true;
-                    self.fs.request_search(pane_idx, pane.dir.clone(), query_str)
-                };
-                self.panes[pane_idx].search_gen = sg;
-            } else {
+            let is_archive_view = pane.archive.is_some();
+            if is_archive_view {
+                if let (Some(arc), Some((_, tree))) = (&pane.archive, &pane.archive_tree) {
+                    let hits = crate::fs::archive::search_entries_in_tree(
+                        tree,
+                        &arc.archive_path,
+                        &arc.inner_path,
+                        &query_str,
+                    );
+                    pane.visible_entries = hits;
+                }
                 pane.is_search_mode = false;
                 pane.loading = false;
-                pane.search_gen = pane.search_gen.wrapping_add(1);
+            } else {
+                let can_recurse = !pane.is_recycle_view
+                    && !pane.is_cloud_view
+                    && !pane.is_network_view
+                    && pane.ftp.is_none()
+                    && pane.active_tag_view.is_none();
+                if can_recurse && (parsed.has_filters() || query_str.len() >= 2) {
+                    pane.is_search_mode = true;
+                    let sg = if pane.is_home_view {
+                        pane.visible_entries.clear();
+                        pane.loading = true;
+                        let roots: Vec<PathBuf> = self.places.drives.iter().map(|d| d.path.clone()).collect();
+                        self.fs.request_search_roots(pane_idx, roots, query_str)
+                    } else {
+                        pane.loading = true;
+                        self.fs.request_search(pane_idx, pane.dir.clone(), query_str)
+                    };
+                    self.panes[pane_idx].search_gen = sg;
+                } else {
+                    pane.is_search_mode = false;
+                    pane.loading = false;
+                    pane.search_gen = pane.search_gen.wrapping_add(1);
+                }
             }
         }
 
-        let (icon_px, entries_to_queue): (i32, Vec<FileEntry>) = {
+        let (icon_px, is_archive_pane, entries_to_queue): (i32, bool, Vec<FileEntry>) = {
             let pane = &self.panes[pane_idx];
-            (pane.view_mode.icon_px(), pane.visible_entries.iter().take(120).cloned().collect())
+            (pane.view_mode.icon_px(), pane.archive.is_some(), pane.visible_entries.iter().take(120).cloned().collect())
         };
         let mut to_probe = Vec::new();
         for e in &entries_to_queue {
-            if e.is_dir && self.probed_dirs.insert(e.path.clone()) {
+            if e.is_dir && !is_archive_pane && self.probed_dirs.insert(e.path.clone()) {
                 to_probe.push(e.path.clone());
             }
             self.queue_entry_icon(e, icon_px);
@@ -2153,7 +2322,7 @@ impl VelumApp {
             self.fs.request_icon_req(IconRequest::DirProbeBatch { paths: to_probe });
         }
 
-        if self.show_file_sizes && self.show_folder_sizes {
+        if !is_archive_pane && self.show_file_sizes && self.show_folder_sizes {
             let pending: Vec<PathBuf> = self.panes[pane_idx]
                 .visible_entries
                 .iter()
@@ -2169,8 +2338,15 @@ impl VelumApp {
 
     fn refresh_active_pane(&mut self) {
         let idx = self.active_pane_idx;
+        if self.panes[idx].archive.is_some() {
+            self.show_toast_kind(ToastKind::Warning, "Cannot paste inside a read-only archive");
+            return;
+        }
         if let Some(loc) = self.panes[idx].ftp.clone() {
             self.navigate_ftp(idx, loc, false);
+        } else if let Some(loc) = self.panes[idx].archive.clone() {
+            self.panes[idx].archive_tree = None;
+            self.navigate_archive(idx, loc, false);
         } else if self.panes[idx].is_home_view {
             self.load_home_view(idx, false);
         } else if self.panes[idx].is_recycle_view {
@@ -2226,6 +2402,8 @@ impl VelumApp {
         pane.is_recycle_view = false;
         pane.is_cloud_view = false;
         pane.ftp = None;
+        pane.archive = None;
+        pane.archive_tree = None;
         pane.home_selected = None;
         pane.is_network_view = false;
         pane.active_tag_view = Some(tag);
@@ -2283,6 +2461,39 @@ impl VelumApp {
             }
             self.preview.path = Some(e.path.clone());
             self.preview.data = None;
+            if let Some(loc) = self.active_pane().archive.clone() {
+                if e.is_dir {
+                    let sub_items = self
+                        .active_pane()
+                        .archive_tree
+                        .as_ref()
+                        .map(|(_, tree)| {
+                            crate::fs::archive::entries_in_dir(tree, &loc.archive_path, &e.display_rel)
+                        })
+                        .unwrap_or_default();
+                    let folder_count = sub_items.iter().filter(|x| x.is_dir).count();
+                    let file_count = sub_items.len() - folder_count;
+                    let direct_bytes: u64 = sub_items.iter().filter(|x| !x.is_dir).map(|x| x.size).sum();
+                    self.preview.data = Some(crate::fs::QuickPreviewData::Folder {
+                        path: e.path,
+                        item_count: sub_items.len(),
+                        folder_count,
+                        file_count,
+                        direct_bytes,
+                    });
+                } else {
+                    let dest = crate::fs::archive::archive_temp_dir(&loc.archive_path).join("preview");
+                    let gen_id = self.fs.request_archive_preview(
+                        loc.archive_path,
+                        e.display_rel,
+                        dest,
+                        e.path,
+                        e.kind,
+                    );
+                    self.preview.gen_id = gen_id;
+                }
+                return;
+            }
             if e.cloud_state == crate::fs::CloudSyncState::OnlineOnly {
                 self.preview.data = Some(crate::fs::QuickPreviewData::CloudOnlineOnly {
                     path: e.path.clone(),
@@ -2645,6 +2856,31 @@ impl VelumApp {
             }
             return;
         }
+        if let Some(loc) = self.panes[pane_idx].archive.clone() {
+            let Some(sel_path) = self.panes[pane_idx].primary_selected.clone() else {
+                return;
+            };
+            let Some(entry) = self.panes[pane_idx]
+                .visible_entries
+                .iter()
+                .find(|e| e.path == sel_path)
+                .cloned()
+            else {
+                return;
+            };
+            if entry.is_dir {
+                let next_loc = crate::fs::archive::ArchiveLocation::from_inner(
+                    loc.archive_path,
+                    &entry.display_rel,
+                );
+                self.navigate_archive(pane_idx, next_loc, true);
+            } else {
+                let dest = crate::fs::archive::archive_temp_dir(&loc.archive_path).join("open");
+                self.fs.request_archive_open(loc.archive_path, entry.display_rel, dest);
+                self.show_toast(format!("Opening {}...", entry.name));
+            }
+            return;
+        }
         let is_net = self.panes[pane_idx].is_network_view;
         let Some(path) = self.panes[pane_idx].primary_selected.clone() else {
             return;
@@ -2673,6 +2909,12 @@ impl VelumApp {
         }
         if path.is_dir() {
             self.navigate_to(pane_idx, path, true);
+        } else if crate::fs::archive::is_browsable_archive(&path) {
+            self.navigate_archive(
+                pane_idx,
+                crate::fs::archive::ArchiveLocation::root(path),
+                true,
+            );
         } else if let Err(e) = ops::open_item(&path) {
             self.show_toast(format!("Failed to open: {e}"));
         }
@@ -2680,52 +2922,37 @@ impl VelumApp {
 
     fn navigate_back(&mut self) {
         let cur_pane = self.active_pane_idx;
-        let cur_is_home = self.panes[cur_pane].is_home_view;
-        let cur_is_recycle = self.panes[cur_pane].is_recycle_view;
-        let was_cloud = self.panes[cur_pane].is_cloud_view;
-        let was_net = self.panes[cur_pane].is_network_view;
-        let cur_dir_fallback = self.panes[cur_pane].dir.clone();
-        let make_hist_path = |tab_dir: PathBuf| -> PathBuf {
-            if cur_is_home {
-                PathBuf::from("velum://home")
-            } else if cur_is_recycle {
-                PathBuf::from("velum://recycle")
-            } else if was_cloud {
-                PathBuf::from("velum://cloud")
-            } else if was_net {
-                PathBuf::from("velum://network")
-            } else {
-                tab_dir
-            }
-        };
+        let cur_token = self.pane_history_token(cur_pane);
         let popped = if cur_pane == 0 {
             self.active_tab_mut().and_then(|tab| {
                 let prev = tab.back.pop()?;
-                tab.forward.push(make_hist_path(tab.dir.clone()));
+                tab.forward.push(cur_token.clone());
                 Some(prev)
             })
         } else {
             let pane = &mut self.panes[cur_pane];
             pane.back.pop().map(|prev| {
-                pane.forward.push(make_hist_path(cur_dir_fallback));
+                pane.forward.push(cur_token.clone());
                 prev
             })
         };
         if let Some(prev) = popped {
-            if prev == std::path::Path::new("velum://home") {
-                self.load_home_view(cur_pane, false);
-            } else if prev == std::path::Path::new("velum://recycle") {
-                self.load_recycle_bin_view(cur_pane, false);
-            } else if prev == std::path::Path::new("velum://cloud") {
-                self.load_cloud_view(cur_pane, false);
-            } else if prev == std::path::Path::new("velum://network") {
-                self.load_network_view(cur_pane, None);
-            } else {
-                self.navigate_to(cur_pane, prev, false);
-            }
+            self.navigate_to_history_token(cur_pane, prev);
             return;
         }
         if self.active_pane().is_home_view || self.active_pane().is_recycle_view || self.active_pane().is_network_view || self.active_pane().is_cloud_view {
+            return;
+        }
+        if let Some(loc) = self.panes[cur_pane].archive.clone() {
+            if let Some(parent_in) = loc.parent_inner() {
+                self.navigate_archive(
+                    cur_pane,
+                    crate::fs::archive::ArchiveLocation::from_inner(loc.archive_path, &parent_in),
+                    true,
+                );
+            } else if let Some(parent_dir) = loc.archive_path.parent().map(|p| p.to_path_buf()) {
+                self.navigate_to(cur_pane, parent_dir, true);
+            }
             return;
         }
         if let Some(parent) = self.active_pane().dir.parent().map(|p| p.to_path_buf()) {
@@ -2735,53 +2962,54 @@ impl VelumApp {
 
     fn navigate_forward(&mut self) {
         let cur_pane = self.active_pane_idx;
-        let cur_is_home = self.panes[cur_pane].is_home_view;
-        let cur_is_recycle = self.panes[cur_pane].is_recycle_view;
-        let was_cloud = self.panes[cur_pane].is_cloud_view;
-        let was_net = self.panes[cur_pane].is_network_view;
-        let cur_dir_fallback = self.panes[cur_pane].dir.clone();
-        let make_hist_path = |tab_dir: PathBuf| -> PathBuf {
-            if cur_is_home {
-                PathBuf::from("velum://home")
-            } else if cur_is_recycle {
-                PathBuf::from("velum://recycle")
-            } else if was_cloud {
-                PathBuf::from("velum://cloud")
-            } else if was_net {
-                PathBuf::from("velum://network")
-            } else {
-                tab_dir
-            }
-        };
+        let cur_token = self.pane_history_token(cur_pane);
         let popped = if cur_pane == 0 {
             self.active_tab_mut().and_then(|tab| {
                 let next = tab.forward.pop()?;
-                tab.back.push(make_hist_path(tab.dir.clone()));
+                tab.back.push(cur_token.clone());
                 Some(next)
             })
         } else {
             let pane = &mut self.panes[cur_pane];
             pane.forward.pop().map(|next| {
-                pane.back.push(make_hist_path(cur_dir_fallback));
+                pane.back.push(cur_token.clone());
                 next
             })
         };
         if let Some(next) = popped {
-            if next == std::path::Path::new("velum://home") {
-                self.load_home_view(cur_pane, false);
-            } else if next == std::path::Path::new("velum://recycle") {
-                self.load_recycle_bin_view(cur_pane, false);
-            } else if next == std::path::Path::new("velum://cloud") {
-                self.load_cloud_view(cur_pane, false);
-            } else if next == std::path::Path::new("velum://network") {
-                self.load_network_view(cur_pane, None);
-            } else {
-                self.navigate_to(cur_pane, next, false);
-            }
+            self.navigate_to_history_token(cur_pane, next);
         }
     }
 
     fn copy_selected_to_clipboard(&mut self, is_cut: bool) {
+        if let Some(loc) = self.active_pane().archive.clone() {
+            if is_cut {
+                self.show_toast_kind(ToastKind::Warning, "Cannot cut items inside an archive");
+                return;
+            }
+            let pane = self.active_pane();
+            let mut rels: Vec<String> = pane
+                .visible_entries
+                .iter()
+                .filter(|e| pane.selected.contains(&e.path))
+                .map(|e| e.display_rel.clone())
+                .collect();
+            if rels.is_empty() {
+                if let Some(ref ps) = pane.primary_selected {
+                    if let Some(e) = pane.visible_entries.iter().find(|e| &e.path == ps) {
+                        rels.push(e.display_rel.clone());
+                    }
+                }
+            }
+            if rels.is_empty() {
+                self.show_toast("Select an item first");
+                return;
+            }
+            let dest = crate::fs::archive::archive_temp_dir(&loc.archive_path).join("clip");
+            self.fs.request_archive_copy(loc.archive_path, rels.clone(), dest);
+            self.show_toast(format!("Preparing {} item(s) for clipboard...", rels.len()));
+            return;
+        }
         let paths = self.selected_paths();
         if paths.is_empty() {
             self.show_toast("Select an item first");
@@ -2798,6 +3026,10 @@ impl VelumApp {
             return;
         };
         let idx = self.active_pane_idx;
+        if self.panes[idx].archive.is_some() {
+            self.show_toast_kind(ToastKind::Warning, "Cannot paste inside a read-only archive");
+            return;
+        }
         if let Some(loc) = self.panes[idx].ftp.clone() {
             let _ = self.ftp.tx.send(FtpCommand::Upload {
                 pane_id: idx,
@@ -2826,7 +3058,7 @@ impl VelumApp {
 
     fn duplicate_selected(&mut self) {
         let pane = self.active_pane();
-        if pane.is_home_view || pane.is_recycle_view || pane.is_network_view || pane.is_cloud_view || pane.ftp.is_some() {
+        if pane.is_home_view || pane.is_recycle_view || pane.is_network_view || pane.is_cloud_view || pane.ftp.is_some() || pane.archive.is_some() {
             return;
         }
         let paths = self.selected_paths();
@@ -2890,6 +3122,10 @@ impl VelumApp {
 
     fn delete_selected(&mut self, permanent: bool) {
         let idx = self.active_pane_idx;
+        if self.panes[idx].archive.is_some() {
+            self.show_toast_kind(ToastKind::Warning, "Cannot paste inside a read-only archive");
+            return;
+        }
         if let Some(loc) = self.panes[idx].ftp.clone() {
             let sel: Vec<(String, bool)> = self.panes[idx]
                 .visible_entries
@@ -3054,6 +3290,10 @@ impl VelumApp {
 
     fn create_new_item(&mut self, is_dir: bool, base: &str, ext: &str, initial: &str) {
         let idx = self.active_pane_idx;
+        if self.panes[idx].archive.is_some() {
+            self.show_toast_kind(ToastKind::Warning, "Cannot paste inside a read-only archive");
+            return;
+        }
         if let Some(loc) = self.panes[idx].ftp.clone() {
             if is_dir {
                 let _ = self.ftp.tx.send(FtpCommand::CreateDir {
@@ -3158,20 +3398,20 @@ impl VelumApp {
     }
 
     fn smart_extract_selected(&mut self) {
-        let Some(path) = self.active_pane().primary_selected.clone() else {
+        let target = if let Some(ref arc) = self.active_pane().archive {
+            arc.archive_path.clone()
+        } else if let Some(p) = self.active_pane().primary_selected.clone() {
+            p
+        } else {
             self.show_toast("Select an archive first");
             return;
         };
-        match ops::smart_extract(&path) {
-            Ok(out_dir) => {
-                self.show_toast(format!(
-                    "Extracted to {}",
-                    out_dir.file_name().and_then(|s| s.to_str()).unwrap_or("folder")
-                ));
-                self.refresh_active_pane();
-            }
-            Err(e) => self.show_toast(format!("Extract failed: {e}")),
-        }
+        let name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive");
+        self.show_toast(format!("Extracting {name}..."));
+        self.fs.request_smart_extract(target);
     }
 
     fn open_command_palette(&mut self) {
@@ -3432,6 +3672,16 @@ impl VelumApp {
                         loc.remote_path = parent;
                         self.navigate_ftp(idx, loc, true);
                     }
+                } else if let Some(loc) = self.panes[idx].archive.clone() {
+                    if let Some(parent_in) = loc.parent_inner() {
+                        self.navigate_archive(
+                            idx,
+                            crate::fs::archive::ArchiveLocation::from_inner(loc.archive_path, &parent_in),
+                            true,
+                        );
+                    } else if let Some(parent) = loc.archive_path.parent().map(|p| p.to_path_buf()) {
+                        self.navigate_to(idx, parent, true);
+                    }
                 } else if let Some(parent) = self.panes[idx].dir.parent().map(|p| p.to_path_buf()) {
                     self.navigate_to(idx, parent, true);
                 }
@@ -3444,6 +3694,7 @@ impl VelumApp {
                     .ftp
                     .as_ref()
                     .map(|f| f.display_url())
+                    .or_else(|| self.active_pane().archive.as_ref().map(|a| a.display_url()))
                     .unwrap_or_else(|| self.active_pane().dir.to_string_lossy().to_string());
                 self.path_input.set_text(s, true);
                 self.path_input.focus(true);
@@ -3533,6 +3784,7 @@ impl VelumApp {
                     .ftp
                     .as_ref()
                     .map(|f| f.display_url())
+                    .or_else(|| self.active_pane().archive.as_ref().map(|a| a.display_url()))
                     .unwrap_or_else(|| self.active_pane().dir.to_string_lossy().to_string());
                 platform::set_clipboard_text(&s);
                 self.show_toast("Directory path copied");
@@ -3542,19 +3794,16 @@ impl VelumApp {
                 let paths = self.selected_paths();
                 if paths.is_empty() {
                     self.show_toast("Select item(s) to compress");
+                } else if self.active_pane().archive.is_some() {
+                    self.show_toast_kind(ToastKind::Warning, "Extract items before re-compressing");
                 } else {
                     let stem = paths[0]
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or("archive");
                     let zip_path = ops::unique_path_in_dir(&self.active_pane().dir, stem, Some("zip"));
-                    match ops::compress_to_zip(&paths, &zip_path) {
-                        Ok(()) => {
-                            self.show_toast(format!("Created {}", dir_title(&zip_path)));
-                            self.refresh_active_pane();
-                        }
-                        Err(e) => self.show_toast(format!("Compress failed: {e}")),
-                    }
+                    self.show_toast(format!("Compressing to {}...", dir_title(&zip_path)));
+                    self.fs.request_compress_zip(paths, zip_path);
                 }
             }
             PaletteCmd::RevealInExplorer => {
@@ -3795,6 +4044,7 @@ impl VelumApp {
                     is_cloud_view: false,
                     network_container: None,
                     ftp: None,
+                    archive: None,
                     view_mode: ViewMode::List,
                     sort_by: SortBy::Name,
                     sort_asc: true,
@@ -3852,7 +4102,10 @@ impl VelumApp {
                 } else {
                     let segs = self.active_breadcrumb_segments();
                     if let Some((_, p)) = segs.get(seg_idx) {
-                        if button == MouseButton::Middle {
+                        if let Some(arc) = crate::fs::archive::ArchiveLocation::parse_history(p) {
+                            let idx = self.active_pane_idx;
+                            self.navigate_archive(idx, arc, true);
+                        } else if button == MouseButton::Middle {
                             self.open_path_in_new_tab(p.clone());
                         } else {
                             let idx = self.active_pane_idx;
@@ -3886,6 +4139,7 @@ impl VelumApp {
                         .ftp
                         .as_ref()
                         .map(|f| f.display_url())
+                        .or_else(|| self.active_pane().archive.as_ref().map(|a| a.display_url()))
                         .unwrap_or_else(|| self.active_pane().dir.to_string_lossy().to_string());
                     self.path_input.set_text(text, true);
                     self.path_input.focus(true);
@@ -3899,6 +4153,7 @@ impl VelumApp {
                     .ftp
                     .as_ref()
                     .map(|f| f.display_url())
+                    .or_else(|| self.active_pane().archive.as_ref().map(|a| a.display_url()))
                     .unwrap_or_else(|| self.active_pane().dir.to_string_lossy().to_string());
                 platform::set_clipboard_text(&s);
                 self.show_toast("Path copied to clipboard");
@@ -4223,7 +4478,12 @@ impl VelumApp {
                     } else {
                         self.pending_reselect = Some((pane_id, idx));
                     }
-                    if !mods.ctrl && !mods.shift && !self.panes[pane_id].is_recycle_view && !self.panes[pane_id].is_network_view {
+                    if !mods.ctrl
+                        && !mods.shift
+                        && !self.panes[pane_id].is_recycle_view
+                        && !self.panes[pane_id].is_network_view
+                        && self.panes[pane_id].archive.is_none()
+                    {
                         let paths = self.selected_paths();
                         if !paths.is_empty() {
                             let primary_p = self.panes[pane_id].visible_entries.get(idx).map(|e| &e.path);
@@ -5271,14 +5531,9 @@ impl VelumApp {
                 if !paths.is_empty() {
                     let parent = paths[0].parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.active_pane().dir.clone());
                     let stem = paths[0].file_stem().and_then(|s| s.to_str()).unwrap_or("Archive");
-                    let dest = parent.join(format!("{stem}.zip"));
-                    match ops::compress_to_zip(&paths, &dest) {
-                        Ok(()) => {
-                            self.show_toast(format!("Compressed to {}.zip", stem));
-                            self.refresh_active_pane();
-                        }
-                        Err(e) => self.show_toast(format!("Compress error: {e}")),
-                    }
+                    let dest = ops::unique_path_in_dir(&parent, stem, Some("zip"));
+                    self.show_toast(format!("Compressing to {}...", dir_title(&dest)));
+                    self.fs.request_compress_zip(paths, dest);
                 }
             }
             HitAction::CtxCloudPin { paths, pin } => {
@@ -5358,6 +5613,7 @@ impl VelumApp {
                         is_cloud_view: src.is_cloud_view,
                         network_container: src.network_container.clone(),
                         ftp: src.ftp.clone(),
+                        archive: src.archive.clone(),
                         view_mode: src.view_mode,
                         sort_by: src.sort_by,
                         sort_asc: src.sort_asc,
@@ -5843,11 +6099,11 @@ impl VelumApp {
                 }
                 FsEvent::PdfPageLoaded {
                     gen_id,
-                    path,
+                    path: _,
                     page_idx,
                     png_bytes,
                 } => {
-                    if self.preview.gen_id == gen_id && self.preview.path.as_ref() == Some(&path) {
+                    if self.preview.gen_id == gen_id {
                         if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_bytes(&png_bytes, 1024)) {
                             self.preview.pdf_pages.insert(page_idx, bmp);
                         }
@@ -5862,8 +6118,91 @@ impl VelumApp {
                 FsEvent::IconReady { key, payload } => {
                     self.pending_icon_uploads.push_back((key, payload));
                 }
-                FsEvent::OpToast { message, .. } => {
+                FsEvent::OpToast { message, refresh_dir, select_path } => {
+                    if let Some(rdir) = refresh_dir {
+                        if let Some(sel) = select_path {
+                            let is_active_dir = self.active_pane().archive.is_none()
+                                && self.active_pane().ftp.is_none()
+                                && self.active_pane().dir == rdir;
+                            if is_active_dir {
+                                self.pending_select_paths[self.active_pane_idx.min(1)] = Some(sel);
+                            }
+                        }
+                        for i in 0..self.panes.len() {
+                            if self.panes[i].archive.is_none()
+                                && self.panes[i].ftp.is_none()
+                                && !self.panes[i].is_home_view
+                                && !self.panes[i].is_recycle_view
+                                && !self.panes[i].is_network_view
+                                && !self.panes[i].is_cloud_view
+                                && self.panes[i].dir == rdir
+                            {
+                                self.load_pane_dir(i, rdir.clone(), false);
+                            }
+                        }
+                    }
                     self.show_toast(message);
+                }
+                FsEvent::ArchiveLoaded { pane_id, gen_id, archive_path, result } => {
+                    let mut load_err: Option<String> = None;
+                    let mut should_pop_back = false;
+                    if let Some(pane) = self.panes.get_mut(pane_id) {
+                        if pane.archive_gen == gen_id && pane.archive.as_ref().map(|a| &a.archive_path) == Some(&archive_path) {
+                            match result {
+                                Ok(entries) => {
+                                    let tree = Arc::new(entries);
+                                    let inner = pane.archive.as_ref().map(|a| a.inner_path.as_str()).unwrap_or("");
+                                    let view_entries = crate::fs::archive::entries_in_dir(&tree, &archive_path, inner);
+                                    pane.archive_tree = Some((archive_path.clone(), tree));
+                                    pane.raw_entries = view_entries;
+                                    pane.loading = false;
+                                }
+                                Err(e) => {
+                                    pane.loading = false;
+                                    load_err = Some(e);
+                                    should_pop_back = true;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = load_err {
+                        self.show_toast_kind(ToastKind::Error, err);
+                        if should_pop_back {
+                            if let Some(parent_dir) = archive_path.parent().map(|p| p.to_path_buf()) {
+                                self.navigate_to(pane_id, parent_dir, false);
+                            }
+                        }
+                    } else if self.panes.get(pane_id).is_some_and(|p| p.archive_gen == gen_id) {
+                        self.apply_filter_and_sort(pane_id);
+                    }
+                }
+                FsEvent::ArchiveOpenExtracted { result } => match result {
+                    Ok(extracted_path) => {
+                        if let Err(e) = ops::open_item(&extracted_path) {
+                            self.show_toast_kind(ToastKind::Error, format!("Failed to open: {e}"));
+                        }
+                    }
+                    Err(e) => self.show_toast_kind(ToastKind::Error, format!("Open failed: {e}")),
+                },
+                FsEvent::ArchiveClipExtracted { result } => match result {
+                    Ok(paths) => {
+                        let n = paths.len();
+                        platform::set_clipboard_files(&paths, false);
+                        self.show_toast_kind(ToastKind::Success, format!("Copied {n} item(s) from archive"));
+                    }
+                    Err(e) => self.show_toast_kind(ToastKind::Error, format!("Copy failed: {e}")),
+                },
+                FsEvent::ArchivePreviewReady {
+                    gen_id,
+                    virtual_path: _,
+                    extracted_path,
+                    kind,
+                } => {
+                    if self.preview.gen_id == gen_id && kind == crate::fs::FileKind::Image {
+                        if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&extracted_path, 512)) {
+                            self.preview.image_bmp = Some((extracted_path, bmp));
+                        }
+                    }
                 }
                 FsEvent::DriveEjected { path, ok, message } => {
                     if ok {
@@ -7992,6 +8331,9 @@ impl VelumApp {
                     self.navigate_ftp(idx, loc, true);
                 } else if raw.starts_with("\\\\") {
                     self.connect_and_navigate_unc(&raw, None);
+                } else if let Some(arc) = crate::fs::archive::resolve_archive_address(&raw) {
+                    let idx = self.active_pane_idx;
+                    self.navigate_archive(idx, arc, true);
                 } else if !raw.is_empty() {
                     let idx = self.active_pane_idx;
                     self.navigate_to(idx, PathBuf::from(raw), true);

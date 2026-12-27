@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
+use crate::fs::archive::{ArchiveEntry, ArchiveLocation};
 use crate::fs::{DriveInfo, FileEntry, FileTag, KnownPlaces, QuickPreviewData};
 use crate::ftp::FtpLocation;
 use crate::gfx::Rect;
@@ -120,6 +121,7 @@ pub struct TabState {
     pub is_cloud_view: bool,
     pub network_container: Option<String>,
     pub ftp: Option<FtpLocation>,
+    pub archive: Option<ArchiveLocation>,
     pub view_mode: ViewMode,
     pub sort_by: SortBy,
     pub sort_asc: bool,
@@ -332,6 +334,9 @@ pub struct PaneState {
     pub network_container: Option<String>,
     pub ftp: Option<FtpLocation>,
     pub ftp_gen: u64,
+    pub archive: Option<ArchiveLocation>,
+    pub archive_tree: Option<(PathBuf, Arc<Vec<ArchiveEntry>>)>,
+    pub archive_gen: u64,
     pub raw_entries: Vec<FileEntry>,
     pub visible_entries: Vec<FileEntry>,
     pub selected: HashSet<PathBuf>,
@@ -383,6 +388,9 @@ impl PaneState {
             network_container: None,
             ftp: None,
             ftp_gen: 0,
+            archive: None,
+            archive_tree: None,
+            archive_gen: 0,
             raw_entries: Vec::new(),
             visible_entries: Vec::new(),
             selected: HashSet::new(),
