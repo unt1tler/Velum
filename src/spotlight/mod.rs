@@ -18,8 +18,8 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
 use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 
 use crate::app::text_input::TextInput;
-use crate::fs::search::{PcSearchIndex, parse_query};
-use crate::fs::{IconPayload, enumerate_drives, format_size};
+use crate::fs::search::{PcSearchIndex, parse_query, recv_debounced};
+use crate::fs::{FileEntry, IconPayload, enumerate_drives, format_size};
 use crate::gfx::{FontKey, Rect, Renderer, TextAlign};
 use crate::platform::{
     self, CursorKind, Modifiers, MouseButton, PlatformEvent, Window, WindowHandler, post_wake,
@@ -88,6 +88,7 @@ struct HitBox {
 enum BgEvent {
     AppsReady(Vec<InstalledApp>),
     IndexReady { complete: bool },
+    FileResults { gen_id: u64, query: String, hits: Vec<FileEntry> },
     IconReady { key: String, payload: IconPayload },
 }
 
@@ -120,6 +121,10 @@ pub struct SpotlightApp {
     pc_index: Arc<RwLock<Option<Arc<PcSearchIndex>>>>,
     index_complete: bool,
     search_gen: Arc<AtomicU64>,
+    file_search_tx: Sender<(u64, String)>,
+    cached_file_query: String,
+    cached_file_hits: Vec<FileEntry>,
+    dispatched_file_query: String,
     clipboard_history: VecDeque<String>,
     last_clip_seq: u32,
 
@@ -149,7 +154,37 @@ impl SpotlightApp {
 
         let (bg_tx, bg_rx) = unbounded::<BgEvent>();
         let (icon_tx, icon_rx) = unbounded::<IconJob>();
+        let (file_search_tx, file_search_rx) = unbounded::<(u64, String)>();
         let pc_index: Arc<RwLock<Option<Arc<PcSearchIndex>>>> = Arc::new(RwLock::new(None));
+        let search_gen = Arc::new(AtomicU64::new(0));
+
+        {
+            let idx_lock = pc_index.clone();
+            let tx = bg_tx.clone();
+            let sgen = search_gen.clone();
+            thread::spawn(move || {
+                while let Some((gen_id, raw_query)) =
+                    recv_debounced(&file_search_rx, Duration::from_millis(45))
+                {
+                    if sgen.load(Ordering::Relaxed) != gen_id {
+                        continue;
+                    }
+                    let Some(idx) = idx_lock.read().clone() else {
+                        continue;
+                    };
+                    let parsed = parse_query(raw_query.trim());
+                    let hits = idx.query(&[], true, &parsed, 6, gen_id, &sgen);
+                    if sgen.load(Ordering::Relaxed) == gen_id {
+                        let _ = tx.send(BgEvent::FileResults {
+                            gen_id,
+                            query: raw_query,
+                            hits,
+                        });
+                        post_wake();
+                    }
+                }
+            });
+        }
 
         {
             let tx = bg_tx.clone();
@@ -224,7 +259,11 @@ impl SpotlightApp {
             apps: Vec::new(),
             pc_index,
             index_complete: false,
-            search_gen: Arc::new(AtomicU64::new(0)),
+            search_gen,
+            file_search_tx,
+            cached_file_query: String::new(),
+            cached_file_hits: Vec::new(),
+            dispatched_file_query: String::new(),
             clipboard_history: VecDeque::with_capacity(25),
             last_clip_seq: u32::MAX,
             icon_cache: HashMap::new(),
@@ -335,6 +374,10 @@ impl SpotlightApp {
     fn show_bar(&mut self, win: &Window) {
         self.refresh_theme(win);
         self.capture_clipboard();
+        self.search_gen.fetch_add(1, Ordering::Relaxed);
+        self.dispatched_file_query.clear();
+        self.cached_file_query.clear();
+        self.cached_file_hits.clear();
         self.input.set_text("", false);
         self.input.focus(false);
         self.results.clear();
@@ -349,6 +392,10 @@ impl SpotlightApp {
     }
 
     fn hide_bar(&mut self, win: &Window) {
+        self.search_gen.fetch_add(1, Ordering::Relaxed);
+        self.dispatched_file_query.clear();
+        self.cached_file_query.clear();
+        self.cached_file_hits.clear();
         self.preview_cache = None;
         win.hide_window();
     }
@@ -357,6 +404,10 @@ impl SpotlightApp {
         let raw = self.input.text.trim();
         let mut out = Vec::with_capacity(20);
         if raw.is_empty() {
+            self.search_gen.fetch_add(1, Ordering::Relaxed);
+            self.dispatched_file_query.clear();
+            self.cached_file_query.clear();
+            self.cached_file_hits.clear();
             self.results = out;
             self.selected_idx = 0;
             self.scroll_offset = 0;
@@ -516,13 +567,12 @@ impl SpotlightApp {
             });
         }
 
-        if raw.len() >= 2 && out.iter().all(|r| r.category != "Conversion" && r.category != "Calculator") {
-            let idx_opt = self.pc_index.read().clone();
-            if let Some(idx) = idx_opt {
-                let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                let parsed = parse_query(raw);
-                let hits = idx.query(&[], true, &parsed, 6, gen_id, &self.search_gen);
-                for entry in hits {
+        let want_files =
+            raw.len() >= 2 && out.iter().all(|r| r.category != "Conversion" && r.category != "Calculator");
+        if want_files {
+            if self.cached_file_query == raw {
+                let cached = std::mem::take(&mut self.cached_file_hits);
+                for entry in &cached {
                     let icon_key = if entry.is_dir {
                         Some("__folder_sm__".to_string())
                     } else {
@@ -542,28 +592,40 @@ impl SpotlightApp {
                         .parent()
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_else(|| entry.path.to_string_lossy().to_string());
-                    let is_dir = entry.is_dir;
-                    let sz = entry.size;
-                    let p = entry.path;
+                    let p = entry.path.clone();
                     out.push(SpotlightResult {
-                        title: entry.name,
+                        title: entry.name.clone(),
                         subtitle: parent_str,
-                        category: if is_dir { "Folder" } else { "File" },
-                        icon_glyph: if is_dir { theme::icons::FOLDER } else { theme::icons::FILE },
+                        category: if entry.is_dir { "Folder" } else { "File" },
+                        icon_glyph: if entry.is_dir {
+                            theme::icons::FOLDER
+                        } else {
+                            theme::icons::FILE
+                        },
                         icon_key,
                         color: None,
-                        action: if is_dir {
+                        action: if entry.is_dir {
                             ResultAction::OpenFolderInVelum(p.clone())
                         } else {
                             ResultAction::OpenFile(p.clone())
                         },
                         preview_path: Some(p),
-                        preview_is_dir: is_dir,
-                        preview_size: sz,
+                        preview_is_dir: entry.is_dir,
+                        preview_size: entry.size,
                         preview_text: None,
                     });
                 }
+                self.cached_file_hits = cached;
+            } else if self.dispatched_file_query != raw {
+                let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                self.dispatched_file_query = raw.to_string();
+                let _ = self.file_search_tx.send((gen_id, raw.to_string()));
             }
+        } else if !self.dispatched_file_query.is_empty() || !self.cached_file_query.is_empty() {
+            self.search_gen.fetch_add(1, Ordering::Relaxed);
+            self.dispatched_file_query.clear();
+            self.cached_file_query.clear();
+            self.cached_file_hits.clear();
         }
 
         let enc = url_encode(raw);
@@ -766,7 +828,18 @@ impl SpotlightApp {
                 }
                 BgEvent::IndexReady { complete } => {
                     self.index_complete = complete;
-                    if !self.input.text.trim().is_empty() {
+                    if self.input.text.trim().len() >= 2 {
+                        self.dispatched_file_query.clear();
+                        self.cached_file_query.clear();
+                        need_rebuild = true;
+                    }
+                }
+                BgEvent::FileResults { gen_id, query, hits } => {
+                    if self.search_gen.load(Ordering::Relaxed) == gen_id
+                        && self.input.text.trim() == query.as_str()
+                    {
+                        self.cached_file_query = query;
+                        self.cached_file_hits = hits;
                         need_rebuild = true;
                     }
                 }
@@ -1270,7 +1343,7 @@ impl WindowHandler for SpotlightApp {
                 if vk == VK_BACK && self.input.text.is_empty() {
                     return;
                 }
-                let (changed, handled) = self.input.on_key_down(vk, mods);
+                let (handled, changed) = self.input.on_key_down(vk, mods);
                 if changed {
                     self.rebuild_results(win);
                     win.request_paint();

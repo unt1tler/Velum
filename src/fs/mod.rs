@@ -1211,10 +1211,9 @@ impl FsEngine {
             let search_gen = search_gen.clone();
             let pc_index = pc_index.clone();
             thread::spawn(move || {
-                while let Ok(mut req) = search_rx.recv() {
-                    while let Ok(newer) = search_rx.try_recv() {
-                        req = newer;
-                    }
+                while let Some(mut req) =
+                    search::recv_debounced(&search_rx, std::time::Duration::from_millis(55))
+                {
                     if search_gen.load(Ordering::Relaxed) != req.gen_id {
                         continue;
                     }
@@ -1261,7 +1260,6 @@ impl FsEngine {
                         }
                     }
 
-                    thread::sleep(std::time::Duration::from_millis(35));
                     if let Ok(newer) = search_rx.try_recv() {
                         let _ = req;
                         req = newer;
@@ -1984,6 +1982,10 @@ impl FsEngine {
             raw_query,
         });
         gen_id
+    }
+
+    pub fn cancel_search(&self) {
+        self.search_gen.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn request_preview(&self, path: PathBuf, is_dir: bool, kind: FileKind) -> u64 {

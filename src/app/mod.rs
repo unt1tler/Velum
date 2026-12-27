@@ -2294,6 +2294,8 @@ impl VelumApp {
         if query_str.is_empty() {
             pane.is_search_mode = false;
             pane.loading = false;
+            pane.search_gen = pane.search_gen.wrapping_add(1);
+            self.fs.cancel_search();
             if pane.git_mode && pane.git_changes_only {
                 if let Some(ref g) = pane.git {
                     let now = now_unix_secs();
@@ -2391,35 +2393,43 @@ impl VelumApp {
                     pane.is_search_mode = false;
                     pane.loading = false;
                     pane.search_gen = pane.search_gen.wrapping_add(1);
+                    self.fs.cancel_search();
                 }
             }
         }
 
-        let (icon_px, is_archive_pane, entries_to_queue): (i32, bool, Vec<FileEntry>) = {
+        let (icon_px, is_archive_pane, skip_bg_probes, entries_to_queue): (i32, bool, bool, Vec<FileEntry>) = {
             let pane = &self.panes[pane_idx];
-            (pane.view_mode.icon_px(), pane.archive.is_some(), pane.visible_entries.iter().take(120).cloned().collect())
+            (
+                pane.view_mode.icon_px(),
+                pane.archive.is_some(),
+                pane.is_search_mode && pane.loading,
+                pane.visible_entries.iter().take(120).cloned().collect(),
+            )
         };
-        let mut to_probe = Vec::new();
-        for e in &entries_to_queue {
-            if e.is_dir && !is_archive_pane && self.probed_dirs.insert(e.path.clone()) {
-                to_probe.push(e.path.clone());
+        if !skip_bg_probes {
+            let mut to_probe = Vec::new();
+            for e in &entries_to_queue {
+                if e.is_dir && !is_archive_pane && self.probed_dirs.insert(e.path.clone()) {
+                    to_probe.push(e.path.clone());
+                }
+                self.queue_entry_icon(e, icon_px);
             }
-            self.queue_entry_icon(e, icon_px);
-        }
-        if !to_probe.is_empty() {
-            self.fs.request_icon_req(IconRequest::DirProbeBatch { paths: to_probe });
-        }
+            if !to_probe.is_empty() {
+                self.fs.request_icon_req(IconRequest::DirProbeBatch { paths: to_probe });
+            }
 
-        if !is_archive_pane && self.show_file_sizes && self.show_folder_sizes {
-            let pending: Vec<PathBuf> = self.panes[pane_idx]
-                .visible_entries
-                .iter()
-                .filter(|e| e.is_dir && !self.folder_sizes.contains_key(&e.path))
-                .take(80)
-                .map(|e| e.path.clone())
-                .collect();
-            if !pending.is_empty() {
-                self.fs.request_folder_sizes(pending);
+            if !is_archive_pane && self.show_file_sizes && self.show_folder_sizes {
+                let pending: Vec<PathBuf> = self.panes[pane_idx]
+                    .visible_entries
+                    .iter()
+                    .filter(|e| e.is_dir && !self.folder_sizes.contains_key(&e.path))
+                    .take(80)
+                    .map(|e| e.path.clone())
+                    .collect();
+                if !pending.is_empty() {
+                    self.fs.request_folder_sizes(pending);
+                }
             }
         }
     }

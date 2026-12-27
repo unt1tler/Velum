@@ -373,6 +373,35 @@ fn should_skip_target_inner(parent_dir: &str, name: &str) -> bool {
         || name.eq_ignore_ascii_case("tmp")
 }
 
+pub(crate) fn recv_debounced<T>(
+    rx: &crossbeam_channel::Receiver<T>,
+    delay: std::time::Duration,
+) -> Option<T> {
+    let mut latest = rx.recv().ok()?;
+    let mut deadline = std::time::Instant::now() + delay;
+    loop {
+        while let Ok(newer) = rx.try_recv() {
+            latest = newer;
+            deadline = std::time::Instant::now() + delay;
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(rem) {
+            Ok(newer) => {
+                latest = newer;
+                deadline = std::time::Instant::now() + delay;
+            }
+            Err(_) => break,
+        }
+    }
+    while let Ok(newer) = rx.try_recv() {
+        latest = newer;
+    }
+    Some(latest)
+}
+
 #[inline]
 fn find_subslice_bytes(hay: &[u8], needle: &[u8]) -> bool {
     let nlen = needle.len();
@@ -1016,7 +1045,7 @@ impl PcSearchIndex {
 
         let mut results = Vec::with_capacity(max_results.min(256));
         for (idx, it) in self.items.iter().enumerate() {
-            if (idx & 4095) == 0 && current_gen.load(Ordering::Relaxed) != gen_id {
+            if (idx & 1023) == 0 && current_gen.load(Ordering::Relaxed) != gen_id {
                 break;
             }
             if let Some(ref mask) = scope_mask {
