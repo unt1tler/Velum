@@ -118,6 +118,7 @@ pub struct VelumApp {
     pub mouse_down_pos: Option<(f32, f32)>,
     last_hover_sig: u64,
     pub anchor_new: crate::gfx::Rect,
+    pub anchor_extract: crate::gfx::Rect,
     pub anchor_sort: crate::gfx::Rect,
     pub anchor_view: crate::gfx::Rect,
     pub anchor_split: crate::gfx::Rect,
@@ -332,6 +333,7 @@ impl VelumApp {
             mouse_down_pos: None,
             last_hover_sig: 0,
             anchor_new: Default::default(),
+            anchor_extract: Default::default(),
             anchor_sort: Default::default(),
             anchor_view: Default::default(),
             anchor_split: Default::default(),
@@ -995,7 +997,14 @@ impl VelumApp {
 
     pub(crate) fn resolve_drop_target(&self, x: f32, y: f32, copy_mod: bool) -> Option<DropTarget> {
         let drag = self.file_drag.as_ref().filter(|d| d.active)?;
-        self.resolve_drop_target_for_paths(&drag.paths, Some(drag.src_pane), x, y, copy_mod)
+        self.resolve_drop_target_for_paths_with(
+            &drag.paths,
+            Some(drag.src_pane),
+            x,
+            y,
+            copy_mod,
+            drag.archive_source.is_some(),
+        )
     }
 
     pub(crate) fn resolve_drop_target_for_paths(
@@ -1005,6 +1014,18 @@ impl VelumApp {
         x: f32,
         y: f32,
         copy_mod: bool,
+    ) -> Option<DropTarget> {
+        self.resolve_drop_target_for_paths_with(paths, src_pane, x, y, copy_mod, false)
+    }
+
+    fn resolve_drop_target_for_paths_with(
+        &self,
+        paths: &[PathBuf],
+        src_pane: Option<usize>,
+        x: f32,
+        y: f32,
+        copy_mod: bool,
+        from_archive: bool,
     ) -> Option<DropTarget> {
         if paths.is_empty() {
             return None;
@@ -1032,7 +1053,7 @@ impl VelumApp {
                 pane_id,
                 dir,
                 label,
-                is_copy: copy_mod || !same_vol,
+                is_copy: copy_mod || from_archive || !same_vol,
             }
         };
         let hit = self.hit_test(x, y)?;
@@ -1040,7 +1061,7 @@ impl VelumApp {
             HitAction::FileRow { pane_id, idx } => {
                 let pane = &self.panes[*pane_id];
                 let entry = pane.visible_entries.get(*idx)?;
-                if entry.is_dir {
+                if entry.is_dir && pane.archive.is_none() && entry.path.is_dir() {
                     if !is_forbidden_dir(&entry.path) {
                         return Some(make_dir(Some(*pane_id), entry.path.clone(), entry.name.clone()));
                     }
@@ -1111,8 +1132,20 @@ impl VelumApp {
                     SidebarTarget::Path(p) if p.is_dir() && !is_forbidden_dir(p) => {
                         Some(make_dir(None, p.clone(), item.label.clone()))
                     }
-                    SidebarTarget::RecycleBin => Some(DropTarget::RecycleBin),
+                    SidebarTarget::RecycleBin if !from_archive => Some(DropTarget::RecycleBin),
                     _ => None,
+                }
+            }
+            HitAction::BreadcrumbSegment(seg_idx) => {
+                let segs = self.active_breadcrumb_segments();
+                let (_, p) = segs.get(*seg_idx)?;
+                if crate::fs::archive::ArchiveLocation::parse_history(p).is_none()
+                    && p.is_dir()
+                    && !is_forbidden_dir(p)
+                {
+                    Some(make_dir(None, p.clone(), dir_title(p)))
+                } else {
+                    None
                 }
             }
             _ => None,
@@ -4212,7 +4245,30 @@ impl VelumApp {
                 }
             }
             HitAction::ToolbarDelete => self.delete_selected(mods.shift),
-            HitAction::ToolbarExtract => self.smart_extract_selected(),
+            HitAction::ToolbarExtract => {
+                let target = if let Some(ref arc) = self.active_pane().archive {
+                    Some(arc.archive_path.clone())
+                } else {
+                    self.active_pane()
+                        .primary_selected
+                        .as_ref()
+                        .filter(|p| crate::fs::archive::is_extractable_archive(p))
+                        .cloned()
+                };
+                if let Some(target) = target {
+                    let anchor = if self.anchor_extract.w > 1.0 {
+                        self.anchor_extract
+                    } else {
+                        self.anchor_more
+                    };
+                    self.active_menu = match self.active_menu {
+                        Some(ActiveMenu::Extract { .. }) => None,
+                        _ => Some(ActiveMenu::Extract { anchor, target }),
+                    };
+                } else {
+                    self.show_toast("Select an archive first");
+                }
+            }
             HitAction::ToolbarSplitMenu => {
                 let anchor = if self.anchor_split.w > 1.0 { self.anchor_split } else { self.anchor_more };
                 self.active_menu = match self.active_menu {
@@ -4372,6 +4428,7 @@ impl VelumApp {
                             pane_id,
                             show_more: false,
                             show_new_sub: false,
+                            show_extract_sub: false,
                         });
                     }
                 } else if !mods.ctrl && !mods.shift {
@@ -4464,6 +4521,7 @@ impl VelumApp {
                             pane_id,
                             show_more: false,
                             show_new_sub: false,
+                            show_extract_sub: false,
                         });
                     }
                 } else {
@@ -4482,10 +4540,22 @@ impl VelumApp {
                         && !mods.shift
                         && !self.panes[pane_id].is_recycle_view
                         && !self.panes[pane_id].is_network_view
-                        && self.panes[pane_id].archive.is_none()
                     {
                         let paths = self.selected_paths();
                         if !paths.is_empty() {
+                            let archive_source = self.panes[pane_id].archive.as_ref().and_then(|loc| {
+                                let rels: Vec<String> = self.panes[pane_id]
+                                    .visible_entries
+                                    .iter()
+                                    .filter(|e| paths.contains(&e.path))
+                                    .map(|e| e.display_rel.clone())
+                                    .collect();
+                                if rels.is_empty() {
+                                    None
+                                } else {
+                                    Some((loc.archive_path.clone(), rels))
+                                }
+                            });
                             let primary_p = self.panes[pane_id].visible_entries.get(idx).map(|e| &e.path);
                             let mut items = Vec::with_capacity(3);
                             if let Some(pe) = self.panes[pane_id].visible_entries.get(idx) {
@@ -4503,6 +4573,7 @@ impl VelumApp {
                                 src_pane: pane_id,
                                 paths,
                                 items,
+                                archive_source,
                                 start_x: self.mouse_x,
                                 start_y: self.mouse_y,
                                 cur_x: self.mouse_x,
@@ -4960,8 +5031,52 @@ impl VelumApp {
                 }
             }
             HitAction::CtxToggleNewSubmenu => {
-                if let Some(ActiveMenu::Context { show_new_sub, .. }) = &mut self.active_menu {
+                if let Some(ActiveMenu::Context { show_new_sub, show_extract_sub, show_more, .. }) = &mut self.active_menu {
                     *show_new_sub = !*show_new_sub;
+                    if *show_new_sub {
+                        *show_extract_sub = false;
+                        *show_more = false;
+                    }
+                }
+            }
+            HitAction::CtxToggleExtractSubmenu => {
+                if let Some(ActiveMenu::Context { show_extract_sub, show_new_sub, show_more, .. }) = &mut self.active_menu {
+                    *show_extract_sub = !*show_extract_sub;
+                    if *show_extract_sub {
+                        *show_new_sub = false;
+                        *show_more = false;
+                    }
+                }
+            }
+            HitAction::MenuExtractSmart(target) => {
+                self.active_menu = None;
+                let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("archive");
+                self.show_toast(format!("Extracting {name}..."));
+                self.fs.request_extract(target, crate::fs::archive::ExtractMode::Smart, None);
+            }
+            HitAction::MenuExtractHere(target) => {
+                self.active_menu = None;
+                let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("archive");
+                self.show_toast(format!("Extracting {name} here..."));
+                self.fs.request_extract(target, crate::fs::archive::ExtractMode::Here, None);
+            }
+            HitAction::MenuExtractSubfolder(target) => {
+                self.active_menu = None;
+                let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("archive");
+                self.show_toast(format!("Extracting {name} to subfolder..."));
+                self.fs.request_extract(target, crate::fs::archive::ExtractMode::Subfolder, None);
+            }
+            HitAction::MenuExtractChooseFolder(target) => {
+                self.active_menu = None;
+                let init_dir = target
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| self.active_pane().dir.clone());
+                if let Some(dest) = ops::pick_folder_dialog(self.hwnd, Some(&init_dir), "Extract archive to...") {
+                    let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("archive");
+                    let dname = dir_title(&dest);
+                    self.show_toast(format!("Extracting {name} to {dname}..."));
+                    self.fs.request_extract(target, crate::fs::archive::ExtractMode::Here, Some(dest));
                 }
             }
             HitAction::MenuSortField(f) => {
@@ -5379,14 +5494,9 @@ impl VelumApp {
             }
             HitAction::CtxMountImage(path) => {
                 self.active_menu = None;
-                match ops::mount_disk_image(&path) {
-                    Ok(()) => {
-                        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("image");
-                        self.show_toast(format!("Mounted {name}"));
-                        self.refresh_cloud_drives();
-                    }
-                    Err(e) => self.show_toast(e),
-                }
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("image").to_string();
+                self.show_toast(format!("Mounting {name}..."));
+                self.fs.request_mount_image(self.active_pane_idx, path);
             }
             HitAction::CtxRunAsAdmin(path) => {
                 self.active_menu = None;
@@ -6215,6 +6325,24 @@ impl VelumApp {
                         message,
                     );
                 }
+                FsEvent::ImageMounted { pane_id, iso_name, result } => match result {
+                    Ok(Some(drive_root)) => {
+                        self.refresh_cloud_drives();
+                        self.fs.invalidate_search_index();
+                        let letter = drive_root.to_string_lossy().trim_end_matches('\\').to_string();
+                        self.show_toast_kind(ToastKind::Success, format!("Mounted {iso_name} ({letter})"));
+                        let target_pane = pane_id.min(self.panes.len().saturating_sub(1));
+                        self.navigate_to(target_pane, drive_root, true);
+                    }
+                    Ok(None) => {
+                        self.refresh_cloud_drives();
+                        self.fs.invalidate_search_index();
+                        self.show_toast_kind(ToastKind::Success, format!("Mounted {iso_name}"));
+                    }
+                    Err(e) => {
+                        self.show_toast_kind(ToastKind::Error, format!("Mount failed: {e}"));
+                    }
+                },
             }
         }
 
@@ -7282,20 +7410,28 @@ impl WindowHandler for VelumApp {
                     let in_parent = self.ctx_menu_parent_rect.contains(x, y);
                     let hovered = self.hit_test(x, y).map(|h| h.action.clone());
                     match &mut self.active_menu {
-                        Some(ActiveMenu::Context { show_more, show_new_sub, .. }) => {
+                        Some(ActiveMenu::Context { show_more, show_new_sub, show_extract_sub, .. }) => {
                             if !in_sub && in_parent {
                                 match hovered {
                                     Some(HitAction::CtxToggleNewSubmenu) => {
                                         *show_new_sub = true;
+                                        *show_extract_sub = false;
+                                        *show_more = false;
+                                    }
+                                    Some(HitAction::CtxToggleExtractSubmenu) => {
+                                        *show_extract_sub = true;
+                                        *show_new_sub = false;
                                         *show_more = false;
                                     }
                                     Some(HitAction::CtxToggleMoreMenu) => {
                                         *show_more = true;
                                         *show_new_sub = false;
+                                        *show_extract_sub = false;
                                     }
                                     Some(HitAction::Noop) | None => {}
                                     _ => {
                                         *show_new_sub = false;
+                                        *show_extract_sub = false;
                                         *show_more = false;
                                     }
                                 }
@@ -7393,7 +7529,7 @@ impl WindowHandler for VelumApp {
                     self.relayout(win);
                 }
                 let mut should_capture = false;
-                let mut ole_handoff: Option<Vec<PathBuf>> = None;
+                let mut ole_handoff: Option<(Vec<PathBuf>, Option<(PathBuf, Vec<String>)>)> = None;
                 if let Some(ref mut fd) = self.file_drag {
                     fd.cur_x = x;
                     fd.cur_y = y;
@@ -7407,15 +7543,30 @@ impl WindowHandler for VelumApp {
                     if fd.active
                         && (x < 0.0 || y < 0.0 || x >= self.layout.window.w || y >= self.layout.window.h)
                     {
-                        ole_handoff = Some(fd.paths.clone());
+                        ole_handoff = Some((fd.paths.clone(), fd.archive_source.clone()));
                     }
                 }
-                if let Some(paths) = ole_handoff {
+                if let Some((paths, archive_src)) = ole_handoff {
                     self.file_drag = None;
                     self.marquee = None;
                     win.release_capture();
                     self.render_frame();
-                    win.begin_ole_drag(paths);
+                    if let Some((arc_path, rels)) = archive_src {
+                        let ole_dir = crate::fs::archive::archive_temp_dir(&arc_path).join("ole_drag");
+                        match crate::fs::archive::extract_items_flat_to_dir(&arc_path, &rels, &ole_dir) {
+                            Ok(real_paths) if !real_paths.is_empty() => {
+                                win.begin_ole_drag(real_paths);
+                            }
+                            Ok(_) => {
+                                self.show_toast_kind(ToastKind::Error, "Could not prepare archive items for drag");
+                            }
+                            Err(e) => {
+                                self.show_toast_kind(ToastKind::Error, format!("Extract failed: {e}"));
+                            }
+                        }
+                    } else {
+                        win.begin_ole_drag(paths);
+                    }
                     win.request_paint();
                     return;
                 }
@@ -7572,7 +7723,13 @@ impl WindowHandler for VelumApp {
                             | HitAction::MenuNewPs1
                             | HitAction::MenuNewMd
                             | HitAction::MenuShellNew(_)
+                            | HitAction::ToolbarExtract
                             | HitAction::CtxToggleNewSubmenu
+                            | HitAction::CtxToggleExtractSubmenu
+                            | HitAction::MenuExtractSmart(_)
+                            | HitAction::MenuExtractHere(_)
+                            | HitAction::MenuExtractSubfolder(_)
+                            | HitAction::MenuExtractChooseFolder(_)
                             | HitAction::MenuSortField(_)
                             | HitAction::MenuSortOrder(_)
                             | HitAction::MenuGroupByDate
@@ -7797,8 +7954,30 @@ impl WindowHandler for VelumApp {
                 if let Some(drag) = self.file_drag.take() {
                     drag_was_active = drag.active;
                     if drag.active {
-                        if let Some(resolved) = self.resolve_drop_target_for_paths(&drag.paths, Some(drag.src_pane), x, y, mods.ctrl) {
-                            self.execute_drop_target(resolved, &drag.paths);
+                        let from_archive = drag.archive_source.is_some();
+                        if let Some(resolved) = self.resolve_drop_target_for_paths_with(
+                            &drag.paths,
+                            Some(drag.src_pane),
+                            x,
+                            y,
+                            mods.ctrl,
+                            from_archive,
+                        ) {
+                            if let Some((arc_path, rels)) = drag.archive_source {
+                                match resolved {
+                                    DropTarget::Dir { dir, label, .. } => {
+                                        self.show_toast(format!("Extracting {} item(s) to {label}...", rels.len()));
+                                        self.fs.request_archive_drop(arc_path, rels, dir);
+                                    }
+                                    DropTarget::OpenWith { app_path, label } => {
+                                        self.show_toast(format!("Preparing {} item(s) for {label}...", rels.len()));
+                                        self.fs.request_archive_drop_open_with(arc_path, rels, app_path, label);
+                                    }
+                                    DropTarget::RecycleBin => {}
+                                }
+                            } else {
+                                self.execute_drop_target(resolved, &drag.paths);
+                            }
                         }
                     }
                 }

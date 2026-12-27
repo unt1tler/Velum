@@ -931,7 +931,92 @@ pub fn extract_items_to_dir(
     }
 }
 
+fn copy_path_to(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let child_dst = dst.join(entry.file_name());
+            copy_path_to(&entry.path(), &child_dst)?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dst)?;
+        Ok(())
+    }
+}
+
+pub fn extract_items_flat_to_dir(
+    archive: &Path,
+    inner_paths: &[String],
+    dest_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = archive_temp_dir(archive).join(format!("stage_{seq}"));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+
+    let extracted = match extract_items_to_dir(archive, inner_paths, &stage_dir) {
+        Ok(items) => items,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(e);
+        }
+    };
+
+    let mut out = Vec::with_capacity(extracted.len());
+    for src_item in extracted {
+        let Some(fname) = src_item.file_name().map(|s| s.to_os_string()) else {
+            continue;
+        };
+        let mut dst = dest_dir.join(&fname);
+        if dst.exists() {
+            if src_item.is_dir() {
+                let name_s = fname.to_string_lossy();
+                dst = super::ops::unique_path_in_dir(dest_dir, &name_s, None);
+            } else {
+                let stem = Path::new(&fname)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file");
+                let ext = Path::new(&fname).extension().and_then(|s| s.to_str());
+                dst = super::ops::unique_path_in_dir(dest_dir, stem, ext);
+            }
+        }
+        if std::fs::rename(&src_item, &dst).is_err() {
+            if let Err(e) = copy_path_to(&src_item, &dst) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(e.to_string());
+            }
+        }
+        out.push(dst);
+    }
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtractMode {
+    Smart,
+    Here,
+    Subfolder,
+}
+
 pub fn extract_all_smart(archive: &Path) -> Result<PathBuf, String> {
+    extract_all_with_mode(archive, ExtractMode::Smart, None)
+}
+
+pub fn extract_all_with_mode(
+    archive: &Path,
+    mode: ExtractMode,
+    custom_dest: Option<&Path>,
+) -> Result<PathBuf, String> {
     let parent = archive
         .parent()
         .ok_or_else(|| "Archive has no parent directory".to_string())?;
@@ -952,33 +1037,47 @@ pub fn extract_all_smart(archive: &Path) -> Result<PathBuf, String> {
         });
 
     let mut single_root: Option<String> = None;
-    if let Ok(entries) = list_archive_tree(archive) {
-        let mut roots = HashSet::new();
-        let mut has_nested = false;
-        for e in &entries {
-            if let Some(first) = e.rel_path.split('/').next() {
-                if !first.is_empty() {
-                    roots.insert(first.to_string());
+    if custom_dest.is_none() && mode == ExtractMode::Smart {
+        if let Ok(entries) = list_archive_tree(archive) {
+            let mut roots = HashSet::new();
+            let mut has_nested = false;
+            for e in &entries {
+                if let Some(first) = e.rel_path.split('/').next() {
+                    if !first.is_empty() {
+                        roots.insert(first.to_string());
+                    }
+                }
+                if e.rel_path.contains('/') || e.is_dir {
+                    has_nested = true;
+                }
+                if roots.len() > 1 {
+                    break;
                 }
             }
-            if e.rel_path.contains('/') || e.is_dir {
-                has_nested = true;
-            }
-            if roots.len() > 1 {
-                break;
-            }
-        }
-        if roots.len() == 1 && has_nested {
-            if let Some(only) = roots.into_iter().next() {
-                if only != "." && only != ".." && !only.contains(':') {
-                    single_root = Some(only);
+            if roots.len() == 1 && has_nested {
+                if let Some(only) = roots.into_iter().next() {
+                    if only != "." && only != ".." && !only.contains(':') {
+                        single_root = Some(only);
+                    }
                 }
             }
         }
     }
 
     let created_dir;
-    let target_dir = if let Some(ref root_name) = single_root {
+    let target_dir = if let Some(dest) = custom_dest {
+        created_dir = !dest.exists();
+        std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+        dest.to_path_buf()
+    } else if mode == ExtractMode::Here {
+        created_dir = false;
+        parent.to_path_buf()
+    } else if mode == ExtractMode::Subfolder {
+        created_dir = true;
+        let folder = super::ops::unique_path_in_dir(parent, stem, None);
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        folder
+    } else if let Some(ref root_name) = single_root {
         let candidate = parent.join(root_name);
         if candidate.exists() {
             created_dir = true;
@@ -1377,6 +1476,17 @@ mod tests {
             std::fs::read(smart_out.join("docs").join("hello rar.txt")).unwrap(),
             b"hello from rar4"
         );
+
+        let flat_dir = base.join("rar_flat_drop");
+        let dropped = extract_items_flat_to_dir(&rar_path, &["docs/hello rar.txt".into()], &flat_dir).unwrap();
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0], flat_dir.join("hello rar.txt"));
+        assert_eq!(std::fs::read(&dropped[0]).unwrap(), b"hello from rar4");
+
+        let custom_dir = base.join("custom_rar");
+        let out_custom = extract_all_with_mode(&rar_path, ExtractMode::Here, Some(&custom_dir)).unwrap();
+        assert_eq!(out_custom, custom_dir);
+        assert!(custom_dir.join("root.bin").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

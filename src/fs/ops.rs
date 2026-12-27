@@ -20,8 +20,9 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMINVOKECOMMANDINFOEX, CMF_NORMAL,
-    FOLDERID_RecycleBinFolder, FileOperation, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR,
-    FOF_RENAMEONCOLLISION, FOFX_RECYCLEONDELETE, IContextMenu, IEnumShellItems, IFileOperation,
+    FOLDERID_RecycleBinFolder, FileOpenDialog, FileOperation, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR,
+    FOF_RENAMEONCOLLISION, FOFX_RECYCLEONDELETE, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+    FOS_PICKFOLDERS, IContextMenu, IEnumShellItems, IFileOpenDialog, IFileOperation,
     IShellFolder, IShellItem, IShellItemArray, IShellLinkW, KF_FLAG_DEFAULT, SHBindToParent,
     SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHCreateItemFromParsingName,
     SHCreateShellItemArrayFromIDLists, SHEmptyRecycleBinW, SHGetKnownFolderItem, SHParseDisplayName,
@@ -408,6 +409,31 @@ pub fn smart_extract(archive: &Path) -> Result<PathBuf, String> {
     super::archive::extract_all_smart(archive)
 }
 
+pub fn pick_folder_dialog(hwnd: HWND, initial_dir: Option<&Path>, title: &str) -> Option<PathBuf> {
+    let _com = super::init_sta();
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+        let title_w = to_wide_null(title);
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
+            let dir_w = to_wide_null(&dir.to_string_lossy());
+            if let Ok(folder_item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None) {
+                let _ = dialog.SetFolder(&folder_item);
+            }
+        }
+        if dialog.Show(Some(hwnd)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.as_ptr() as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
 pub fn show_native_context_menu(hwnd: HWND, path: &Path, screen_pt: POINT) {
     let _com = super::init_sta();
     unsafe {
@@ -759,39 +785,45 @@ pub fn open_disk_cleanup(path: &Path) {
     }
 }
 
-pub fn mount_disk_image(path: &Path) -> Result<(), String> {
+pub fn mount_disk_image(path: &Path) -> Result<Option<PathBuf>, String> {
+    let escaped = path.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$img = Mount-DiskImage -ImagePath '{}' -PassThru; $vol = $img | Get-Volume | Select-Object -First 1 -ExpandProperty DriveLetter; if ($vol) {{ Write-Output $vol }}",
+        escaped
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags_no_window()
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        let letter = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .chars()
+            .next()
+            .filter(|c| c.is_ascii_alphabetic());
+        return Ok(letter.map(|c| PathBuf::from(format!("{}:\\", c.to_ascii_uppercase()))));
+    }
+    let ps_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let wide = to_wide_null(&path.to_string_lossy());
     unsafe {
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_INVOKEIDLIST,
+            fMask: SEE_MASK_INVOKEIDLIST | 0x0000_0400,
             lpVerb: w!("mount"),
             lpFile: PCWSTR(wide.as_ptr()),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
         if ShellExecuteExW(&mut sei).is_ok() {
-            return Ok(());
+            return Ok(None);
         }
     }
-    let out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "Mount-DiskImage -ImagePath '{}' -PassThru | Out-Null",
-                path.to_string_lossy().replace('\'', "''")
-            ),
-        ])
-        .creation_flags_no_window()
-        .output()
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
+    Err(if ps_err.is_empty() {
+        "Failed to mount disk image".to_string()
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+        ps_err
+    })
 }
 
 pub fn run_as_admin(path: &Path) -> Result<(), String> {

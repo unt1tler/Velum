@@ -981,6 +981,11 @@ pub enum FsEvent {
         ok: bool,
         message: String,
     },
+    ImageMounted {
+        pane_id: usize,
+        iso_name: String,
+        result: Result<Option<PathBuf>, String>,
+    },
     ArchiveLoaded {
         pane_id: usize,
         gen_id: u64,
@@ -1009,6 +1014,13 @@ pub enum ArchiveExtractAction {
         gen_id: u64,
         virtual_path: PathBuf,
         kind: FileKind,
+    },
+    DropToDir {
+        dest_dir: PathBuf,
+    },
+    DropOpenWith {
+        app_path: PathBuf,
+        label: String,
     },
 }
 
@@ -1074,10 +1086,16 @@ pub enum FsCommand {
     },
     SmartExtract {
         archive: PathBuf,
+        mode: archive::ExtractMode,
+        custom_dest: Option<PathBuf>,
     },
     CompressZip {
         paths: Vec<PathBuf>,
         dest_zip: PathBuf,
+    },
+    MountImage {
+        pane_id: usize,
+        path: PathBuf,
     },
 }
 
@@ -1429,7 +1447,15 @@ impl FsEngine {
                                         continue;
                                     }
                                 }
-                                let res = archive::extract_items_to_dir(&archive_path, &inner_paths, &dest_dir);
+                                let res = match &action {
+                                    ArchiveExtractAction::DropToDir { dest_dir } => {
+                                        archive::extract_items_flat_to_dir(&archive_path, &inner_paths, dest_dir)
+                                    }
+                                    ArchiveExtractAction::DropOpenWith { .. } => {
+                                        archive::extract_items_flat_to_dir(&archive_path, &inner_paths, &dest_dir)
+                                    }
+                                    _ => archive::extract_items_to_dir(&archive_path, &inner_paths, &dest_dir),
+                                };
                                 match action {
                                     ArchiveExtractAction::OpenFile => {
                                         let single = res.map(|mut v| v.remove(0));
@@ -1438,6 +1464,41 @@ impl FsEngine {
                                     }
                                     ArchiveExtractAction::CopyToClipboard => {
                                         let _ = evt_tx.send(FsEvent::ArchiveClipExtracted { result: res });
+                                        post_wake();
+                                    }
+                                    ArchiveExtractAction::DropToDir { dest_dir } => {
+                                        let dest_title = dest_dir
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .map(|s| s.to_string())
+                                            .unwrap_or_else(|| dest_dir.to_string_lossy().to_string());
+                                        let (message, select_path) = match res {
+                                            Ok(paths) => (
+                                                format!("Copied {} item(s) to {dest_title}", paths.len()),
+                                                paths.into_iter().next(),
+                                            ),
+                                            Err(e) => (format!("Extract failed: {e}"), None),
+                                        };
+                                        let _ = evt_tx.send(FsEvent::OpToast {
+                                            message,
+                                            refresh_dir: Some(dest_dir),
+                                            select_path,
+                                        });
+                                        post_wake();
+                                    }
+                                    ArchiveExtractAction::DropOpenWith { app_path, label } => {
+                                        let message = match res {
+                                            Ok(paths) => match ops::open_files_with_app(&app_path, &paths) {
+                                                Ok(()) => format!("Opening {} item(s) with {label}", paths.len()),
+                                                Err(e) => e,
+                                            },
+                                            Err(e) => format!("Extract failed: {e}"),
+                                        };
+                                        let _ = evt_tx.send(FsEvent::OpToast {
+                                            message,
+                                            refresh_dir: None,
+                                            select_path: None,
+                                        });
                                         post_wake();
                                     }
                                     ArchiveExtractAction::PreviewFile {
@@ -1476,9 +1537,15 @@ impl FsEngine {
                                     }
                                 }
                             }
-                            FsCommand::SmartExtract { archive } => {
-                                let refresh_dir = archive.parent().map(|p| p.to_path_buf());
-                                let (message, select_path) = match archive::extract_all_smart(&archive) {
+                            FsCommand::SmartExtract { archive, mode, custom_dest } => {
+                                let refresh_dir = custom_dest
+                                    .clone()
+                                    .or_else(|| archive.parent().map(|p| p.to_path_buf()));
+                                let (message, select_path) = match archive::extract_all_with_mode(
+                                    &archive,
+                                    mode,
+                                    custom_dest.as_deref(),
+                                ) {
                                     Ok(out_dir) => (
                                         format!(
                                             "Extracted to {}",
@@ -1492,6 +1559,20 @@ impl FsEngine {
                                     message,
                                     refresh_dir,
                                     select_path,
+                                });
+                                post_wake();
+                            }
+                            FsCommand::MountImage { pane_id, path } => {
+                                let iso_name = path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("image")
+                                    .to_string();
+                                let result = ops::mount_disk_image(&path);
+                                let _ = evt_tx.send(FsEvent::ImageMounted {
+                                    pane_id,
+                                    iso_name,
+                                    result,
                                 });
                                 post_wake();
                             }
@@ -1589,7 +1670,8 @@ impl FsEngine {
                         | FsCommand::LoadArchive { .. }
                         | FsCommand::ExtractArchiveItems { .. }
                         | FsCommand::SmartExtract { .. }
-                        | FsCommand::CompressZip { .. }) => {
+                        | FsCommand::CompressZip { .. }
+                        | FsCommand::MountImage { .. }) => {
                             let _ = slow_tx.send(other);
                         }
                     }
@@ -2113,11 +2195,53 @@ impl FsEngine {
     }
 
     pub fn request_smart_extract(&self, archive: PathBuf) {
-        let _ = self.tx.send(FsCommand::SmartExtract { archive });
+        self.request_extract(archive, archive::ExtractMode::Smart, None);
+    }
+
+    pub fn request_extract(
+        &self,
+        archive: PathBuf,
+        mode: archive::ExtractMode,
+        custom_dest: Option<PathBuf>,
+    ) {
+        let _ = self.tx.send(FsCommand::SmartExtract {
+            archive,
+            mode,
+            custom_dest,
+        });
     }
 
     pub fn request_compress_zip(&self, paths: Vec<PathBuf>, dest_zip: PathBuf) {
         let _ = self.tx.send(FsCommand::CompressZip { paths, dest_zip });
+    }
+
+    pub fn request_archive_drop(&self, archive_path: PathBuf, inner_rels: Vec<String>, dest_dir: PathBuf) {
+        let _ = self.tx.send(FsCommand::ExtractArchiveItems {
+            archive_path,
+            inner_paths: inner_rels,
+            dest_dir: dest_dir.clone(),
+            action: ArchiveExtractAction::DropToDir { dest_dir },
+        });
+    }
+
+    pub fn request_archive_drop_open_with(
+        &self,
+        archive_path: PathBuf,
+        inner_rels: Vec<String>,
+        app_path: PathBuf,
+        label: String,
+    ) {
+        let dest_dir = archive::archive_temp_dir(&archive_path).join("open_with");
+        let _ = self.tx.send(FsCommand::ExtractArchiveItems {
+            archive_path,
+            inner_paths: inner_rels,
+            dest_dir,
+            action: ArchiveExtractAction::DropOpenWith { app_path, label },
+        });
+    }
+
+    pub fn request_mount_image(&self, pane_id: usize, path: PathBuf) {
+        let _ = self.tx.send(FsCommand::MountImage { pane_id, path });
     }
 }
 

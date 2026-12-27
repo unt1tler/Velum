@@ -386,11 +386,12 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
             let pressed = ui_pressed(app, row);
             let drag_info = active_drag_info(app);
             let drag_active = drag_info.is_some();
+            let drag_from_archive = app.file_drag.as_ref().is_some_and(|d| d.active && d.archive_source.is_some());
             let is_drop_dest = if let Some((paths, mx, my)) = drag_info {
                 if row.contains(mx, my) {
                     match &item.target {
                         SidebarTarget::Path(p) => p.is_dir() && !crate::app::is_drag_target_forbidden(paths, p),
-                        SidebarTarget::RecycleBin => true,
+                        SidebarTarget::RecycleBin => !drag_from_archive,
                         _ => false,
                     }
                 } else {
@@ -920,7 +921,7 @@ fn draw_toolbar(app: &mut VelumApp, gfx: &Renderer, layout: &ShellLayout, pal: &
         gfx.push_clip(addr);
         let mut bx = addr.x + 8.0;
         let max_bx = addr.x + addr.w - 30.0;
-        for (i, (label, _)) in segments.iter().enumerate() {
+        for (i, (label, seg_path)) in segments.iter().enumerate() {
             let is_last = i + 1 == segments.len();
             let w = (gfx.measure_text(label, FontKey::Ui12Medium) + 10.0).min(180.0);
             if bx + w > max_bx && !is_last {
@@ -929,7 +930,12 @@ fn draw_toolbar(app: &mut VelumApp, gfx: &Renderer, layout: &ShellLayout, pal: &
             }
             let seg_r = Rect::new(bx, addr.y + 2.0, w.min((max_bx - bx).max(24.0)), addr.h - 4.0);
             let seg_hov = ui_hovered(app, seg_r);
-            if seg_hov && !is_last {
+            let is_drop_seg = crate::fs::archive::ArchiveLocation::parse_history(seg_path).is_none()
+                && is_drag_drop_dir(app, seg_r, seg_path);
+            if is_drop_seg {
+                gfx.fill_rounded_rect(seg_r, 4.0, pal.selection_fill);
+                gfx.stroke_rounded_rect(seg_r, 4.0, pal.border_focus, 1.0);
+            } else if seg_hov && !is_last {
                 gfx.fill_rounded_rect(seg_r, 4.0, pal.bg_hover);
             }
             gfx.draw_text(
@@ -1188,7 +1194,7 @@ impl SubToolbarFit {
                 if left > 0.0 {
                     left += 11.0;
                 }
-                left += 76.0;
+                left += 92.0;
             }
         }
 
@@ -1221,16 +1227,18 @@ fn draw_subtoolbar(app: &mut VelumApp, gfx: &Renderer, bar: Rect, pal: &Palette)
     let (has_sel, has_zip, view_mode, is_recycle, is_net, has_entries) = {
         let pane = app.active_pane();
         let has_sel = !pane.selected.is_empty();
-        let has_zip = pane
-            .primary_selected
-            .as_ref()
-            .is_some_and(|p| crate::fs::archive::is_extractable_archive(p));
+        let has_zip = pane.archive.is_some()
+            || pane
+                .primary_selected
+                .as_ref()
+                .is_some_and(|p| crate::fs::archive::is_extractable_archive(p));
         (has_sel, has_zip, pane.view_mode, pane.is_recycle_view, pane.is_network_view, !pane.visible_entries.is_empty())
     };
     let has_clip = app.cached_has_clipboard_files();
     let fit = SubToolbarFit::compute(bar.w, is_recycle, is_net);
 
     app.anchor_new = Rect::default();
+    app.anchor_extract = Rect::default();
     app.anchor_sort = Rect::default();
     app.anchor_view = Rect::default();
     app.anchor_split = Rect::default();
@@ -1368,23 +1376,17 @@ fn draw_subtoolbar(app: &mut VelumApp, gfx: &Renderer, bar: Rect, pal: &Palette)
                 gfx.draw_line(lx + 2.0, bar.y + 10.0, lx + 2.0, bar.y + bar.h - 10.0, pal.border_subtle, 1.0);
                 lx += 9.0;
             }
-            let ext_r = Rect::new(lx, by, 76.0, bh);
-            let ext_hov = has_zip && ui_hovered(app, ext_r);
-            let ext_press = has_zip && ui_pressed(app, ext_r);
-            if let Some(bg) = interactive_bg(ext_hov, ext_press, false, false, pal) {
-                gfx.fill_rounded_rect(ext_r, 6.0, bg);
-            }
-            let ext_col = if !has_zip {
-                pal.text_dim.with_alpha(0.55)
-            } else if ext_hov || ext_press {
-                pal.text_primary
-            } else {
-                pal.text_secondary
-            };
-            gfx.draw_text(theme::icons::ARCHIVE, Rect::new(ext_r.x + 8.0, ext_r.y, 16.0, ext_r.h), FontKey::Icon12, ext_col, TextAlign::Center);
-            gfx.draw_text("Extract", Rect::new(ext_r.x + 28.0, ext_r.y, 44.0, ext_r.h), FontKey::Ui12, ext_col, TextAlign::Left);
+            let ext_r = Rect::new(lx, by, 92.0, bh);
+            app.anchor_extract = ext_r;
+            let ext_active = matches!(app.active_menu, Some(ActiveMenu::Extract { .. }));
             if has_zip {
-                push_hit(app, ext_r, HitAction::ToolbarExtract, CursorKind::Pointer, Some("Smart Extract"));
+                draw_toolbar_dropdown_btn(app, gfx, ext_r, theme::icons::ARCHIVE, "Extract", ext_active, pal);
+                push_hit(app, ext_r, HitAction::ToolbarExtract, CursorKind::Pointer, Some("Extract archive options"));
+            } else {
+                let dis = pal.text_dim.with_alpha(0.55);
+                gfx.draw_text(theme::icons::ARCHIVE, Rect::new(ext_r.x + 8.0, ext_r.y, 16.0, ext_r.h), FontKey::Icon12, dis, TextAlign::Center);
+                gfx.draw_text("Extract", Rect::new(ext_r.x + 27.0, ext_r.y, ext_r.w - 42.0, ext_r.h), FontKey::Ui12, dis, TextAlign::Left);
+                gfx.draw_text(theme::icons::CHEVRON_DOWN, Rect::new(ext_r.x + ext_r.w - 18.0, ext_r.y, 12.0, ext_r.h), FontKey::Icon10, dis, TextAlign::Center);
             }
         }
     }
@@ -1612,6 +1614,7 @@ fn draw_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pa
                     && !p.is_cloud_view
                     && !p.is_search_mode
                     && p.ftp.is_none()
+                    && p.archive.is_none()
                     && !crate::app::is_drag_target_forbidden(&d.paths, &p.dir)
             });
 
@@ -4751,9 +4754,40 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
         "__folder_sm__"
     };
 
+    let build_extract_items = |target: &PathBuf| -> Vec<MenuEntry> {
+        let raw_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Archive");
+        let stem = raw_name
+            .strip_suffix(".tar.gz")
+            .or_else(|| raw_name.strip_suffix(".tar.bz2"))
+            .or_else(|| raw_name.strip_suffix(".tar.xz"))
+            .or_else(|| raw_name.strip_suffix(".tar.zst"))
+            .unwrap_or_else(|| target.file_stem().and_then(|s| s.to_str()).unwrap_or("Archive"));
+        let short_stem = if stem.chars().count() > 18 {
+            let mut s: String = stem.chars().take(16).collect();
+            s.push_str("...");
+            s
+        } else {
+            stem.to_string()
+        };
+        vec![
+            MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Smart Extract", "Ctrl+Shift+E", HitAction::MenuExtractSmart(target.clone()))),
+            MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), None, "Extract here", "", HitAction::MenuExtractHere(target.clone()))),
+            MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER), Some(theme::ACCENT_AMBER), format!("Extract to \"{short_stem}\\\""), "", HitAction::MenuExtractSubfolder(target.clone()))),
+            MenuEntry::Sep,
+            MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), Some(theme::ACCENT_CYAN), "Extract to...", "...", HitAction::MenuExtractChooseFolder(target.clone()))),
+        ]
+    };
+
     let mut items: Vec<MenuEntry> = Vec::new();
     let mut flyout: Option<(usize, Vec<MenuEntry>)> = None;
     let (mut mx, mut my, menu_w, is_context_menu) = match &menu {
+        ActiveMenu::Extract { anchor, target } => {
+            items = build_extract_items(target);
+            (anchor.x, anchor.y + anchor.h + 5.0, 268.0, false)
+        }
         ActiveMenu::New { anchor } => {
             items.push(MenuEntry::Row(MenuRow::bmp(folder_key, Some(theme::icons::FOLDER), Some(theme::ACCENT_AMBER), "Folder", "Ctrl+Shift+N", HitAction::MenuNewFolder)));
             let mut added_sep = false;
@@ -4833,10 +4867,11 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
         ActiveMenu::More { anchor } => {
             let (has_sel, has_zip, is_recycle, is_net) = {
                 let pane = app.active_pane();
-                let has_zip = pane
-                    .primary_selected
-                    .as_ref()
-                    .is_some_and(|p| crate::fs::archive::is_extractable_archive(p));
+                let has_zip = pane.archive.is_some()
+                    || pane
+                        .primary_selected
+                        .as_ref()
+                        .is_some_and(|p| crate::fs::archive::is_extractable_archive(p));
                 (!pane.selected.is_empty(), has_zip, pane.is_recycle_view, pane.is_network_view)
             };
             let fit = SubToolbarFit::compute(app.layout.subtoolbar.w, is_recycle, is_net);
@@ -4910,7 +4945,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     pushed_actions = true;
                 }
                 if !fit.show_extract && has_zip {
-                    items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::ARCHIVE), None, "Extract", "", HitAction::ToolbarExtract)));
+                    items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::ARCHIVE), None, "Extract", "›", HitAction::ToolbarExtract)));
                     pushed_actions = true;
                 }
                 if !fit.show_delete && has_sel {
@@ -4961,8 +4996,8 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
             (anchor.x + anchor.w - 228.0, anchor.y + anchor.h + 5.0, 228.0, false)
         }
         ActiveMenu::GitBranch { .. } | ActiveMenu::GitRefsPopup { .. } => unreachable!(),
-        ActiveMenu::Context { x, y, pane_id, show_more, show_new_sub } => {
-            let (has_sel, is_recycle, primary_sel, sel_paths, pane_dir, is_ftp, is_archive, is_search) = {
+        ActiveMenu::Context { x, y, pane_id, show_more, show_new_sub, show_extract_sub } => {
+            let (has_sel, is_recycle, primary_sel, sel_paths, pane_dir, is_ftp, archive_loc, is_search) = {
                 let pane = &app.panes[*pane_id];
                 let sel_paths: Vec<PathBuf> = pane.selected.iter().cloned().collect();
                 (
@@ -4972,14 +5007,14 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     sel_paths,
                     pane.dir.clone(),
                     pane.ftp.is_some(),
-                    pane.archive.is_some(),
+                    pane.archive.clone(),
                     pane.is_search_mode,
                 )
             };
             let has_zip = primary_sel
                 .as_ref()
                 .is_some_and(|p| crate::fs::archive::is_extractable_archive(p));
-            if is_archive {
+            if let Some(arc) = archive_loc {
                 if has_sel {
                     items.push(MenuEntry::ActionStrip(vec![
                         StripBtn { icon: theme::icons::COPY, action: HitAction::CtxCopy, danger: false, tip: "Copy to Clipboard (Ctrl+C)" },
@@ -4989,7 +5024,10 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::COPY), None, "Copy", "Ctrl+C", HitAction::CtxCopy)));
                     items.push(MenuEntry::Sep);
                 }
-                items.push(MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Extract All (Smart Extract)", "", HitAction::CtxExtract)));
+                if *show_extract_sub {
+                    flyout = Some((items.len(), build_extract_items(&arc.archive_path)));
+                }
+                items.push(MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Extract All", "›", HitAction::CtxToggleExtractSubmenu)));
                 items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::REFRESH), None, "Refresh", "F5", HitAction::NavRefresh)));
             } else if is_recycle {
                 if has_sel {
@@ -5043,7 +5081,10 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                             }
                         }
                         if has_zip {
-                            items.push(MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Smart Extract", "", HitAction::CtxExtract)));
+                            if *show_extract_sub {
+                                flyout = Some((items.len(), build_extract_items(p)));
+                            }
+                            items.push(MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Extract", "›", HitAction::CtxToggleExtractSubmenu)));
                         } else if !sel_paths.is_empty() {
                             items.push(MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Compress to ZIP", "", HitAction::CtxCompressZip(sel_paths.clone()))));
                         }
@@ -5661,7 +5702,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
 
     if let Some((_, sub_items)) = flyout {
         let has_shortcuts = sub_items.iter().any(|e| matches!(e, MenuEntry::Row(r) if !r.right.is_empty()));
-        let sub_w: f32 = if has_shortcuts { 248.0 } else { 228.0 };
+        let sub_w: f32 = if has_shortcuts { 268.0 } else { 228.0 };
         let sub_w = sub_w.min((win.w - 16.0).max(160.0));
         let sub_h: f32 = pad_v * 2.0
             + sub_items
