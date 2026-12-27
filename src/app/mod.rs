@@ -379,6 +379,8 @@ impl VelumApp {
                 win_e: true,
                 spotlight: true,
                 spotlight_autostart: false,
+                spotlight_hotkey: app.settings.spotlight_hotkey.clone(),
+                recording_hotkey: false,
             });
             app.focus = FocusField::Modal;
         }
@@ -733,6 +735,7 @@ impl VelumApp {
             scroll_y: 0.0,
             target_scroll_y: 0.0,
             max_scroll: 0.0,
+            recording_hotkey: false,
         });
         self.focus = FocusField::Modal;
     }
@@ -5488,19 +5491,45 @@ impl VelumApp {
                     "Removed Spotlight from Windows login"
                 });
             }
+            HitAction::ToggleSpotlightHotkeyRecord => {
+                match self.active_modal {
+                    Some(ActiveModal::Settings { ref mut recording_hotkey, .. }) => {
+                        *recording_hotkey = !*recording_hotkey;
+                    }
+                    Some(ActiveModal::InitialSetup {
+                        ref mut recording_hotkey,
+                        ref mut spotlight,
+                        ..
+                    }) => {
+                        *recording_hotkey = !*recording_hotkey;
+                        if *recording_hotkey {
+                            *spotlight = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             HitAction::InitialSetupToggleWinE => {
-                if let Some(ActiveModal::InitialSetup { ref mut win_e, .. }) = self.active_modal {
+                if let Some(ActiveModal::InitialSetup {
+                    ref mut win_e,
+                    ref mut recording_hotkey,
+                    ..
+                }) = self.active_modal
+                {
                     *win_e = !*win_e;
+                    *recording_hotkey = false;
                 }
             }
             HitAction::InitialSetupToggleSpotlight => {
                 if let Some(ActiveModal::InitialSetup {
                     ref mut spotlight,
                     ref mut spotlight_autostart,
+                    ref mut recording_hotkey,
                     ..
                 }) = self.active_modal
                 {
                     *spotlight = !*spotlight;
+                    *recording_hotkey = false;
                     if !*spotlight {
                         *spotlight_autostart = false;
                     }
@@ -5510,10 +5539,12 @@ impl VelumApp {
                 if let Some(ActiveModal::InitialSetup {
                     ref mut spotlight,
                     ref mut spotlight_autostart,
+                    ref mut recording_hotkey,
                     ..
                 }) = self.active_modal
                 {
                     *spotlight_autostart = !*spotlight_autostart;
+                    *recording_hotkey = false;
                     if *spotlight_autostart {
                         *spotlight = true;
                     }
@@ -5521,15 +5552,19 @@ impl VelumApp {
             }
             HitAction::InitialSetupDecision(accept) => {
                 let choices = match self.active_modal.take() {
-                    Some(ActiveModal::InitialSetup { win_e, spotlight, spotlight_autostart }) => {
-                        (win_e, spotlight, spotlight_autostart)
-                    }
-                    _ => (true, true, false),
+                    Some(ActiveModal::InitialSetup {
+                        win_e,
+                        spotlight,
+                        spotlight_autostart,
+                        spotlight_hotkey,
+                        ..
+                    }) => (win_e, spotlight, spotlight_autostart, spotlight_hotkey),
+                    _ => (true, true, false, self.settings.spotlight_hotkey.clone()),
                 };
                 self.focus = FocusField::Pane(self.active_pane_idx);
                 self.settings.setup_prompted = true;
                 if accept {
-                    let (want_win_e, want_spotlight, want_autostart) = choices;
+                    let (want_win_e, want_spotlight, want_autostart, hotkey) = choices;
                     if want_win_e {
                         match ops::set_win_e_explorer_replaced(true) {
                             Ok(()) => self.settings.replace_win_e = true,
@@ -5538,20 +5573,22 @@ impl VelumApp {
                     } else {
                         self.settings.replace_win_e = false;
                     }
+                    self.settings.spotlight_hotkey = hotkey.clone();
                     self.settings.spotlight_enabled = want_spotlight;
                     self.settings.spotlight_autostart = want_spotlight && want_autostart;
                     platform::set_spotlight_autostart(self.settings.spotlight_autostart);
                     if want_spotlight {
                         platform::spawn_spotlight_daemon(false);
+                        platform::reload_spotlight_hotkey();
                     } else {
                         platform::stop_spotlight_daemon();
                     }
                     self.settings.save();
                     let msg = match (self.settings.replace_win_e, self.settings.spotlight_enabled) {
-                        (true, true) => "Win+E and Global Spotlight (Alt+Space) enabled",
-                        (true, false) => "Win+E shortcut now opens Velum",
-                        (false, true) => "Global Spotlight (Alt+Space) enabled",
-                        (false, false) => "Setup preferences saved",
+                        (true, true) => format!("Win+E and Spotlight ({hotkey}) enabled"),
+                        (true, false) => "Win+E shortcut now opens Velum".into(),
+                        (false, true) => format!("Global Spotlight ({hotkey}) enabled"),
+                        (false, false) => "Setup preferences saved".into(),
                     };
                     self.show_toast(msg);
                 } else {
@@ -8162,6 +8199,15 @@ impl WindowHandler for VelumApp {
                 }
 
                 if let Some(hit) = self.hit_test(x, y).cloned() {
+                    if !matches!(hit.action, HitAction::ToggleSpotlightHotkeyRecord) {
+                        match self.active_modal {
+                            Some(ActiveModal::Settings { ref mut recording_hotkey, .. })
+                            | Some(ActiveModal::InitialSetup { ref mut recording_hotkey, .. }) => {
+                                *recording_hotkey = false;
+                            }
+                            _ => {}
+                        }
+                    }
                     if !matches!(hit.action, HitAction::ExtractModalFocusDest) {
                         if let Some(ActiveModal::ExtractTo { ref mut dest_input, .. }) = self.active_modal {
                             dest_input.blur();
@@ -8771,6 +8817,16 @@ impl VelumApp {
 
         if self.focus == FocusField::Modal {
             if vk == VK_ESCAPE {
+                match self.active_modal {
+                    Some(ActiveModal::Settings { ref mut recording_hotkey, .. })
+                    | Some(ActiveModal::InitialSetup { ref mut recording_hotkey, .. })
+                        if *recording_hotkey =>
+                    {
+                        *recording_hotkey = false;
+                        return;
+                    }
+                    _ => {}
+                }
                 if let Some(ActiveModal::ExtractTo { ref mut new_folder_input, ref mut dest_input, .. }) = self.active_modal {
                     if new_folder_input.is_some() {
                         *new_folder_input = None;
@@ -8944,7 +9000,27 @@ impl VelumApp {
                     }
                     return;
                 }
-                Some(ActiveModal::Settings { ref mut custom_hex_input, .. }) => {
+                Some(ActiveModal::Settings {
+                    ref mut custom_hex_input,
+                    ref mut recording_hotkey,
+                    ..
+                }) => {
+                    if *recording_hotkey {
+                        if let Some(hk) = theme::record_key_event_as_hotkey(
+                            vk,
+                            mods.ctrl,
+                            mods.alt,
+                            mods.shift,
+                            mods.win,
+                        ) {
+                            *recording_hotkey = false;
+                            self.settings.spotlight_hotkey = hk.clone();
+                            self.settings.save();
+                            platform::reload_spotlight_hotkey();
+                            self.show_toast(format!("Spotlight shortcut set to {hk}"));
+                        }
+                        return;
+                    }
                     if vk == VK_RETURN {
                         self.handle_hit_action(HitAction::SettingsApplyCustomHex, win, mods, MouseButton::Left);
                         return;
@@ -8958,7 +9034,24 @@ impl VelumApp {
                     }
                     return;
                 }
-                Some(ActiveModal::InitialSetup { .. }) => {
+                Some(ActiveModal::InitialSetup {
+                    ref mut spotlight_hotkey,
+                    ref mut recording_hotkey,
+                    ..
+                }) => {
+                    if *recording_hotkey {
+                        if let Some(hk) = theme::record_key_event_as_hotkey(
+                            vk,
+                            mods.ctrl,
+                            mods.alt,
+                            mods.shift,
+                            mods.win,
+                        ) {
+                            *spotlight_hotkey = hk;
+                            *recording_hotkey = false;
+                        }
+                        return;
+                    }
                     if vk == VK_RETURN {
                         self.handle_hit_action(HitAction::InitialSetupDecision(true), win, mods, MouseButton::Left);
                     }
@@ -8974,6 +9067,16 @@ impl VelumApp {
                 return;
             }
             if vk == VK_ESCAPE {
+                match self.active_modal {
+                    Some(ActiveModal::Settings { ref mut recording_hotkey, .. })
+                    | Some(ActiveModal::InitialSetup { ref mut recording_hotkey, .. })
+                        if *recording_hotkey =>
+                    {
+                        *recording_hotkey = false;
+                        return;
+                    }
+                    _ => {}
+                }
                 self.inline_rename = None;
                 self.focus = FocusField::Pane(self.active_pane_idx);
                 return;
@@ -8990,6 +9093,16 @@ impl VelumApp {
                 return;
             }
             if vk == VK_ESCAPE {
+                match self.active_modal {
+                    Some(ActiveModal::Settings { ref mut recording_hotkey, .. })
+                    | Some(ActiveModal::InitialSetup { ref mut recording_hotkey, .. })
+                        if *recording_hotkey =>
+                    {
+                        *recording_hotkey = false;
+                        return;
+                    }
+                    _ => {}
+                }
                 self.handle_hit_action(HitAction::BatchRenameCancel, win, mods, MouseButton::Left);
                 return;
             }
@@ -9014,6 +9127,16 @@ impl VelumApp {
 
         if self.focus == FocusField::PathInput {
             if vk == VK_ESCAPE {
+                match self.active_modal {
+                    Some(ActiveModal::Settings { ref mut recording_hotkey, .. })
+                    | Some(ActiveModal::InitialSetup { ref mut recording_hotkey, .. })
+                        if *recording_hotkey =>
+                    {
+                        *recording_hotkey = false;
+                        return;
+                    }
+                    _ => {}
+                }
                 self.path_input.blur();
                 self.focus = FocusField::Pane(self.active_pane_idx);
                 return;
@@ -9044,6 +9167,16 @@ impl VelumApp {
 
         if self.focus == FocusField::SearchInput {
             if vk == VK_ESCAPE {
+                match self.active_modal {
+                    Some(ActiveModal::Settings { ref mut recording_hotkey, .. })
+                    | Some(ActiveModal::InitialSetup { ref mut recording_hotkey, .. })
+                        if *recording_hotkey =>
+                    {
+                        *recording_hotkey = false;
+                        return;
+                    }
+                    _ => {}
+                }
                 self.search_input.set_text("", false);
                 self.search_input.blur();
                 self.focus = FocusField::Pane(self.active_pane_idx);
@@ -9350,8 +9483,10 @@ impl VelumApp {
                         dest_input.on_char(ch, mods);
                     }
                 }
-                Some(ActiveModal::Settings { ref mut custom_hex_input, .. }) => {
-                    custom_hex_input.on_char(ch, mods);
+                Some(ActiveModal::Settings { ref mut custom_hex_input, recording_hotkey, .. }) => {
+                    if !recording_hotkey {
+                        custom_hex_input.on_char(ch, mods);
+                    }
                 }
                 Some(ActiveModal::Confirm { .. }) => {}
                 Some(ActiveModal::InitialSetup { .. }) => {}

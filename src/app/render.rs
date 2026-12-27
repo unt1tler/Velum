@@ -6253,6 +6253,57 @@ fn modal_card_colors(pal: &Palette) -> (Color, Color, Color, Color, Color) {
     }
 }
 
+fn draw_hotkey_recorder_pill(
+    app: &mut VelumApp,
+    gfx: &Renderer,
+    rect: Rect,
+    hotkey: &str,
+    recording: bool,
+    clip_y: Option<(f32, f32)>,
+    pal: &Palette,
+) {
+    let hov = modal_hovered(app, rect);
+    let press = modal_pressed(app, rect);
+    let fill = if recording {
+        pal.bg_selected
+    } else if press {
+        pal.bg_pressed
+    } else if hov {
+        pal.bg_hover
+    } else {
+        pal.bg_input
+    };
+    let stroke = if recording { pal.border_focus } else { pal.border_subtle };
+    gfx.fill_rounded_rect(rect, 5.5, fill);
+    gfx.stroke_rounded_rect(rect, 5.5, stroke, 1.0);
+    let lbl = if recording { "Press shortcut..." } else { hotkey };
+    gfx.draw_text(
+        lbl,
+        rect.inset(6.0, 0.0),
+        if recording { FontKey::Ui11 } else { FontKey::Mono11 },
+        if recording || hov { pal.text_primary } else { pal.text_body },
+        TextAlign::Center,
+    );
+    let hit_r = if let Some((hy0, hy1)) = clip_y {
+        if hy1 > hy0 {
+            Some(Rect::new(rect.x, hy0, rect.w, hy1 - hy0))
+        } else {
+            None
+        }
+    } else {
+        Some(rect)
+    };
+    if let Some(hr) = hit_r {
+        push_hit(
+            app,
+            hr,
+            HitAction::ToggleSpotlightHotkeyRecord,
+            CursorKind::Pointer,
+            Some("Click then press your shortcut"),
+        );
+    }
+}
+
 fn draw_modal_shell(
     app: &mut VelumApp,
     gfx: &Renderer,
@@ -6869,7 +6920,13 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 None,
             );
         }
-        ActiveModal::Settings { custom_hex_input, scroll_y, target_scroll_y, max_scroll } => {
+        ActiveModal::Settings {
+            custom_hex_input,
+            scroll_y,
+            target_scroll_y,
+            max_scroll,
+            recording_hotkey,
+        } => {
             use crate::theme::{IconSizePreset, IconStyle, RowDensity, SelectionAccent};
             let mw = 656.0f32.min(win.w - 32.0);
             let mh = 516.0f32.min(win.h - 32.0);
@@ -6878,7 +6935,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             gfx.draw_line(mr.x + 16.0, mr.y + 46.0, mr.x + mr.w - 16.0, mr.y + 46.0, pal.border_subtle, 1.0);
 
             let body_r = Rect::new(mr.x, mr.y + 48.0, mr.w, (mh - 102.0).max(80.0));
-            let content_h = 474.0_f32;
+            let content_h = 508.0_f32;
             let sc_max = (content_h - body_r.h).max(0.0);
             *max_scroll = sc_max;
             *scroll_y = (*scroll_y).clamp(0.0, sc_max);
@@ -7029,7 +7086,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 ("Open new tabs in dual pane", app.settings.open_tabs_in_dual_pane, HitAction::SettingsToggleOpenTabsDualPane),
                 ("'Open in new pane' menu", app.settings.ctx_open_in_new_pane, HitAction::SettingsToggleCtxOpenInNewPane),
                 ("Replace Win+E Explorer shortcut", app.settings.replace_win_e, HitAction::SettingsToggleReplaceWinE),
-                ("Global Spotlight (Alt+Space)", app.settings.spotlight_enabled, HitAction::SettingsToggleSpotlight),
+                ("Global Spotlight Launcher", app.settings.spotlight_enabled, HitAction::SettingsToggleSpotlight),
                 ("Start Spotlight on login", app.settings.spotlight_autostart, HitAction::SettingsToggleSpotlightAutostart),
             ];
             let mut ty = base_y + 26.0;
@@ -7056,6 +7113,27 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 }
                 ty += 33.0;
             }
+            let hk_row_r = Rect::new(rx_col, ty, right_w, 30.0);
+            gfx.draw_text(
+                "Spotlight keybind",
+                Rect::new(hk_row_r.x + 6.0, hk_row_r.y, 120.0, hk_row_r.h),
+                FontKey::Ui12,
+                pal.text_secondary,
+                TextAlign::Left,
+            );
+            let hk_label = app.settings.spotlight_hotkey.clone();
+            let hk_pill = Rect::new(hk_row_r.x + hk_row_r.w - 134.0, hk_row_r.y + 3.0, 128.0, 24.0);
+            let hk_hy0 = hk_pill.y.max(body_r.y);
+            let hk_hy1 = (hk_pill.y + hk_pill.h).min(body_r.y + body_r.h);
+            draw_hotkey_recorder_pill(
+                app,
+                gfx,
+                hk_pill,
+                &hk_label,
+                *recording_hotkey,
+                Some((hk_hy0, hk_hy1)),
+                pal,
+            );
             gfx.pop_clip();
             draw_scrollbar_interactive(app, gfx, body_r, content_h, sy_off, Some(ScrollTarget::SettingsModal), pal);
 
@@ -7095,51 +7173,67 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             win_e,
             spotlight,
             spotlight_autostart,
+            spotlight_hotkey,
+            recording_hotkey,
         } => {
-            let mw = 468.0f32.min(win.w - 32.0);
+            let mw = 476.0f32.min(win.w - 32.0);
             let mh = 258.0;
             let mr = draw_modal_shell(app, gfx, win, mw, mh, "Welcome to Velum", Some("Choose your system integrations"), pal);
 
-            let opts = [
-                (
-                    "Replace Windows File Explorer (Win + E)",
-                    *win_e,
-                    HitAction::InitialSetupToggleWinE,
-                ),
-                (
-                    "Enable Global Spotlight Launcher (Alt + Space)",
-                    *spotlight,
-                    HitAction::InitialSetupToggleSpotlight,
-                ),
-                (
-                    "Start Spotlight automatically on Windows login",
-                    *spotlight_autostart,
-                    HitAction::InitialSetupToggleSpotlightAutostart,
-                ),
-            ];
-            let mut ry = mr.y + 68.0;
-            for (label, enabled, action) in opts {
-                let row_r = Rect::new(mr.x + 16.0, ry, mw - 32.0, 32.0);
-                let hov = modal_hovered(app, row_r);
-                let press = modal_pressed(app, row_r);
-                if let Some(bg) = interactive_bg(hov, press, false, false, pal) {
-                    gfx.fill_rounded_rect(row_r, 6.0, bg);
-                }
-                let cb_r = Rect::new(row_r.x + 6.0, row_r.y + 9.0, 14.0, 14.0);
-                draw_ui_checkbox(gfx, cb_r, enabled, hov || press, pal);
-                gfx.draw_text(
-                    label,
-                    Rect::new(row_r.x + 28.0, row_r.y, row_r.w - 34.0, row_r.h),
-                    FontKey::Ui125,
-                    if hov || press || enabled { pal.text_primary } else { pal.text_body },
-                    TextAlign::Left,
-                );
-                push_hit(app, row_r, action, CursorKind::Pointer, None);
-                ry += 36.0;
+            let win_e_r = Rect::new(mr.x + 16.0, mr.y + 68.0, mw - 32.0, 32.0);
+            let we_hov = modal_hovered(app, win_e_r);
+            let we_press = modal_pressed(app, win_e_r);
+            if let Some(bg) = interactive_bg(we_hov, we_press, false, false, pal) {
+                gfx.fill_rounded_rect(win_e_r, 6.0, bg);
             }
+            draw_ui_checkbox(gfx, Rect::new(win_e_r.x + 6.0, win_e_r.y + 9.0, 14.0, 14.0), *win_e, we_hov || we_press, pal);
+            gfx.draw_text(
+                "Replace Windows File Explorer (Win + E)",
+                Rect::new(win_e_r.x + 28.0, win_e_r.y, win_e_r.w - 34.0, win_e_r.h),
+                FontKey::Ui125,
+                if we_hov || we_press || *win_e { pal.text_primary } else { pal.text_body },
+                TextAlign::Left,
+            );
+            push_hit(app, win_e_r, HitAction::InitialSetupToggleWinE, CursorKind::Pointer, None);
+
+            let sp_row_r = Rect::new(mr.x + 16.0, mr.y + 104.0, mw - 32.0, 32.0);
+            let sp_check_r = Rect::new(sp_row_r.x, sp_row_r.y, sp_row_r.w - 134.0, sp_row_r.h);
+            let sp_hov = modal_hovered(app, sp_check_r);
+            let sp_press = modal_pressed(app, sp_check_r);
+            if let Some(bg) = interactive_bg(sp_hov, sp_press, false, false, pal) {
+                gfx.fill_rounded_rect(sp_check_r, 6.0, bg);
+            }
+            draw_ui_checkbox(gfx, Rect::new(sp_row_r.x + 6.0, sp_row_r.y + 9.0, 14.0, 14.0), *spotlight, sp_hov || sp_press, pal);
+            gfx.draw_text(
+                "Enable Global Spotlight Launcher",
+                Rect::new(sp_row_r.x + 28.0, sp_row_r.y, sp_check_r.w - 32.0, sp_row_r.h),
+                FontKey::Ui125,
+                if sp_hov || sp_press || *spotlight { pal.text_primary } else { pal.text_body },
+                TextAlign::Left,
+            );
+            push_hit(app, sp_check_r, HitAction::InitialSetupToggleSpotlight, CursorKind::Pointer, None);
+
+            let hk_pill = Rect::new(sp_row_r.x + sp_row_r.w - 128.0, sp_row_r.y + 4.0, 124.0, 24.0);
+            draw_hotkey_recorder_pill(app, gfx, hk_pill, spotlight_hotkey, *recording_hotkey, None, pal);
+
+            let auto_r = Rect::new(mr.x + 16.0, mr.y + 140.0, mw - 32.0, 32.0);
+            let auto_hov = modal_hovered(app, auto_r);
+            let auto_press = modal_pressed(app, auto_r);
+            if let Some(bg) = interactive_bg(auto_hov, auto_press, false, false, pal) {
+                gfx.fill_rounded_rect(auto_r, 6.0, bg);
+            }
+            draw_ui_checkbox(gfx, Rect::new(auto_r.x + 6.0, auto_r.y + 9.0, 14.0, 14.0), *spotlight_autostart, auto_hov || auto_press, pal);
+            gfx.draw_text(
+                "Start Spotlight automatically on Windows login",
+                Rect::new(auto_r.x + 28.0, auto_r.y, auto_r.w - 34.0, auto_r.h),
+                FontKey::Ui125,
+                if auto_hov || auto_press || *spotlight_autostart { pal.text_primary } else { pal.text_body },
+                TextAlign::Left,
+            );
+            push_hit(app, auto_r, HitAction::InitialSetupToggleSpotlightAutostart, CursorKind::Pointer, None);
 
             gfx.draw_text(
-                "You can change any of these anytime in Settings.",
+                "Click the shortcut pill to customize keybind. Changeable anytime in Settings.",
                 Rect::new(mr.x + 20.0, mr.y + 180.0, mw - 40.0, 16.0),
                 FontKey::Ui115,
                 pal.text_muted,

@@ -40,13 +40,13 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus,
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_MENU,
+    GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_MENU,
     VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     DragFinish, DragQueryFileW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, CS_DBLCLKS, DefWindowProcW, DestroyMenu,
@@ -78,6 +78,7 @@ pub const WM_VELUM_WAKE: u32 = WM_APP + 1;
 const WM_VELUM_OLE_DRAG: u32 = WM_APP + 2;
 const WM_VELUM_SPOTLIGHT_SHOW: u32 = WM_APP + 3;
 const WM_VELUM_TRAY_ICON: u32 = WM_APP + 4;
+const WM_VELUM_SPOTLIGHT_RELOAD_HOTKEY: u32 = WM_APP + 5;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ANIM_ID: usize = 1;
 const HOTKEY_SPOTLIGHT_ID: i32 = 1;
@@ -104,6 +105,7 @@ pub struct Modifiers {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+    pub win: bool,
 }
 
 impl Modifiers {
@@ -113,6 +115,8 @@ impl Modifiers {
                 ctrl: (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0,
                 shift: (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0,
                 alt: (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0,
+                win: (GetKeyState(0x5B) as u16 & 0x8000) != 0
+                    || (GetKeyState(0x5C) as u16 & 0x8000) != 0,
             }
         }
     }
@@ -664,7 +668,7 @@ fn run_window<H: WindowHandler + 'static>(
             let _ = RegisterDragDrop(hwnd, &dt);
             Some(dt)
         } else {
-            let _ = RegisterHotKey(Some(hwnd), HOTKEY_SPOTLIGHT_ID, MOD_ALT | MOD_NOREPEAT, 0x20);
+            register_configured_spotlight_hotkey(hwnd);
             let _ = AddClipboardFormatListener(hwnd);
             add_tray_icon(hwnd, icon_sm);
             None
@@ -810,6 +814,7 @@ impl<H> WindowDropCallback<H> {
             ctrl: (flags & 8) != 0,
             shift: (flags & 4) != 0,
             alt: (flags & 32) != 0,
+            win: false,
         }
     }
 }
@@ -1136,6 +1141,14 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 sync_anim_timer(state);
                 return LRESULT(0);
             }
+            WM_VELUM_SPOTLIGHT_RELOAD_HOTKEY => {
+                if state.is_spotlight {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SPOTLIGHT_ID);
+                    let lbl = register_configured_spotlight_hotkey(hwnd);
+                    update_tray_tooltip(hwnd, &lbl);
+                }
+                return LRESULT(0);
+            }
             WM_HOTKEY => {
                 if wparam.0 as i32 == HOTKEY_SPOTLIGHT_ID {
                     state.handler.on_event(&win, PlatformEvent::SpotlightToggle);
@@ -1164,7 +1177,9 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     sync_anim_timer(state);
                 } else if mouse_msg == WM_RBUTTONUP {
                     if let Ok(menu) = CreatePopupMenu() {
-                        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open Spotlight (Alt+Space)"));
+                        let hk = crate::theme::AppSettings::load().spotlight_hotkey;
+                        let open_lbl = to_wide_null(&format!("Open Spotlight ({hk})"));
+                        let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(open_lbl.as_ptr()));
                         let _ = AppendMenuW(menu, MF_STRING, 2, w!("Open Velum Explorer"));
                         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                         let _ = AppendMenuW(menu, MF_STRING, 3, w!("Quit Spotlight"));
@@ -1556,21 +1571,68 @@ pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
     }
 }
 
-unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON) {
+fn tray_icon_tip_data(hwnd: HWND, hicon: Option<HICON>, hotkey: &str) -> NOTIFYICONDATAW {
+    let mut u_flags = NIF_MESSAGE | NIF_TIP;
+    if hicon.is_some() {
+        u_flags |= NIF_ICON;
+    }
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uFlags: u_flags,
         uCallbackMessage: WM_VELUM_TRAY_ICON,
-        hIcon: hicon,
+        hIcon: hicon.unwrap_or_default(),
         ..Default::default()
     };
-    let tip = to_wide_null("Velum Spotlight (Alt+Space)");
+    let tip = to_wide_null(&format!("Velum Spotlight ({hotkey})"));
     let len = tip.len().min(nid.szTip.len());
     nid.szTip[..len].copy_from_slice(&tip[..len]);
+    nid
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON) {
+    let hk = crate::theme::AppSettings::load().spotlight_hotkey;
+    let nid = tray_icon_tip_data(hwnd, Some(hicon), &hk);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+unsafe fn update_tray_tooltip(hwnd: HWND, hotkey: &str) {
+    let nid = tray_icon_tip_data(hwnd, None, hotkey);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+unsafe fn register_configured_spotlight_hotkey(hwnd: HWND) -> String {
+    let settings = crate::theme::AppSettings::load();
+    let (mods_bits, vk, label) = crate::theme::parse_spotlight_hotkey(&settings.spotlight_hotkey)
+        .unwrap_or((0x0001, 0x20, "Alt+Space".into()));
+    unsafe {
+        let _ = RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_SPOTLIGHT_ID,
+            HOT_KEY_MODIFIERS(mods_bits) | MOD_NOREPEAT,
+            vk,
+        );
+    }
+    label
+}
+
+pub fn reload_spotlight_hotkey() {
+    unsafe {
+        if let Ok(existing) = FindWindowW(w!("VelumSpotlightWindowClass"), None) {
+            if !existing.is_invalid() {
+                let _ = PostMessageW(
+                    Some(existing),
+                    WM_VELUM_SPOTLIGHT_RELOAD_HOTKEY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
     }
 }
 

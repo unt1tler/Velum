@@ -378,6 +378,7 @@ pub struct AppSettings {
     pub replace_win_e: bool,
     pub spotlight_enabled: bool,
     pub spotlight_autostart: bool,
+    pub spotlight_hotkey: String,
     pub setup_prompted: bool,
     pub hidden_qa_paths: Vec<std::path::PathBuf>,
     pub pinned_qa_paths: Vec<std::path::PathBuf>,
@@ -407,6 +408,7 @@ impl Default for AppSettings {
             replace_win_e: false,
             spotlight_enabled: false,
             spotlight_autostart: false,
+            spotlight_hotkey: "Alt+Space".into(),
             setup_prompted: false,
             hidden_qa_paths: Vec::new(),
             pinned_qa_paths: Vec::new(),
@@ -470,6 +472,11 @@ impl AppSettings {
                     "replace_win_e" => s.replace_win_e = val == "1",
                     "spotlight_enabled" => s.spotlight_enabled = val != "0",
                     "spotlight_autostart" => s.spotlight_autostart = val == "1",
+                    "spotlight_hotkey" => {
+                        if let Some((_, _, canonical)) = parse_spotlight_hotkey(val) {
+                            s.spotlight_hotkey = canonical;
+                        }
+                    }
                     "setup_prompted" => s.setup_prompted = val == "1",
                     "hidden_qa_path" => push_unique_path(&mut s.hidden_qa_paths, raw_val),
                     "pinned_qa_path" => push_unique_path(&mut s.pinned_qa_paths, raw_val),
@@ -508,6 +515,7 @@ impl AppSettings {
         let _ = writeln!(body, "replace_win_e={}", u8::from(self.replace_win_e));
         let _ = writeln!(body, "spotlight_enabled={}", u8::from(self.spotlight_enabled));
         let _ = writeln!(body, "spotlight_autostart={}", u8::from(self.spotlight_autostart));
+        let _ = writeln!(body, "spotlight_hotkey={}", self.spotlight_hotkey);
         let _ = writeln!(body, "setup_prompted={}", u8::from(self.setup_prompted));
         let write_sanitized = |out: &mut String, key: &str, val: &str| {
             let _ = write!(out, "{key}=");
@@ -637,6 +645,163 @@ pub mod icons {
     pub const MOON: &str = "\u{E708}";
 }
 
+pub fn parse_spotlight_hotkey(spec: &str) -> Option<(u32, u32, String)> {
+    let mut mods: u32 = 0;
+    let mut key_vk: Option<(u32, String)> = None;
+
+    for raw_tok in spec.split('+') {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let low = tok.to_ascii_lowercase();
+        match low.as_str() {
+            "ctrl" | "control" => mods |= 0x0002,
+            "alt" | "menu" => mods |= 0x0001,
+            "shift" => mods |= 0x0004,
+            "win" | "super" | "meta" => mods |= 0x0008,
+            _ => {
+                key_vk = parse_key_token(&low);
+            }
+        }
+    }
+
+    let (vk, key_lbl) = key_vk?;
+    let is_fn = (0x70..=0x7B).contains(&vk);
+    if mods == 0 && !is_fn {
+        return None;
+    }
+
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    if (mods & 0x0002) != 0 {
+        parts.push("Ctrl");
+    }
+    if (mods & 0x0001) != 0 {
+        parts.push("Alt");
+    }
+    if (mods & 0x0004) != 0 {
+        parts.push("Shift");
+    }
+    if (mods & 0x0008) != 0 {
+        parts.push("Win");
+    }
+    let mut canonical = parts.join("+");
+    if !canonical.is_empty() {
+        canonical.push('+');
+    }
+    canonical.push_str(&key_lbl);
+    Some((mods, vk, canonical))
+}
+
+fn parse_key_token(low: &str) -> Option<(u32, String)> {
+    if low.len() == 1 {
+        let b = low.as_bytes()[0];
+        if b.is_ascii_lowercase() {
+            let up = (b as char).to_ascii_uppercase();
+            return Some((up as u32, up.to_string()));
+        }
+        if b.is_ascii_digit() {
+            return Some((b as u32, (b as char).to_string()));
+        }
+    }
+    if let Some(rest) = low.strip_prefix('f') {
+        if let Ok(n) = rest.parse::<u32>() {
+            if (1..=12).contains(&n) {
+                return Some((0x6F + n, format!("F{n}")));
+            }
+        }
+    }
+    match low {
+        "space" | "spacebar" => Some((0x20, "Space".into())),
+        "tab" => Some((0x09, "Tab".into())),
+        "enter" | "return" => Some((0x0D, "Enter".into())),
+        "backspace" | "back" => Some((0x08, "Backspace".into())),
+        "ins" | "insert" => Some((0x2D, "Insert".into())),
+        "del" | "delete" => Some((0x2E, "Delete".into())),
+        "home" => Some((0x24, "Home".into())),
+        "end" => Some((0x23, "End".into())),
+        "pgup" | "pageup" => Some((0x21, "PageUp".into())),
+        "pgdn" | "pagedown" => Some((0x22, "PageDown".into())),
+        "`" | "grave" | "tilde" | "oem3" => Some((0xC0, "`".into())),
+        "-" | "minus" => Some((0xBD, "-".into())),
+        "=" | "equal" | "plus" => Some((0xBB, "=".into())),
+        "[" | "lbracket" => Some((0xDB, "[".into())),
+        "]" | "rbracket" => Some((0xDD, "]".into())),
+        "\\" | "backslash" => Some((0xDC, "\\".into())),
+        ";" | "semicolon" => Some((0xBA, ";".into())),
+        "'" | "quote" => Some((0xDE, "'".into())),
+        "," | "comma" => Some((0xBC, ",".into())),
+        "." | "period" => Some((0xBE, ".".into())),
+        "/" | "slash" => Some((0xBF, "/".into())),
+        "up" => Some((0x26, "Up".into())),
+        "down" => Some((0x28, "Down".into())),
+        "left" => Some((0x25, "Left".into())),
+        "right" => Some((0x27, "Right".into())),
+        _ => None,
+    }
+}
+
+pub fn vk_to_key_label(vk: u16) -> Option<String> {
+    match vk {
+        0x10 | 0xA0 | 0xA1 | 0x11 | 0xA2 | 0xA3 | 0x12 | 0xA4 | 0xA5 | 0x5B | 0x5C | 0x1B => None,
+        0x20 => Some("Space".into()),
+        0x09 => Some("Tab".into()),
+        0x0D => Some("Enter".into()),
+        0x08 => Some("Backspace".into()),
+        0x2D => Some("Insert".into()),
+        0x2E => Some("Delete".into()),
+        0x24 => Some("Home".into()),
+        0x23 => Some("End".into()),
+        0x21 => Some("PageUp".into()),
+        0x22 => Some("PageDown".into()),
+        0x25 => Some("Left".into()),
+        0x26 => Some("Up".into()),
+        0x27 => Some("Right".into()),
+        0x28 => Some("Down".into()),
+        0x70..=0x7B => Some(format!("F{}", vk - 0x6F)),
+        0x30..=0x39 | 0x41..=0x5A => Some(((vk as u8) as char).to_string()),
+        0xC0 => Some("`".into()),
+        0xBD => Some("-".into()),
+        0xBB => Some("=".into()),
+        0xDB => Some("[".into()),
+        0xDD => Some("]".into()),
+        0xDC => Some("\\".into()),
+        0xBA => Some(";".into()),
+        0xDE => Some("'".into()),
+        0xBC => Some(",".into()),
+        0xBE => Some(".".into()),
+        0xBF => Some("/".into()),
+        _ => None,
+    }
+}
+
+pub fn record_key_event_as_hotkey(vk: u16, ctrl: bool, alt: bool, shift: bool, win_key: bool) -> Option<String> {
+    let key_lbl = vk_to_key_label(vk)?;
+    let is_fn = (0x70..=0x7B).contains(&vk);
+    if !ctrl && !alt && !shift && !win_key && !is_fn {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if win_key {
+        parts.push("Win");
+    }
+    let mut out = parts.join("+");
+    if !out.is_empty() {
+        out.push('+');
+    }
+    out.push_str(&key_lbl);
+    parse_spotlight_hotkey(&out).map(|(_, _, c)| c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,5 +820,23 @@ mod tests {
         let dark = Palette::dark_mica();
         let custom = dark.with_selection_accent(SelectionAccent::Custom(255, 255, 255));
         assert!(custom.bg_selected.r > 0.9 && custom.bg_selected.a > 0.05);
+    }
+
+    #[test]
+    fn parses_and_records_spotlight_hotkeys() {
+        assert_eq!(
+            parse_spotlight_hotkey("ctrl + alt + space"),
+            Some((0x0003, 0x20, "Ctrl+Alt+Space".into()))
+        );
+        assert_eq!(
+            parse_spotlight_hotkey("Alt+Space"),
+            Some((0x0001, 0x20, "Alt+Space".into()))
+        );
+        assert_eq!(parse_spotlight_hotkey("space"), None);
+        assert_eq!(
+            record_key_event_as_hotkey(0x4B, true, false, true, false),
+            Some("Ctrl+Shift+K".into())
+        );
+        assert_eq!(record_key_event_as_hotkey(0x11, true, false, false, false), None);
     }
 }

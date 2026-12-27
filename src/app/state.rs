@@ -580,6 +580,7 @@ pub enum ActiveModal {
         scroll_y: f32,
         target_scroll_y: f32,
         max_scroll: f32,
+        recording_hotkey: bool,
     },
     Confirm {
         title: String,
@@ -592,6 +593,8 @@ pub enum ActiveModal {
         win_e: bool,
         spotlight: bool,
         spotlight_autostart: bool,
+        spotlight_hotkey: String,
+        recording_hotkey: bool,
     },
 }
 
@@ -749,6 +752,7 @@ pub enum HitAction {
     SettingsToggleReplaceWinE,
     SettingsToggleSpotlight,
     SettingsToggleSpotlightAutostart,
+    ToggleSpotlightHotkeyRecord,
     SettingsApplyCustomHex,
     InitialSetupToggleWinE,
     InitialSetupToggleSpotlight,
