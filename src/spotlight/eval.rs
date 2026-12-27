@@ -860,7 +860,7 @@ fn resolve_timezone(token: &str, utc_secs: u64) -> Option<(String, &'static str,
         "dubai" | "uae" | "abu dhabi" | "abudhabi" | "sharjah" => ("Dubai", "GST", 4 * 60),
         "gst" => ("Dubai (GST)", "GST", 4 * 60),
         "muscat" | "oman" => ("Muscat", "GST", 4 * 60),
-        "riyadh" | "saudi" | "jeddah" => ("Riyadh", "AST", 3 * 60),
+        "riyadh" | "saudi" | "saudi arabia" | "jeddah" | "ksa" => ("Riyadh", "AST", 3 * 60),
         "doha" | "qatar" => ("Doha", "AST", 3 * 60),
         "kuwait" => ("Kuwait", "AST", 3 * 60),
         "bahrain" | "manama" => ("Bahrain", "AST", 3 * 60),
@@ -871,7 +871,7 @@ fn resolve_timezone(token: &str, utc_secs: u64) -> Option<(String, &'static str,
         "kathmandu" | "nepal" | "npt" => ("Kathmandu", "NPT", 5 * 60 + 45),
         "karachi" | "lahore" | "islamabad" | "pakistan" | "pkt" => ("Karachi", "PKT", 5 * 60),
         "dhaka" | "bangladesh" | "bdt" => ("Dhaka", "BDT", 6 * 60),
-        "bangkok" | "thailand" | "vietnam" | "hanoi" | "jakarta" | "ict" => ("Bangkok", "ICT", 7 * 60),
+        "bangkok" | "thailand" | "vietnam" | "hanoi" | "jakarta" | "indonesia" | "ict" => ("Bangkok", "ICT", 7 * 60),
         "singapore" | "sgt" => ("Singapore", "SGT", 8 * 60),
         "kuala lumpur" | "malaysia" | "myt" => ("Kuala Lumpur", "MYT", 8 * 60),
         "hong kong" | "hongkong" | "hkt" => ("Hong Kong", "HKT", 8 * 60),
@@ -880,7 +880,7 @@ fn resolve_timezone(token: &str, utc_secs: u64) -> Option<(String, &'static str,
         "manila" | "philippines" | "pht" => ("Manila", "PHT", 8 * 60),
         "tokyo" | "japan" | "osaka" | "jst" => ("Tokyo", "JST", 9 * 60),
         "seoul" | "korea" | "south korea" | "kst" => ("Seoul", "KST", 9 * 60),
-        "sydney" | "melbourne" | "brisbane" => {
+        "sydney" | "melbourne" | "australia" | "brisbane" => {
             if au_dst && low != "brisbane" {
                 ("Sydney", "AEDT", 11 * 60)
             } else {
@@ -894,25 +894,33 @@ fn resolve_timezone(token: &str, utc_secs: u64) -> Option<(String, &'static str,
         }
         "nzst" => ("Auckland (NZST)", "NZST", 12 * 60),
         "nzdt" => ("Auckland (NZDT)", "NZDT", 13 * 60),
-        "london" | "uk" | "england" | "dublin" | "ireland" | "lisbon" => {
+        "london" | "uk" | "england" | "britain" | "great britain" | "dublin" | "ireland" | "lisbon" => {
             if eu_dst { ("London", "BST", 60) } else { ("London", "GMT", 0) }
         }
         "bst" => ("London (BST)", "BST", 60),
-        "paris" | "berlin" | "frankfurt" | "munich" | "amsterdam" | "rome" | "madrid"
-        | "barcelona" | "zurich" | "vienna" | "brussels" | "prague" | "warsaw" | "stockholm" => {
+        "paris" | "france" | "berlin" | "germany" | "frankfurt" | "munich" | "amsterdam"
+        | "netherlands" | "rome" | "italy" | "madrid" | "spain" | "barcelona" | "zurich"
+        | "switzerland" | "vienna" | "austria" | "brussels" | "belgium" | "prague" | "warsaw"
+        | "poland" | "stockholm" | "sweden" | "norway" | "denmark" => {
             if eu_dst { ("Central Europe", "CEST", 2 * 60) } else { ("Central Europe", "CET", 60) }
         }
         "cet" => ("Central Europe (CET)", "CET", 60),
         "cest" => ("Central Europe (CEST)", "CEST", 2 * 60),
-        "athens" | "bucharest" | "helsinki" | "kyiv" => {
+        "athens" | "greece" | "bucharest" | "helsinki" | "finland" | "kyiv" | "ukraine" => {
             if eu_dst { ("Eastern Europe", "EEST", 3 * 60) } else { ("Eastern Europe", "EET", 2 * 60) }
         }
         "eet" => ("Eastern Europe (EET)", "EET", 2 * 60),
         "eest" => ("Eastern Europe (EEST)", "EEST", 3 * 60),
         "istanbul" | "turkey" | "trt" => ("Istanbul", "TRT", 3 * 60),
-        "moscow" | "msk" => ("Moscow", "MSK", 3 * 60),
+        "moscow" | "russia" | "msk" => ("Moscow", "MSK", 3 * 60),
         "cairo" | "egypt" => ("Cairo", "EET", 2 * 60),
         "johannesburg" | "south africa" | "sast" => ("Johannesburg", "SAST", 2 * 60),
+        "usa" | "us" | "america" | "united states" => {
+            if us_dst { ("USA (ET)", "EDT", -4 * 60) } else { ("USA (ET)", "EST", -5 * 60) }
+        }
+        "canada" => {
+            if us_dst { ("Canada (ET)", "EDT", -4 * 60) } else { ("Canada (ET)", "EST", -5 * 60) }
+        }
         "new york" | "nyc" | "boston" | "miami" | "atlanta" | "washington" | "dc" | "toronto" | "et" => {
             if us_dst { ("New York", "EDT", -4 * 60) } else { ("New York", "EST", -5 * 60) }
         }
@@ -1072,13 +1080,21 @@ fn try_world_time_at(raw: &str, utc_secs: u64) -> Option<EvalMatch> {
     let (h, m, from_name, from_abbr, from_off) = if let Some((hh, mm)) = parse_clock_time(lhs) {
         let local_off = local_tz_offset_mins(utc_secs);
         (hh, mm, "Local".to_string(), "Local", local_off)
-    } else if let Some((time_part, zone_part)) = lhs.rsplit_once(|c: char| c.is_whitespace()) {
-        if let Some((hh, mm)) = parse_clock_time(time_part) {
-            let (fnm, fab, foff) = resolve_timezone(zone_part, utc_secs)?;
-            (hh, mm, fnm, fab, foff)
+    } else if let Some((tok1, rest1)) = lhs.split_once(|c: char| c.is_whitespace()) {
+        let rest1 = rest1.trim_start();
+        let (hh, mm, zone_part) = if let Some((hh, mm)) = parse_clock_time(tok1) {
+            (hh, mm, rest1)
+        } else if let Some((tok2, rest2)) = rest1.split_once(|c: char| c.is_whitespace()) {
+            let combined = format!("{tok1} {tok2}");
+            let Some((hh, mm)) = parse_clock_time(&combined) else {
+                return None;
+            };
+            (hh, mm, rest2.trim_start())
         } else {
             return None;
-        }
+        };
+        let (fnm, fab, foff) = resolve_timezone(zone_part, utc_secs)?;
+        (hh, mm, fnm, fab, foff)
     } else {
         return None;
     };
@@ -1531,6 +1547,12 @@ mod tests {
 
         let t4 = try_world_time_at("14:00 utc in pst", fixed_utc).expect("24h utc to pst");
         assert_eq!(t4.title, "6:00 AM PST");
+
+        let t5 = try_world_time_at("9pm usa in dubai", fixed_utc).expect("9pm usa in dubai");
+        assert_eq!(t5.title, "6:00 AM GST (next day)");
+
+        let t6 = try_world_time_at("9 pm new york in dubai", fixed_utc).expect("9 pm new york in dubai");
+        assert_eq!(t6.title, "6:00 AM GST (next day)");
 
         assert!(try_world_time_at("time in my folder", fixed_utc).is_none());
         assert!(try_world_time_at("report in dubai", fixed_utc).is_none());
