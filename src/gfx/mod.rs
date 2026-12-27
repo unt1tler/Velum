@@ -367,9 +367,7 @@ impl Renderer {
                 .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(flags as i32))
                 .is_ok()
             {
-                if bind_swapchain_target(&self.swapchain, &self.d2d_ctx, dpi).is_ok() {
-                    let _ = self.dcomp_device.Commit();
-                } else {
+                if bind_swapchain_target(&self.swapchain, &self.d2d_ctx, dpi).is_err() {
                     self.recreate();
                 }
             } else {

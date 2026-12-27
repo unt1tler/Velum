@@ -717,7 +717,7 @@ impl SpotlightApp {
         let (w, h) = self.target_window_size();
         self.visible_size = (w, h);
         win.show_spotlight_centered(w, h);
-        win.request_paint();
+        self.render(win);
     }
 
     fn hide_bar(&mut self, win: &Window) {
@@ -726,6 +726,11 @@ impl SpotlightApp {
         self.dispatched_file_query.clear();
         self.cached_file_query.clear();
         self.cached_file_hits.clear();
+        self.input.set_text("", false);
+        self.results.clear();
+        self.selected_idx = 0;
+        self.scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
         self.scroll_active_at = None;
         self.show_preview = false;
         self.preview_anim = 0.0;
@@ -734,6 +739,12 @@ impl SpotlightApp {
         self.shell_output = None;
         self.actions_menu = None;
         win.hide_window();
+        let idle_w = BASE_W + SHELL_PAD * 2.0;
+        let idle_h = HEADER_H + SHELL_PAD * 2.0;
+        if (self.visible_size.0 - idle_w).abs() > 0.5 || (self.visible_size.1 - idle_h).abs() > 0.5 {
+            self.visible_size = (idle_w, idle_h);
+            win.resize_spotlight(idle_w, idle_h);
+        }
     }
 
     fn rebuild_results(&mut self, win: &Window) {
@@ -749,6 +760,9 @@ impl SpotlightApp {
             self.selected_idx = 0;
             self.scroll_y = 0.0;
             self.target_scroll_y = 0.0;
+            self.show_preview = false;
+            self.preview_anim = 0.0;
+            self.preview_target = 0.0;
             self.preview_cache = None;
             self.sync_window_size(win);
             return;
@@ -2185,17 +2199,24 @@ impl WindowHandler for SpotlightApp {
 
         match event {
             PlatformEvent::Resize { width, height, dpi } => {
+                self.visible_size = win.client_size_dip();
                 if let Some(ref mut gfx) = self.gfx {
                     gfx.resize(width, height, dpi);
                 }
-                win.request_paint();
+                if width > 0 && height > 0 {
+                    self.render(win);
+                }
             }
             PlatformEvent::DpiChanged { dpi } => {
+                self.visible_size = win.client_size_dip();
                 if let Some(ref mut gfx) = self.gfx {
                     let (cw, ch) = win.client_size_px();
                     gfx.resize(cw, ch, dpi);
                 }
-                win.request_paint();
+                let (cw, ch) = win.client_size_px();
+                if cw > 0 && ch > 0 {
+                    self.render(win);
+                }
             }
             PlatformEvent::SystemThemeChanged { .. } => {
                 self.refresh_theme(win);
