@@ -38,7 +38,8 @@ use eval::{
 };
 
 const BASE_W: f32 = 600.0;
-const PREVIEW_W: f32 = 860.0;
+const PREVIEW_PANEL_W: f32 = 280.0;
+const PREVIEW_W: f32 = BASE_W + PREVIEW_PANEL_W;
 const SHELL_PAD: f32 = 0.0;
 const SHELL_RADIUS: f32 = 16.0;
 const PANEL_RADIUS: f32 = 12.0;
@@ -609,11 +610,8 @@ impl SpotlightApp {
         self.show_preview || self.preview_anim > 0.005
     }
 
-    fn target_window_size(&self) -> (f32, f32) {
-        let has_rows = !self.results.is_empty();
-        let expanded = has_rows && self.is_preview_layout_open();
-        let inner_w = if expanded { PREVIEW_W } else { BASE_W };
-        let inner_h = if !has_rows {
+    fn body_raw_height(&self) -> f32 {
+        if self.results.is_empty() {
             if self.input.text.trim().is_empty() {
                 HEADER_H
             } else {
@@ -622,9 +620,27 @@ impl SpotlightApp {
         } else {
             let layout = build_spotlight_layout(&self.results);
             let body_h = (layout.total_h + 8.0).min(MAX_BODY_H);
-            let raw = HEADER_H + body_h + FOOTER_H;
-            if expanded { raw.max(356.0) } else { raw }
-        };
+            HEADER_H + body_h + FOOTER_H
+        }
+    }
+
+    fn current_shell_rect(&self, cw: f32, ch: f32) -> Rect {
+        let has_rows = !self.results.is_empty();
+        let t = if has_rows { ease_out_cubic(self.preview_anim) } else { 0.0 };
+        let raw_h = self.body_raw_height();
+        let card_w = (BASE_W + PREVIEW_PANEL_W * t).min((cw - SHELL_PAD * 2.0).max(80.0));
+        let open_h = if has_rows { raw_h.max(356.0) } else { raw_h };
+        let card_h = (raw_h + (open_h - raw_h) * t).min((ch - SHELL_PAD * 2.0).max(HEADER_H));
+        let ox = ((cw - card_w) * 0.5).max(SHELL_PAD);
+        Rect::new(ox, SHELL_PAD, card_w, card_h)
+    }
+
+    fn target_window_size(&self) -> (f32, f32) {
+        let has_rows = !self.results.is_empty();
+        let expanded = has_rows && self.is_preview_layout_open();
+        let inner_w = if expanded { PREVIEW_W } else { BASE_W };
+        let raw = self.body_raw_height();
+        let inner_h = if expanded { raw.max(356.0) } else { raw };
         (inner_w + SHELL_PAD * 2.0, inner_h + SHELL_PAD * 2.0)
     }
 
@@ -639,7 +655,8 @@ impl SpotlightApp {
     }
 
     fn body_view_height(&self) -> f32 {
-        (self.visible_size.1 - SHELL_PAD * 2.0 - HEADER_H - FOOTER_H - 8.0).max(24.0)
+        let shell_h = self.current_shell_rect(self.visible_size.0, self.visible_size.1).h;
+        (shell_h - HEADER_H - FOOTER_H - 8.0).max(24.0)
     }
 
     fn ensure_selected_visible(&mut self) {
@@ -1620,12 +1637,7 @@ impl SpotlightApp {
         let _ = self.native_dwm_border;
 
         gfx.begin_draw(theme::TRANSPARENT);
-        let shell_r = Rect::new(
-            SHELL_PAD,
-            SHELL_PAD,
-            (cw - SHELL_PAD * 2.0).max(80.0),
-            (ch - SHELL_PAD * 2.0).max(HEADER_H),
-        );
+        let shell_r = self.current_shell_rect(cw, ch);
         gfx.fill_rounded_rect(shell_r, SHELL_RADIUS, card_bg);
         gfx.stroke_rounded_rect(shell_r.inset(0.5, 0.5), SHELL_RADIUS, border_col, 1.0);
 
@@ -1682,11 +1694,7 @@ impl SpotlightApp {
 
         let preview_t = ease_out_cubic(self.preview_anim);
         let list_x = panel_r.x;
-        let list_w = if has_rows && self.is_preview_layout_open() {
-            (panel_r.w - 300.0).max(290.0)
-        } else {
-            panel_r.w
-        };
+        let list_w = (BASE_W - CARD_PAD_X * 2.0).min(panel_r.w).max(240.0);
         let list_top = panel_r.y + 4.0;
         let list_bottom = (panel_r.y + panel_r.h - 4.0).max(list_top);
         let view_h = (list_bottom - list_top).max(1.0);
@@ -1886,7 +1894,7 @@ impl SpotlightApp {
                 }
             }
 
-            if self.is_preview_layout_open() && preview_t > 0.01 {
+            if preview_t > 0.02 && (panel_r.x + panel_r.w) > (list_x + list_w + 4.0) {
                 let px = list_x + list_w;
                 let pw = ((panel_r.x + panel_r.w) - px).max(1.0);
                 let pr = Rect::new(px + 1.0, panel_r.y + 4.0, (pw - 2.0).max(1.0), (panel_r.h - 8.0).max(20.0));
@@ -1899,8 +1907,7 @@ impl SpotlightApp {
                     1.0,
                 );
                 gfx.push_clip(pr);
-                let slide_x = (1.0 - preview_t) * 14.0;
-                let inner = Rect::new(pr.x + 16.0 + slide_x, pr.y + 14.0, (pr.w - 32.0).max(80.0), pr.h - 28.0);
+                let inner = Rect::new(pr.x + 16.0, pr.y + 14.0, (PREVIEW_PANEL_W - 32.0).max(120.0), pr.h - 28.0);
                 let fade = |c: Color| c.with_alpha(c.a * preview_t);
                 let sel_is_shell = self.results.get(self.selected_idx).is_some_and(|r| {
                     matches!(r.action, ResultAction::RunShellInline(_) | ResultAction::OpenShellTerminal { .. })
@@ -2228,11 +2235,11 @@ impl WindowHandler for SpotlightApp {
                     need_paint = true;
                 }
                 let pdiff = self.preview_target - self.preview_anim;
-                if pdiff.abs() > 0.005 {
-                    let rate = if self.preview_target > self.preview_anim { 28.0 } else { 36.0 };
+                if pdiff.abs() > 0.004 {
+                    let rate = if self.preview_target > self.preview_anim { 30.0 } else { 34.0 };
                     let k = 1.0 - (-rate * dt).exp();
                     self.preview_anim += pdiff * k;
-                    if (self.preview_target - self.preview_anim).abs() <= 0.005 {
+                    if (self.preview_target - self.preview_anim).abs() <= 0.004 {
                         self.preview_anim = self.preview_target;
                         if self.preview_anim <= 0.001 {
                             self.sync_window_size(win);
@@ -2265,15 +2272,12 @@ impl WindowHandler for SpotlightApp {
                 }
             }
             PlatformEvent::MouseMove { x, y, .. } => {
-                let shell_w = (self.visible_size.0 - SHELL_PAD * 2.0).max(80.0);
-                let panel_w = (shell_w - CARD_PAD_X * 2.0).max(80.0);
-                let sb_right = SHELL_PAD + CARD_PAD_X + if self.is_preview_layout_open() && !self.results.is_empty() {
-                    (panel_w - 300.0).max(290.0)
-                } else {
-                    panel_w
-                };
-                let list_top = SHELL_PAD + HEADER_H + 4.0;
-                let list_bottom = (self.visible_size.1 - SHELL_PAD - FOOTER_H - 4.0).max(list_top);
+                let sr = self.current_shell_rect(self.visible_size.0, self.visible_size.1);
+                let panel_w = (sr.w - CARD_PAD_X * 2.0).max(80.0);
+                let list_w = (BASE_W - CARD_PAD_X * 2.0).min(panel_w);
+                let sb_right = sr.x + CARD_PAD_X + list_w;
+                let list_top = sr.y + HEADER_H + 4.0;
+                let list_bottom = (sr.y + sr.h - FOOTER_H - 4.0).max(list_top);
                 let near_sb = |mx: f32, my: f32| {
                     mx >= sb_right - 16.0 && mx <= sb_right && my >= list_top && my <= list_bottom
                 };
@@ -2360,15 +2364,10 @@ impl WindowHandler for SpotlightApp {
                         }
                     }
                     None => {
-                        let shell_r = Rect::new(
-                            SHELL_PAD,
-                            SHELL_PAD,
-                            (self.visible_size.0 - SHELL_PAD * 2.0).max(80.0),
-                            (self.visible_size.1 - SHELL_PAD * 2.0).max(HEADER_H),
-                        );
+                        let shell_r = self.current_shell_rect(self.visible_size.0, self.visible_size.1);
                         if !shell_r.contains(x, y) {
                             self.hide_bar(win);
-                        } else if y <= SHELL_PAD + HEADER_H {
+                        } else if y <= shell_r.y + HEADER_H {
                             if let Some(ref gfx) = self.gfx {
                                 let w = shell_r.w;
                                 let inp_w = if self.input.text.is_empty() {
@@ -2379,7 +2378,7 @@ impl WindowHandler for SpotlightApp {
                                 self.input.on_mouse_down(
                                     gfx,
                                     FontKey::Ui14Semi,
-                                    Rect::new(SHELL_PAD + 44.0, SHELL_PAD, inp_w.max(80.0), HEADER_H),
+                                    Rect::new(shell_r.x + 44.0, shell_r.y, inp_w.max(80.0), HEADER_H),
                                     x,
                                     mods,
                                 );
@@ -2390,9 +2389,11 @@ impl WindowHandler for SpotlightApp {
                 }
             }
             PlatformEvent::MouseWheel { x, y, delta_y, .. } => {
-                let panel_w = (self.visible_size.0 - SHELL_PAD * 2.0 - CARD_PAD_X * 2.0).max(80.0);
-                let prev_split = SHELL_PAD + CARD_PAD_X + (panel_w - 300.0).max(290.0);
-                if self.is_preview_layout_open() && x >= prev_split && y > SHELL_PAD + HEADER_H {
+                let sr = self.current_shell_rect(self.visible_size.0, self.visible_size.1);
+                let panel_w = (sr.w - CARD_PAD_X * 2.0).max(80.0);
+                let list_w = (BASE_W - CARD_PAD_X * 2.0).min(panel_w);
+                let prev_split = sr.x + CARD_PAD_X + list_w;
+                if self.is_preview_layout_open() && x >= prev_split && y > sr.y + HEADER_H {
                     if let Some(ref mut st) = self.shell_output {
                         let wheel_mul = (platform::wheel_scroll_lines() / 3.0).clamp(0.5, 4.0);
                         st.scroll_y = (st.scroll_y - delta_y * 56.0 * wheel_mul).clamp(0.0, 2400.0);
