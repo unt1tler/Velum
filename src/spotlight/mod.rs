@@ -37,9 +37,11 @@ use eval::{
 
 const BASE_W: f32 = 640.0;
 const PREVIEW_W: f32 = 900.0;
-const HEADER_H: f32 = 54.0;
+const HEADER_H: f32 = 52.0;
 const ROW_H: f32 = 44.0;
-const FOOTER_H: f32 = 30.0;
+const CARD_PAD_X: f32 = 8.0;
+const CARD_INNER_PAD_Y: f32 = 6.0;
+const FOOTER_H: f32 = 40.0;
 const MAX_VIS_ROWS: usize = 8;
 
 #[derive(Clone)]
@@ -50,6 +52,22 @@ enum ResultAction {
     OpenFolderInVelum(PathBuf),
     OpenUrl(String),
     RunCommand(SystemCmdKind),
+}
+
+fn primary_action_label(res: &SpotlightResult) -> &'static str {
+    match &res.action {
+        ResultAction::CopyText(_) => match res.category {
+            "Color" => "Copy color",
+            "Time" => "Copy time",
+            "Password" => "Copy password",
+            _ => "Copy result",
+        },
+        ResultAction::LaunchApp(_) => "Open app",
+        ResultAction::OpenFile(_) => "Open file",
+        ResultAction::OpenFolderInVelum(_) => "Open folder",
+        ResultAction::OpenUrl(_) => "Open page",
+        ResultAction::RunCommand(_) => "Run command",
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,6 +107,7 @@ enum HitKind {
     ClearQuery,
     Row(usize),
     TogglePreview,
+    ActivatePrimary,
 }
 
 struct HitBox {
@@ -128,6 +147,7 @@ pub struct SpotlightApp {
     hovered_row: Option<usize>,
     hovered_clear: bool,
     hovered_preview_toggle: bool,
+    hovered_primary_action: bool,
     hits: Vec<HitBox>,
 
     apps: Vec<InstalledApp>,
@@ -285,6 +305,7 @@ impl SpotlightApp {
             hovered_row: None,
             hovered_clear: false,
             hovered_preview_toggle: false,
+            hovered_primary_action: false,
             hits: Vec::with_capacity(16),
             apps: Vec::new(),
             pc_index,
@@ -387,12 +408,12 @@ impl SpotlightApp {
             if self.input.text.trim().is_empty() {
                 HEADER_H
             } else {
-                HEADER_H + FOOTER_H + 54.0
+                HEADER_H + 64.0 + FOOTER_H
             }
         } else {
             let vis = self.results.len().min(MAX_VIS_ROWS) as f32;
-            let raw = HEADER_H + 10.0 + vis * ROW_H + FOOTER_H;
-            if self.show_preview { raw.max(300.0) } else { raw }
+            let raw = HEADER_H + vis * ROW_H + CARD_INNER_PAD_Y * 2.0 + FOOTER_H;
+            if self.show_preview { raw.max(320.0) } else { raw }
         };
         (w, h)
     }
@@ -934,9 +955,14 @@ impl SpotlightApp {
         self.hits.clear();
         let pal = self.palette;
         let card_bg = if pal.is_dark {
-            Color::rgba(0x16, 0x18, 0x1D, 0.78)
+            Color::rgba(0x11, 0x12, 0x15, 0.86)
         } else {
-            Color::rgba(0xF8, 0xFA, 0xFC, 0.84)
+            Color::rgba(0xF1, 0xF4, 0xF8, 0.88)
+        };
+        let panel_bg = if pal.is_dark {
+            Color::rgba(0x19, 0x1B, 0x20, 0.84)
+        } else {
+            Color::rgba(0xFF, 0xFF, 0xFF, 0.86)
         };
         let border_col = pal.border_menu;
 
@@ -949,7 +975,7 @@ impl SpotlightApp {
             gfx.stroke_rounded_rect(full_r.inset(0.5, 0.5), 8.0, border_col, 1.0);
         }
 
-        let clear_r = Rect::new(w - 34.0, 17.0, 20.0, 20.0);
+        let clear_r = Rect::new(w - 34.0, (HEADER_H - 20.0) * 0.5, 20.0, 20.0);
         gfx.draw_text(
             theme::icons::SEARCH,
             Rect::new(16.0, 0.0, 22.0, HEADER_H),
@@ -980,28 +1006,41 @@ impl SpotlightApp {
         }
 
         let has_rows = !self.results.is_empty();
-        if has_rows || !self.input.text.trim().is_empty() {
-            gfx.draw_line(0.0, HEADER_H, w, HEADER_H, pal.border_subtle, 1.0);
+        let show_body = has_rows || !self.input.text.trim().is_empty();
+        if !show_body {
+            gfx.end_draw();
+            self.gfx = Some(gfx);
+            return;
         }
 
-        let list_w = if self.show_preview && has_rows {
-            (w - 300.0).max(320.0)
-        } else {
-            w
-        };
-        let list_top = HEADER_H + 5.0;
-        let list_bottom = (h - FOOTER_H).max(list_top);
+        let panel_r = Rect::new(
+            CARD_PAD_X,
+            HEADER_H,
+            (w - CARD_PAD_X * 2.0).max(80.0),
+            (h - HEADER_H - FOOTER_H).max(32.0),
+        );
+        gfx.fill_rounded_rect(panel_r, 8.0, panel_bg);
+        gfx.stroke_rounded_rect(panel_r, 8.0, pal.border_subtle, 1.0);
 
-        if !has_rows && !self.input.text.trim().is_empty() {
+        let list_x = panel_r.x;
+        let list_w = if self.show_preview && has_rows {
+            (panel_r.w - 300.0).max(310.0)
+        } else {
+            panel_r.w
+        };
+        let list_top = panel_r.y + CARD_INNER_PAD_Y;
+        let list_bottom = (panel_r.y + panel_r.h - CARD_INNER_PAD_Y).max(list_top);
+
+        if !has_rows {
             gfx.draw_text(
                 "No results found",
-                Rect::new(0.0, HEADER_H, w, (h - HEADER_H - FOOTER_H).max(24.0)),
+                panel_r,
                 FontKey::Ui125,
                 pal.text_dim,
                 TextAlign::Center,
             );
-        } else if has_rows {
-            gfx.push_clip(Rect::new(0.0, list_top, list_w, list_bottom - list_top));
+        } else {
+            gfx.push_clip(Rect::new(list_x, list_top, list_w, list_bottom - list_top));
             let vis_count = self.results.len().min(MAX_VIS_ROWS);
             let start = self.scroll_offset.min(self.results.len().saturating_sub(1));
             for i in 0..vis_count {
@@ -1010,14 +1049,14 @@ impl SpotlightApp {
                     break;
                 };
                 let ry = list_top + (i as f32) * ROW_H;
-                let rr = Rect::new(8.0, ry, list_w - 16.0, ROW_H - 2.0);
+                let rr = Rect::new(list_x + 6.0, ry, list_w - 12.0, ROW_H - 2.0);
                 let selected = idx == self.selected_idx;
                 let hovered = self.hovered_row == Some(idx);
                 if selected {
-                    gfx.fill_rounded_rect(rr, 8.0, pal.bg_selected);
-                    gfx.stroke_rounded_rect(rr, 8.0, pal.border_selected, 0.8);
+                    gfx.fill_rounded_rect(rr, 7.0, pal.bg_selected);
+                    gfx.stroke_rounded_rect(rr, 7.0, pal.border_selected, 0.8);
                 } else if hovered {
-                    gfx.fill_rounded_rect(rr, 8.0, pal.bg_hover);
+                    gfx.fill_rounded_rect(rr, 7.0, pal.bg_hover);
                 }
 
                 let icon_box = Rect::new(rr.x + 10.0, rr.y + 9.0, 24.0, 24.0);
@@ -1098,11 +1137,25 @@ impl SpotlightApp {
                     cursor: CursorKind::Pointer,
                 });
             }
+
+            if self.results.len() > start + MAX_VIS_ROWS {
+                let fade_h = 20.0_f32;
+                let step_h = fade_h * 0.25;
+                let base_y = list_bottom - fade_h;
+                let alphas = [0.16_f32, 0.36, 0.62, 0.88];
+                for (si, a) in alphas.iter().enumerate() {
+                    gfx.fill_rect(
+                        Rect::new(list_x + 2.0, base_y + (si as f32) * step_h, list_w - 4.0, step_h + 0.5),
+                        panel_bg.with_alpha(panel_bg.a * *a),
+                    );
+                }
+            }
             gfx.pop_clip();
 
             if self.results.len() > MAX_VIS_ROWS {
-                let near_sb = self.mouse_x >= list_w - 16.0
-                    && self.mouse_x <= list_w
+                let sb_right = list_x + list_w;
+                let near_sb = self.mouse_x >= sb_right - 16.0
+                    && self.mouse_x <= sb_right
                     && self.mouse_y >= list_top
                     && self.mouse_y <= list_bottom;
                 let sb_alpha = if near_sb {
@@ -1127,7 +1180,7 @@ impl SpotlightApp {
                     let prog = (start as f32 / max_off).clamp(0.0, 1.0);
                     let ty = list_top + prog * (track_h - thumb_h);
                     gfx.fill_rounded_rect(
-                        Rect::new(list_w - 6.0, ty, 3.0, thumb_h),
+                        Rect::new(sb_right - 6.0, ty, 3.0, thumb_h),
                         1.5,
                         pal.scrollbar_thumb.with_alpha(pal.scrollbar_thumb.a * sb_alpha),
                     );
@@ -1135,10 +1188,10 @@ impl SpotlightApp {
             }
 
             if self.show_preview {
-                let px = list_w;
-                let pw = (w - px).max(120.0);
-                let pr = Rect::new(px, HEADER_H, pw, (list_bottom - HEADER_H).max(40.0));
-                gfx.draw_line(px, HEADER_H, px, list_bottom, pal.border_subtle, 1.0);
+                let px = list_x + list_w;
+                let pw = ((panel_r.x + panel_r.w) - px).max(120.0);
+                let pr = Rect::new(px, panel_r.y, pw, panel_r.h);
+                gfx.draw_line(px, panel_r.y + 8.0, px, panel_r.y + panel_r.h - 8.0, pal.border_subtle, 1.0);
                 gfx.push_clip(pr);
                 if let Some(sel) = self.results.get(self.selected_idx) {
                     let inner = Rect::new(pr.x + 16.0, pr.y + 14.0, (pr.w - 32.0).max(60.0), pr.h - 28.0);
@@ -1198,27 +1251,64 @@ impl SpotlightApp {
             }
         }
 
-        if has_rows || !self.input.text.trim().is_empty() {
-            let fy = h - FOOTER_H;
-            gfx.draw_line(0.0, fy, w, fy, pal.border_subtle, 1.0);
-            let count_txt = if self.index_complete {
-                format!("{} results", self.results.len())
-            } else {
-                format!("{} results · indexing PC...", self.results.len())
-            };
-            gfx.draw_text(&count_txt, Rect::new(14.0, fy, 200.0, FOOTER_H), FontKey::Ui11, pal.text_dim, TextAlign::Left);
+        let fy = h - FOOTER_H;
+        if !self.index_complete && has_rows {
+            gfx.draw_text(
+                "Indexing PC…",
+                Rect::new(16.0, fy, 140.0, FOOTER_H),
+                FontKey::Ui11,
+                pal.text_dim,
+                TextAlign::Left,
+            );
+        }
 
-            let tab_lbl = if self.show_preview { "tab hide preview" } else { "tab show preview" };
-            let hints_tail = "↑↓ navigate   ↵ open   esc close";
-            let tail_w = gfx.measure_text(hints_tail, FontKey::Ui11) + 8.0;
-            let tab_w = gfx.measure_text(tab_lbl, FontKey::Ui11) + 12.0;
-            let tail_r = Rect::new(w - tail_w - 12.0, fy, tail_w, FOOTER_H);
-            let tab_r = Rect::new(tail_r.x - tab_w - 8.0, fy + 4.0, tab_w, FOOTER_H - 8.0);
-            if self.hovered_preview_toggle {
-                gfx.fill_rounded_rect(tab_r, 4.0, pal.bg_hover);
+        if let Some(sel) = self.results.get(self.selected_idx) {
+            let act_lbl = primary_action_label(sel);
+            let act_lbl_w = gfx.measure_text(act_lbl, FontKey::Ui12);
+            let key_w = 22.0_f32;
+            let key_h = 20.0_f32;
+            let act_pad_l = 8.0_f32;
+            let act_total_w = act_pad_l + act_lbl_w + 7.0 + key_w + 4.0;
+            let act_r = Rect::new(w - 14.0 - act_total_w, fy + (FOOTER_H - 26.0) * 0.5, act_total_w, 26.0);
+            if self.hovered_primary_action {
+                gfx.fill_rounded_rect(act_r, 6.0, pal.bg_hover);
             }
-            gfx.draw_text(tab_lbl, tab_r, FontKey::Ui11, if self.hovered_preview_toggle { pal.text_primary } else { pal.text_dim }, TextAlign::Center);
-            gfx.draw_text(hints_tail, tail_r, FontKey::Ui11, pal.text_dim, TextAlign::Right);
+            gfx.draw_text(
+                act_lbl,
+                Rect::new(act_r.x + act_pad_l, act_r.y, act_lbl_w, act_r.h),
+                FontKey::Ui12Medium,
+                if self.hovered_primary_action { pal.text_primary } else { pal.text_body },
+                TextAlign::Left,
+            );
+            let enter_cap = Rect::new(act_r.x + act_pad_l + act_lbl_w + 7.0, act_r.y + (act_r.h - key_h) * 0.5, key_w, key_h);
+            gfx.fill_rounded_rect(enter_cap, 5.0, pal.bg_input);
+            gfx.stroke_rounded_rect(enter_cap, 5.0, pal.border_subtle, 1.0);
+            gfx.draw_text("↵", enter_cap, FontKey::Ui12, pal.text_secondary, TextAlign::Center);
+            self.hits.push(HitBox {
+                rect: act_r,
+                kind: HitKind::ActivatePrimary,
+                cursor: CursorKind::Pointer,
+            });
+
+            let tab_lbl = if self.show_preview { "Hide" } else { "Preview" };
+            let tab_lbl_w = gfx.measure_text(tab_lbl, FontKey::Ui115);
+            let tab_key_w = 28.0_f32;
+            let tab_total_w = 8.0 + tab_lbl_w + 6.0 + tab_key_w + 4.0;
+            let tab_r = Rect::new(act_r.x - 10.0 - tab_total_w, act_r.y, tab_total_w, 26.0);
+            if self.hovered_preview_toggle {
+                gfx.fill_rounded_rect(tab_r, 6.0, pal.bg_hover);
+            }
+            gfx.draw_text(
+                tab_lbl,
+                Rect::new(tab_r.x + 8.0, tab_r.y, tab_lbl_w, tab_r.h),
+                FontKey::Ui115,
+                if self.hovered_preview_toggle { pal.text_primary } else { pal.text_muted },
+                TextAlign::Left,
+            );
+            let tab_cap = Rect::new(tab_r.x + 8.0 + tab_lbl_w + 6.0, tab_r.y + (tab_r.h - key_h) * 0.5, tab_key_w, key_h);
+            gfx.fill_rounded_rect(tab_cap, 5.0, pal.bg_input);
+            gfx.stroke_rounded_rect(tab_cap, 5.0, pal.border_subtle, 1.0);
+            gfx.draw_text("Tab", tab_cap, FontKey::Ui105Semi, pal.text_dim, TextAlign::Center);
             self.hits.push(HitBox {
                 rect: tab_r,
                 kind: HitKind::TogglePreview,
@@ -1300,15 +1390,16 @@ impl WindowHandler for SpotlightApp {
                 }
             }
             PlatformEvent::MouseMove { x, y, .. } => {
-                let list_w = if self.show_preview && !self.results.is_empty() {
-                    (self.visible_size.0 - 300.0).max(320.0)
+                let panel_w = (self.visible_size.0 - CARD_PAD_X * 2.0).max(80.0);
+                let sb_right = CARD_PAD_X + if self.show_preview && !self.results.is_empty() {
+                    (panel_w - 300.0).max(310.0)
                 } else {
-                    self.visible_size.0
+                    panel_w
                 };
-                let list_top = HEADER_H + 5.0;
-                let list_bottom = (self.visible_size.1 - FOOTER_H).max(list_top);
+                let list_top = HEADER_H + CARD_INNER_PAD_Y;
+                let list_bottom = (self.visible_size.1 - FOOTER_H - CARD_INNER_PAD_Y).max(list_top);
                 let near_sb = |mx: f32, my: f32| {
-                    mx >= list_w - 16.0 && mx <= list_w && my >= list_top && my <= list_bottom
+                    mx >= sb_right - 16.0 && mx <= sb_right && my >= list_top && my <= list_bottom
                 };
                 let sb_changed = self.results.len() > MAX_VIS_ROWS
                     && (near_sb(self.mouse_x, self.mouse_y) != near_sb(x, y));
@@ -1320,21 +1411,25 @@ impl WindowHandler for SpotlightApp {
                 let mut next_row = None;
                 let mut next_clr = false;
                 let mut next_tab = false;
+                let mut next_act = false;
                 if let Some(kind) = self.hit_at(x, y) {
                     match kind {
                         HitKind::Row(idx) => next_row = Some(idx),
                         HitKind::ClearQuery => next_clr = true,
                         HitKind::TogglePreview => next_tab = true,
+                        HitKind::ActivatePrimary => next_act = true,
                     }
                 }
                 if next_row != self.hovered_row
                     || next_clr != self.hovered_clear
                     || next_tab != self.hovered_preview_toggle
+                    || next_act != self.hovered_primary_action
                     || sb_changed
                 {
                     self.hovered_row = next_row;
                     self.hovered_clear = next_clr;
                     self.hovered_preview_toggle = next_tab;
+                    self.hovered_primary_action = next_act;
                     win.request_paint();
                 }
             }
@@ -1344,6 +1439,7 @@ impl WindowHandler for SpotlightApp {
                 self.hovered_row = None;
                 self.hovered_clear = false;
                 self.hovered_preview_toggle = false;
+                self.hovered_primary_action = false;
                 win.request_paint();
             }
             PlatformEvent::MouseDown { x, y, button: MouseButton::Left, mods } => {
@@ -1355,6 +1451,9 @@ impl WindowHandler for SpotlightApp {
                     }
                     Some(HitKind::Row(idx)) => {
                         self.selected_idx = idx;
+                        self.activate_selected(win, mods);
+                    }
+                    Some(HitKind::ActivatePrimary) => {
                         self.activate_selected(win, mods);
                     }
                     Some(HitKind::TogglePreview) => {
@@ -1503,7 +1602,12 @@ impl WindowHandler for SpotlightApp {
     fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
         if let Some(kind) = self.hit_at(x, y) {
             for h in self.hits.iter().rev() {
-                if matches!((&h.kind, &kind), (HitKind::ClearQuery, HitKind::ClearQuery) | (HitKind::TogglePreview, HitKind::TogglePreview)) {
+                if matches!(
+                    (&h.kind, &kind),
+                    (HitKind::ClearQuery, HitKind::ClearQuery)
+                        | (HitKind::TogglePreview, HitKind::TogglePreview)
+                        | (HitKind::ActivatePrimary, HitKind::ActivatePrimary)
+                ) {
                     return h.cursor;
                 }
                 if let (HitKind::Row(a), HitKind::Row(b)) = (&h.kind, &kind) {
