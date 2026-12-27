@@ -8600,18 +8600,15 @@ impl WindowHandler for VelumApp {
                         }
                         ActiveModal::CommandPalette {
                             input,
-                            selected_idx,
+                            selected_idx: _,
                             scroll_offset,
                         } => {
                             let total = filter_palette(input.text.trim()).len();
                             let step = if delta_y > 0.0 { -1isize } else if delta_y < 0.0 { 1isize } else { 0 };
                             if total > 9 && step != 0 {
                                 let max_off = total.saturating_sub(9);
-                                let next_off = ((*scroll_offset as isize) + step * 2).clamp(0, max_off as isize) as usize;
-                                *scroll_offset = next_off;
-                                *selected_idx = (*selected_idx).clamp(next_off, (next_off + 8).min(total - 1));
-                            } else if total > 0 && step != 0 {
-                                *selected_idx = ((*selected_idx as isize) + step).clamp(0, (total - 1) as isize) as usize;
+                                *scroll_offset = ((*scroll_offset as isize) + step * 2).clamp(0, max_off as isize) as usize;
+                                self.scroll_active_at = Some(Instant::now());
                             }
                             win.request_paint();
                         }

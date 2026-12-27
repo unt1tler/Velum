@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,37 +211,363 @@ fn convert_temp(val: f64, from_id: f64, to_id: f64) -> f64 {
     }
 }
 
-fn try_unit_conversion(raw: &str) -> Option<EvalMatch> {
+pub struct FxRates {
+    rates: HashMap<String, f64>,
+    pub source_label: &'static str,
+}
+
+impl FxRates {
+    pub fn baseline() -> Self {
+        const DEFAULTS: &[(&str, f64)] = &[
+            ("USD", 1.0),
+            ("INR", 92.95),
+            ("EUR", 0.9344),
+            ("GBP", 0.7820),
+            ("JPY", 161.92),
+            ("CAD", 1.4348),
+            ("AUD", 1.5336),
+            ("CHF", 0.8633),
+            ("CNY", 6.6903),
+            ("HKD", 7.8382),
+            ("SGD", 1.2993),
+            ("KRW", 1335.21),
+            ("AED", 3.6725),
+            ("SAR", 3.75),
+            ("QAR", 3.64),
+            ("KWD", 0.3117),
+            ("BHD", 0.376),
+            ("OMR", 0.3845),
+            ("RUB", 82.17),
+            ("BRL", 5.6483),
+            ("MXN", 19.8627),
+            ("ZAR", 17.7378),
+            ("TRY", 51.6486),
+            ("SEK", 10.4931),
+            ("NOK", 9.9545),
+            ("DKK", 6.9840),
+            ("PLN", 4.1351),
+            ("CZK", 22.8610),
+            ("HUF", 341.80),
+            ("THB", 33.9315),
+            ("IDR", 18431.03),
+            ("MYR", 4.1585),
+            ("PHP", 64.1127),
+            ("VND", 25961.01),
+            ("TWD", 33.0343),
+            ("NZD", 1.8549),
+            ("ILS", 3.2972),
+            ("EGP", 53.8783),
+            ("NGN", 1395.27),
+            ("PKR", 276.44),
+            ("BDT", 124.93),
+            ("LKR", 333.24),
+            ("NPR", 148.72),
+            ("UAH", 44.8928),
+            ("RON", 4.9990),
+            ("CLP", 1013.97),
+            ("COP", 3427.19),
+            ("PEN", 3.4864),
+            ("ARS", 1629.93),
+        ];
+        let mut rates = HashMap::with_capacity(DEFAULTS.len() + 8);
+        for &(code, val) in DEFAULTS {
+            rates.insert(code.to_string(), val);
+        }
+        Self {
+            rates,
+            source_label: "Baseline FX rate",
+        }
+    }
+
+    fn cache_path() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Velum").join("fx_rates.json"))
+    }
+
+    pub fn load_cached_only() -> Option<Self> {
+        let path = Self::cache_path()?;
+        let body = std::fs::read_to_string(&path).ok()?;
+        let mut rates = parse_fx_rates_json(&body)?;
+        if !rates.contains_key("USD") {
+            rates.insert("USD".into(), 1.0);
+        }
+        Some(Self {
+            rates,
+            source_label: "Cached FX rate",
+        })
+    }
+
+    pub fn cache_is_fresh() -> bool {
+        let Some(path) = Self::cache_path() else {
+            return false;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        let Ok(mod_t) = meta.modified() else {
+            return false;
+        };
+        SystemTime::now()
+            .duration_since(mod_t)
+            .map(|d| d.as_secs() < 6 * 3600)
+            .unwrap_or(false)
+    }
+
+    pub fn fetch_live_or_cached() -> Option<Self> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = std::process::Command::new("curl.exe")
+            .args(["-fsSL", "--max-time", "4", "https://open.er-api.com/v6/latest/USD"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let body = String::from_utf8(output.stdout).ok()?;
+        let mut rates = parse_fx_rates_json(&body)?;
+        if !rates.contains_key("USD") {
+            rates.insert("USD".into(), 1.0);
+        }
+        if let Some(path) = Self::cache_path() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, &body);
+        }
+        Some(Self {
+            rates,
+            source_label: "Live FX rate",
+        })
+    }
+
+    fn resolve_currency(&self, token: &str) -> Option<String> {
+        let t = token.trim();
+        match t {
+            "$" | "US$" | "USD$" => return self.rates.contains_key("USD").then(|| "USD".into()),
+            "₹" | "Rs" | "rs" | "Rs." | "rs." => return self.rates.contains_key("INR").then(|| "INR".into()),
+            "€" => return self.rates.contains_key("EUR").then(|| "EUR".into()),
+            "£" => return self.rates.contains_key("GBP").then(|| "GBP".into()),
+            "¥" => return self.rates.contains_key("JPY").then(|| "JPY".into()),
+            _ => {}
+        }
+        let low = t.to_ascii_lowercase();
+        let mapped = match low.as_str() {
+            "dollar" | "dollars" => "USD",
+            "rupee" | "rupees" => "INR",
+            "euro" | "euros" => "EUR",
+            "pound" | "pounds" | "sterling" => "GBP",
+            "yen" => "JPY",
+            "yuan" | "rmb" => "CNY",
+            "dirham" | "dirhams" => "AED",
+            "riyal" | "riyals" => "SAR",
+            _ => {
+                if low.len() == 3 && low.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    let up = low.to_ascii_uppercase();
+                    if self.rates.contains_key(&up) {
+                        return Some(up);
+                    }
+                }
+                return None;
+            }
+        };
+        self.rates.contains_key(mapped).then(|| mapped.to_string())
+    }
+}
+
+fn parse_fx_rates_json(json: &str) -> Option<HashMap<String, f64>> {
+    let idx = json.find("\"rates\"")?;
+    let rest = &json[idx..];
+    let brace = rest.find('{')?;
+    let body = &rest[brace + 1..];
+    let end = body.find('}')?;
+    let obj = &body[..end];
+    let mut rates = HashMap::with_capacity(170);
+    for entry in obj.split(',') {
+        let Some((k, v)) = entry.split_once(':') else {
+            continue;
+        };
+        let code = k.trim().trim_matches('"').trim();
+        if code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic()) {
+            if let Ok(rate) = v.trim().parse::<f64>() {
+                if rate.is_finite() && rate > 0.0 {
+                    rates.insert(code.to_ascii_uppercase(), rate);
+                }
+            }
+        }
+    }
+    if rates.len() >= 10 {
+        Some(rates)
+    } else {
+        None
+    }
+}
+
+fn strip_convert_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
     let low = trimmed.to_ascii_lowercase();
-    let mut split: Option<(&str, &str)> = None;
+    if low.starts_with("convert ") {
+        trimmed[8..].trim_start()
+    } else {
+        trimmed
+    }
+}
+
+fn split_conversion_sides(expr: &str) -> Option<(&str, &str)> {
+    let trimmed = strip_convert_prefix(expr).trim_end_matches('=').trim();
+    let low = trimmed.to_ascii_lowercase();
     for kw in [" into ", " in ", " to ", " -> ", " = "] {
         if let Some(pos) = low.rfind(kw) {
             let lhs = trimmed[..pos].trim();
             let rhs = trimmed[pos + kw.len()..].trim();
             if !lhs.is_empty() && !rhs.is_empty() {
-                split = Some((lhs, rhs));
-                break;
+                return Some((lhs, rhs));
             }
         }
     }
-    let (lhs, rhs) = split?;
-    let to_u = lookup_unit(rhs)?;
+    None
+}
 
-    let mut num_end = 0usize;
-    let mut seen_alpha = false;
-    for (i, ch) in lhs.char_indices() {
-        if ch.is_ascii_alphabetic() || ch == '°' {
-            seen_alpha = true;
-            num_end = i;
-            break;
-        }
-    }
-    if !seen_alpha {
+fn eval_scaled_number(raw: &str) -> Option<f64> {
+    let s = raw.trim().replace(',', "");
+    if s.is_empty() {
         return None;
     }
-    let val_expr = lhs[..num_end].trim();
-    let from_unit_str = lhs[num_end..].trim();
+    let last = s.as_bytes()[s.len() - 1];
+    let (base, mult) = match last {
+        b'k' | b'K' => (&s[..s.len() - 1], 1_000.0),
+        b'm' | b'M' => (&s[..s.len() - 1], 1_000_000.0),
+        b'b' | b'B' => (&s[..s.len() - 1], 1_000_000_000.0),
+        _ => (s.as_str(), 1.0),
+    };
+    let val = eval_math_expr(base)?;
+    let scaled = val * mult;
+    scaled.is_finite().then_some(scaled)
+}
+
+fn format_grouped_clean(val: f64, decimals: usize) -> (String, String) {
+    if !val.is_finite() {
+        return ("Undefined".into(), "0".into());
+    }
+    let neg = val < 0.0;
+    let abs = val.abs();
+    let raw_fixed = format!("{abs:.decimals$}");
+    let (int_part, frac_part) = raw_fixed.split_once('.').unwrap_or((raw_fixed.as_str(), ""));
+    let frac_trimmed = frac_part.trim_end_matches('0');
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3 + 6);
+    if neg {
+        grouped.push('-');
+    }
+    let bytes = int_part.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(b as char);
+    }
+    let mut plain = String::with_capacity(int_part.len() + frac_trimmed.len() + 2);
+    if neg {
+        plain.push('-');
+    }
+    plain.push_str(int_part);
+    if !frac_trimmed.is_empty() {
+        grouped.push('.');
+        grouped.push_str(frac_trimmed);
+        plain.push('.');
+        plain.push_str(frac_trimmed);
+    }
+    (grouped, plain)
+}
+
+fn try_currency_conversion(raw: &str, fx: &FxRates) -> Option<EvalMatch> {
+    let (lhs, rhs) = split_conversion_sides(raw)?;
+    let to_code = fx.resolve_currency(rhs)?;
+
+    let (val_expr, from_code) = if let Some((sym, rest)) = lhs
+        .strip_prefix('$')
+        .map(|r| ("USD", r))
+        .or_else(|| lhs.strip_prefix('₹').map(|r| ("INR", r)))
+        .or_else(|| lhs.strip_prefix('€').map(|r| ("EUR", r)))
+        .or_else(|| lhs.strip_prefix('£').map(|r| ("GBP", r)))
+        .or_else(|| lhs.strip_prefix('¥').map(|r| ("JPY", r)))
+    {
+        let r = rest.trim();
+        let (num_s, code) = if let Some((n, u)) = r.rsplit_once(|c: char| c.is_whitespace()) {
+            if let Some(c) = fx.resolve_currency(u) {
+                (n.trim(), c)
+            } else {
+                (r, sym.to_string())
+            }
+        } else {
+            (r, sym.to_string())
+        };
+        (num_s, code)
+    } else if let Some((num_part, unit_part)) = lhs.rsplit_once(|c: char| c.is_whitespace()) {
+        let code = fx.resolve_currency(unit_part)?;
+        (num_part.trim(), code)
+    } else {
+        let split_at = lhs.char_indices().find(|&(_, ch)| ch.is_ascii_alphabetic()).map(|(i, _)| i)?;
+        let num_part = lhs[..split_at].trim();
+        let tail = lhs[split_at..].trim();
+        if let Some(code) = fx.resolve_currency(tail) {
+            (num_part, code)
+        } else {
+            let tail_ch = tail.chars().next()?;
+            if matches!(tail_ch, 'k' | 'K' | 'm' | 'M' | 'b' | 'B') && tail.len() > 1 {
+                let after = tail[tail_ch.len_utf8()..].trim();
+                let code = fx.resolve_currency(after)?;
+                (&lhs[..split_at + tail_ch.len_utf8()], code)
+            } else {
+                return None;
+            }
+        }
+    };
+
+    if from_code == to_code {
+        return None;
+    }
+    let input_val = eval_scaled_number(val_expr)?;
+    let from_rate = *fx.rates.get(&from_code)?;
+    let to_rate = *fx.rates.get(&to_code)?;
+    let out_val = input_val / from_rate * to_rate;
+    let decimals = if out_val.abs() >= 1.0 { 2 } else { 4 };
+    let (in_disp, _) = format_grouped_clean(input_val, 2);
+    let (out_disp, out_plain) = format_grouped_clean(out_val, decimals);
+    Some(EvalMatch {
+        kind: EvalKind::Conversion,
+        title: format!("= {out_disp} {to_code}"),
+        subtitle: format!("{in_disp} {from_code} = {out_disp} {to_code} · {}", fx.source_label),
+        category: "Currency",
+        copy_value: out_plain,
+        color: None,
+    })
+}
+
+fn try_unit_conversion(raw: &str) -> Option<EvalMatch> {
+    let (lhs, rhs) = split_conversion_sides(raw)?;
+    let to_u = lookup_unit(rhs)?;
+
+    let (val_expr, from_unit_str) = if let Some((num_p, unit_p)) = lhs.rsplit_once(|c: char| c.is_whitespace()) {
+        (num_p.trim(), unit_p.trim())
+    } else {
+        let split_at = lhs.char_indices().find(|&(_, ch)| ch.is_ascii_alphabetic() || ch == '°')?.0;
+        let num_p = lhs[..split_at].trim();
+        let unit_p = lhs[split_at..].trim();
+        if let Some(u) = lookup_unit(unit_p) {
+            if u.group == to_u.group {
+                (num_p, unit_p)
+            } else {
+                return None;
+            }
+        } else {
+            let tail_ch = unit_p.chars().next()?;
+            if matches!(tail_ch, 'k' | 'K' | 'm' | 'M' | 'b' | 'B') && unit_p.len() > 1 {
+                let after = unit_p[tail_ch.len_utf8()..].trim();
+                (&lhs[..split_at + tail_ch.len_utf8()], after)
+            } else {
+                return None;
+            }
+        }
+    };
     if val_expr.is_empty() || from_unit_str.is_empty() {
         return None;
     }
@@ -247,7 +575,7 @@ fn try_unit_conversion(raw: &str) -> Option<EvalMatch> {
     if from_u.group != to_u.group {
         return None;
     }
-    let input_val = eval_math_expr(val_expr)?;
+    let input_val = eval_scaled_number(val_expr)?;
     let out_val = if from_u.group == UnitGroup::Temp {
         convert_temp(input_val, from_u.factor, to_u.factor)
     } else {
@@ -678,12 +1006,15 @@ fn try_math_display(raw: &str) -> Option<EvalMatch> {
     })
 }
 
-pub fn evaluate_instant(query: &str) -> Option<EvalMatch> {
+pub fn evaluate_instant_with_fx(query: &str, fx: &FxRates) -> Option<EvalMatch> {
     let q = query.trim();
     if q.is_empty() {
         return None;
     }
     if let Some(m) = try_unit_conversion(q) {
+        return Some(m);
+    }
+    if let Some(m) = try_currency_conversion(q, fx) {
         return Some(m);
     }
     if let Some(m) = try_color(q) {
@@ -696,6 +1027,10 @@ pub fn evaluate_instant(query: &str) -> Option<EvalMatch> {
         return Some(m);
     }
     try_math_display(q)
+}
+
+pub fn evaluate_instant(query: &str) -> Option<EvalMatch> {
+    evaluate_instant_with_fx(query, &FxRates::baseline())
 }
 
 pub fn url_encode(s: &str) -> String {
@@ -749,11 +1084,42 @@ mod tests {
         assert_eq!(m.title, "= 194.0068 lbs");
         assert_eq!(m.subtitle, "88 kg = 194.0068 lbs");
 
+        let cu = evaluate_instant("convert 88kg in lb").expect("convert unit");
+        assert_eq!(cu.title, "= 194.0068 lbs");
+
         let t = evaluate_instant("100 c to f").expect("temp conversion");
         assert_eq!(t.title, "= 212 °F");
 
+        let tk = evaluate_instant("300k in c").expect("kelvin not false k");
+        assert_eq!(tk.title, "= 26.85 °C");
+
         let d = evaluate_instant("2.5 gb in mb").expect("data conversion");
         assert_eq!(d.title, "= 2500 MB");
+    }
+
+    #[test]
+    fn converts_currency_and_avoids_false_positives() {
+        let fx = FxRates::baseline();
+        let c1 = evaluate_instant_with_fx("convert 30k usd in inr", &fx).expect("fx 30k usd");
+        assert_eq!(c1.category, "Currency");
+        assert_eq!(c1.title, "= 2,788,500 INR");
+        assert_eq!(c1.copy_value, "2788500");
+
+        let c2 = evaluate_instant_with_fx("$500 to eur", &fx).expect("fx dollar symbol");
+        assert_eq!(c2.category, "Currency");
+        assert_eq!(c2.title, "= 467.2 EUR");
+
+        let c3 = evaluate_instant_with_fx("1.5m jpy into usd", &fx).expect("fx 1.5m jpy");
+        assert_eq!(c3.category, "Currency");
+        assert!(c3.title.ends_with(" USD"));
+
+        assert!(evaluate_instant_with_fx("report in pdf", &fx).is_none());
+        assert!(evaluate_instant_with_fx("notes in inr", &fx).is_none());
+        assert!(evaluate_instant_with_fx("100 in usd", &fx).is_none());
+        assert!(evaluate_instant_with_fx("convert file in doc", &fx).is_none());
+        assert!(evaluate_instant_with_fx("deadstream.exe", &fx).is_none());
+        assert!(evaluate_instant_with_fx("30k", &fx).is_none());
+        assert!(evaluate_instant_with_fx("30k usd in usd", &fx).is_none());
     }
 
     #[test]

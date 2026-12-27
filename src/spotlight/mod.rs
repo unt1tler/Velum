@@ -30,7 +30,10 @@ use apps::{
     InstalledApp, discover_installed_apps, execute_system_command, extract_app_icon_payload,
     launch_installed_app, launch_velum_at, open_url_in_browser,
 };
-use eval::{ColorSwatch, SYSTEM_COMMANDS, SystemCmdKind, evaluate_instant, looks_like_url, url_encode};
+use eval::{
+    ColorSwatch, FxRates, SYSTEM_COMMANDS, SystemCmdKind, evaluate_instant_with_fx, looks_like_url,
+    url_encode,
+};
 
 const BASE_W: f32 = 640.0;
 const PREVIEW_W: f32 = 900.0;
@@ -88,6 +91,7 @@ struct HitBox {
 enum BgEvent {
     AppsReady(Vec<InstalledApp>),
     IndexReady { complete: bool },
+    FxReady(FxRates),
     FileResults { gen_id: u64, query: String, hits: Vec<FileEntry> },
     IconReady { key: String, payload: IconPayload },
 }
@@ -139,6 +143,7 @@ pub struct SpotlightApp {
     scroll_active_at: Option<Instant>,
     mouse_x: f32,
     mouse_y: f32,
+    fx_rates: FxRates,
 }
 
 impl SpotlightApp {
@@ -243,6 +248,17 @@ impl SpotlightApp {
             });
         }
 
+        let fx_rates = FxRates::load_cached_only().unwrap_or_else(FxRates::baseline);
+        if !FxRates::cache_is_fresh() {
+            let tx = bg_tx.clone();
+            thread::spawn(move || {
+                if let Some(fresh) = FxRates::fetch_live_or_cached() {
+                    let _ = tx.send(BgEvent::FxReady(fresh));
+                    post_wake();
+                }
+            });
+        }
+
         let mut input = TextInput::new("Search apps, files, math, units, or commands...");
         input.focus(false);
 
@@ -282,6 +298,7 @@ impl SpotlightApp {
             scroll_active_at: None,
             mouse_x: -1.0,
             mouse_y: -1.0,
+            fx_rates,
         };
         app.seed_core_icons();
         app.capture_clipboard();
@@ -428,7 +445,7 @@ impl SpotlightApp {
             return;
         }
 
-        if let Some(ev) = evaluate_instant(raw) {
+        if let Some(ev) = evaluate_instant_with_fx(raw, &self.fx_rates) {
             let icon_glyph = match ev.kind {
                 eval::EvalKind::Conversion => theme::icons::SPLIT,
                 eval::EvalKind::Calculation => theme::icons::CODE,
@@ -580,7 +597,7 @@ impl SpotlightApp {
         }
 
         let want_files =
-            raw.len() >= 2 && out.iter().all(|r| r.category != "Conversion" && r.category != "Calculator");
+            raw.len() >= 2 && out.iter().all(|r| r.category != "Conversion" && r.category != "Currency" && r.category != "Calculator");
         if want_files {
             if self.cached_file_query == raw {
                 let cached = std::mem::take(&mut self.cached_file_hits);
@@ -843,6 +860,12 @@ impl SpotlightApp {
                     if self.input.text.trim().len() >= 2 {
                         self.dispatched_file_query.clear();
                         self.cached_file_query.clear();
+                        need_rebuild = true;
+                    }
+                }
+                BgEvent::FxReady(fresh) => {
+                    self.fx_rates = fresh;
+                    if !self.input.text.trim().is_empty() {
                         need_rebuild = true;
                     }
                 }
@@ -1334,12 +1357,12 @@ impl WindowHandler for SpotlightApp {
             PlatformEvent::MouseWheel { delta_y, .. } => {
                 if self.results.len() > MAX_VIS_ROWS {
                     let step = if delta_y > 0.0 { -1isize } else if delta_y < 0.0 { 1isize } else { 0 };
-                    let max_off = self.results.len().saturating_sub(MAX_VIS_ROWS) as isize;
-                    self.scroll_offset = ((self.scroll_offset as isize) + step * 2).clamp(0, max_off) as usize;
-                    self.selected_idx = self.selected_idx.clamp(self.scroll_offset, (self.scroll_offset + MAX_VIS_ROWS - 1).min(self.results.len() - 1));
-                    self.scroll_active_at = Some(Instant::now());
-                    self.refresh_preview_cache();
-                    win.request_paint();
+                    if step != 0 {
+                        let max_off = self.results.len().saturating_sub(MAX_VIS_ROWS) as isize;
+                        self.scroll_offset = ((self.scroll_offset as isize) + step * 2).clamp(0, max_off) as usize;
+                        self.scroll_active_at = Some(Instant::now());
+                        win.request_paint();
+                    }
                 }
             }
             PlatformEvent::KeyDown { vk, mods } => {
