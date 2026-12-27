@@ -5,10 +5,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalKind {
     Conversion,
+    Currency,
     Calculation,
     Color,
     DateTime,
     Utility,
+    Password,
 }
 
 #[derive(Clone, Debug)]
@@ -533,7 +535,7 @@ fn try_currency_conversion(raw: &str, fx: &FxRates) -> Option<EvalMatch> {
     let (in_disp, _) = format_grouped_clean(input_val, 2);
     let (out_disp, out_plain) = format_grouped_clean(out_val, decimals);
     Some(EvalMatch {
-        kind: EvalKind::Conversion,
+        kind: EvalKind::Currency,
         title: format!("= {out_disp} {to_code}"),
         subtitle: format!("{in_disp} {from_code} = {out_disp} {to_code} · {}", fx.source_label),
         category: "Currency",
@@ -707,7 +709,7 @@ fn try_datetime_or_util(raw: &str) -> Option<EvalMatch> {
     if matches!(low.as_str(), "pw" | "pass" | "password") {
         let pw = generate_password(20);
         return Some(EvalMatch {
-            kind: EvalKind::Utility,
+            kind: EvalKind::Password,
             title: pw.clone(),
             subtitle: "20-char random password · Enter to copy".into(),
             category: "Password",
@@ -715,7 +717,395 @@ fn try_datetime_or_util(raw: &str) -> Option<EvalMatch> {
             color: None,
         });
     }
-    None
+    try_world_time(raw)
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = y + if m <= 2 { 1 } else { 0 };
+    (yr as i32, m as u32, d as u32)
+}
+
+fn weekday_from_days(days: i64) -> usize {
+    (days + 4).rem_euclid(7) as usize
+}
+
+fn nth_sunday_day(year: i32, month: u32, nth: i64) -> u32 {
+    let first_dow = weekday_from_days(crate::fs::civil_days(year, month, 1));
+    let first_sun = 1 + ((7 - first_dow) % 7) as i64;
+    (first_sun + (nth - 1) * 7) as u32
+}
+
+fn last_sunday_day(year: i32, month: u32) -> u32 {
+    let next_m = if month == 12 { 1 } else { month + 1 };
+    let next_y = if month == 12 { year + 1 } else { year };
+    let last_day = crate::fs::civil_days(next_y, next_m, 1) - 1;
+    let dow = weekday_from_days(last_day) as i64;
+    let (_, _, d) = civil_from_days(last_day - dow);
+    d
+}
+
+fn is_us_dst(utc_secs: u64) -> bool {
+    let days = (utc_secs / 86_400) as i64;
+    let (y, m, d) = civil_from_days(days);
+    if m < 3 || m > 11 {
+        return false;
+    }
+    if m > 3 && m < 11 {
+        return true;
+    }
+    if m == 3 {
+        d >= nth_sunday_day(y, 3, 2)
+    } else {
+        d < nth_sunday_day(y, 11, 1)
+    }
+}
+
+fn is_eu_dst(utc_secs: u64) -> bool {
+    let days = (utc_secs / 86_400) as i64;
+    let (y, m, d) = civil_from_days(days);
+    if m < 3 || m > 10 {
+        return false;
+    }
+    if m > 3 && m < 10 {
+        return true;
+    }
+    if m == 3 {
+        d >= last_sunday_day(y, 3)
+    } else {
+        d < last_sunday_day(y, 10)
+    }
+}
+
+fn is_au_dst(utc_secs: u64) -> bool {
+    let days = (utc_secs / 86_400) as i64;
+    let (y, m, d) = civil_from_days(days);
+    if m > 10 || m < 4 {
+        return true;
+    }
+    if m > 4 && m < 10 {
+        return false;
+    }
+    if m == 10 {
+        d >= nth_sunday_day(y, 10, 1)
+    } else {
+        d < nth_sunday_day(y, 4, 1)
+    }
+}
+
+fn local_tz_offset_mins(utc_secs: u64) -> i32 {
+    let (ly, lm, ld, lh, lmin, _) = crate::fs::format_local_date_parts(utc_secs);
+    let local_total = crate::fs::civil_days(ly as i32, lm as u32, ld as u32) * 1440
+        + lh as i64 * 60
+        + lmin as i64;
+    let utc_total = (utc_secs / 60) as i64;
+    (local_total - utc_total).clamp(-720, 840) as i32
+}
+
+fn format_utc_offset(mins: i32) -> String {
+    let sign = if mins >= 0 { '+' } else { '-' };
+    let abs = mins.abs();
+    let h = abs / 60;
+    let m = abs % 60;
+    if m == 0 {
+        format!("UTC{sign}{h}")
+    } else {
+        format!("UTC{sign}{h}:{m:02}")
+    }
+}
+
+fn resolve_timezone(token: &str, utc_secs: u64) -> Option<(String, &'static str, i32)> {
+    let low = token.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    if let Some(rest) = low.strip_prefix("utc").or_else(|| low.strip_prefix("gmt")) {
+        if rest.is_empty() {
+            return Some(("UTC".into(), "UTC", 0));
+        }
+        let sign = if rest.starts_with('+') {
+            1
+        } else if rest.starts_with('-') {
+            -1
+        } else {
+            return None;
+        };
+        let off = &rest[1..];
+        let (h, m) = if let Some((hs, ms)) = off.split_once(':') {
+            (hs.parse::<i32>().ok()?, ms.parse::<i32>().ok()?)
+        } else {
+            (off.parse::<i32>().ok()?, 0)
+        };
+        if h > 14 || m >= 60 {
+            return None;
+        }
+        let mins = sign * (h * 60 + m);
+        let lbl = format_utc_offset(mins);
+        return Some((lbl, "UTC", mins));
+    }
+
+    let us_dst = is_us_dst(utc_secs);
+    let eu_dst = is_eu_dst(utc_secs);
+    let au_dst = is_au_dst(utc_secs);
+
+    let hit: (&str, &str, i32) = match low.as_str() {
+        "dubai" | "uae" | "abu dhabi" | "abudhabi" | "sharjah" => ("Dubai", "GST", 4 * 60),
+        "gst" => ("Dubai (GST)", "GST", 4 * 60),
+        "muscat" | "oman" => ("Muscat", "GST", 4 * 60),
+        "riyadh" | "saudi" | "jeddah" => ("Riyadh", "AST", 3 * 60),
+        "doha" | "qatar" => ("Doha", "AST", 3 * 60),
+        "kuwait" => ("Kuwait", "AST", 3 * 60),
+        "bahrain" | "manama" => ("Bahrain", "AST", 3 * 60),
+        "ist" => ("India (IST)", "IST", 5 * 60 + 30),
+        "india" | "mumbai" | "delhi" | "new delhi" | "bangalore" | "bengaluru" | "chennai"
+        | "hyderabad" | "kolkata" | "pune" | "ahmedabad" => ("India", "IST", 5 * 60 + 30),
+        "colombo" | "sri lanka" => ("Colombo", "IST", 5 * 60 + 30),
+        "kathmandu" | "nepal" | "npt" => ("Kathmandu", "NPT", 5 * 60 + 45),
+        "karachi" | "lahore" | "islamabad" | "pakistan" | "pkt" => ("Karachi", "PKT", 5 * 60),
+        "dhaka" | "bangladesh" | "bdt" => ("Dhaka", "BDT", 6 * 60),
+        "bangkok" | "thailand" | "vietnam" | "hanoi" | "jakarta" | "ict" => ("Bangkok", "ICT", 7 * 60),
+        "singapore" | "sgt" => ("Singapore", "SGT", 8 * 60),
+        "kuala lumpur" | "malaysia" | "myt" => ("Kuala Lumpur", "MYT", 8 * 60),
+        "hong kong" | "hongkong" | "hkt" => ("Hong Kong", "HKT", 8 * 60),
+        "beijing" | "shanghai" | "china" => ("China", "CST", 8 * 60),
+        "taipei" | "taiwan" => ("Taipei", "CST", 8 * 60),
+        "manila" | "philippines" | "pht" => ("Manila", "PHT", 8 * 60),
+        "tokyo" | "japan" | "osaka" | "jst" => ("Tokyo", "JST", 9 * 60),
+        "seoul" | "korea" | "south korea" | "kst" => ("Seoul", "KST", 9 * 60),
+        "sydney" | "melbourne" | "brisbane" => {
+            if au_dst && low != "brisbane" {
+                ("Sydney", "AEDT", 11 * 60)
+            } else {
+                ("Sydney", "AEST", 10 * 60)
+            }
+        }
+        "aest" => ("Sydney (AEST)", "AEST", 10 * 60),
+        "aedt" => ("Sydney (AEDT)", "AEDT", 11 * 60),
+        "auckland" | "nz" | "new zealand" => {
+            if au_dst { ("Auckland", "NZDT", 13 * 60) } else { ("Auckland", "NZST", 12 * 60) }
+        }
+        "nzst" => ("Auckland (NZST)", "NZST", 12 * 60),
+        "nzdt" => ("Auckland (NZDT)", "NZDT", 13 * 60),
+        "london" | "uk" | "england" | "dublin" | "ireland" | "lisbon" => {
+            if eu_dst { ("London", "BST", 60) } else { ("London", "GMT", 0) }
+        }
+        "bst" => ("London (BST)", "BST", 60),
+        "paris" | "berlin" | "frankfurt" | "munich" | "amsterdam" | "rome" | "madrid"
+        | "barcelona" | "zurich" | "vienna" | "brussels" | "prague" | "warsaw" | "stockholm" => {
+            if eu_dst { ("Central Europe", "CEST", 2 * 60) } else { ("Central Europe", "CET", 60) }
+        }
+        "cet" => ("Central Europe (CET)", "CET", 60),
+        "cest" => ("Central Europe (CEST)", "CEST", 2 * 60),
+        "athens" | "bucharest" | "helsinki" | "kyiv" => {
+            if eu_dst { ("Eastern Europe", "EEST", 3 * 60) } else { ("Eastern Europe", "EET", 2 * 60) }
+        }
+        "eet" => ("Eastern Europe (EET)", "EET", 2 * 60),
+        "eest" => ("Eastern Europe (EEST)", "EEST", 3 * 60),
+        "istanbul" | "turkey" | "trt" => ("Istanbul", "TRT", 3 * 60),
+        "moscow" | "msk" => ("Moscow", "MSK", 3 * 60),
+        "cairo" | "egypt" => ("Cairo", "EET", 2 * 60),
+        "johannesburg" | "south africa" | "sast" => ("Johannesburg", "SAST", 2 * 60),
+        "new york" | "nyc" | "boston" | "miami" | "atlanta" | "washington" | "dc" | "toronto" | "et" => {
+            if us_dst { ("New York", "EDT", -4 * 60) } else { ("New York", "EST", -5 * 60) }
+        }
+        "est" => ("US Eastern (EST)", "EST", -5 * 60),
+        "edt" => ("US Eastern (EDT)", "EDT", -4 * 60),
+        "chicago" | "dallas" | "houston" | "austin" | "mexico city" | "ct" => {
+            if us_dst { ("Chicago", "CDT", -5 * 60) } else { ("Chicago", "CST", -6 * 60) }
+        }
+        "cst" => ("US Central (CST)", "CST", -6 * 60),
+        "cdt" => ("US Central (CDT)", "CDT", -5 * 60),
+        "denver" | "salt lake" | "mt" => {
+            if us_dst { ("Denver", "MDT", -6 * 60) } else { ("Denver", "MST", -7 * 60) }
+        }
+        "phoenix" | "arizona" => ("Phoenix", "MST", -7 * 60),
+        "mst" => ("US Mountain (MST)", "MST", -7 * 60),
+        "mdt" => ("US Mountain (MDT)", "MDT", -6 * 60),
+        "los angeles" | "la" | "san francisco" | "sf" | "seattle" | "vancouver" | "california" | "pt" => {
+            if us_dst { ("Los Angeles", "PDT", -7 * 60) } else { ("Los Angeles", "PST", -8 * 60) }
+        }
+        "pst" => ("US Pacific (PST)", "PST", -8 * 60),
+        "pdt" => ("US Pacific (PDT)", "PDT", -7 * 60),
+        "anchorage" | "alaska" | "akst" => ("Anchorage", "AKST", -9 * 60),
+        "honolulu" | "hawaii" | "hst" => ("Honolulu", "HST", -10 * 60),
+        "sao paulo" | "brazil" | "rio" | "brt" => ("Sao Paulo", "BRT", -3 * 60),
+        "buenos aires" | "argentina" | "art" => ("Buenos Aires", "ART", -3 * 60),
+        "z" | "zulu" => ("UTC", "UTC", 0),
+        _ => return None,
+    };
+    Some((hit.0.to_string(), hit.1, hit.2))
+}
+
+fn parse_clock_time(s: &str) -> Option<(u32, u32)> {
+    let low = s.trim().to_ascii_lowercase();
+    let (body, ampm) = if let Some(b) = low.strip_suffix("am") {
+        (b.trim(), Some(false))
+    } else if let Some(b) = low.strip_suffix("pm") {
+        (b.trim(), Some(true))
+    } else {
+        (low.as_str(), None)
+    };
+    let (h, m) = if let Some((hs, ms)) = body.split_once(':') {
+        if hs.is_empty() || ms.len() != 2 || !ms.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (hs.parse::<u32>().ok()?, ms.parse::<u32>().ok()?)
+    } else if ampm.is_some() && !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) {
+        (body.parse::<u32>().ok()?, 0)
+    } else {
+        return None;
+    };
+    if m >= 60 {
+        return None;
+    }
+    match ampm {
+        Some(is_pm) => {
+            if h < 1 || h > 12 {
+                return None;
+            }
+            let h24 = match (h, is_pm) {
+                (12, false) => 0,
+                (12, true) => 12,
+                (_, true) => h + 12,
+                (_, false) => h,
+            };
+            Some((h24, m))
+        }
+        None => {
+            if h > 23 {
+                return None;
+            }
+            Some((h, m))
+        }
+    }
+}
+
+fn format_clock_12_and_24(total_mins_in_day: i32) -> (String, String) {
+    let m = total_mins_in_day.rem_euclid(1440);
+    let h24 = m / 60;
+    let min = m % 60;
+    let ampm = if h24 >= 12 { "PM" } else { "AM" };
+    let h12 = match h24 % 12 {
+        0 => 12,
+        x => x,
+    };
+    (format!("{h12}:{min:02} {ampm}"), format!("{h24:02}:{min:02}"))
+}
+
+fn format_offset_delta(delta_mins: i32, ref_label: &str) -> String {
+    if delta_mins == 0 {
+        return format!("Same time as {ref_label}");
+    }
+    let sign = if delta_mins > 0 { '+' } else { '-' };
+    let abs = delta_mins.abs();
+    let h = abs / 60;
+    let m = abs % 60;
+    if m == 0 {
+        format!("{sign}{h}h vs {ref_label}")
+    } else {
+        format!("{sign}{h}h {m:02}m vs {ref_label}")
+    }
+}
+
+fn try_world_time(raw: &str) -> Option<EvalMatch> {
+    let utc_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    try_world_time_at(raw, utc_secs)
+}
+
+fn try_world_time_at(raw: &str, utc_secs: u64) -> Option<EvalMatch> {
+    const MONTHS: &[&str] = &["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const WDAYS: &[&str] = &["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+    let trimmed = strip_convert_prefix(raw).trim_end_matches('?').trim();
+    let low = trimmed.to_ascii_lowercase();
+
+    for prefix in [
+        "what time is it in ",
+        "what's the time in ",
+        "whats the time in ",
+        "current time in ",
+        "what time in ",
+        "time right now in ",
+        "time now in ",
+        "time in ",
+        "time at ",
+    ] {
+        if low.starts_with(prefix) {
+            let zone_str = trimmed[prefix.len()..].trim();
+            let (name, abbr, off_mins) = resolve_timezone(zone_str, utc_secs)?;
+            let target_secs = (utc_secs as i64 + (off_mins as i64) * 60).max(0);
+            let days = target_secs / 86_400;
+            let secs_day = (target_secs % 86_400) as i32;
+            let (_, m, d) = civil_from_days(days);
+            let wd = weekday_from_days(days);
+            let (t12, t24) = format_clock_12_and_24(secs_day / 60);
+            let local_off = local_tz_offset_mins(utc_secs);
+            let diff_txt = format_offset_delta(off_mins - local_off, "local");
+            let date_lbl = format!(
+                "{}, {} {}",
+                WDAYS[wd],
+                MONTHS[(m.saturating_sub(1) as usize).min(11)],
+                d
+            );
+            return Some(EvalMatch {
+                kind: EvalKind::DateTime,
+                title: format!("{t12} {abbr}"),
+                subtitle: format!("{name} ({}) · {t24} · {date_lbl} · {diff_txt}", format_utc_offset(off_mins)),
+                category: "Time",
+                copy_value: format!("{t12} {abbr}"),
+                color: None,
+            });
+        }
+    }
+
+    let (lhs, rhs) = split_conversion_sides(trimmed)?;
+    let (to_name, to_abbr, to_off) = resolve_timezone(rhs, utc_secs)?;
+
+    let (h, m, from_name, from_abbr, from_off) = if let Some((hh, mm)) = parse_clock_time(lhs) {
+        let local_off = local_tz_offset_mins(utc_secs);
+        (hh, mm, "Local".to_string(), "Local", local_off)
+    } else if let Some((time_part, zone_part)) = lhs.rsplit_once(|c: char| c.is_whitespace()) {
+        if let Some((hh, mm)) = parse_clock_time(time_part) {
+            let (fnm, fab, foff) = resolve_timezone(zone_part, utc_secs)?;
+            (hh, mm, fnm, fab, foff)
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let src_mins = h as i32 * 60 + m as i32;
+    let delta = to_off - from_off;
+    let dst_raw = src_mins + delta;
+    let day_shift = dst_raw.div_euclid(1440);
+    let (dst_12, dst_24) = format_clock_12_and_24(dst_raw);
+    let (src_12, _) = format_clock_12_and_24(src_mins);
+    let day_tag = match day_shift {
+        0 => "",
+        1 => " (next day)",
+        -1 => " (prev day)",
+        n if n > 1 => " (+days)",
+        _ => " (-days)",
+    };
+    let diff_lbl = format_offset_delta(delta, from_abbr);
+
+    Some(EvalMatch {
+        kind: EvalKind::DateTime,
+        title: format!("{dst_12} {to_abbr}{day_tag}"),
+        subtitle: format!("{src_12} {from_abbr} ({from_name}) = {dst_12} {to_abbr} ({to_name}) · {dst_24} · {diff_lbl}"),
+        category: "Time",
+        copy_value: format!("{dst_12} {to_abbr}"),
+        color: None,
+    })
 }
 
 pub fn new_uuid_v4() -> String {
@@ -1101,15 +1491,18 @@ mod tests {
     fn converts_currency_and_avoids_false_positives() {
         let fx = FxRates::baseline();
         let c1 = evaluate_instant_with_fx("convert 30k usd in inr", &fx).expect("fx 30k usd");
+        assert_eq!(c1.kind, EvalKind::Currency);
         assert_eq!(c1.category, "Currency");
         assert_eq!(c1.title, "= 2,788,500 INR");
         assert_eq!(c1.copy_value, "2788500");
 
         let c2 = evaluate_instant_with_fx("$500 to eur", &fx).expect("fx dollar symbol");
+        assert_eq!(c2.kind, EvalKind::Currency);
         assert_eq!(c2.category, "Currency");
         assert_eq!(c2.title, "= 467.2 EUR");
 
         let c3 = evaluate_instant_with_fx("1.5m jpy into usd", &fx).expect("fx 1.5m jpy");
+        assert_eq!(c3.kind, EvalKind::Currency);
         assert_eq!(c3.category, "Currency");
         assert!(c3.title.ends_with(" USD"));
 
@@ -1120,6 +1513,29 @@ mod tests {
         assert!(evaluate_instant_with_fx("deadstream.exe", &fx).is_none());
         assert!(evaluate_instant_with_fx("30k", &fx).is_none());
         assert!(evaluate_instant_with_fx("30k usd in usd", &fx).is_none());
+    }
+
+    #[test]
+    fn converts_world_time_without_false_positives() {
+        let fixed_utc = 1_766_836_800u64;
+        let t1 = try_world_time_at("time in dubai", fixed_utc).expect("time in dubai");
+        assert_eq!(t1.kind, EvalKind::DateTime);
+        assert_eq!(t1.category, "Time");
+        assert_eq!(t1.title, "4:00 PM GST");
+
+        let t2 = try_world_time_at("9pm ist in dubai", fixed_utc).expect("9pm ist in dubai");
+        assert_eq!(t2.title, "7:30 PM GST");
+
+        let t3 = try_world_time_at("convert 11:30pm ist to tokyo", fixed_utc).expect("next day");
+        assert_eq!(t3.title, "3:00 AM JST (next day)");
+
+        let t4 = try_world_time_at("14:00 utc in pst", fixed_utc).expect("24h utc to pst");
+        assert_eq!(t4.title, "6:00 AM PST");
+
+        assert!(try_world_time_at("time in my folder", fixed_utc).is_none());
+        assert!(try_world_time_at("report in dubai", fixed_utc).is_none());
+        assert!(try_world_time_at("9pm holiday in dubai", fixed_utc).is_none());
+        assert!(try_world_time_at("9 ist in dubai", fixed_utc).is_none());
     }
 
     #[test]

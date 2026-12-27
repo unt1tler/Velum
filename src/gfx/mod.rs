@@ -180,6 +180,7 @@ pub struct Renderer {
     _stroke_round: ID2D1StrokeStyle,
     corner_spandrel: ID2D1PathGeometry,
     velum_logo_body: ID2D1PathGeometry,
+    github_mark: ID2D1PathGeometry,
     fonts: HashMap<FontKey, IDWriteTextFormat>,
     font_states: RefCell<HashMap<FontKey, (i32, i32, i32)>>,
     wide_buf: RefCell<Vec<u16>>,
@@ -245,6 +246,7 @@ impl Renderer {
             let stroke_round: ID2D1StrokeStyle = d2d_factory.CreateStrokeStyle(&stroke_props, None)?.into();
             let corner_spandrel = build_unit_corner_spandrel(&d2d_factory)?;
             let velum_logo_body = build_velum_logo_body(&d2d_factory)?;
+            let github_mark = build_github_mark(&d2d_factory)?;
 
             let mut renderer = Self {
                 hwnd,
@@ -265,6 +267,7 @@ impl Renderer {
                 _stroke_round: stroke_round,
                 corner_spandrel,
                 velum_logo_body,
+                github_mark,
                 fonts: HashMap::new(),
                 font_states: RefCell::new(HashMap::new()),
                 wide_buf: RefCell::new(Vec::with_capacity(128)),
@@ -816,6 +819,71 @@ impl Renderer {
             self.d2d_ctx.FillGeometry(&self.velum_logo_body, &self.brush, None);
             self.d2d_ctx.SetTransform(&prev);
         }
+    }
+
+    pub fn draw_github_icon(&self, rect: Rect, color: Color) {
+        if color.a <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let side = rect.w.min(rect.h) * 0.68;
+        let s = side / 24.0;
+        let ox = rect.x + (rect.w - 24.0 * s) * 0.5;
+        let oy = rect.y + (rect.h - 24.0 * s) * 0.5;
+        unsafe {
+            let mut prev = Default::default();
+            self.d2d_ctx.GetTransform(&mut prev);
+            let mut m = prev;
+            m.M11 = s;
+            m.M12 = 0.0;
+            m.M21 = 0.0;
+            m.M22 = s;
+            m.M31 = ox;
+            m.M32 = oy;
+            self.d2d_ctx.SetTransform(&m);
+            self.set_color(color);
+            self.d2d_ctx.FillGeometry(&self.github_mark, &self.brush, None);
+            self.d2d_ctx.SetTransform(&prev);
+        }
+    }
+
+    pub fn draw_youtube_icon(&self, rect: Rect, color: Color) {
+        if color.a <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let w = (rect.w * 0.72).max(12.0);
+        let h = w * 0.72;
+        let x = rect.x + (rect.w - w) * 0.5;
+        let y = rect.y + (rect.h - h) * 0.5;
+        self.stroke_rounded_rect(Rect::new(x, y, w, h), 3.4, color, 1.35);
+        let cx = x + w * 0.52;
+        let cy = y + h * 0.5;
+        let ps = h * 0.24;
+        self.fill_polygon(
+            &[
+                (cx - ps * 0.7, cy - ps),
+                (cx + ps * 1.15, cy),
+                (cx - ps * 0.7, cy + ps),
+            ],
+            color,
+        );
+    }
+
+    pub fn draw_currency_exchange_icon(&self, rect: Rect, color: Color) {
+        if color.a <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+        let hw = (rect.w.min(rect.h) * 0.30).max(5.5);
+        let dy = 6.8_f32;
+        let st = 1.35;
+        self.draw_line(cx - hw, cy - dy, cx + hw, cy - dy, color, st);
+        self.draw_line(cx + hw - 2.6, cy - dy - 2.2, cx + hw, cy - dy, color, st);
+        self.draw_line(cx + hw - 2.6, cy - dy + 2.2, cx + hw, cy - dy, color, st);
+        self.draw_line(cx - hw, cy + dy, cx + hw, cy + dy, color, st);
+        self.draw_line(cx - hw + 2.6, cy + dy - 2.2, cx - hw, cy + dy, color, st);
+        self.draw_line(cx - hw + 2.6, cy + dy + 2.2, cx - hw, cy + dy, color, st);
+        self.draw_text("$", Rect::new(rect.x, cy - 6.0, rect.w, 12.0), FontKey::Ui105Semi, color, TextAlign::Center);
     }
 
     pub fn push_clip(&self, rect: Rect) {
@@ -1632,6 +1700,50 @@ fn build_unit_corner_spandrel(
             point2: D2D_POINT_2F { x: 0.0, y: 1.0 - kp },
             point3: D2D_POINT_2F { x: 0.0, y: 1.0 },
         });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(geom.into())
+    }
+}
+
+fn build_github_mark(
+    d2d_factory: &ID2D1Factory1,
+) -> Result<ID2D1PathGeometry, windows::core::Error> {
+    unsafe {
+        let geom = d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        let pt = |x: f32, y: f32| D2D_POINT_2F { x, y };
+        let bez = |x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32| D2D1_BEZIER_SEGMENT {
+            point1: pt(x1, y1),
+            point2: pt(x2, y2),
+            point3: pt(x, y),
+        };
+        sink.BeginFigure(pt(12.0, 0.3), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&bez(5.37, 0.3, 0.0, 5.67, 0.0, 12.3));
+        sink.AddBezier(&bez(0.0, 17.6, 3.44, 22.1, 8.21, 23.69));
+        sink.AddBezier(&bez(8.81, 23.8, 9.03, 23.43, 9.03, 23.11));
+        sink.AddBezier(&bez(9.03, 22.82, 9.02, 22.07, 9.01, 21.07));
+        sink.AddBezier(&bez(5.67, 21.79, 4.97, 19.46, 4.97, 19.46));
+        sink.AddBezier(&bez(4.42, 18.07, 3.63, 17.7, 3.63, 17.7));
+        sink.AddBezier(&bez(2.55, 16.96, 3.72, 16.98, 3.72, 16.98));
+        sink.AddBezier(&bez(4.92, 17.06, 5.56, 18.21, 5.56, 18.21));
+        sink.AddBezier(&bez(6.63, 20.04, 8.36, 19.51, 9.05, 19.21));
+        sink.AddBezier(&bez(9.16, 18.43, 9.47, 17.9, 9.81, 17.6));
+        sink.AddBezier(&bez(7.15, 17.3, 4.35, 16.27, 4.35, 11.67));
+        sink.AddBezier(&bez(4.35, 10.36, 4.82, 9.29, 5.58, 8.45));
+        sink.AddBezier(&bez(5.46, 8.15, 5.05, 6.93, 5.7, 5.28));
+        sink.AddBezier(&bez(5.7, 5.28, 6.7, 4.96, 8.99, 6.51));
+        sink.AddBezier(&bez(9.95, 6.24, 10.97, 6.11, 12.0, 6.1));
+        sink.AddBezier(&bez(13.02, 6.11, 14.05, 6.24, 15.0, 6.51));
+        sink.AddBezier(&bez(17.29, 4.96, 18.29, 5.28, 18.29, 5.28));
+        sink.AddBezier(&bez(18.94, 6.93, 18.53, 8.15, 18.41, 8.45));
+        sink.AddBezier(&bez(19.18, 9.29, 19.64, 10.36, 19.64, 11.67));
+        sink.AddBezier(&bez(19.64, 16.28, 16.84, 17.29, 14.17, 17.59));
+        sink.AddBezier(&bez(14.6, 17.96, 14.98, 18.69, 14.98, 19.8));
+        sink.AddBezier(&bez(14.98, 21.41, 14.97, 22.7, 14.97, 23.11));
+        sink.AddBezier(&bez(14.97, 23.43, 15.19, 23.81, 15.8, 23.69));
+        sink.AddBezier(&bez(20.57, 22.1, 24.0, 17.6, 24.0, 12.3));
+        sink.AddBezier(&bez(24.0, 5.67, 18.63, 0.3, 12.0, 0.3));
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
         Ok(geom.into())

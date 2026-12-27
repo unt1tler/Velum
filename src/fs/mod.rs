@@ -595,7 +595,7 @@ pub fn format_local_date_parts(unix_secs: u64) -> (u16, u16, u16, u16, u16, u16)
     }
 }
 
-fn civil_days(y: i32, m: u32, d: u32) -> i64 {
+pub(crate) fn civil_days(y: i32, m: u32, d: u32) -> i64 {
     let y = y as i64 - if m <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;

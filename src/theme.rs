@@ -619,7 +619,11 @@ pub mod icons {
     pub const COLUMNS: &str = "\u{E737}";
     pub const MORE: &str = "\u{E712}";
     pub const PREVIEW: &str = "\u{E8A0}";
-    pub const SPLIT: &str = "\u{E726}";
+    pub const SPLIT: &str = "\u{E89F}";
+    pub const SWITCH: &str = "\u{E8AB}";
+    pub const CALCULATOR: &str = "\u{E8EF}";
+    pub const CLOCK: &str = "\u{E823}";
+    pub const KEY: &str = "\u{E8D7}";
     pub const CODE: &str = "\u{E943}";
     pub const VIDEO: &str = "\u{E714}";
     pub const AUDIO: &str = "\u{E8D6}";

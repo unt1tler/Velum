@@ -52,12 +52,21 @@ enum ResultAction {
     RunCommand(SystemCmdKind),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultVectorIcon {
+    None,
+    CurrencyExchange,
+    GitHub,
+    YouTube,
+}
+
 #[derive(Clone)]
 struct SpotlightResult {
     title: String,
     subtitle: String,
     category: &'static str,
     icon_glyph: &'static str,
+    vector_icon: ResultVectorIcon,
     icon_key: Option<String>,
     color: Option<ColorSwatch>,
     action: ResultAction,
@@ -446,18 +455,21 @@ impl SpotlightApp {
         }
 
         if let Some(ev) = evaluate_instant_with_fx(raw, &self.fx_rates) {
-            let icon_glyph = match ev.kind {
-                eval::EvalKind::Conversion => theme::icons::SPLIT,
-                eval::EvalKind::Calculation => theme::icons::CODE,
-                eval::EvalKind::Color => theme::icons::TAG,
-                eval::EvalKind::DateTime => theme::icons::REFRESH,
-                eval::EvalKind::Utility => theme::icons::COPY,
+            let (icon_glyph, vector_icon) = match ev.kind {
+                eval::EvalKind::Currency => (theme::icons::SWITCH, ResultVectorIcon::CurrencyExchange),
+                eval::EvalKind::Conversion => (theme::icons::SWITCH, ResultVectorIcon::None),
+                eval::EvalKind::Calculation => (theme::icons::CALCULATOR, ResultVectorIcon::None),
+                eval::EvalKind::Color => (theme::icons::TAG, ResultVectorIcon::None),
+                eval::EvalKind::DateTime => (theme::icons::CLOCK, ResultVectorIcon::None),
+                eval::EvalKind::Utility => (theme::icons::CODE, ResultVectorIcon::None),
+                eval::EvalKind::Password => (theme::icons::KEY, ResultVectorIcon::None),
             };
             out.push(SpotlightResult {
                 title: ev.title,
                 subtitle: ev.subtitle,
                 category: ev.category,
                 icon_glyph,
+                vector_icon,
                 icon_key: None,
                 color: ev.color,
                 action: ResultAction::CopyText(ev.copy_value),
@@ -474,6 +486,7 @@ impl SpotlightApp {
                 subtitle: "Open URL in default browser".into(),
                 category: "Web",
                 icon_glyph: theme::icons::GLOBE,
+                vector_icon: ResultVectorIcon::None,
                 icon_key: None,
                 color: None,
                 action: ResultAction::OpenUrl(url),
@@ -510,6 +523,7 @@ impl SpotlightApp {
                 subtitle: app_item.subtitle.clone(),
                 category: "Application",
                 icon_glyph: theme::icons::COMMAND,
+                vector_icon: ResultVectorIcon::None,
                 icon_key: Some(icon_key),
                 color: None,
                 action: ResultAction::LaunchApp(idx),
@@ -552,6 +566,7 @@ impl SpotlightApp {
                     subtitle: format!("Clipboard · {} chars", clip.len()),
                     category: "Clipboard",
                     icon_glyph: theme::icons::PASTE,
+                    vector_icon: ResultVectorIcon::None,
                     icon_key: None,
                     color: None,
                     action: ResultAction::CopyText(clip.clone()),
@@ -586,6 +601,7 @@ impl SpotlightApp {
                 subtitle: c.subtitle.into(),
                 category: "Command",
                 icon_glyph: theme::icons::TERMINAL,
+                vector_icon: ResultVectorIcon::None,
                 icon_key: None,
                 color: None,
                 action: ResultAction::RunCommand(c.kind),
@@ -596,8 +612,10 @@ impl SpotlightApp {
             });
         }
 
-        let want_files =
-            raw.len() >= 2 && out.iter().all(|r| r.category != "Conversion" && r.category != "Currency" && r.category != "Calculator");
+        let want_files = raw.len() >= 2
+            && out
+                .iter()
+                .all(|r| !matches!(r.category, "Conversion" | "Currency" | "Calculator" | "Time"));
         if want_files {
             if self.cached_file_query == raw {
                 let cached = std::mem::take(&mut self.cached_file_hits);
@@ -631,6 +649,7 @@ impl SpotlightApp {
                         } else {
                             theme::icons::FILE
                         },
+                        vector_icon: ResultVectorIcon::None,
                         icon_key,
                         color: None,
                         action: if entry.is_dir {
@@ -673,6 +692,7 @@ impl SpotlightApp {
             subtitle: "google.com".into(),
             category: "Web",
             icon_glyph: theme::icons::GLOBE,
+            vector_icon: ResultVectorIcon::None,
             icon_key: None,
             color: None,
             action: ResultAction::OpenUrl(format!("https://www.google.com/search?q={web_q}")),
@@ -686,6 +706,7 @@ impl SpotlightApp {
             subtitle: "youtube.com".into(),
             category: "Web",
             icon_glyph: theme::icons::VIDEO,
+            vector_icon: ResultVectorIcon::YouTube,
             icon_key: None,
             color: None,
             action: ResultAction::OpenUrl(format!("https://www.youtube.com/results?search_query={web_q}")),
@@ -698,7 +719,8 @@ impl SpotlightApp {
             title: format!("Search GitHub for \"{raw}\""),
             subtitle: "github.com".into(),
             category: "Web",
-            icon_glyph: theme::icons::GIT_BRANCH,
+            icon_glyph: theme::icons::CODE,
+            vector_icon: ResultVectorIcon::GitHub,
             icon_key: None,
             color: None,
             action: ResultAction::OpenUrl(format!("https://github.com/search?q={web_q}")),
@@ -999,10 +1021,18 @@ impl SpotlightApp {
                 }
 
                 let icon_box = Rect::new(rr.x + 10.0, rr.y + 9.0, 24.0, 24.0);
+                let icon_col = if selected { pal.text_primary } else { pal.text_secondary };
                 if let Some(ref c) = item.color {
                     let sw = Color::rgb(c.r, c.g, c.b);
                     gfx.fill_rounded_rect(Rect::new(icon_box.x + 2.0, icon_box.y + 2.0, 20.0, 20.0), 5.0, sw);
                     gfx.stroke_rounded_rect(Rect::new(icon_box.x + 2.0, icon_box.y + 2.0, 20.0, 20.0), 5.0, pal.border_subtle, 1.0);
+                } else if item.vector_icon != ResultVectorIcon::None {
+                    match item.vector_icon {
+                        ResultVectorIcon::CurrencyExchange => gfx.draw_currency_exchange_icon(icon_box, icon_col),
+                        ResultVectorIcon::GitHub => gfx.draw_github_icon(icon_box, icon_col),
+                        ResultVectorIcon::YouTube => gfx.draw_youtube_icon(icon_box, icon_col),
+                        ResultVectorIcon::None => {}
+                    }
                 } else if self.settings.icon_style == IconStyle::Windows {
                     let bmp = item
                         .icon_key
@@ -1023,7 +1053,7 @@ impl SpotlightApp {
                             item.icon_glyph,
                             icon_box,
                             FontKey::Icon14,
-                            if selected { pal.text_primary } else { pal.text_secondary },
+                            icon_col,
                             TextAlign::Center,
                         );
                     }
@@ -1032,7 +1062,7 @@ impl SpotlightApp {
                         item.icon_glyph,
                         icon_box,
                         FontKey::Icon14,
-                        if selected { pal.text_primary } else { pal.text_secondary },
+                        icon_col,
                         TextAlign::Center,
                     );
                 }
