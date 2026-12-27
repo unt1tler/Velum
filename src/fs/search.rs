@@ -45,26 +45,53 @@ pub fn parse_query(raw: &str) -> SearchQuery {
     let mut text_parts = Vec::new();
 
     for token in split_tokens(raw) {
-        if let Some(rest) = token.strip_prefix("ext:") {
-            for ext in rest.split(',').filter(|s| !s.is_empty()) {
-                q.exts.push(ext.trim_start_matches('.').to_ascii_lowercase());
-            }
-        } else if let Some(rest) = token.strip_prefix("kind:") {
-            for k in rest.split(',').filter(|s| !s.is_empty()) {
-                if let Some(kind) = FileKind::from_query_token(k) {
-                    q.kinds.push(kind);
+        let low = token.to_ascii_lowercase();
+        if let Some(rest) = low
+            .strip_prefix("ext:")
+            .map(|_| &token[4..])
+            .or_else(|| low.strip_prefix("type:").map(|_| &token[5..]))
+        {
+            for item in rest.trim_matches('"').split(',').filter(|s| !s.is_empty()) {
+                let clean = item.trim().trim_start_matches('.').to_ascii_lowercase();
+                if matches!(clean.as_str(), "folder" | "folders" | "dir" | "directory") {
+                    if !q.kinds.contains(&FileKind::Folder) {
+                        q.kinds.push(FileKind::Folder);
+                    }
+                } else if low.starts_with("type:") {
+                    if let Some(kind) = FileKind::from_query_token(&clean) {
+                        if !q.kinds.contains(&kind) {
+                            q.kinds.push(kind);
+                        }
+                    } else {
+                        q.exts.push(clean);
+                    }
+                } else {
+                    q.exts.push(clean);
                 }
             }
-        } else if let Some(rest) = token.strip_prefix("size:") {
-            if let Some(parsed) = parse_size_expr(rest) {
+        } else if low.starts_with("kind:") {
+            let rest = &token[5..];
+            for k in rest.trim_matches('"').split(',').filter(|s| !s.is_empty()) {
+                if let Some(kind) = FileKind::from_query_token(k) {
+                    if !q.kinds.contains(&kind) {
+                        q.kinds.push(kind);
+                    }
+                }
+            }
+        } else if low.starts_with("size:") {
+            if let Some(parsed) = parse_size_expr(token[5..].trim_matches('"')) {
                 q.size_filter = Some(parsed);
             }
-        } else if let Some(rest) = token.strip_prefix("modified:") {
-            if let Some(secs) = parse_duration_secs(rest) {
+        } else if let Some(rest) = low
+            .strip_prefix("modified:")
+            .map(|_| &token[9..])
+            .or_else(|| low.strip_prefix("datemodified:").map(|_| &token[13..]))
+        {
+            if let Some(secs) = parse_duration_secs(rest.trim_matches('"')) {
                 q.modified_within_secs = Some(secs);
             }
-        } else if let Some(rest) = token.strip_prefix("in:") {
-            let trimmed = rest.trim_matches('"');
+        } else if low.starts_with("in:") {
+            let trimmed = token[3..].trim_matches('"');
             if !trimmed.is_empty() {
                 let expanded = if let Some(sub) = trimmed.strip_prefix("~/") {
                     dirs_home().join(sub)
@@ -75,17 +102,25 @@ pub fn parse_query(raw: &str) -> SearchQuery {
                 };
                 q.scope_dir = Some(expanded);
             }
-        } else if let Some(rest) = token.strip_prefix("tag:") {
-            if let Some(t) = FileTag::from_name(rest) {
+        } else if low.starts_with("tag:") {
+            if let Some(t) = FileTag::from_name(token[4..].trim_matches('"')) {
                 q.tag_filter = Some(t);
             }
-        } else if let Some(rest) = token.strip_prefix("contains:") {
-            let needle = rest.trim_matches('"').to_string();
+        } else if low.starts_with("contains:") {
+            let needle = token[9..].trim_matches('"').to_string();
             if !needle.is_empty() {
                 q.contains = Some(needle);
             }
+        } else if low.starts_with("filename:") {
+            let cleaned = token[9..].trim_matches('"');
+            if !cleaned.is_empty() {
+                text_parts.push(cleaned.to_string());
+            }
         } else {
-            text_parts.push(token);
+            let cleaned = token.trim_matches('"');
+            if !cleaned.is_empty() {
+                text_parts.push(cleaned.to_string());
+            }
         }
     }
 
@@ -155,6 +190,14 @@ fn parse_size_expr(expr: &str) -> Option<(SizeOp, u64)> {
 
 fn parse_duration_secs(expr: &str) -> Option<u64> {
     let lower = expr.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "today" => return Some(86_400),
+        "yesterday" => return Some(2 * 86_400),
+        "thisweek" | "week" | "lastweek" => return Some(7 * 86_400),
+        "thismonth" | "month" | "lastmonth" => return Some(31 * 86_400),
+        "thisyear" | "year" => return Some(365 * 86_400),
+        _ => {}
+    }
     let (digits, mult) = if let Some(d) = lower.strip_suffix('d') {
         (d, 86_400u64)
     } else if let Some(d) = lower.strip_suffix('h') {
@@ -357,20 +400,18 @@ fn should_skip_search_dir(name: &str, multi_root: bool) -> bool {
 }
 
 fn should_skip_target_inner(parent_dir: &str, name: &str) -> bool {
-    let low_parent = parent_dir.to_ascii_lowercase();
-    let in_target = low_parent.ends_with("\\target")
-        || low_parent.ends_with("/target")
-        || low_parent.contains("\\target\\")
-        || low_parent.contains("/target/");
-    if !in_target {
-        return false;
-    }
-    name.eq_ignore_ascii_case("deps")
+    let is_skip = name.eq_ignore_ascii_case("deps")
         || name.eq_ignore_ascii_case("incremental")
         || name.eq_ignore_ascii_case(".fingerprint")
         || name.eq_ignore_ascii_case("build")
         || name.eq_ignore_ascii_case("examples")
-        || name.eq_ignore_ascii_case("tmp")
+        || name.eq_ignore_ascii_case("tmp");
+    if !is_skip {
+        return false;
+    }
+    parent_dir
+        .split(['\\', '/'])
+        .any(|seg| seg.eq_ignore_ascii_case("target"))
 }
 
 pub(crate) fn recv_debounced<T>(
@@ -411,12 +452,17 @@ fn find_subslice_bytes(hay: &[u8], needle: &[u8]) -> bool {
     if hay.len() < nlen {
         return false;
     }
+    if nlen == 1 {
+        return hay.contains(&needle[0]);
+    }
     let first = needle[0];
+    let last_idx = nlen - 1;
+    let last = needle[last_idx];
     let limit = hay.len() - nlen;
     let mut i = 0usize;
     while i <= limit {
-        if hay[i] == first {
-            if hay[i..i + nlen] == *needle {
+        if hay[i] == first && hay[i + last_idx] == last {
+            if nlen == 2 || hay[i + 1..i + last_idx] == needle[1..last_idx] {
                 return true;
             }
         }
@@ -425,6 +471,7 @@ fn find_subslice_bytes(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+#[inline]
 fn contains_u16_ascii_ci(hay: &[u16], needle_lower_ascii: &[u8]) -> bool {
     let nlen = needle_lower_ascii.len();
     if nlen == 0 {
@@ -434,13 +481,20 @@ fn contains_u16_ascii_ci(hay: &[u16], needle_lower_ascii: &[u8]) -> bool {
         return false;
     }
     let first = needle_lower_ascii[0];
+    let last_idx = nlen - 1;
+    let last = needle_lower_ascii[last_idx];
     let limit = hay.len() - nlen;
     let mut i = 0usize;
     while i <= limit {
-        let c = hay[i];
-        if c < 128 && (c as u8).to_ascii_lowercase() == first {
+        let c0 = hay[i];
+        let cl = hay[i + last_idx];
+        if c0 < 128
+            && (c0 as u8).to_ascii_lowercase() == first
+            && cl < 128
+            && (cl as u8).to_ascii_lowercase() == last
+        {
             let mut ok = true;
-            for j in 1..nlen {
+            for j in 1..last_idx {
                 let cj = hay[i + j];
                 if cj >= 128 || (cj as u8).to_ascii_lowercase() != needle_lower_ascii[j] {
                     ok = false;
@@ -456,8 +510,79 @@ fn contains_u16_ascii_ci(hay: &[u16], needle_lower_ascii: &[u8]) -> bool {
     false
 }
 
-fn matches_all_tokens_ci(name_lower: &str, tokens: &[String]) -> bool {
-    tokens.iter().all(|t| name_lower.contains(t.as_str()))
+fn wildcard_match_bytes_ci(hay_lower: &[u8], pat_lower: &[u8]) -> bool {
+    let (mut hi, mut pi) = (0usize, 0usize);
+    let (mut star_p, mut match_h) = (None::<usize>, 0usize);
+    while hi < hay_lower.len() {
+        if pi < pat_lower.len() && (pat_lower[pi] == b'?' || pat_lower[pi] == hay_lower[hi]) {
+            hi += 1;
+            pi += 1;
+        } else if pi < pat_lower.len() && pat_lower[pi] == b'*' {
+            star_p = Some(pi);
+            match_h = hi;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            match_h += 1;
+            hi = match_h;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat_lower.len() && pat_lower[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat_lower.len()
+}
+
+pub fn tokenize_text(text: &str) -> Vec<String> {
+    text.trim()
+        .split_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
+pub fn matches_name_tokens(name_lower: &str, tokens: &[String]) -> bool {
+    let bytes = name_lower.as_bytes();
+    tokens.iter().all(|t| {
+        if t.contains('*') || t.contains('?') {
+            wildcard_match_bytes_ci(bytes, t.as_bytes())
+        } else {
+            name_lower.contains(t.as_str())
+        }
+    })
+}
+
+pub fn is_pc_search_roots(roots: &[PathBuf]) -> bool {
+    roots.len() > 1 || (!roots.is_empty() && roots.iter().all(|r| r.parent().is_none()))
+}
+
+pub fn merge_search_results(
+    seeded: &[super::FileEntry],
+    walked: &[super::FileEntry],
+    max_results: usize,
+) -> Vec<super::FileEntry> {
+    let mut out = Vec::with_capacity((seeded.len() + walked.len()).min(max_results));
+    let mut seen = std::collections::HashSet::with_capacity(seeded.len() + walked.len());
+    for e in seeded {
+        if out.len() >= max_results {
+            break;
+        }
+        let key = e.path.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(e.clone());
+        }
+    }
+    for e in walked {
+        if out.len() >= max_results {
+            break;
+        }
+        let key = e.path.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(e.clone());
+        }
+    }
+    out
 }
 
 struct WalkItem {
@@ -470,6 +595,7 @@ struct WalkItem {
 struct WalkQueue {
     tiers: [std::collections::VecDeque<WalkItem>; 3],
     active: usize,
+    waiting: usize,
     visited_dirs: usize,
     stopped: bool,
 }
@@ -667,10 +793,14 @@ fn pop_work_batch(
         }
         if g.active == 0 {
             g.stopped = true;
-            cv.notify_all();
+            if g.waiting > 0 {
+                cv.notify_all();
+            }
             return false;
         }
+        g.waiting += 1;
         cv.wait(&mut g);
+        g.waiting = g.waiting.saturating_sub(1);
     }
 }
 
@@ -682,10 +812,12 @@ fn finish_work_batch(
 ) {
     let mut g = lock.lock();
     g.active = g.active.saturating_sub(1);
+    let mut added = 0usize;
     if stop_now {
         g.stopped = true;
     } else if !g.stopped {
         for tier in 0..3 {
+            added += new_dirs[tier].len();
             for item in new_dirs[tier].drain(..) {
                 g.tiers[tier].push_back(item);
             }
@@ -695,7 +827,17 @@ fn finish_work_batch(
             t.clear();
         }
     }
-    cv.notify_all();
+    if g.stopped || g.active == 0 {
+        if g.waiting > 0 {
+            cv.notify_all();
+        }
+    } else if g.waiting > 0 && added > 0 {
+        if added > 1 {
+            cv.notify_all();
+        } else {
+            cv.notify_one();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -754,6 +896,7 @@ impl PcSearchIndex {
         let q = WalkQueue {
             tiers: [t0.into(), t1.into(), t2.into()],
             active: 0,
+            waiting: 0,
             visited_dirs: 0,
             stopped: false,
         };
@@ -1023,16 +1166,21 @@ impl PcSearchIndex {
             None
         };
 
-        let text_trim = q.text.trim();
-        let text_tokens: Vec<String> = text_trim
-            .split_whitespace()
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
-        let single_needle: Option<&[u8]> = if text_tokens.len() == 1 && text_tokens[0].is_ascii() {
-            Some(text_tokens[0].as_bytes())
-        } else {
-            None
-        };
+        let text_tokens = tokenize_text(&q.text);
+        let single_has_wild =
+            text_tokens.len() == 1 && (text_tokens[0].contains('*') || text_tokens[0].contains('?'));
+        let single_needle: Option<&[u8]> =
+            if text_tokens.len() == 1 && !single_has_wild && text_tokens[0].is_ascii() {
+                Some(text_tokens[0].as_bytes())
+            } else {
+                None
+            };
+        let single_glob: Option<&[u8]> =
+            if single_has_wild && text_tokens[0].is_ascii() {
+                Some(text_tokens[0].as_bytes())
+            } else {
+                None
+            };
 
         let now = now_unix_secs();
         let (ny, nm, nd, _, _, _) = super::format_local_date_parts(now);
@@ -1043,7 +1191,10 @@ impl PcSearchIndex {
             None
         };
 
-        let mut results = Vec::with_capacity(max_results.min(256));
+        let mut exact_hits: Vec<usize> = Vec::new();
+        let mut prefix_hits: Vec<usize> = Vec::new();
+        let mut sub_hits: Vec<usize> = Vec::new();
+
         for (idx, it) in self.items.iter().enumerate() {
             if (idx & 1023) == 0 && current_gen.load(Ordering::Relaxed) != gen_id {
                 break;
@@ -1059,11 +1210,13 @@ impl PcSearchIndex {
 
             let name_ok = if let Some(needle) = single_needle {
                 find_subslice_bytes(lower_slice, needle)
+            } else if let Some(glob) = single_glob {
+                wildcard_match_bytes_ci(lower_slice, glob)
             } else if text_tokens.is_empty() {
                 true
             } else {
                 let lower_str = std::str::from_utf8(lower_slice).unwrap_or("");
-                matches_all_tokens_ci(lower_str, &text_tokens)
+                matches_name_tokens(lower_str, &text_tokens)
             };
             if !name_ok {
                 continue;
@@ -1080,6 +1233,66 @@ impl PcSearchIndex {
                 continue;
             }
 
+            let bucket_rank = if let Some(needle) = single_needle {
+                if lower_slice == needle {
+                    0
+                } else if lower_slice.starts_with(needle) {
+                    1
+                } else {
+                    2
+                }
+            } else {
+                2
+            };
+            match bucket_rank {
+                0 => {
+                    exact_hits.push(idx);
+                    if exact_hits.len() >= max_results {
+                        break;
+                    }
+                }
+                1 => {
+                    if exact_hits.len() + prefix_hits.len() < max_results {
+                        prefix_hits.push(idx);
+                    }
+                }
+                _ => {
+                    if exact_hits.len() + prefix_hits.len() + sub_hits.len() < max_results {
+                        sub_hits.push(idx);
+                    }
+                }
+            }
+        }
+
+        let mut picked: Vec<usize> = Vec::with_capacity(max_results.min(
+            exact_hits.len() + prefix_hits.len() + sub_hits.len(),
+        ));
+        picked.extend(exact_hits);
+        for idx in prefix_hits {
+            if picked.len() >= max_results {
+                break;
+            }
+            picked.push(idx);
+        }
+        for idx in sub_hits {
+            if picked.len() >= max_results {
+                break;
+            }
+            picked.push(idx);
+        }
+
+        let mut results = Vec::with_capacity(picked.len());
+        for idx in picked {
+            let it = &self.items[idx];
+            let off = it.name_off as usize;
+            let len = it.name_len as usize;
+            let is_dir = (it.attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let ext_str = if !is_dir && it.ext_len > 0 {
+                let es = off + len - it.ext_len as usize;
+                std::str::from_utf8(&self.lower_names[es..off + len]).unwrap_or("")
+            } else {
+                ""
+            };
             let name = String::from_utf8_lossy(&self.names[off..off + len]).into_owned();
             let dir_str = &self.dirs[it.dir_idx as usize];
             let mut full_str = String::with_capacity(dir_str.len() + 1 + name.len());
@@ -1119,17 +1332,15 @@ impl PcSearchIndex {
                 tag: None,
                 cloud_state: super::CloudSyncState::from_attrs(it.attrs),
             });
-            if results.len() >= max_results {
-                break;
-            }
         }
 
         results
     }
 }
 
-pub fn recursive_search_roots(
+pub fn recursive_search_roots_scoped(
     roots: &[PathBuf],
+    pc_scope: bool,
     q: &SearchQuery,
     gen_id: u64,
     current_gen: &AtomicU64,
@@ -1154,19 +1365,20 @@ pub fn recursive_search_roots(
     }
 
     let multi_root = valid_roots.len() > 1;
-    let max_dirs = if multi_root { 65_000usize } else { 60_000usize };
-    let seed = build_seed_spec(&valid_roots, multi_root, true);
+    let use_pc_tiering = pc_scope || multi_root;
+    let max_dirs = if use_pc_tiering { 65_000usize } else { 60_000usize };
+    let seed = build_seed_spec(&valid_roots, use_pc_tiering, true);
 
     let now = now_unix_secs();
     let (ny, nm, nd, _, _, _) = super::format_local_date_parts(now);
     let now_day = super::civil_days(ny as i32, nm as u32, nd as u32);
 
-    let text_trim = q.text.trim();
-    let text_tokens: Vec<String> = text_trim
-        .split_whitespace()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-    let fast_needle: Option<Vec<u8>> = if text_tokens.len() == 1 && text_tokens[0].is_ascii() {
+    let text_tokens = tokenize_text(&q.text);
+    let fast_needle: Option<Vec<u8>> = if text_tokens.len() == 1
+        && !text_tokens[0].contains('*')
+        && !text_tokens[0].contains('?')
+        && text_tokens[0].is_ascii()
+    {
         Some(text_tokens[0].as_bytes().to_vec())
     } else {
         None
@@ -1177,6 +1389,7 @@ pub fn recursive_search_roots(
     let lock = parking_lot::Mutex::new(WalkQueue {
         tiers: [t0.into(), t1.into(), t2.into()],
         active: 0,
+        waiting: 0,
         visited_dirs: 0,
         stopped: false,
     });
@@ -1275,7 +1488,7 @@ pub fn recursive_search_roots(
                                                 if item.recurse
                                                     && item.max_depth > 0
                                                     && !is_reparse
-                                                    && !should_skip_search_dir(&name, multi_root)
+                                                    && !should_skip_search_dir(&name, use_pc_tiering)
                                                     && !should_skip_target_inner(&item.dir, &name)
                                                 {
                                                     let mut next_dir = String::with_capacity(
@@ -1315,7 +1528,7 @@ pub fn recursive_search_roots(
                                                         {
                                                             true
                                                         } else {
-                                                            matches_all_tokens_ci(
+                                                            matches_name_tokens(
                                                                 &name.to_ascii_lowercase(),
                                                                 text_tokens,
                                                             )
@@ -1404,7 +1617,7 @@ pub fn recursive_search_roots(
                                                         {
                                                             true
                                                         } else {
-                                                            matches_all_tokens_ci(
+                                                            matches_name_tokens(
                                                                 &name.to_ascii_lowercase(),
                                                                 text_tokens,
                                                             )
@@ -1525,6 +1738,17 @@ pub fn recursive_search_roots(
     });
 
     results
+}
+
+pub fn recursive_search_roots(
+    roots: &[PathBuf],
+    q: &SearchQuery,
+    gen_id: u64,
+    current_gen: &AtomicU64,
+    max_results: usize,
+    on_batch: impl FnMut(&[super::FileEntry]),
+) -> Vec<super::FileEntry> {
+    recursive_search_roots_scoped(roots, roots.len() > 1, q, gen_id, current_gen, max_results, on_batch)
 }
 
 pub fn recursive_search(
@@ -1666,5 +1890,120 @@ mod tests {
         assert_eq!(pdf_hits[0].ext, "pdf");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn explorer_wildcards_filters_and_exact_ranking_work() {
+        let q = parse_query("type:folder datemodified:today filename:dead*");
+        assert_eq!(q.kinds, vec![FileKind::Folder]);
+        assert_eq!(q.modified_within_secs, Some(86_400));
+        assert_eq!(q.text, "dead*");
+
+        let mut names = Vec::new();
+        let mut lower_names = Vec::new();
+        let mut idx_items = Vec::new();
+        let now = now_unix_secs();
+        let mut push_item = |name: &str| {
+            let off = names.len() as u32;
+            let len = name.len() as u16;
+            let ext_len = name.rsplit_once('.').map(|(_, e)| e.len() as u16).unwrap_or(0);
+            names.extend_from_slice(name.as_bytes());
+            lower_names.extend(name.bytes().map(|c| c.to_ascii_lowercase()));
+            idx_items.push(IndexEntry {
+                dir_idx: 0,
+                name_off: off,
+                name_len: len,
+                ext_len,
+                size: 1024,
+                modified_unix: now,
+                attrs: 0x20,
+            });
+        };
+
+        for i in 0..120 {
+            push_item(&format!("my_deadstream_{i}.log"));
+        }
+        push_item("deadstream.exe.bak");
+        push_item("deadstream.exe");
+
+        let dirs = vec!["C:\\Projects\\DeadStream\\target\\release".to_string()];
+        let dirs_lower = vec!["c:\\projects\\deadstream\\target\\release".to_string()];
+        let idx = PcSearchIndex {
+            dirs,
+            dirs_lower,
+            names,
+            lower_names,
+            items: idx_items,
+            complete: true,
+            built_at: std::time::Instant::now(),
+        };
+
+        let gen_id = AtomicU64::new(1);
+        let q_exact = parse_query("deadstream.exe");
+        let hits = idx.query(&[], true, &q_exact, 2, 1, &gen_id);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].name, "deadstream.exe");
+        assert_eq!(hits[1].name, "deadstream.exe.bak");
+
+        let q_wild = parse_query("dead*.exe");
+        let wild_hits = idx.query(&[], true, &q_wild, 10, 1, &gen_id);
+        assert_eq!(wild_hits.len(), 1);
+        assert_eq!(wild_hits[0].name, "deadstream.exe");
+        assert!(is_pc_search_roots(&[PathBuf::from("C:\\")]));
+        assert!(!is_pc_search_roots(&[PathBuf::from("C:\\Users")]));
+
+        let seeded = vec![hits[0].clone()];
+        let merged = merge_search_results(&seeded, &[], 50);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "deadstream.exe");
+    }
+
+    #[test]
+    fn benchmark_pc_index_query_speed() {
+        let mut names = Vec::with_capacity(200_000 * 18);
+        let mut lower_names = Vec::with_capacity(200_000 * 18);
+        let mut idx_items = Vec::with_capacity(200_000);
+        let now = now_unix_secs();
+        for i in 0..200_000usize {
+            let name = if i == 199_500 {
+                "deadstream.exe".to_string()
+            } else {
+                format!("project_asset_module_{i:06}.dat")
+            };
+            let off = names.len() as u32;
+            let len = name.len() as u16;
+            let ext_len = name.rsplit_once('.').map(|(_, e)| e.len() as u16).unwrap_or(0);
+            names.extend_from_slice(name.as_bytes());
+            lower_names.extend(name.bytes().map(|c| c.to_ascii_lowercase()));
+            idx_items.push(IndexEntry {
+                dir_idx: (i % 100) as u32,
+                name_off: off,
+                name_len: len,
+                ext_len,
+                size: 4096,
+                modified_unix: now,
+                attrs: 0x20,
+            });
+        }
+        let dirs: Vec<String> = (0..100).map(|i| format!("C:\\Bench\\Dir_{i}")).collect();
+        let dirs_lower = dirs.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let idx = PcSearchIndex {
+            dirs,
+            dirs_lower,
+            names,
+            lower_names,
+            items: idx_items,
+            complete: true,
+            built_at: std::time::Instant::now(),
+        };
+
+        let gen_id = AtomicU64::new(1);
+        let q = parse_query("deadstream.exe");
+        let t0 = std::time::Instant::now();
+        let hits = idx.query(&[], true, &q, 400, 1, &gen_id);
+        let elapsed_us = t0.elapsed().as_micros();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "deadstream.exe");
+        eprintln!("BENCH_200K_INDEX_QUERY_US={elapsed_us}");
     }
 }

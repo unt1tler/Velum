@@ -1211,7 +1211,7 @@ impl FsEngine {
             let search_gen = search_gen.clone();
             let pc_index = pc_index.clone();
             thread::spawn(move || {
-                while let Some(mut req) =
+                while let Some(req) =
                     search::recv_debounced(&search_rx, std::time::Duration::from_millis(55))
                 {
                     if search_gen.load(Ordering::Relaxed) != req.gen_id {
@@ -1223,9 +1223,11 @@ impl FsEngine {
                     } else {
                         req.roots.clone()
                     };
+                    let is_pc_scope = search::is_pc_search_roots(&search_roots);
                     let multi_root = search_roots.len() > 1;
-                    let max_results = if multi_root { 400 } else { 200 };
+                    let max_results = if is_pc_scope { 400 } else { 200 };
                     let idx_snap = pc_index.read().clone();
+                    let mut seeded_hits: Vec<FileEntry> = Vec::new();
 
                     if parsed.contains.is_none() && parsed.tag_filter.is_none() {
                         if let Some(ref idx) = idx_snap {
@@ -1240,16 +1242,22 @@ impl FsEngine {
                             if search_gen.load(Ordering::Relaxed) != req.gen_id {
                                 continue;
                             }
-                            if !idx_hits.is_empty() || (multi_root && idx.complete) {
+                            if !idx_hits.is_empty() || (is_pc_scope && idx.complete) {
                                 for e in &mut idx_hits {
                                     e.tag = tags.get(&e.path);
                                 }
-                                let is_done = multi_root && idx.complete;
+                                let is_done = is_pc_scope && idx.complete;
+                                let emit_hits = if is_done {
+                                    idx_hits
+                                } else {
+                                    seeded_hits = idx_hits;
+                                    seeded_hits.clone()
+                                };
                                 let _ = evt_tx.send(FsEvent::SearchResults {
                                     pane_id: req.pane_id,
                                     gen_id: req.gen_id,
                                     query: req.raw_query.clone(),
-                                    entries: idx_hits,
+                                    entries: emit_hits,
                                     done: is_done,
                                 });
                                 post_wake();
@@ -1260,31 +1268,13 @@ impl FsEngine {
                         }
                     }
 
-                    if let Ok(newer) = search_rx.try_recv() {
-                        let _ = req;
-                        req = newer;
-                        while let Ok(n2) = search_rx.try_recv() {
-                            req = n2;
-                        }
-                        if search_gen.load(Ordering::Relaxed) != req.gen_id {
-                            continue;
-                        }
-                    }
                     if search_gen.load(Ordering::Relaxed) != req.gen_id {
                         continue;
                     }
 
-                    let parsed = search::parse_query(&req.raw_query);
-                    let search_roots = if let Some(ref scope) = parsed.scope_dir {
-                        vec![scope.clone()]
-                    } else {
-                        req.roots.clone()
-                    };
-                    let multi_root = search_roots.len() > 1;
-                    let max_results = if multi_root { 400 } else { 200 };
-
-                    let mut entries = search::recursive_search_roots(
+                    let mut entries = search::recursive_search_roots_scoped(
                         &search_roots,
+                        is_pc_scope,
                         &parsed,
                         req.gen_id,
                         &search_gen,
@@ -1295,11 +1285,16 @@ impl FsEngine {
                                 for e in &mut tagged {
                                     e.tag = tags.get(&e.path);
                                 }
+                                let merged = search::merge_search_results(
+                                    &seeded_hits,
+                                    &tagged,
+                                    max_results,
+                                );
                                 let _ = evt_tx.send(FsEvent::SearchResults {
                                     pane_id: req.pane_id,
                                     gen_id: req.gen_id,
                                     query: req.raw_query.clone(),
-                                    entries: tagged,
+                                    entries: merged,
                                     done: false,
                                 });
                                 post_wake();
@@ -1310,11 +1305,16 @@ impl FsEngine {
                         e.tag = tags.get(&e.path);
                     }
                     if search_gen.load(Ordering::Relaxed) == req.gen_id {
+                        if !seeded_hits.is_empty() {
+                            seeded_hits.retain(|e| e.path.exists());
+                        }
+                        let merged =
+                            search::merge_search_results(&seeded_hits, &entries, max_results);
                         let _ = evt_tx.send(FsEvent::SearchResults {
                             pane_id: req.pane_id,
                             gen_id: req.gen_id,
                             query: req.raw_query,
-                            entries,
+                            entries: merged,
                             done: true,
                         });
                         post_wake();

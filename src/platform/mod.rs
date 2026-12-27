@@ -12,9 +12,9 @@ use windows::Win32::Foundation::{
     LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMSBT_TABBEDWINDOW, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush,
-    DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_TABBEDWINDOW, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
@@ -280,6 +280,19 @@ impl Window {
                 &backdrop as *const _ as *const _,
                 std::mem::size_of_val(&backdrop) as u32,
             );
+        }
+    }
+
+    pub fn set_spotlight_border_color(&self, dark: bool) -> bool {
+        let colorref: u32 = if dark { 0x003D_3631 } else { 0x00E0_DAD4 };
+        unsafe {
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_BORDER_COLOR,
+                &colorref as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
         }
     }
 

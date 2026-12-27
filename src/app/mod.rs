@@ -16,7 +16,9 @@ use windows::Win32::Graphics::Gdi::{ClientToScreen, DeleteObject, HBITMAP};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
 use crate::fs::ops::{self, UndoAction};
-use crate::fs::search::{matches_filters, now_unix_secs, parse_query};
+use crate::fs::search::{
+    matches_filters, matches_name_tokens, now_unix_secs, parse_query, tokenize_text,
+};
 use crate::fs::shell_verbs::{ShellVerb, ShellVerbEngine};
 use crate::fs::{
     FileEntry, FileKind, FileTag, FsEngine, FsEvent, IconPayload, IconRequest, KnownPlaces,
@@ -2327,17 +2329,7 @@ impl VelumApp {
             pane.date_groups.clear();
             let parsed = parse_query(&query_str);
             let now = now_unix_secs();
-            let mut matcher = Matcher::new(Config::DEFAULT);
-            let pat = if parsed.text.is_empty() {
-                None
-            } else {
-                Some(Pattern::parse(
-                    parsed.text.trim(),
-                    CaseMatching::Ignore,
-                    Normalization::Smart,
-                ))
-            };
-            let mut buf = Vec::new();
+            let text_tokens = tokenize_text(&parsed.text);
             let mut filtered: Vec<FileEntry> = pane
                 .raw_entries
                 .iter()
@@ -2345,11 +2337,8 @@ impl VelumApp {
                     if !matches_filters(&e.name, &e.ext, e.is_dir, e.size, e.modified_unix, e.tag, &parsed, now) {
                         return false;
                     }
-                    if let Some(ref p) = pat {
-                        let hay = Utf32Str::new(&e.name, &mut buf);
-                        if p.score(hay, &mut matcher).is_none() {
-                            return false;
-                        }
+                    if !text_tokens.is_empty() && !matches_name_tokens(&e.name.to_ascii_lowercase(), &text_tokens) {
+                        return false;
                     }
                     true
                 })
@@ -4525,7 +4514,13 @@ impl VelumApp {
                     self.panes[idx].sort_by = field;
                     self.panes[idx].sort_asc = field != SortBy::Modified;
                 }
-                self.apply_filter_and_sort(idx);
+                if self.panes[idx].is_search_mode {
+                    let sb = self.panes[idx].sort_by;
+                    let asc = self.panes[idx].sort_asc;
+                    sort_entries_with_group(&mut self.panes[idx].visible_entries, sb, asc, GroupBy::None);
+                } else {
+                    self.apply_filter_and_sort(idx);
+                }
             }
             HitAction::PaneBackground(pane_id) => {
                 self.active_pane_idx = pane_id;
@@ -6556,9 +6551,35 @@ impl VelumApp {
                         }
                     }
                 }
-                FsEvent::SearchResults { pane_id, gen_id, entries, done, .. } => {
+                FsEvent::SearchResults { pane_id, gen_id, query, mut entries, done } => {
                     if let Some(pane) = self.panes.get_mut(pane_id) {
                         if pane.search_gen == gen_id && pane.is_search_mode {
+                            if done || pane.sort_by != SortBy::Name || !pane.sort_asc {
+                                if pane.sort_by == SortBy::Name && pane.sort_asc {
+                                    let q_low = parse_query(&query).text.trim().to_ascii_lowercase();
+                                    let rank = |e: &FileEntry| -> u8 {
+                                        if q_low.is_empty() {
+                                            return 2;
+                                        }
+                                        let n = e.name.to_ascii_lowercase();
+                                        if n == q_low {
+                                            0
+                                        } else if n.starts_with(&q_low) {
+                                            1
+                                        } else {
+                                            2
+                                        }
+                                    };
+                                    entries.sort_by(|a, b| {
+                                        rank(a)
+                                            .cmp(&rank(b))
+                                            .then_with(|| b.is_dir.cmp(&a.is_dir))
+                                            .then_with(|| cmp_ascii_ci(&a.name, &b.name))
+                                    });
+                                } else {
+                                    sort_entries_with_group(&mut entries, pane.sort_by, pane.sort_asc, GroupBy::None);
+                                }
+                            }
                             pane.visible_entries = entries;
                             pane.anchor_idx = None;
                             pane.loading = !done;

@@ -2233,7 +2233,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         } else if let Some(prev) = batch_preview_for_path(app, pane_idx, &entry.path) {
             draw_inline_batch_preview(gfx, name_r, FontKey::Ui13, &prev, false, pal);
         } else {
-            let label = display_entry_name(&entry, app.show_extensions, is_search || git_changes_view);
+            let label = display_entry_name(&entry, app.show_extensions, git_changes_view);
             let search_q = app.search_input.text.trim();
             if is_search && !search_q.is_empty() {
                 draw_text_highlighted(
@@ -2632,7 +2632,7 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             }
         }
 
-        let label = display_entry_name(&entry, app.show_extensions, is_search);
+        let label = display_entry_name(&entry, app.show_extensions, false);
         let sub: String = if !app.show_file_sizes {
             if entry.is_dir {
                 "File folder".into()
@@ -2889,7 +2889,7 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
         let icon_box = Rect::new(row_r.x + 10.0, row_r.y + (row_r.h - c_side) * 0.5, c_side, c_side);
         draw_entry_icon_px(app, gfx, &entry, icon_box, c_side, 64, pal);
 
-        let label = display_entry_name(&entry, app.show_extensions, is_search);
+        let label = display_entry_name(&entry, app.show_extensions, false);
         let left_x = row_r.x + 56.0;
         let right_w = 180.0;
         let left_w = (row_r.w - 64.0 - right_w).max(80.0);
@@ -2914,7 +2914,17 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
                 gfx.draw_text(label, name_r, FontKey::Ui13, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Left);
             }
         }
-        let kind_str = if entry.is_dir { "File folder".to_string() } else { entry.kind.label().to_string() };
+        let kind_str = if is_search {
+            entry
+                .path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.display_rel.clone())
+        } else if entry.is_dir {
+            "File folder".to_string()
+        } else {
+            entry.kind.label().to_string()
+        };
         gfx.draw_text(&kind_str, Rect::new(left_x, row_r.y + 26.0, left_w, 16.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
 
         let right_x = row_r.x + row_r.w - right_w - 12.0;
@@ -7387,15 +7397,15 @@ fn find_search_match_spans(label: &str, query: &str) -> Vec<(usize, usize)> {
     let lower_label = label.to_ascii_lowercase();
     let mut raw_spans: Vec<(usize, usize)> = Vec::new();
     for token in query.split_whitespace() {
-        if token.contains(':') {
+        let bare = token.trim_matches('"');
+        if bare.contains(':') {
             continue;
         }
-        let needle = token.to_ascii_lowercase();
-        if needle.is_empty() {
-            continue;
-        }
-        if let Some(pos) = lower_label.find(&needle) {
-            raw_spans.push((pos, pos + needle.len()));
+        for part in bare.split(['*', '?']).filter(|s| !s.is_empty()) {
+            let needle = part.to_ascii_lowercase();
+            if let Some(pos) = lower_label.find(&needle) {
+                raw_spans.push((pos, pos + needle.len()));
+            }
         }
     }
     if raw_spans.is_empty() {

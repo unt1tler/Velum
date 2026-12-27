@@ -135,6 +135,7 @@ pub struct SpotlightApp {
     preview_cache: Option<PreviewData>,
     matcher: Matcher,
     last_device_gen: u64,
+    native_dwm_border: bool,
 }
 
 impl SpotlightApp {
@@ -148,6 +149,7 @@ impl SpotlightApp {
         }
         .with_selection_accent(settings.selection_accent);
         win.set_mica_dark_mode(palette.is_dark);
+        let native_dwm_border = win.set_spotlight_border_color(palette.is_dark);
 
         let (cw, ch) = win.client_size_px();
         let gfx = Renderer::new(win.hwnd, cw, ch, win.dpi).ok();
@@ -273,6 +275,7 @@ impl SpotlightApp {
             preview_cache: None,
             matcher: Matcher::new(Config::DEFAULT),
             last_device_gen: 0,
+            native_dwm_border,
         };
         app.seed_core_icons();
         app.capture_clipboard();
@@ -342,6 +345,7 @@ impl SpotlightApp {
         }
         .with_selection_accent(self.settings.selection_accent);
         win.set_mica_dark_mode(self.palette.is_dark);
+        self.native_dwm_border = win.set_spotlight_border_color(self.palette.is_dark);
     }
 
     fn target_window_size(&self) -> (f32, f32) {
@@ -885,8 +889,12 @@ impl SpotlightApp {
 
         gfx.begin_draw(theme::TRANSPARENT);
         let full_r = Rect::new(0.0, 0.0, w, h);
-        gfx.fill_rounded_rect(full_r, 12.0, card_bg);
-        gfx.stroke_rounded_rect(full_r, 12.0, border_col, 1.0);
+        if self.native_dwm_border {
+            gfx.fill_rect(full_r, card_bg);
+        } else {
+            gfx.fill_rounded_rect(full_r, 8.0, card_bg);
+            gfx.stroke_rounded_rect(full_r.inset(0.5, 0.5), 8.0, border_col, 1.0);
+        }
 
         let clear_r = Rect::new(w - 34.0, 17.0, 20.0, 20.0);
         gfx.draw_text(
