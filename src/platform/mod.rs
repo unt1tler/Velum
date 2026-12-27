@@ -13,8 +13,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_TABBEDWINDOW, DWMWCP_ROUND,
-    DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
@@ -274,6 +274,32 @@ impl Window {
                 std::mem::size_of::<i32>() as u32,
             );
             let backdrop = DWMSBT_TABBEDWINDOW;
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const _ as *const _,
+                std::mem::size_of_val(&backdrop) as u32,
+            );
+        }
+    }
+
+    pub fn set_spotlight_theme_mode(&self, dark: bool) {
+        unsafe {
+            let val: i32 = if dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &val as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let corner = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                std::mem::size_of_val(&corner) as u32,
+            );
+            let backdrop = DWMSBT_NONE;
             let _ = DwmSetWindowAttribute(
                 self.hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE,
@@ -653,7 +679,7 @@ fn run_window<H: WindowHandler + 'static>(
             &dark as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
         );
-        let corner = DWMWCP_ROUND;
+        let corner = if is_spotlight { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -667,7 +693,7 @@ fn run_window<H: WindowHandler + 'static>(
             cyBottomHeight: -1,
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let backdrop = DWMSBT_TABBEDWINDOW;
+        let backdrop = if is_spotlight { DWMSBT_NONE } else { DWMSBT_TABBEDWINDOW };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
