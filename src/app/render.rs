@@ -6549,11 +6549,11 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             push_hit(app, ok_r, if can_submit { HitAction::GitCreateBranchSubmit } else { HitAction::Noop }, if can_submit { CursorKind::Pointer } else { CursorKind::Arrow }, None);
         }
         ActiveModal::ExtractTo {
-            archive,
+            archive_sub,
             browse_dir,
             entries,
             selected_idx,
-            back_stack,
+            back_stack: _,
             dest_input,
             new_folder_input,
             scroll_y,
@@ -6561,163 +6561,267 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             max_scroll,
             loading,
             open_after,
+            overwrite,
             ..
         } => {
-            let mw = 680.0f32.min(win.w - 32.0);
-            let mh = 500.0f32.min(win.h - 32.0);
-            let sub = archive
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Archive");
-            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Extract Archive To", Some(sub), pal);
-            let (_, _, inp_bg, inp_border, inp_focus) = modal_card_colors(pal);
+            let mw = 520.0f32.min(win.w - 32.0);
+            let mh = 352.0f32.min(win.h - 32.0);
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Extract Archive To", Some(archive_sub.as_str()), pal);
+            let (_, border_dim, inp_bg, _, inp_focus) = modal_card_colors(pal);
+            let panel_bg = if pal.is_dark { Color::rgb(0x1D, 0x1E, 0x22) } else { pal.bg_main };
+            let bar_bg = if pal.is_dark { Color::rgb(0x20, 0x21, 0x25) } else { pal.bg_sidebar };
+            let crumb_bg = if pal.is_dark { Color::rgba(0x23, 0x24, 0x28, 0.72) } else { pal.bg_subtoolbar };
 
-            let tb_x = mr.x + 18.0;
-            let tb_y = mr.y + 60.0;
-            let tb_w = mw - 36.0;
+            let exp_r = Rect::new(mr.x + 20.0, mr.y + 62.0, mw - 40.0, mh - 122.0);
+            gfx.fill_rounded_rect(exp_r, 8.0, bar_bg);
 
-            let can_back = !back_stack.is_empty();
-            let back_r = Rect::new(tb_x, tb_y, 28.0, 28.0);
-            let back_hov = can_back && modal_hovered(app, back_r);
-            gfx.fill_rounded_rect(back_r, 6.0, if back_hov { pal.bg_hover } else { inp_bg });
-            gfx.stroke_rounded_rect(back_r, 6.0, inp_border, 1.0);
+            let top_h = 34.0;
+            gfx.draw_line(exp_r.x, exp_r.y + top_h, exp_r.x + exp_r.w, exp_r.y + top_h, border_dim, 1.0);
+
+            let new_btn_w = 72.0;
+            let dest_r = Rect::new(exp_r.x + 7.0, exp_r.y + 5.0, (exp_r.w - new_btn_w - 20.0).max(120.0), 24.0);
+            let dest_focused = new_folder_input.is_none();
+            if dest_focused {
+                gfx.fill_rounded_rect(dest_r, 4.5, inp_bg);
+                gfx.stroke_rounded_rect(dest_r, 4.5, inp_focus.with_alpha(0.55), 1.0);
+            }
+            dest_input.draw(gfx, dest_r.inset(7.0, 0.0), FontKey::Mono115, pal);
+            push_hit(app, dest_r, HitAction::ExtractModalFocusDest, CursorKind::Text, None);
+
+            let new_r = Rect::new(exp_r.x + exp_r.w - new_btn_w - 7.0, exp_r.y + 5.0, new_btn_w, 24.0);
+            let nf_hov = modal_hovered(app, new_r);
+            let nf_press = modal_pressed(app, new_r);
+            let nf_fill = if pal.is_dark {
+                if nf_press { Color::rgb(0x3D, 0x40, 0x47) } else if nf_hov { Color::rgba(0x32, 0x34, 0x3A, 0.90) } else { Color::rgba(0x32, 0x34, 0x3A, 0.60) }
+            } else if nf_press {
+                pal.bg_pressed
+            } else if nf_hov {
+                pal.bg_hover
+            } else {
+                pal.bg_input
+            };
+            gfx.fill_rounded_rect(new_r, 5.0, nf_fill);
+            gfx.stroke_rounded_rect(new_r, 5.0, border_dim, 1.0);
             gfx.draw_text(
-                theme::icons::CHEVRON_LEFT,
-                back_r,
-                FontKey::Icon12,
-                if can_back { pal.text_primary } else { pal.text_dim },
+                "New folder",
+                new_r,
+                FontKey::Ui11,
+                if nf_hov || nf_press { pal.text_primary } else { pal.text_body },
                 TextAlign::Center,
             );
-            push_hit(
-                app,
-                back_r,
-                if can_back { HitAction::ExtractModalBack } else { HitAction::Noop },
-                if can_back { CursorKind::Pointer } else { CursorKind::Arrow },
-                None,
-            );
-
-            let can_up = browse_dir.parent().is_some();
-            let up_r = Rect::new(tb_x + 34.0, tb_y, 28.0, 28.0);
-            let up_hov = can_up && modal_hovered(app, up_r);
-            gfx.fill_rounded_rect(up_r, 6.0, if up_hov { pal.bg_hover } else { inp_bg });
-            gfx.stroke_rounded_rect(up_r, 6.0, inp_border, 1.0);
-            gfx.draw_text(
-                theme::icons::CHEVRON_UP,
-                up_r,
-                FontKey::Icon12,
-                if can_up { pal.text_primary } else { pal.text_dim },
-                TextAlign::Center,
-            );
-            push_hit(
-                app,
-                up_r,
-                if can_up { HitAction::ExtractModalUp } else { HitAction::Noop },
-                if can_up { CursorKind::Pointer } else { CursorKind::Arrow },
-                None,
-            );
-
-            let new_btn_w = 96.0;
-            let loc_r = Rect::new(tb_x + 68.0, tb_y, (tb_w - 68.0 - new_btn_w - 8.0).max(120.0), 28.0);
-            gfx.fill_rounded_rect(loc_r, 6.0, inp_bg);
-            gfx.stroke_rounded_rect(loc_r, 6.0, inp_border, 1.0);
-            gfx.draw_text(theme::icons::FOLDER, Rect::new(loc_r.x + 8.0, loc_r.y, 16.0, loc_r.h), FontKey::Icon12, pal.text_secondary, TextAlign::Center);
-            let browse_str = browse_dir.to_string_lossy();
-            gfx.push_clip(Rect::new(loc_r.x + 28.0, loc_r.y, loc_r.w - 36.0, loc_r.h));
-            gfx.draw_text(&browse_str, Rect::new(loc_r.x + 28.0, loc_r.y, loc_r.w - 36.0, loc_r.h), FontKey::Mono115, pal.text_primary, TextAlign::Left);
-            gfx.pop_clip();
-
-            let new_r = Rect::new(tb_x + tb_w - new_btn_w, tb_y, new_btn_w, 28.0);
-            draw_ui_button(app, gfx, new_r, "+ New folder", UiBtnVariant::Secondary, true, pal);
             push_hit(app, new_r, HitAction::ExtractModalNewFolderStart, CursorKind::Pointer, None);
 
-            let body_top = tb_y + 36.0;
-            let body_h = (mh - 210.0).max(140.0);
-            let body_box = Rect::new(tb_x, body_top, tb_w, body_h);
-            gfx.fill_rounded_rect(body_box, 8.0, inp_bg);
-            gfx.stroke_rounded_rect(body_box, 8.0, inp_border, 1.0);
+            let split_y = exp_r.y + top_h;
+            let split_h = (exp_r.h - top_h).max(80.0);
+            let rail_w = 132.0;
+            let rail_r = Rect::new(exp_r.x, split_y, rail_w, split_h);
+            gfx.draw_line(exp_r.x + rail_w, split_y, exp_r.x + rail_w, exp_r.y + exp_r.h, border_dim, 1.0);
 
-            let rail_w = 154.0;
-            gfx.draw_line(body_box.x + rail_w, body_box.y, body_box.x + rail_w, body_box.y + body_box.h, pal.border_subtle, 1.0);
+            struct ModalPlaceItem {
+                label: String,
+                path: PathBuf,
+                cache_key: String,
+                fallback_icon: &'static str,
+            }
+            let mut sidebar_places: Vec<ModalPlaceItem> = Vec::with_capacity(8);
+            if !app.places.desktop.as_os_str().is_empty() {
+                sidebar_places.push(ModalPlaceItem {
+                    label: "Desktop".into(),
+                    path: app.places.desktop.clone(),
+                    cache_key: "qa:desktop".into(),
+                    fallback_icon: theme::icons::MONITOR,
+                });
+            }
+            if !app.places.documents.as_os_str().is_empty() {
+                sidebar_places.push(ModalPlaceItem {
+                    label: "Documents".into(),
+                    path: app.places.documents.clone(),
+                    cache_key: "qa:documents".into(),
+                    fallback_icon: theme::icons::DOCUMENT,
+                });
+            }
+            if !app.places.downloads.as_os_str().is_empty() {
+                sidebar_places.push(ModalPlaceItem {
+                    label: "Downloads".into(),
+                    path: app.places.downloads.clone(),
+                    cache_key: "qa:downloads".into(),
+                    fallback_icon: theme::icons::DOWNLOAD,
+                });
+            }
+            if let Some(ref repos) = app.places.repos {
+                sidebar_places.push(ModalPlaceItem {
+                    label: "Projects".into(),
+                    path: repos.clone(),
+                    cache_key: "qa:repos".into(),
+                    fallback_icon: theme::icons::FOLDER,
+                });
+            } else if !app.places.home.as_os_str().is_empty() {
+                sidebar_places.push(ModalPlaceItem {
+                    label: "Home".into(),
+                    path: app.places.home.clone(),
+                    cache_key: "nav:home".into(),
+                    fallback_icon: theme::icons::HOME,
+                });
+            }
+            for drv in app.places.drives.iter().take(4) {
+                let lbl = if drv.label.is_empty() {
+                    drv.path.to_string_lossy().trim_end_matches('\\').to_string()
+                } else {
+                    drv.label.clone()
+                };
+                sidebar_places.push(ModalPlaceItem {
+                    label: lbl,
+                    path: drv.path.clone(),
+                    cache_key: format!("drive:{}", drv.id),
+                    fallback_icon: theme::icons::DRIVE,
+                });
+            }
 
-            gfx.push_clip(Rect::new(body_box.x, body_box.y, rail_w, body_box.h));
-            let mut ry = body_box.y + 6.0;
-            let quick_places: [(&str, &str, PathBuf); 5] = [
-                ("Home", theme::icons::HOME, app.places.home.clone()),
-                ("Desktop", theme::icons::MONITOR, app.places.desktop.clone()),
-                ("Downloads", theme::icons::DOWNLOAD, app.places.downloads.clone()),
-                ("Documents", theme::icons::DOCUMENT, app.places.documents.clone()),
-                ("Pictures", theme::icons::IMAGE, app.places.pictures.clone()),
-            ];
-            for (lbl, icon, p) in quick_places {
-                if p.as_os_str().is_empty() || ry + 26.0 > body_box.y + body_box.h {
-                    continue;
+            gfx.push_clip(rail_r);
+            let mut ry = rail_r.y + 6.0;
+            for item in sidebar_places {
+                if ry + 26.0 > rail_r.y + rail_r.h {
+                    break;
                 }
-                let rr = Rect::new(body_box.x + 5.0, ry, rail_w - 10.0, 26.0);
-                let active = *browse_dir == p;
+                let rr = Rect::new(rail_r.x + 6.0, ry, rail_r.w - 12.0, 26.0);
+                let active = *browse_dir == item.path;
                 let hov = modal_hovered(app, rr);
                 if active {
-                    gfx.fill_rounded_rect(rr, 5.0, pal.bg_selected);
+                    gfx.fill_rounded_rect(rr, 5.5, pal.bg_selected);
                 } else if hov {
-                    gfx.fill_rounded_rect(rr, 5.0, pal.bg_hover);
+                    gfx.fill_rounded_rect(rr, 5.5, pal.bg_hover);
                 }
-                gfx.draw_text(icon, Rect::new(rr.x + 6.0, rr.y, 18.0, rr.h), FontKey::Icon12, if active { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
-                gfx.draw_text(lbl, Rect::new(rr.x + 28.0, rr.y, rr.w - 32.0, rr.h), FontKey::Ui12, if active || hov { pal.text_primary } else { pal.text_body }, TextAlign::Left);
-                push_hit(app, rr, HitAction::ExtractModalNavigate(p), CursorKind::Pointer, None);
-                ry += 27.0;
-            }
-            let drv_items: Vec<(String, PathBuf)> = app
-                .places
-                .drives
-                .iter()
-                .map(|d| {
-                    let lbl = if d.label.is_empty() {
-                        d.path.to_string_lossy().to_string()
-                    } else {
-                        d.label.clone()
-                    };
-                    (lbl, d.path.clone())
-                })
-                .collect();
-            if !drv_items.is_empty() && ry + 34.0 <= body_box.y + body_box.h {
-                ry += 4.0;
-                gfx.draw_line(body_box.x + 10.0, ry, body_box.x + rail_w - 10.0, ry, pal.border_subtle, 1.0);
-                ry += 6.0;
-                for (d_lbl, d_path) in drv_items {
-                    if ry + 26.0 > body_box.y + body_box.h {
-                        break;
+                let icon_r = Rect::new(rr.x + 7.0, rr.y + 5.0, 16.0, 16.0);
+                let mut drew_bmp = false;
+                if app.settings.icon_style == crate::theme::IconStyle::Windows {
+                    let bmp = app
+                        .icon_cache
+                        .get(&item.cache_key)
+                        .or_else(|| app.icon_cache.get("__folder_sm__"));
+                    if let Some(b) = bmp {
+                        draw_bitmap_fit(gfx, b, icon_r, 1.0);
+                        drew_bmp = true;
                     }
-                    let rr = Rect::new(body_box.x + 5.0, ry, rail_w - 10.0, 26.0);
-                    let active = *browse_dir == d_path;
-                    let hov = modal_hovered(app, rr);
-                    if active {
-                        gfx.fill_rounded_rect(rr, 5.0, pal.bg_selected);
-                    } else if hov {
-                        gfx.fill_rounded_rect(rr, 5.0, pal.bg_hover);
-                    }
-                    gfx.draw_text(theme::icons::DRIVE, Rect::new(rr.x + 6.0, rr.y, 18.0, rr.h), FontKey::Icon12, if active { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
-                    gfx.draw_text(&d_lbl, Rect::new(rr.x + 28.0, rr.y, rr.w - 32.0, rr.h), FontKey::Ui12, if active || hov { pal.text_primary } else { pal.text_body }, TextAlign::Left);
-                    push_hit(app, rr, HitAction::ExtractModalNavigate(d_path), CursorKind::Pointer, None);
-                    ry += 27.0;
                 }
+                if !drew_bmp {
+                    gfx.draw_text(
+                        item.fallback_icon,
+                        icon_r,
+                        FontKey::Icon12,
+                        if active { pal.text_primary } else { pal.text_secondary },
+                        TextAlign::Center,
+                    );
+                }
+                gfx.draw_text(
+                    &item.label,
+                    Rect::new(rr.x + 29.0, rr.y, rr.w - 33.0, rr.h),
+                    FontKey::Ui115,
+                    if active || hov { pal.text_primary } else { pal.text_body },
+                    TextAlign::Left,
+                );
+                push_hit(app, rr, HitAction::ExtractModalNavigate(item.path), CursorKind::Pointer, None);
+                ry += 28.0;
             }
             gfx.pop_clip();
 
-            let list_x = body_box.x + rail_w + 1.0;
-            let list_w = (body_box.w - rail_w - 1.0).max(160.0);
-            let hdr_r = Rect::new(list_x, body_box.y, list_w, 26.0);
-            gfx.draw_line(hdr_r.x, hdr_r.y + hdr_r.h, hdr_r.x + hdr_r.w, hdr_r.y + hdr_r.h, pal.border_subtle, 1.0);
-            gfx.draw_text("Name", Rect::new(hdr_r.x + 12.0, hdr_r.y, 120.0, hdr_r.h), FontKey::Ui11, pal.text_dim, TextAlign::Left);
-            let status_txt = if *loading {
-                "Loading...".to_string()
-            } else {
-                format!("{} items", entries.len())
-            };
-            gfx.draw_text(&status_txt, Rect::new(hdr_r.x + hdr_r.w - 110.0, hdr_r.y, 98.0, hdr_r.h), FontKey::Ui11, pal.text_dim, TextAlign::Right);
+            let right_x = exp_r.x + rail_w + 1.0;
+            let right_w = (exp_r.w - rail_w - 1.0).max(160.0);
+            let right_area = Rect::new(right_x, split_y + 1.0, right_w, (split_h - 1.0).max(40.0));
+            gfx.fill_rounded_rect(right_area, 8.0, panel_bg);
+            gfx.fill_rect(Rect::new(right_area.x, right_area.y, 10.0, 10.0), panel_bg);
+            gfx.fill_rect(Rect::new(right_area.x + right_area.w - 10.0, right_area.y, 10.0, 10.0), panel_bg);
+            gfx.fill_rect(Rect::new(right_area.x, right_area.y + right_area.h - 10.0, 10.0, 10.0), panel_bg);
+            let crumb_h = 26.0;
+            let crumb_r = Rect::new(right_x, split_y + 1.0, right_w, crumb_h);
+            gfx.fill_rect(crumb_r, crumb_bg);
+            gfx.draw_line(crumb_r.x, crumb_r.y + crumb_h, crumb_r.x + crumb_r.w, crumb_r.y + crumb_h, border_dim, 1.0);
 
-            let list_r = Rect::new(list_x, hdr_r.y + hdr_r.h, list_w, (body_box.h - hdr_r.h).max(40.0));
+            let can_up = browse_dir.parent().is_some();
+            let up_r = Rect::new(crumb_r.x + crumb_r.w - 24.0, crumb_r.y + 3.0, 20.0, 20.0);
+            if can_up {
+                if modal_hovered(app, up_r) {
+                    gfx.fill_rounded_rect(up_r, 4.0, pal.bg_hover);
+                }
+                gfx.draw_text(theme::icons::CHEVRON_UP, up_r, FontKey::Icon10, pal.text_secondary, TextAlign::Center);
+                push_hit(app, up_r, HitAction::ExtractModalUp, CursorKind::Pointer, Some("Up one folder"));
+            }
+
+            let mut crumbs: Vec<(String, Option<PathBuf>)> = Vec::with_capacity(5);
+            crumbs.push(("This PC".into(), None));
+            let mut acc = PathBuf::new();
+            let mut raw_parts: Vec<(String, PathBuf)> = Vec::new();
+            for comp in browse_dir.components() {
+                use std::path::Component;
+                match comp {
+                    Component::Prefix(p) => {
+                        acc.push(p.as_os_str());
+                    }
+                    Component::RootDir => {
+                        acc.push(comp.as_os_str());
+                        let s = acc.to_string_lossy().trim_end_matches('\\').to_string();
+                        if !s.is_empty() {
+                            raw_parts.push((s, acc.clone()));
+                        }
+                    }
+                    Component::Normal(seg) => {
+                        acc.push(seg);
+                        raw_parts.push((seg.to_string_lossy().to_string(), acc.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            if raw_parts.len() > 2 {
+                crumbs.push(("...".into(), raw_parts.get(raw_parts.len() - 3).map(|p| p.1.clone())));
+                for (lbl, p) in raw_parts.into_iter().rev().take(2).collect::<Vec<_>>().into_iter().rev() {
+                    crumbs.push((lbl, Some(p)));
+                }
+            } else {
+                for (lbl, p) in raw_parts {
+                    crumbs.push((lbl, Some(p)));
+                }
+            }
+
+            gfx.push_clip(Rect::new(crumb_r.x + 8.0, crumb_r.y, crumb_r.w - 34.0, crumb_r.h));
+            let mut cx = crumb_r.x + 10.0;
+            let crumb_max_x = crumb_r.x + crumb_r.w - 28.0;
+            for (ci, (clbl, cpath)) in crumbs.into_iter().enumerate() {
+                if ci > 0 {
+                    let sep_w = 12.0;
+                    if cx + sep_w > crumb_max_x {
+                        break;
+                    }
+                    gfx.draw_text("›", Rect::new(cx, crumb_r.y, sep_w, crumb_r.h), FontKey::Ui11, pal.text_dim, TextAlign::Center);
+                    cx += sep_w;
+                }
+                let tw = gfx.measure_text(&clbl, FontKey::Mono11).ceil() + 4.0;
+                if cx + tw > crumb_max_x {
+                    break;
+                }
+                let seg_r = Rect::new(cx, crumb_r.y + 2.0, tw, crumb_r.h - 4.0);
+                let clickable = cpath.is_some();
+                let seg_hov = clickable && modal_hovered(app, seg_r);
+                if seg_hov {
+                    gfx.fill_rounded_rect(seg_r, 3.5, pal.bg_hover);
+                }
+                gfx.draw_text(
+                    &clbl,
+                    seg_r,
+                    FontKey::Mono11,
+                    if seg_hov { pal.text_primary } else { pal.text_muted },
+                    TextAlign::Center,
+                );
+                if let Some(target_p) = cpath {
+                    push_hit(app, seg_r, HitAction::ExtractModalNavigate(target_p), CursorKind::Pointer, None);
+                }
+                cx += tw;
+            }
+            gfx.pop_clip();
+
+            let list_r = Rect::new(right_x, crumb_r.y + crumb_h, right_w, (split_h - crumb_h - 1.0).max(40.0));
             let row_h = 26.0;
+            let row_step = 28.0;
             let inline_h = if new_folder_input.is_some() { 30.0 } else { 0.0 };
-            let content_h = inline_h + (entries.len() as f32) * row_h + 6.0;
+            let content_h = 6.0 + inline_h + (entries.len() as f32) * row_step;
             let sc_max = (content_h - list_r.h).max(0.0);
             *max_scroll = sc_max;
             *scroll_y = (*scroll_y).clamp(0.0, sc_max);
@@ -6725,15 +6829,24 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             let sy_off = *scroll_y;
 
             gfx.push_clip(list_r);
-            let mut cy = list_r.y + 3.0 - sy_off;
+            let mut cy = list_r.y + 5.0 - sy_off;
             if let Some(ref mut nf_inp) = *new_folder_input {
-                let nf_r = Rect::new(list_r.x + 6.0, cy, list_r.w - 18.0, 26.0);
-                gfx.fill_rounded_rect(nf_r, 5.0, pal.bg_input_focus);
-                gfx.stroke_rounded_rect(nf_r, 5.0, inp_focus, 1.0);
-                gfx.draw_text(theme::icons::FOLDER, Rect::new(nf_r.x + 6.0, nf_r.y, 18.0, nf_r.h), FontKey::Icon12, pal.text_primary, TextAlign::Center);
-                let ok_nf = Rect::new(nf_r.x + nf_r.w - 48.0, nf_r.y + 2.0, 22.0, 22.0);
-                let cancel_nf = Rect::new(nf_r.x + nf_r.w - 24.0, nf_r.y + 2.0, 22.0, 22.0);
-                nf_inp.draw(gfx, Rect::new(nf_r.x + 28.0, nf_r.y, nf_r.w - 80.0, nf_r.h), FontKey::Ui12, pal);
+                let nf_r = Rect::new(list_r.x + 6.0, cy, list_r.w - 14.0, row_h);
+                gfx.fill_rounded_rect(nf_r, 5.5, inp_bg);
+                gfx.stroke_rounded_rect(nf_r, 5.5, inp_focus, 1.0);
+                let icon_r = Rect::new(nf_r.x + 7.0, nf_r.y + 5.0, 16.0, 16.0);
+                if app.settings.icon_style == crate::theme::IconStyle::Windows {
+                    if let Some(b) = app.icon_cache.get("__folder_sm__") {
+                        draw_bitmap_fit(gfx, b, icon_r, 1.0);
+                    } else {
+                        gfx.draw_text(theme::icons::FOLDER, icon_r, FontKey::Icon12, pal.text_primary, TextAlign::Center);
+                    }
+                } else {
+                    gfx.draw_text(theme::icons::FOLDER, icon_r, FontKey::Icon12, pal.text_primary, TextAlign::Center);
+                }
+                let ok_nf = Rect::new(nf_r.x + nf_r.w - 46.0, nf_r.y + 2.0, 22.0, 22.0);
+                let cancel_nf = Rect::new(nf_r.x + nf_r.w - 23.0, nf_r.y + 2.0, 22.0, 22.0);
+                nf_inp.draw(gfx, Rect::new(nf_r.x + 28.0, nf_r.y, nf_r.w - 76.0, nf_r.h), FontKey::Ui12, pal);
                 gfx.draw_text(theme::icons::CHECK, ok_nf, FontKey::Icon10, pal.text_primary, TextAlign::Center);
                 gfx.draw_text(theme::icons::CLOSE, cancel_nf, FontKey::Icon10, pal.text_secondary, TextAlign::Center);
                 push_hit(app, ok_nf, HitAction::ExtractModalNewFolderCreate, CursorKind::Pointer, Some("Create folder"));
@@ -6741,27 +6854,30 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 cy += inline_h;
             }
 
-            if entries.is_empty() && !*loading && new_folder_input.is_none() {
-                gfx.draw_text("Empty folder", list_r, FontKey::Ui12, pal.text_dim, TextAlign::Center);
+            if entries.is_empty() && new_folder_input.is_none() {
+                let empty_lbl = if *loading { "Loading..." } else { "Empty folder" };
+                gfx.draw_text(empty_lbl, list_r, FontKey::Ui12, pal.text_dim, TextAlign::Center);
             } else if !entries.is_empty() {
-                let first_vis = (((list_r.y - cy).max(0.0)) / row_h).floor() as usize;
-                let max_vis = ((list_r.h / row_h).ceil() as usize) + 2;
+                let first_vis = (((list_r.y - cy).max(0.0)) / row_step).floor() as usize;
+                let max_vis = ((list_r.h / row_step).ceil() as usize) + 2;
                 let end_vis = (first_vis + max_vis).min(entries.len());
+                let typed_dest = dest_input.text.trim();
                 for idx in first_vis..end_vis {
-                    let ry_row = cy + (idx as f32) * row_h;
-                    let rr = Rect::new(list_r.x + 6.0, ry_row, list_r.w - 18.0, row_h);
+                    let ry_row = cy + (idx as f32) * row_step;
+                    let rr = Rect::new(list_r.x + 6.0, ry_row, list_r.w - 14.0, row_h);
                     let entry = &entries[idx];
-                    let is_sel = *selected_idx == Some(idx);
+                    let path_match = entry.is_dir && typed_dest.eq_ignore_ascii_case(&entry.path.to_string_lossy());
+                    let is_sel = *selected_idx == Some(idx) || path_match;
                     let hov = modal_hovered(app, rr);
                     if is_sel {
-                        gfx.fill_rounded_rect(rr, 5.0, pal.bg_selected);
+                        gfx.fill_rounded_rect(rr, 5.5, pal.bg_selected);
                     } else if hov {
-                        gfx.fill_rounded_rect(rr, 5.0, pal.bg_hover);
+                        gfx.fill_rounded_rect(rr, 5.5, pal.bg_hover);
                     }
                     app.queue_entry_icon(entry, 48);
-                    let icon_r = Rect::new(rr.x + 6.0, rr.y + 5.0, 16.0, 16.0);
+                    let icon_r = Rect::new(rr.x + 7.0, rr.y + 5.0, 16.0, 16.0);
                     draw_entry_icon(app, gfx, entry, icon_r, 16.0, pal);
-                    let size_w = 72.0;
+                    let size_w = if entry.is_dir { 0.0 } else { 62.0 };
                     let name_col = if entry.is_dir {
                         if is_sel || hov { pal.text_primary } else { pal.text_body }
                     } else {
@@ -6769,7 +6885,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     };
                     gfx.draw_text(
                         &entry.name,
-                        Rect::new(rr.x + 28.0, rr.y, (rr.w - 36.0 - size_w).max(60.0), rr.h),
+                        Rect::new(rr.x + 29.0, rr.y, (rr.w - 36.0 - size_w).max(60.0), rr.h),
                         FontKey::Ui12,
                         name_col,
                         TextAlign::Left,
@@ -6798,31 +6914,36 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             }
             gfx.pop_clip();
             draw_scrollbar_interactive(app, gfx, list_r, content_h, sy_off, Some(ScrollTarget::ExtractModal), pal);
+            gfx.stroke_rounded_rect(exp_r, 8.0, border_dim, 1.0);
 
-            let dest_y = body_box.y + body_box.h + 12.0;
-            gfx.draw_text("Destination", Rect::new(tb_x, dest_y, 76.0, 30.0), FontKey::Ui12, pal.text_secondary, TextAlign::Left);
-            let dest_r = Rect::new(tb_x + 78.0, dest_y, tb_w - 78.0, 30.0);
-            gfx.fill_rounded_rect(dest_r, 8.0, inp_bg);
-            gfx.stroke_rounded_rect(dest_r, 8.0, if new_folder_input.is_none() { inp_focus } else { inp_border }, 1.0);
-            dest_input.draw(gfx, dest_r.inset(11.0, 0.0), FontKey::Mono115, pal);
-            push_hit(app, dest_r, HitAction::ExtractModalFocusDest, CursorKind::Text, None);
-
-            let tg_r = Rect::new(tb_x, mr.y + mh - 42.0, 290.0, 22.0);
-            let tg_hov = modal_hovered(app, tg_r);
-            let cb_r = Rect::new(tg_r.x, tg_r.y + 4.0, 14.0, 14.0);
-            draw_ui_checkbox(gfx, cb_r, *open_after, tg_hov, pal);
+            let footer_y = mr.y + mh - 46.0;
+            let cb1_r = Rect::new(mr.x + 20.0, footer_y + 3.0, 114.0, 22.0);
+            let cb1_hov = modal_hovered(app, cb1_r);
+            draw_ui_checkbox(gfx, Rect::new(cb1_r.x, cb1_r.y + 4.0, 14.0, 14.0), *open_after, cb1_hov, pal);
             gfx.draw_text(
-                "Open destination folder after extracting",
-                Rect::new(tg_r.x + 22.0, tg_r.y, tg_r.w - 22.0, tg_r.h),
-                FontKey::Ui12,
-                if tg_hov { pal.text_primary } else { pal.text_body },
+                "Open when done",
+                Rect::new(cb1_r.x + 21.0, cb1_r.y, cb1_r.w - 21.0, cb1_r.h),
+                FontKey::Ui115,
+                if cb1_hov { pal.text_primary } else { pal.text_body },
                 TextAlign::Left,
             );
-            push_hit(app, tg_r, HitAction::ExtractModalToggleOpenAfter, CursorKind::Pointer, None);
+            push_hit(app, cb1_r, HitAction::ExtractModalToggleOpenAfter, CursorKind::Pointer, None);
+
+            let cb2_r = Rect::new(cb1_r.x + cb1_r.w + 10.0, footer_y + 3.0, 108.0, 22.0);
+            let cb2_hov = modal_hovered(app, cb2_r);
+            draw_ui_checkbox(gfx, Rect::new(cb2_r.x, cb2_r.y + 4.0, 14.0, 14.0), *overwrite, cb2_hov, pal);
+            gfx.draw_text(
+                "Overwrite files",
+                Rect::new(cb2_r.x + 21.0, cb2_r.y, cb2_r.w - 21.0, cb2_r.h),
+                FontKey::Ui115,
+                if cb2_hov { pal.text_primary } else { pal.text_body },
+                TextAlign::Left,
+            );
+            push_hit(app, cb2_r, HitAction::ExtractModalToggleOverwrite, CursorKind::Pointer, None);
 
             let can_submit = !dest_input.text.trim().is_empty();
-            let ok_r = Rect::new(mr.x + mr.w - 18.0 - 76.0, mr.y + mh - 46.0, 76.0, 28.0);
-            let cancel_r = Rect::new(ok_r.x - 8.0 - 64.0, mr.y + mh - 46.0, 64.0, 28.0);
+            let ok_r = Rect::new(mr.x + mr.w - 20.0 - 72.0, footer_y, 72.0, 28.0);
+            let cancel_r = Rect::new(ok_r.x - 8.0 - 64.0, footer_y, 64.0, 28.0);
             draw_ui_button(app, gfx, cancel_r, "Cancel", UiBtnVariant::Secondary, true, pal);
             draw_ui_button(app, gfx, ok_r, "Extract", UiBtnVariant::Primary, can_submit, pal);
             push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);

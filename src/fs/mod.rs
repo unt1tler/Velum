@@ -1103,6 +1103,7 @@ pub enum FsCommand {
         mode: archive::ExtractMode,
         custom_dest: Option<PathBuf>,
         open_after: bool,
+        overwrite: bool,
     },
     CompressZip {
         paths: Vec<PathBuf>,
@@ -1575,15 +1576,16 @@ impl FsEngine {
                                     }
                                 }
                             }
-                            FsCommand::SmartExtract { archive, mode, custom_dest, open_after } => {
+                            FsCommand::SmartExtract { archive, mode, custom_dest, open_after, overwrite } => {
                                 let tkey = archive_extract_toast_key(&archive);
                                 let refresh_dir = custom_dest
                                     .clone()
                                     .or_else(|| archive.parent().map(|p| p.to_path_buf()));
-                                let (message, ok, select_path, open_dir) = match archive::extract_all_with_mode(
+                                let (message, ok, select_path, open_dir) = match archive::extract_all_with_opts(
                                     &archive,
                                     mode,
                                     custom_dest.as_deref(),
+                                    overwrite,
                                 ) {
                                     Ok(out_dir) => (
                                         format!(
@@ -2121,7 +2123,7 @@ impl FsEngine {
     }
 
     pub fn request_smart_extract(&self, archive: PathBuf) {
-        self.request_extract(archive, archive::ExtractMode::Smart, None, false);
+        self.request_extract(archive, archive::ExtractMode::Smart, None, false, true);
     }
 
     pub fn request_extract(
@@ -2130,12 +2132,14 @@ impl FsEngine {
         mode: archive::ExtractMode,
         custom_dest: Option<PathBuf>,
         open_after: bool,
+        overwrite: bool,
     ) {
         let _ = self.tx.send(FsCommand::SmartExtract {
             archive,
             mode,
             custom_dest,
             open_after,
+            overwrite,
         });
     }
 

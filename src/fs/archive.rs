@@ -1036,6 +1036,15 @@ pub fn extract_all_with_mode(
     mode: ExtractMode,
     custom_dest: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    extract_all_with_opts(archive, mode, custom_dest, true)
+}
+
+pub fn extract_all_with_opts(
+    archive: &Path,
+    mode: ExtractMode,
+    custom_dest: Option<&Path>,
+    overwrite: bool,
+) -> Result<PathBuf, String> {
     let parent = archive
         .parent()
         .ok_or_else(|| "Archive has no parent directory".to_string())?;
@@ -1113,9 +1122,9 @@ pub fn extract_all_with_mode(
                 .map(|s| s.eq_ignore_ascii_case("WinRAR.exe"))
                 .unwrap_or(false);
             if is_winrar {
-                cmd.args(["x", "-ibck", "-y", "-p-"]);
+                cmd.args(["x", "-ibck", "-y", "-p-", if overwrite { "-o+" } else { "-o-" }]);
             } else {
-                cmd.args(["x", "-y", "-p-"]);
+                cmd.args(["x", "-y", "-p-", if overwrite { "-o+" } else { "-o-" }]);
             }
             cmd.arg(archive).arg(format!(
                 "{}\\",
@@ -1137,6 +1146,7 @@ pub fn extract_all_with_mode(
                 .arg("x")
                 .arg("-y")
                 .arg("-p")
+                .arg(if overwrite { "-aoa" } else { "-aos" })
                 .arg(format!("-o{}", target_dir.to_string_lossy()))
                 .arg(archive)
                 .creation_flags_no_window()
@@ -1152,9 +1162,12 @@ pub fn extract_all_with_mode(
     }
 
     if !ok {
-        if let Ok(out) = Command::new("tar.exe")
-            .arg("-xf")
-            .arg(archive)
+        let mut tar_cmd = Command::new("tar.exe");
+        tar_cmd.arg("-xf").arg(archive);
+        if !overwrite {
+            tar_cmd.arg("-k");
+        }
+        if let Ok(out) = tar_cmd
             .arg("-C")
             .arg(&target_dir)
             .creation_flags_no_window()
@@ -1174,6 +1187,7 @@ pub fn extract_all_with_mode(
                 .arg("x")
                 .arg("-y")
                 .arg("-p")
+                .arg(if overwrite { "-aoa" } else { "-aos" })
                 .arg(format!("-o{}", target_dir.to_string_lossy()))
                 .arg(archive)
                 .creation_flags_no_window()
@@ -1187,13 +1201,14 @@ pub fn extract_all_with_mode(
             }
         }
         if !ok {
+            let force_flag = if overwrite { " -Force" } else { "" };
             if let Ok(out) = Command::new("powershell.exe")
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
                     &format!(
-                        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}'{force_flag}",
                         archive.to_string_lossy().replace('\'', "''"),
                         target_dir.to_string_lossy().replace('\'', "''")
                     ),

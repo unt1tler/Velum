@@ -560,6 +560,7 @@ pub enum ActiveModal {
     },
     ExtractTo {
         archive: PathBuf,
+        archive_sub: String,
         browse_dir: PathBuf,
         entries: Vec<FileEntry>,
         selected_idx: Option<usize>,
@@ -572,6 +573,7 @@ pub enum ActiveModal {
         load_gen: u64,
         loading: bool,
         open_after: bool,
+        overwrite: bool,
     },
     Settings {
         custom_hex_input: TextInput,
@@ -819,6 +821,7 @@ pub enum HitAction {
     ExtractModalNewFolderCreate,
     ExtractModalFocusDest,
     ExtractModalToggleOpenAfter,
+    ExtractModalToggleOverwrite,
     ExtractModalSubmit,
     CloudOpenDownload(usize),
     LaunchCloud { name: String, provider: crate::fs::CloudProvider, exe: PathBuf },

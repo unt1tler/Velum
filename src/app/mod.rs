@@ -3516,7 +3516,7 @@ impl VelumApp {
         }
     }
 
-    fn start_extract(&mut self, target: PathBuf, mode: crate::fs::archive::ExtractMode, custom_dest: Option<PathBuf>, open_after: bool) {
+    fn start_extract(&mut self, target: PathBuf, mode: crate::fs::archive::ExtractMode, custom_dest: Option<PathBuf>, open_after: bool, overwrite: bool) {
         let name = target
             .file_name()
             .and_then(|s| s.to_str())
@@ -3529,7 +3529,7 @@ impl VelumApp {
         };
         let tkey = crate::fs::archive_extract_toast_key(&target);
         self.show_toast_keyed(tkey, ToastKind::Loading, msg);
-        self.fs.request_extract(target, mode, custom_dest, open_after);
+        self.fs.request_extract(target, mode, custom_dest, open_after, overwrite);
     }
 
     fn smart_extract_selected(&mut self) {
@@ -3541,7 +3541,7 @@ impl VelumApp {
             self.show_toast("Select an archive first");
             return;
         };
-        self.start_extract(target, crate::fs::archive::ExtractMode::Smart, None, false);
+        self.start_extract(target, crate::fs::archive::ExtractMode::Smart, None, false, true);
     }
 
     fn open_command_palette(&mut self) {
@@ -5152,15 +5152,15 @@ impl VelumApp {
             }
             HitAction::MenuExtractSmart(target) => {
                 self.active_menu = None;
-                self.start_extract(target, crate::fs::archive::ExtractMode::Smart, None, false);
+                self.start_extract(target, crate::fs::archive::ExtractMode::Smart, None, false, true);
             }
             HitAction::MenuExtractHere(target) => {
                 self.active_menu = None;
-                self.start_extract(target, crate::fs::archive::ExtractMode::Here, None, false);
+                self.start_extract(target, crate::fs::archive::ExtractMode::Here, None, false, true);
             }
             HitAction::MenuExtractSubfolder(target) => {
                 self.active_menu = None;
-                self.start_extract(target, crate::fs::archive::ExtractMode::Subfolder, None, false);
+                self.start_extract(target, crate::fs::archive::ExtractMode::Subfolder, None, false, true);
             }
             HitAction::MenuExtractChooseFolder(target) => {
                 self.active_menu = None;
@@ -5168,14 +5168,23 @@ impl VelumApp {
                     .parent()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| self.active_pane().dir.clone());
+                let name = target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Archive");
+                let archive_sub = match std::fs::metadata(&target) {
+                    Ok(m) if m.len() > 0 => format!("{name} · {}", crate::fs::format_size(m.len())),
+                    _ => name.to_string(),
+                };
                 let stem = crate::fs::archive::archive_stem(&target);
                 let default_dest = init_dir.join(stem);
-                let mut dest_input = TextInput::new("Destination folder path...");
+                let mut dest_input = TextInput::new("Destination folder path");
                 dest_input.set_text(default_dest.to_string_lossy().as_ref(), false);
                 dest_input.focus(false);
                 let load_gen = self.fs.request_extract_dir(init_dir.clone(), self.show_hidden);
                 self.active_modal = Some(ActiveModal::ExtractTo {
                     archive: target,
+                    archive_sub,
                     browse_dir: init_dir,
                     entries: Vec::new(),
                     selected_idx: None,
@@ -5187,7 +5196,8 @@ impl VelumApp {
                     max_scroll: 0.0,
                     load_gen,
                     loading: true,
-                    open_after: false,
+                    open_after: true,
+                    overwrite: false,
                 });
                 self.focus = FocusField::Modal;
             }
@@ -6297,25 +6307,30 @@ impl VelumApp {
                     *open_after = !*open_after;
                 }
             }
+            HitAction::ExtractModalToggleOverwrite => {
+                if let Some(ActiveModal::ExtractTo { ref mut overwrite, .. }) = self.active_modal {
+                    *overwrite = !*overwrite;
+                }
+            }
             HitAction::ExtractModalSubmit => {
                 let mut err_toast = false;
                 let mut submitted = None;
-                if let Some(ActiveModal::ExtractTo { ref archive, ref mut dest_input, open_after, .. }) = self.active_modal {
+                if let Some(ActiveModal::ExtractTo { ref archive, ref mut dest_input, open_after, overwrite, .. }) = self.active_modal {
                     let trimmed = dest_input.text.trim().to_string();
                     if trimmed.is_empty() {
                         dest_input.focus(false);
                         err_toast = true;
                     } else {
-                        submitted = Some((archive.clone(), PathBuf::from(trimmed), open_after));
+                        submitted = Some((archive.clone(), PathBuf::from(trimmed), open_after, overwrite));
                     }
                 }
                 if err_toast {
                     self.focus = FocusField::Modal;
                     self.show_toast_kind(ToastKind::Error, "Enter a destination folder");
-                } else if let Some((archive, dest, open_after)) = submitted {
+                } else if let Some((archive, dest, open_after, overwrite)) = submitted {
                     self.active_modal = None;
                     self.focus = FocusField::Pane(self.active_pane_idx);
-                    self.start_extract(archive, crate::fs::archive::ExtractMode::Here, Some(dest), open_after);
+                    self.start_extract(archive, crate::fs::archive::ExtractMode::Here, Some(dest), open_after, overwrite);
                 }
             }
             HitAction::CloudOpenDownload(idx) => {
@@ -8245,6 +8260,7 @@ impl WindowHandler for VelumApp {
                             | HitAction::GitUnstagePaths(_)
                             | HitAction::GitCommitToggleStageAll
                             | HitAction::ExtractModalToggleOpenAfter
+                            | HitAction::ExtractModalToggleOverwrite
                             | HitAction::PreviewToggleDiff(_)
                             | HitAction::SettingsSelectAccent(_)
                             | HitAction::SettingsSetIconStyle(_)
