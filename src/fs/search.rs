@@ -131,6 +131,10 @@ pub fn parse_query(raw: &str) -> SearchQuery {
 fn dirs_home() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("SystemDrive")
+                .map(|d| PathBuf::from(format!("{}\\", d.to_string_lossy().trim_end_matches(['\\', '/']))))
+        })
         .unwrap_or_else(|| PathBuf::from("C:\\"))
 }
 
@@ -909,8 +913,8 @@ impl PcSearchIndex {
         let cv = parking_lot::Condvar::new();
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(8)
-            .clamp(4, 10);
+            .unwrap_or(4)
+            .clamp(1, 10);
 
         let shards = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
@@ -1396,8 +1400,8 @@ pub fn recursive_search_roots_scoped(
     let cv = parking_lot::Condvar::new();
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(8)
-        .clamp(4, 12);
+        .unwrap_or(4)
+        .clamp(1, 12);
     let sent_count = AtomicUsize::new(0);
     let stop_flag = AtomicBool::new(false);
     let (tx, rx) = crossbeam_channel::bounded::<super::FileEntry>(512);

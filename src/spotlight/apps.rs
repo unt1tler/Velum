@@ -270,9 +270,17 @@ pub fn execute_system_command(kind: SystemCmdKind, hwnd: HWND, prev_hwnd: Option
             None
         }
         SystemCmdKind::SleepPc => {
-            let _ = Command::new("rundll32.exe")
-                .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-                .spawn();
+            std::thread::spawn(|| unsafe {
+                if let Ok(lib) = windows::Win32::System::LibraryLoader::LoadLibraryW(w!("powrprof.dll")) {
+                    if let Some(pfn) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                        lib,
+                        windows::core::s!("SetSuspendState"),
+                    ) {
+                        let func: extern "system" fn(u8, u8, u8) -> u8 = std::mem::transmute(pfn);
+                        func(0, 1, 0);
+                    }
+                }
+            });
             None
         }
         SystemCmdKind::EmptyRecycleBin => {
@@ -365,30 +373,30 @@ pub fn execute_system_command(kind: SystemCmdKind, hwnd: HWND, prev_hwnd: Option
             None
         }
         SystemCmdKind::FlushDns => {
-            let out = Command::new("ipconfig.exe")
-                .arg("/flushdns")
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            match out {
-                Ok(o) if o.status.success() => Some("Flushed Windows DNS resolver cache".into()),
-                _ => Some("Failed to flush DNS cache".into()),
-            }
+            std::thread::spawn(|| {
+                let _ = Command::new("ipconfig.exe")
+                    .arg("/flushdns")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            });
+            Some("Flushing DNS cache...".into())
         }
         SystemCmdKind::PublicIp => {
-            let out = Command::new("curl.exe")
-                .args(["-fsS", "--max-time", "3", "https://api.ipify.org"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            if let Ok(o) = out {
-                if o.status.success() {
-                    let ip = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    if !ip.is_empty() && ip.len() <= 48 {
-                        set_clipboard_text(&ip);
-                        return Some(format!("Copied public IP: {ip}"));
+            std::thread::spawn(|| {
+                if let Ok(o) = Command::new("curl.exe")
+                    .args(["-fsS", "--max-time", "3", "https://api.ipify.org"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                {
+                    if o.status.success() {
+                        let ip = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if !ip.is_empty() && ip.len() <= 48 {
+                            set_clipboard_text(&ip);
+                        }
                     }
                 }
-            }
-            Some("Could not fetch public IP".into())
+            });
+            None
         }
         SystemCmdKind::EnvVars => {
             let _ = Command::new("rundll32.exe")
@@ -397,9 +405,9 @@ pub fn execute_system_command(kind: SystemCmdKind, hwnd: HWND, prev_hwnd: Option
             None
         }
         SystemCmdKind::HostsFile => {
-            let hosts = Path::new(r"C:\Windows\System32\drivers\etc\hosts");
+            let hosts = windows_root_dir().join(r"System32\drivers\etc\hosts");
             if hosts.exists() {
-                let _ = crate::fs::ops::open_item(hosts);
+                let _ = crate::fs::ops::open_item(&hosts);
             }
             None
         }
@@ -466,6 +474,34 @@ pub fn execute_system_command(kind: SystemCmdKind, hwnd: HWND, prev_hwnd: Option
     }
 }
 
+fn windows_root_dir() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+fn decode_console_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    unsafe {
+        use windows::Win32::Globalization::{CP_OEMCP, MB_PRECOMPOSED, MultiByteToWideChar};
+        let len = MultiByteToWideChar(CP_OEMCP, MB_PRECOMPOSED, bytes, None);
+        if len > 0 {
+            let mut wide = vec![0u16; len as usize];
+            let written = MultiByteToWideChar(CP_OEMCP, MB_PRECOMPOSED, bytes, Some(&mut wide));
+            if written > 0 {
+                return String::from_utf16_lossy(&wide[..written as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 pub fn run_shell_command_captured(spec: &ShellCommandSpec, cwd: &Path) -> ShellRunOutput {
     let start = Instant::now();
     let use_ps = matches!(spec.shell, ShellKind::PowerShell);
@@ -486,8 +522,8 @@ pub fn run_shell_command_captured(spec: &ShellCommandSpec, cwd: &Path) -> ShellR
     let (stdout_stderr, exit_code) = match cmd.output() {
         Ok(out) => {
             let mut combined = String::new();
-            let s_out = String::from_utf8_lossy(&out.stdout);
-            let s_err = String::from_utf8_lossy(&out.stderr);
+            let s_out = decode_console_bytes(&out.stdout);
+            let s_err = decode_console_bytes(&out.stderr);
             combined.push_str(&s_out);
             if !s_err.trim().is_empty() {
                 if !combined.is_empty() && !combined.ends_with('\n') {
@@ -536,9 +572,10 @@ pub fn launch_in_windows_terminal(spec: &ShellCommandSpec, cwd: &Path, as_admin:
             Path::new("cmd.exe")
         };
         let args = if use_ps {
-            format!("-NoExit -Command \"Set-Location '{}'; {}\"", dir_str.replace('\'', "''"), spec.command)
+            let escaped = spec.command.replace('"', "\\\"");
+            format!("-NoExit -Command \"Set-Location '{}'; {}\"", dir_str.replace('\'', "''"), escaped)
         } else {
-            format!("/k cd /d \"{}\" && {}", dir_str, spec.command)
+            format!("/k pushd \"{}\" && {}", dir_str, spec.command)
         };
         let _ = crate::platform::run_as_admin(exe, Some(&args));
         return;

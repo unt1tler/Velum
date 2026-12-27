@@ -69,17 +69,35 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
+fn windows_root_lower() -> String {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(|s| {
+            let mut st = s.to_string_lossy().to_ascii_lowercase();
+            while st.ends_with('\\') || st.ends_with('/') {
+                st.pop();
+            }
+            st.push('\\');
+            st
+        })
+        .unwrap_or_else(|| "c:\\windows\\".to_string())
+}
+
 fn filter_and_rank_file_hits(mut hits: Vec<FileEntry>, raw_query: &str) -> Vec<FileEntry> {
     let q_low = raw_query.trim().to_ascii_lowercase();
     let allow_mui = q_low.contains("mui");
     let allow_winsxs = q_low.contains("winsxs");
+    let win_root = windows_root_lower();
+    let winsxs = format!("{win_root}winsxs\\");
+    let sys32 = format!("{win_root}system32\\");
+    let syswow64 = format!("{win_root}syswow64\\");
 
     hits.retain(|e| {
         let p_low = e.path.to_string_lossy().to_ascii_lowercase();
         if !allow_mui && p_low.ends_with(".mui") {
             return false;
         }
-        if !allow_winsxs && p_low.contains("\\windows\\winsxs\\") {
+        if !allow_winsxs && p_low.contains(&winsxs) {
             return false;
         }
         true
@@ -89,7 +107,7 @@ fn filter_and_rank_file_hits(mut hits: Vec<FileEntry>, raw_query: &str) -> Vec<F
         .iter()
         .filter_map(|e| {
             let p_low = e.path.to_string_lossy().to_ascii_lowercase();
-            if p_low.starts_with("c:\\windows\\system32\\") {
+            if p_low.starts_with(&sys32) {
                 Some(e.name.to_ascii_lowercase())
             } else {
                 None
@@ -99,7 +117,7 @@ fn filter_and_rank_file_hits(mut hits: Vec<FileEntry>, raw_query: &str) -> Vec<F
 
     hits.retain(|e| {
         let p_low = e.path.to_string_lossy().to_ascii_lowercase();
-        if p_low.starts_with("c:\\windows\\syswow64\\") {
+        if p_low.starts_with(&syswow64) {
             return !sys32_names.contains(&e.name.to_ascii_lowercase());
         }
         true
@@ -110,7 +128,7 @@ fn filter_and_rank_file_hits(mut hits: Vec<FileEntry>, raw_query: &str) -> Vec<F
         let n_low = e.name.to_ascii_lowercase();
         let n_stem = n_low.strip_suffix(".exe").unwrap_or(&n_low);
         let p_low = e.path.to_string_lossy().to_ascii_lowercase();
-        let in_win = p_low.starts_with("c:\\windows\\");
+        let in_win = p_low.starts_with(&win_root);
         let tier = if n_low == q_low || n_stem == q_stem {
             if in_win { 1 } else { 0 }
         } else if n_low.starts_with(q_stem) {
@@ -349,8 +367,10 @@ pub struct SpotlightApp {
     last_clip_seq: u32,
 
     icon_cache: HashMap<String, ID2D1Bitmap1>,
+    icon_order: VecDeque<String>,
     cat_widths: HashMap<&'static str, f32>,
     requested_icons: HashSet<String>,
+    home_dir: PathBuf,
     icon_tx: Sender<IconJob>,
     bg_tx: Sender<BgEvent>,
     bg_rx: Receiver<BgEvent>,
@@ -523,8 +543,13 @@ impl SpotlightApp {
             clipboard_history: VecDeque::with_capacity(25),
             last_clip_seq: u32::MAX,
             icon_cache: HashMap::new(),
+            icon_order: VecDeque::with_capacity(260),
             cat_widths: HashMap::new(),
             requested_icons: HashSet::new(),
+            home_dir: std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| crate::fs::discover_places().home),
             icon_tx,
             bg_tx,
             bg_rx,
@@ -557,28 +582,50 @@ impl SpotlightApp {
     }
 
     fn upload_icon(&mut self, key: String, payload: IconPayload) {
-        match payload {
+        const MAX_SPOTLIGHT_ICONS: usize = 256;
+        let is_core = key.starts_with("__");
+        let inserted = match payload {
             IconPayload::Bitmap(raw) => {
                 let h = HBITMAP(raw as *mut _);
-                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h)) {
-                    self.icon_cache.insert(key, bmp);
-                }
+                let ok = if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h)) {
+                    self.icon_cache.insert(key.clone(), bmp);
+                    true
+                } else {
+                    false
+                };
                 unsafe {
                     let _ = DeleteObject(h.into());
                 }
+                ok
             }
             IconPayload::Icon(raw) => {
                 let h = windows::Win32::UI::WindowsAndMessaging::HICON(raw as *mut _);
-                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hicon(h)) {
-                    self.icon_cache.insert(key, bmp);
-                }
+                let ok = if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hicon(h)) {
+                    self.icon_cache.insert(key.clone(), bmp);
+                    true
+                } else {
+                    false
+                };
                 unsafe {
                     let _ = DestroyIcon(h);
                 }
+                ok
             }
             IconPayload::File(path) => {
                 if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&path, 48)) {
-                    self.icon_cache.insert(key, bmp);
+                    self.icon_cache.insert(key.clone(), bmp);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if inserted && !is_core {
+            self.icon_order.push_back(key);
+            while self.icon_order.len() > MAX_SPOTLIGHT_ICONS {
+                if let Some(old) = self.icon_order.pop_front() {
+                    self.icon_cache.remove(&old);
+                    self.requested_icons.remove(&old);
                 }
             }
         }
@@ -695,6 +742,7 @@ impl SpotlightApp {
         self.dispatched_file_query.clear();
         self.cached_file_query.clear();
         self.cached_file_hits.clear();
+        self.input.blur();
         self.input.set_text("", false);
         self.input.focus(false);
         self.results.clear();
@@ -723,6 +771,7 @@ impl SpotlightApp {
         self.dispatched_file_query.clear();
         self.cached_file_query.clear();
         self.cached_file_hits.clear();
+        self.input.blur();
         self.input.set_text("", false);
         self.results.clear();
         self.sync_layout();
@@ -1019,7 +1068,6 @@ impl SpotlightApp {
             self.cached_file_hits.clear();
         }
 
-        let enc = url_encode(raw);
         let (web_q, force_yt, force_gh) = if let Some(rest) = low.strip_prefix("yt ").or_else(|| low.strip_prefix("youtube ")) {
             (url_encode(rest.trim()), true, false)
         } else if let Some(rest) = low.strip_prefix("gh ").or_else(|| low.strip_prefix("github ")) {
@@ -1027,60 +1075,65 @@ impl SpotlightApp {
         } else if let Some(rest) = low.strip_prefix("g ").or_else(|| low.strip_prefix("google ")) {
             (url_encode(rest.trim()), false, false)
         } else {
-            (enc, false, false)
+            (url_encode(raw), false, false)
         };
 
-        let google_res = SpotlightResult {
-            title: format!("Search Google for \"{raw}\""),
-            subtitle: "google.com".into(),
-            category: "Web",
-            icon_glyph: theme::icons::GLOBE,
-            vector_icon: ResultVectorIcon::None,
-            icon_key: None,
-            color: None,
-            action: ResultAction::OpenUrl(format!("https://www.google.com/search?q={web_q}")),
-            preview_path: None,
-            preview_is_dir: false,
-            preview_size: 0,
-            preview_text: None,
+        let make_web = |title: String, subtitle: &'static str, icon_glyph: &'static str, vector_icon: ResultVectorIcon, url: String| {
+            SpotlightResult {
+                title,
+                subtitle: subtitle.into(),
+                category: "Web",
+                icon_glyph,
+                vector_icon,
+                icon_key: None,
+                color: None,
+                action: ResultAction::OpenUrl(url),
+                preview_path: None,
+                preview_is_dir: false,
+                preview_size: 0,
+                preview_text: None,
+            }
         };
-        let yt_res = SpotlightResult {
-            title: format!("Search YouTube for \"{raw}\""),
-            subtitle: "youtube.com".into(),
-            category: "Web",
-            icon_glyph: theme::icons::VIDEO,
-            vector_icon: ResultVectorIcon::YouTube,
-            icon_key: None,
-            color: None,
-            action: ResultAction::OpenUrl(format!("https://www.youtube.com/results?search_query={web_q}")),
-            preview_path: None,
-            preview_is_dir: false,
-            preview_size: 0,
-            preview_text: None,
-        };
-        let gh_res = SpotlightResult {
-            title: format!("Search GitHub for \"{raw}\""),
-            subtitle: "github.com".into(),
-            category: "Web",
-            icon_glyph: theme::icons::CODE,
-            vector_icon: ResultVectorIcon::GitHub,
-            icon_key: None,
-            color: None,
-            action: ResultAction::OpenUrl(format!("https://github.com/search?q={web_q}")),
-            preview_path: None,
-            preview_is_dir: false,
-            preview_size: 0,
-            preview_text: None,
-        };
+
         if force_yt {
-            out.insert(0, yt_res);
+            out.insert(0, make_web(
+                format!("Search YouTube for \"{raw}\""),
+                "youtube.com",
+                theme::icons::VIDEO,
+                ResultVectorIcon::YouTube,
+                format!("https://www.youtube.com/results?search_query={web_q}"),
+            ));
         } else if force_gh {
-            out.insert(0, gh_res);
+            out.insert(0, make_web(
+                format!("Search GitHub for \"{raw}\""),
+                "github.com",
+                theme::icons::CODE,
+                ResultVectorIcon::GitHub,
+                format!("https://github.com/search?q={web_q}"),
+            ));
         } else {
-            out.push(google_res);
-            out.push(yt_res);
+            out.push(make_web(
+                format!("Search Google for \"{raw}\""),
+                "google.com",
+                theme::icons::GLOBE,
+                ResultVectorIcon::None,
+                format!("https://www.google.com/search?q={web_q}"),
+            ));
+            out.push(make_web(
+                format!("Search YouTube for \"{raw}\""),
+                "youtube.com",
+                theme::icons::VIDEO,
+                ResultVectorIcon::YouTube,
+                format!("https://www.youtube.com/results?search_query={web_q}"),
+            ));
             if out.len() <= 5 {
-                out.push(gh_res);
+                out.push(make_web(
+                    format!("Search GitHub for \"{raw}\""),
+                    "github.com",
+                    theme::icons::CODE,
+                    ResultVectorIcon::GitHub,
+                    format!("https://github.com/search?q={web_q}"),
+                ));
             }
         }
 
@@ -1191,11 +1244,11 @@ impl SpotlightApp {
                 let _ = execute_system_command(cmd, self.hwnd, prev);
             }
             ResultAction::RunShellInline(spec) => {
-                let cwd = crate::fs::discover_places().home;
+                let cwd = self.home_dir.clone();
                 self.run_shell_inline(win, spec, cwd);
             }
             ResultAction::OpenShellTerminal { spec, cwd, as_admin } => {
-                let dir = cwd.unwrap_or_else(|| crate::fs::discover_places().home);
+                let dir = cwd.unwrap_or_else(|| self.home_dir.clone());
                 self.hide_bar(win);
                 launch_in_windows_terminal(&spec, &dir, as_admin);
             }
@@ -2366,7 +2419,8 @@ impl WindowHandler for SpotlightApp {
                 match self.hit_at(x, y) {
                     Some(HitKind::ClearQuery) => {
                         self.actions_menu = None;
-                        self.input.set_text("", false);
+                        self.input.blur();
+        self.input.set_text("", false);
                         self.rebuild_results(win);
                         win.request_paint();
                     }
@@ -2444,7 +2498,8 @@ impl WindowHandler for SpotlightApp {
                     if self.actions_menu.is_some() {
                         self.close_actions_menu(win);
                     } else if !self.input.text.is_empty() {
-                        self.input.set_text("", false);
+                        self.input.blur();
+        self.input.set_text("", false);
                         self.rebuild_results(win);
                         win.request_paint();
                     } else {

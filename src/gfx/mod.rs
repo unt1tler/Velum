@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
+    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
@@ -40,7 +41,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1,
@@ -136,6 +138,7 @@ pub struct FontNames {
     pub ui: Vec<u16>,
     pub mono: Vec<u16>,
     pub icon: Vec<u16>,
+    pub has_fluent_icons: bool,
 }
 
 struct MeasureCacheBucket {
@@ -170,9 +173,9 @@ pub struct Renderer {
     swapchain: IDXGISwapChain1,
     frame_waitable: Option<HANDLE>,
     waitable_enabled: bool,
-    dcomp_device: IDCompositionDevice,
-    _dcomp_target: IDCompositionTarget,
-    _dcomp_visual: IDCompositionVisual,
+    dcomp_device: Option<IDCompositionDevice>,
+    _dcomp_target: Option<IDCompositionTarget>,
+    _dcomp_visual: Option<IDCompositionVisual>,
     d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
     d2d_ctx: ID2D1DeviceContext,
@@ -326,7 +329,7 @@ impl Renderer {
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
-                    w!("en-us"),
+                    w!(""),
                 )?;
                 let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -992,10 +995,34 @@ impl Renderer {
             return;
         };
         unsafe {
+            let draw_str = if !self.font_names.has_fluent_icons
+                && matches!(
+                    font,
+                    FontKey::Icon10
+                        | FontKey::Icon12
+                        | FontKey::Icon14
+                        | FontKey::Icon16
+                        | FontKey::Icon22
+                        | FontKey::Icon32
+                        | FontKey::Icon44
+                ) {
+                match text {
+                    "\u{F0E2}" => "\u{E80A}",
+                    "\u{F012}" => "\u{E7B8}",
+                    "\u{EA5B}" => "\u{E89F}",
+                    "\u{EA5C}" => "\u{E8A0}",
+                    "\u{EDA2}" => "\u{E7F4}",
+                    "\u{EB9F}" => "\u{E8B9}",
+                    "\u{EA37}" => "\u{E8FD}",
+                    _ => text,
+                }
+            } else {
+                text
+            };
             self.apply_font_state(font, fmt, align, para, wrap);
             let mut wide = self.wide_buf.borrow_mut();
             wide.clear();
-            wide.extend(text.encode_utf16());
+            wide.extend(draw_str.encode_utf16());
             self.set_color(color);
             self.d2d_ctx.DrawText(
                 &wide,
@@ -1628,6 +1655,15 @@ fn detect_fonts(dwrite: &IDWriteFactory) -> FontNames {
             }
             to_wide_null(fallback)
         };
+        let has_fluent_icons = if let Some(ref c) = coll {
+            let wide = to_wide_null("Segoe Fluent Icons");
+            let mut idx = 0u32;
+            let mut exists = false.into();
+            c.FindFamilyName(PCWSTR(wide.as_ptr()), &mut idx, &mut exists).is_ok()
+                && exists.as_bool()
+        } else {
+            false
+        };
         FontNames {
             ui: pick(
                 &["Segoe UI Variable Text", "Inter", "Segoe UI"],
@@ -1638,6 +1674,7 @@ fn detect_fonts(dwrite: &IDWriteFactory) -> FontNames {
                 "Consolas",
             ),
             icon: pick(&["Segoe Fluent Icons", "Segoe MDL2 Assets"], "Segoe MDL2 Assets"),
+            has_fluent_icons,
         }
     }
 }
@@ -1798,9 +1835,9 @@ fn create_device_resources(
         IDXGISwapChain1,
         Option<HANDLE>,
         bool,
-        IDCompositionDevice,
-        IDCompositionTarget,
-        IDCompositionVisual,
+        Option<IDCompositionDevice>,
+        Option<IDCompositionTarget>,
+        Option<IDCompositionVisual>,
         ID2D1Device,
         ID2D1DeviceContext,
     ),
@@ -1809,7 +1846,12 @@ fn create_device_resources(
     unsafe {
         let mut d3d_device: Option<ID3D11Device> = None;
         let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
-        let feature_levels = [D3D_FEATURE_LEVEL_11_0];
+        let feature_levels = [
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        ];
         let mut hr = D3D11CreateDevice(
             None,
             D3D_DRIVER_TYPE_HARDWARE,
@@ -1864,14 +1906,53 @@ fn create_device_resources(
         };
 
         let mut waitable_enabled = true;
-        let swapchain = match factory.CreateSwapChainForComposition(&d3d_device, &desc, None) {
-            Ok(sc) => sc,
-            Err(_) => {
+        let mut comp_setup: Option<(
+            IDXGISwapChain1,
+            IDCompositionDevice,
+            IDCompositionTarget,
+            IDCompositionVisual,
+        )> = None;
+
+        if let Ok(sc) = factory
+            .CreateSwapChainForComposition(&d3d_device, &desc, None)
+            .or_else(|_| {
                 waitable_enabled = false;
                 desc.Flags = 0;
-                factory.CreateSwapChainForComposition(&d3d_device, &desc, None)?
+                factory.CreateSwapChainForComposition(&d3d_device, &desc, None)
+            })
+        {
+            if let Ok(dcomp_device) = DCompositionCreateDevice::<_, IDCompositionDevice>(&dxgi_device) {
+                if let (Ok(dcomp_target), Ok(dcomp_visual)) = (
+                    dcomp_device.CreateTargetForHwnd(hwnd, true),
+                    dcomp_device.CreateVisual(),
+                ) {
+                    if dcomp_visual.SetContent(&sc).is_ok()
+                        && dcomp_target.SetRoot(&dcomp_visual).is_ok()
+                        && dcomp_device.Commit().is_ok()
+                    {
+                        comp_setup = Some((sc, dcomp_device, dcomp_target, dcomp_visual));
+                    }
+                }
             }
+        }
+
+        let (swapchain, dcomp_device, dcomp_target, dcomp_visual) = if let Some((sc, dev, tgt, vis)) = comp_setup {
+            (sc, Some(dev), Some(tgt), Some(vis))
+        } else {
+            desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+            desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+            waitable_enabled = true;
+            let sc = match factory.CreateSwapChainForHwnd(&d3d_device, hwnd, &desc, None, None) {
+                Ok(s) => s,
+                Err(_) => {
+                    waitable_enabled = false;
+                    desc.Flags = 0;
+                    factory.CreateSwapChainForHwnd(&d3d_device, hwnd, &desc, None, None)?
+                }
+            };
+            (sc, None, None, None)
         };
+
         let frame_waitable = if waitable_enabled {
             swapchain
                 .cast::<IDXGISwapChain2>()
@@ -1884,12 +1965,6 @@ fn create_device_resources(
         } else {
             None
         };
-        let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
-        let dcomp_target = dcomp_device.CreateTargetForHwnd(hwnd, true)?;
-        let dcomp_visual = dcomp_device.CreateVisual()?;
-        dcomp_visual.SetContent(&swapchain)?;
-        dcomp_target.SetRoot(&dcomp_visual)?;
-        dcomp_device.Commit()?;
 
         let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
         let d2d_ctx = d2d_device.CreateDeviceContext(

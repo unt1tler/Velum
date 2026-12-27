@@ -883,8 +883,22 @@ impl GitEngine {
     }
 }
 
+fn git_cli_available() -> bool {
+    static GIT_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GIT_OK.get_or_init(|| {
+        git_cmd()
+            .arg("--version")
+            .creation_flags_no_window()
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
 pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
-    let mut cur = Some(start);
+    if !git_cli_available() {
+        return None;
+    }
+    let mut cur = if start.is_file() { start.parent() } else { Some(start) };
     while let Some(dir) = cur {
         if dir.join(".git").exists() {
             return Some(dir.to_path_buf());

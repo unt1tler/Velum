@@ -88,6 +88,7 @@ pub struct VelumApp {
     pub(crate) requested_icons: HashSet<String>,
     pub(crate) icon_probe_buf: std::cell::RefCell<String>,
     pending_icon_uploads: VecDeque<(String, IconPayload)>,
+    thumb_order: VecDeque<String>,
     last_verb_catalog_len: usize,
     last_device_gen: u64,
     last_clip_seq: u32,
@@ -303,6 +304,7 @@ impl VelumApp {
             requested_icons: HashSet::new(),
             icon_probe_buf: std::cell::RefCell::new(String::with_capacity(128)),
             pending_icon_uploads: VecDeque::new(),
+            thumb_order: VecDeque::with_capacity(240),
             last_verb_catalog_len: 0,
             last_device_gen: 0,
             last_clip_seq: u32::MAX,
@@ -410,11 +412,16 @@ impl VelumApp {
             let key = format!("ext_lg:{ext}");
             self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext: ext.into(), size_px: 256 });
         }
+        let win_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let lnk_spec = format!(r"{}\System32\shell32.dll,-16769", win_root.to_string_lossy());
         self.request_icon_key(
             "ext_lg:lnk",
             IconRequest::IconResource {
                 key: "ext_lg:lnk".into(),
-                spec: r"C:\Windows\System32\shell32.dll,-16769".into(),
+                spec: lnk_spec,
             },
         );
         let sn_exts: Vec<String> = self
@@ -427,11 +434,11 @@ impl VelumApp {
             let key = format!("ext_sm:{ext}");
             self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext, size_px: 48 });
         }
-        let explorer_exe = PathBuf::from(r"C:\Windows\explorer.exe");
+        let explorer_exe = win_root.join("explorer.exe");
         if explorer_exe.is_file() {
             self.request_icon_key("app:explorer", IconRequest::PathIconOnly { key: "app:explorer".into(), path: explorer_exe, size_px: 64 });
         }
-        let ps_exe = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let ps_exe = win_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         if ps_exe.is_file() {
             self.request_icon_key("app:powershell", IconRequest::PathIconOnly { key: "app:powershell".into(), path: ps_exe, size_px: 64 });
         }
@@ -1697,7 +1704,18 @@ impl VelumApp {
                 self.last_device_gen = gfx.device_generation;
                 self.icon_cache.clear();
                 self.requested_icons.clear();
-                self.pending_icon_uploads.clear();
+                self.thumb_order.clear();
+                while let Some((_, payload)) = self.pending_icon_uploads.pop_front() {
+                    match payload {
+                        IconPayload::Bitmap(raw) => unsafe {
+                            let _ = DeleteObject(HBITMAP(raw as *mut _).into());
+                        },
+                        IconPayload::Icon(raw) => unsafe {
+                            let _ = DestroyIcon(HICON(raw as *mut _));
+                        },
+                        IconPayload::File(_) => {}
+                    }
+                }
                 self.preview.image_bmp = None;
                 self.preview.pdf_pages.clear();
                 self.preview.pdf_requested.clear();
@@ -7097,43 +7115,50 @@ impl VelumApp {
     }
 
     fn upload_icon_payload(&mut self, key: String, payload: IconPayload) {
-        if key.starts_with("thumb:") && self.icon_cache.len() > 240 {
-            let mut evicted = Vec::new();
-            for k in self.icon_cache.keys() {
-                if k.starts_with("thumb:") {
-                    evicted.push(k.clone());
-                    if evicted.len() >= 80 {
-                        break;
-                    }
-                }
-            }
-            for k in evicted {
-                self.icon_cache.remove(&k);
-                self.requested_icons.remove(&k);
-            }
-        }
-        match payload {
+        const MAX_THUMBS: usize = 220;
+        let is_thumb = key.starts_with("thumb:");
+        let inserted = match payload {
             IconPayload::Bitmap(raw) => {
                 let h = HBITMAP(raw as *mut _);
-                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h)) {
-                    self.icon_cache.insert(key, bmp);
-                }
+                let ok = if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h)) {
+                    self.icon_cache.insert(key.clone(), bmp);
+                    true
+                } else {
+                    false
+                };
                 unsafe {
                     let _ = DeleteObject(h.into());
                 }
+                ok
             }
             IconPayload::Icon(raw) => {
                 let h = HICON(raw as *mut _);
-                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hicon(h)) {
-                    self.icon_cache.insert(key, bmp);
-                }
+                let ok = if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hicon(h)) {
+                    self.icon_cache.insert(key.clone(), bmp);
+                    true
+                } else {
+                    false
+                };
                 unsafe {
                     let _ = DestroyIcon(h);
                 }
+                ok
             }
             IconPayload::File(path) => {
                 if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&path, 32)) {
-                    self.icon_cache.insert(key, bmp);
+                    self.icon_cache.insert(key.clone(), bmp);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if inserted && is_thumb {
+            self.thumb_order.push_back(key);
+            while self.thumb_order.len() > MAX_THUMBS {
+                if let Some(old) = self.thumb_order.pop_front() {
+                    self.icon_cache.remove(&old);
+                    self.requested_icons.remove(&old);
                 }
             }
         }

@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 mod ole_dnd;
 
@@ -18,15 +18,15 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
-    ScreenToClient, ValidateRect,
+    GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, ReleaseDC, ScreenToClient, ValidateRect,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
@@ -38,7 +38,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    GetDpiForMonitor, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -88,6 +88,56 @@ const CF_UNICODETEXT_U32: u32 = 13;
 const CF_HDROP_U32: u32 = 15;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static SPOTLIGHT_TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+unsafe fn enable_dpi_awareness() {
+    unsafe {
+        if let Ok(u32_mod) = LoadLibraryW(w!("user32.dll")) {
+            if let Some(pfn) = GetProcAddress(u32_mod, windows::core::s!("SetProcessDpiAwarenessContext")) {
+                let func: extern "system" fn(isize) -> i32 = std::mem::transmute(pfn);
+                if func(-4) != 0 {
+                    return;
+                }
+            }
+            if let Ok(sh_mod) = LoadLibraryW(w!("shcore.dll")) {
+                if let Some(pfn) = GetProcAddress(sh_mod, windows::core::s!("SetProcessDpiAwareness")) {
+                    let func: extern "system" fn(u32) -> i32 = std::mem::transmute(pfn);
+                    if func(2) == 0 {
+                        return;
+                    }
+                }
+            }
+            if let Some(pfn) = GetProcAddress(u32_mod, windows::core::s!("SetProcessDPIAware")) {
+                let func: extern "system" fn() -> i32 = std::mem::transmute(pfn);
+                let _ = func();
+            }
+        }
+    }
+}
+
+unsafe fn window_dpi_safe(hwnd: HWND) -> f32 {
+    unsafe {
+        if let Ok(u32_mod) = GetModuleHandleW(w!("user32.dll")) {
+            if let Some(pfn) = GetProcAddress(u32_mod, windows::core::s!("GetDpiForWindow")) {
+                let func: extern "system" fn(HWND) -> u32 = std::mem::transmute(pfn);
+                let d = func(hwnd);
+                if d >= 96 {
+                    return d as f32;
+                }
+            }
+        }
+        let hdc = GetDC(Some(hwnd));
+        let dpi = if !hdc.is_invalid() {
+            let d = GetDeviceCaps(Some(hdc), LOGPIXELSX);
+            let _ = ReleaseDC(Some(hwnd), hdc);
+            d.max(96) as f32
+        } else {
+            96.0
+        };
+        dpi
+    }
+}
 
 pub fn post_wake() {
     let raw = MAIN_HWND.load(Ordering::Relaxed);
@@ -380,11 +430,20 @@ impl Window {
             } else {
                 RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
             };
-            let scale = self.dpi / 96.0;
-            let px_w = (dip_w * scale).round() as i32;
-            let px_h = (dip_h * scale).round() as i32;
-            let x = work.left + ((work.right - work.left - px_w) / 2).max(8);
-            let y = work.top + (((work.bottom - work.top) as f32 * 0.21).round() as i32).max(24);
+            let mut mx = 0u32;
+            let mut my = 0u32;
+            let target_dpi = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut mx, &mut my).is_ok() && mx >= 96 {
+                mx as f32
+            } else {
+                self.dpi
+            };
+            let scale = target_dpi / 96.0;
+            let work_w = (work.right - work.left).max(320);
+            let work_h = (work.bottom - work.top).max(240);
+            let px_w = ((dip_w * scale).round() as i32).min(work_w - 16);
+            let px_h = ((dip_h * scale).round() as i32).min(work_h - 16);
+            let x = work.left + ((work_w - px_w) / 2).max(8);
+            let y = work.top + (((work_h as f32) * 0.21).round() as i32).clamp(24, (work_h - px_h - 8).max(24));
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -536,7 +595,7 @@ fn run_window<H: WindowHandler + 'static>(
 ) {
     let is_spotlight = matches!(mode, WindowMode::Spotlight { .. });
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        enable_dpi_awareness();
         let ole_init_ok = OleInitialize(None).is_ok();
 
         let _spotlight_mutex = if let WindowMode::Spotlight { start_hidden } = mode {
@@ -701,11 +760,16 @@ fn run_window<H: WindowHandler + 'static>(
         } else {
             register_configured_spotlight_hotkey(hwnd);
             let _ = AddClipboardFormatListener(hwnd);
+            SPOTLIGHT_TRAY_HICON.store(icon_sm.0 as isize, Ordering::Relaxed);
+            TASKBAR_CREATED_MSG.store(
+                windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(w!("TaskbarCreated")),
+                Ordering::Relaxed,
+            );
             add_tray_icon(hwnd, icon_sm);
             None
         };
 
-        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+        let dpi = window_dpi_safe(hwnd);
         let win = Window { hwnd, dpi };
         let handler = init_handler(&win);
 
@@ -795,7 +859,11 @@ fn run_window<H: WindowHandler + 'static>(
                         sync_anim_timer_state(hwnd, state);
                     }
                     if t_frame.elapsed().as_millis() < 2 && (&*ptr_now).handler.next_wakeup_ms().is_some_and(|ms| ms <= 16) {
+                        let t_dwm = std::time::Instant::now();
                         let _ = DwmFlush();
+                        if t_dwm.elapsed().as_micros() < 1000 {
+                            std::thread::sleep(std::time::Duration::from_millis(8));
+                        }
                     }
                 }
                 continue;
@@ -909,7 +977,7 @@ fn sync_anim_timer_state<H: WindowHandler>(hwnd: HWND, state: &mut WindowState<H
         state
             .handler
             .next_wakeup_ms()
-            .filter(|ms| *ms > 16 || vis)
+            .filter(|_| vis)
             .map(|ms| ms.max(16))
     };
     unsafe {
@@ -954,9 +1022,18 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             return LRESULT(0);
         }
 
+        let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+        if tb_msg != 0 && msg == tb_msg {
+            let raw_icon = SPOTLIGHT_TRAY_HICON.load(Ordering::Relaxed);
+            if raw_icon != 0 {
+                add_tray_icon(hwnd, HICON(raw_icon as *mut _));
+            }
+            return LRESULT(0);
+        }
+
         if msg == WM_GETMINMAXINFO {
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            let dpi_scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            let dpi_scale = window_dpi_safe(hwnd) / 96.0;
             mmi.ptMinTrackSize.x = (400.0 * dpi_scale).round() as i32;
             mmi.ptMinTrackSize.y = (340.0 * dpi_scale).round() as i32;
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);

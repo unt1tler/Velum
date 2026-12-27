@@ -447,8 +447,10 @@ impl IDropTarget_Impl for VelumDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows_core::Result<()> {
-        let paths = self.cached_paths.lock().clone();
-        let eff = self.callback.on_drag_hover(pt.x, pt.y, &paths, grfkeystate.0);
+        let eff = {
+            let guard = self.cached_paths.lock();
+            self.callback.on_drag_hover(pt.x, pt.y, &guard, grfkeystate.0)
+        };
         if !pdweffect.is_null() {
             unsafe {
                 (*pdweffect).0 &= eff;

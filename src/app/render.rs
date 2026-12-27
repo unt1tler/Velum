@@ -4941,7 +4941,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::COPY), None, "Copy", "Ctrl+C", HitAction::ToolbarCopy)));
                     pushed_actions = true;
                 }
-                if !fit.show_paste && crate::platform::has_clipboard_files() {
+                if !fit.show_paste && app.cached_has_clipboard_files() {
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::PASTE), None, "Paste", "Ctrl+V", HitAction::ToolbarPaste)));
                     pushed_actions = true;
                 }
@@ -5247,7 +5247,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::MORE), None, "More options", "›", HitAction::CtxToggleMoreMenu)));
                 }
             } else {
-                if crate::platform::has_clipboard_files() {
+                if app.cached_has_clipboard_files() {
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::PASTE), None, "Paste", "Ctrl+V", HitAction::CtxPaste)));
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::LINK), None, "Paste shortcut", "", HitAction::CtxPasteShortcut)));
                 }

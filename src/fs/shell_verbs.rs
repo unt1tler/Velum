@@ -216,12 +216,15 @@ fn discover_packaged_explorer_verbs() -> Vec<ShellVerb> {
                     "PackageRootFolder",
                 ) {
                     let root = PathBuf::from(root_str);
+                    let pf = std::env::var_os("ProgramFiles")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
                     let manifest_path = {
                         let p1 = root.join("AppxManifest.xml");
                         if p1.is_file() {
                             p1
                         } else {
-                            Path::new("C:\\Program Files\\WindowsApps")
+                            pf.join("WindowsApps")
                                 .join(&pkg_name)
                                 .join("AppxManifest.xml")
                         }
@@ -237,12 +240,20 @@ fn discover_packaged_explorer_verbs() -> Vec<ShellVerb> {
         }
     }
 
+    let win_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let sys_drive = std::env::var_os("SystemDrive")
+        .map(|d| format!("{}\\", d.to_string_lossy().trim_end_matches(['\\', '/'])))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\"));
     let sample_dir = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
-        .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32"));
-    let sample_drive = PathBuf::from("C:\\");
-    let sample_file = PathBuf::from("C:\\Windows\\System32\\notepad.exe");
+        .unwrap_or_else(|| win_root.join("System32"));
+    let sample_drive = sys_drive;
+    let sample_file = win_root.join(r"System32\notepad.exe");
 
     let arr_dir = shell_item_array_for_path(&sample_dir);
     let arr_drive = shell_item_array_for_path(&sample_drive);

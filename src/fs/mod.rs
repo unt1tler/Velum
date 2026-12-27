@@ -364,9 +364,13 @@ pub struct KnownPlaces {
 }
 
 pub fn discover_places() -> KnownPlaces {
-    let home = std::env::var_os("USERPROFILE")
+    let sys_drive = std::env::var_os("SystemDrive")
+        .map(|d| format!("{}\\", d.to_string_lossy().trim_end_matches(['\\', '/'])))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("C:\\"));
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or(sys_drive);
     let desktop = home.join("Desktop");
     let downloads = home.join("Downloads");
     let documents = home.join("Documents");
@@ -378,7 +382,6 @@ pub fn discover_places() -> KnownPlaces {
         home.join("repos"),
         home.join("source").join("repos"),
         documents.join("Projects"),
-        PathBuf::from("D:\\repos"),
     ];
     let repos = repos_candidates.into_iter().find(|p| p.is_dir());
 
