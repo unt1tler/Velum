@@ -1709,6 +1709,7 @@ impl SpotlightApp {
         } else {
             let layout = build_spotlight_layout(&self.results);
             let max_scroll = (layout.total_h - view_h).max(0.0);
+            let row_right_pad = if max_scroll > 0.5 { 13.0 } else { 6.0 };
             self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_scroll);
             let scroll_y = self.scroll_y.clamp(0.0, max_scroll);
             self.scroll_y = scroll_y;
@@ -1722,7 +1723,7 @@ impl SpotlightApp {
                             continue;
                         }
                         let ly = sy + GROUP_DIV_H * 0.5;
-                        gfx.draw_line(list_x + 10.0, ly, list_x + list_w - 10.0, ly, pal.border_subtle, 1.0);
+                        gfx.draw_line(list_x + 10.0, ly, list_x + list_w - row_right_pad - 4.0, ly, pal.border_subtle, 1.0);
                     }
                     LayoutSlot::Header { y, label } => {
                         let sy = list_top + y - scroll_y;
@@ -1731,7 +1732,7 @@ impl SpotlightApp {
                         }
                         gfx.draw_text(
                             label,
-                            Rect::new(list_x + 16.0, sy + 2.0, list_w - 32.0, GROUP_HDR_H - 2.0),
+                            Rect::new(list_x + 16.0, sy + 2.0, list_w - 22.0 - row_right_pad, GROUP_HDR_H - 2.0),
                             FontKey::Ui115,
                             pal.text_dim,
                             TextAlign::Left,
@@ -1745,7 +1746,7 @@ impl SpotlightApp {
                         let Some(item) = self.results.get(idx) else {
                             continue;
                         };
-                        let rr = Rect::new(list_x + 6.0, sy, list_w - 12.0, ROW_H);
+                        let rr = Rect::new(list_x + 6.0, sy, (list_w - 6.0 - row_right_pad).max(120.0), ROW_H);
                         let selected = idx == self.selected_idx;
                         let hovered = self.hovered_row == Some(idx);
                         if selected {
@@ -1893,7 +1894,7 @@ impl SpotlightApp {
                     let prog = (scroll_y / max_scroll).clamp(0.0, 1.0);
                     let ty = list_top + 6.0 + prog * (track_h - thumb_h);
                     gfx.fill_rounded_rect(
-                        Rect::new(sb_right - 6.0, ty, 3.0, thumb_h),
+                        Rect::new(sb_right - 7.0, ty, 3.0, thumb_h),
                         1.5,
                         pal.scrollbar_thumb.with_alpha(pal.scrollbar_thumb.a * sb_alpha),
                     );
@@ -2237,12 +2238,7 @@ impl WindowHandler for SpotlightApp {
                 let dt = if raw_dt > 0.08 { 1.0 / 120.0 } else { raw_dt.clamp(0.001, 0.035) };
                 self.last_anim_at = now;
                 let mut need_paint = false;
-                let diff = self.target_scroll_y - self.scroll_y;
-                if diff.abs() > 0.25 {
-                    let k = 1.0 - (-36.0 * dt).exp();
-                    self.scroll_y += diff * k;
-                    need_paint = true;
-                } else if diff.abs() > 0.001 {
+                if (self.target_scroll_y - self.scroll_y).abs() > 0.001 {
                     self.scroll_y = self.target_scroll_y;
                     need_paint = true;
                 }
@@ -2411,7 +2407,8 @@ impl WindowHandler for SpotlightApp {
                 let prev_split = SHELL_PAD + CARD_PAD_X + (panel_w - 300.0 * ease_out_cubic(self.preview_anim)).max(290.0);
                 if self.preview_anim > 0.5 && x >= prev_split && y > SHELL_PAD + HEADER_H {
                     if let Some(ref mut st) = self.shell_output {
-                        st.scroll_y = (st.scroll_y - delta_y * 42.0).clamp(0.0, 2400.0);
+                        let wheel_mul = (platform::wheel_scroll_lines() / 3.0).clamp(0.5, 4.0);
+                        st.scroll_y = (st.scroll_y - delta_y * 56.0 * wheel_mul).clamp(0.0, 2400.0);
                         win.request_paint();
                         return;
                     }
@@ -2422,16 +2419,11 @@ impl WindowHandler for SpotlightApp {
                     let max_scroll = (layout.total_h - view_h).max(0.0);
                     if max_scroll > 0.5 {
                         let wheel_mul = (platform::wheel_scroll_lines() / 3.0).clamp(0.5, 4.0);
-                        let now = Instant::now();
-                        if (self.target_scroll_y - self.scroll_y).abs() <= 0.25 {
-                            self.last_anim_at = now;
-                        }
-                        self.target_scroll_y = (self.target_scroll_y - delta_y * 96.0 * wheel_mul)
+                        self.target_scroll_y = (self.target_scroll_y - delta_y * 88.0 * wheel_mul)
                             .clamp(0.0, max_scroll);
-                        self.scroll_active_at = Some(now);
-                        if self.next_wakeup_ms().is_none_or(|ms| ms > 16) {
-                            win.request_paint();
-                        }
+                        self.scroll_y = self.target_scroll_y;
+                        self.scroll_active_at = Some(Instant::now());
+                        win.request_paint();
                     }
                 }
             }
