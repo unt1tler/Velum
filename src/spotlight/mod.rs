@@ -1836,14 +1836,14 @@ impl SpotlightApp {
 
             if scroll_y > 1.0 {
                 gfx.fill_vertical_fade(
-                    Rect::new(list_x + 1.0, list_top, list_w - 2.0, 18.0),
+                    Rect::new(list_x + 1.0, list_top, list_w - 2.0, 20.0),
                     panel_bg,
                     true,
                 );
             }
 
             if scroll_y + view_h < layout.total_h - 1.0 {
-                let fade_h = 26.0_f32;
+                let fade_h = 28.0_f32;
                 gfx.fill_vertical_fade(
                     Rect::new(list_x + 1.0, list_bottom - fade_h, list_w - 2.0, fade_h),
                     panel_bg,

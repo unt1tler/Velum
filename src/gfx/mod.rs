@@ -651,15 +651,17 @@ impl Renderer {
         let stops = if opaque_at_top {
             [
                 D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color) },
-                D2D1_GRADIENT_STOP { position: 0.25, color: to_d2d_color(color.with_alpha(color.a * 0.78)) },
-                D2D1_GRADIENT_STOP { position: 0.65, color: to_d2d_color(color.with_alpha(color.a * 0.28)) },
+                D2D1_GRADIENT_STOP { position: 0.22, color: to_d2d_color(color) },
+                D2D1_GRADIENT_STOP { position: 0.50, color: to_d2d_color(color.with_alpha(color.a * 0.58)) },
+                D2D1_GRADIENT_STOP { position: 0.78, color: to_d2d_color(color.with_alpha(color.a * 0.18)) },
                 D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color.with_alpha(0.0)) },
             ]
         } else {
             [
                 D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color.with_alpha(0.0)) },
-                D2D1_GRADIENT_STOP { position: 0.35, color: to_d2d_color(color.with_alpha(color.a * 0.28)) },
-                D2D1_GRADIENT_STOP { position: 0.75, color: to_d2d_color(color.with_alpha(color.a * 0.78)) },
+                D2D1_GRADIENT_STOP { position: 0.22, color: to_d2d_color(color.with_alpha(color.a * 0.18)) },
+                D2D1_GRADIENT_STOP { position: 0.50, color: to_d2d_color(color.with_alpha(color.a * 0.58)) },
+                D2D1_GRADIENT_STOP { position: 0.78, color: to_d2d_color(color) },
                 D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color) },
             ]
         };
