@@ -1856,19 +1856,22 @@ impl SpotlightApp {
                 }
             }
 
-            if scroll_y > 1.0 {
+            let fade_size = 48.0_f32.min(view_h * 0.45);
+            if scroll_y > 0.5 {
+                let top_alpha = (scroll_y / 24.0).clamp(0.0, 1.0);
                 gfx.fill_vertical_fade(
-                    Rect::new(list_x + 1.0, list_top, list_w - 2.0, 20.0),
-                    panel_bg,
+                    Rect::new(list_x + 1.0, list_top, list_w - 2.0, fade_size),
+                    panel_bg.with_alpha(panel_bg.a * top_alpha),
                     true,
                 );
             }
 
-            if scroll_y + view_h < layout.total_h - 1.0 {
-                let fade_h = 28.0_f32;
+            if scroll_y + view_h < layout.total_h - 0.5 {
+                let rem = (layout.total_h - (scroll_y + view_h)).max(0.0);
+                let bot_alpha = (rem / 24.0).clamp(0.0, 1.0);
                 gfx.fill_vertical_fade(
-                    Rect::new(list_x + 1.0, list_bottom - fade_h, list_w - 2.0, fade_h),
-                    panel_bg,
+                    Rect::new(list_x + 1.0, list_bottom - fade_size, list_w - 2.0, fade_size),
+                    panel_bg.with_alpha(panel_bg.a * bot_alpha),
                     false,
                 );
             }

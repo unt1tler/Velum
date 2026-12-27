@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_1_0, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
     ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry,
@@ -649,17 +649,11 @@ impl Renderer {
         let stops = if opaque_at_top {
             [
                 D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color) },
-                D2D1_GRADIENT_STOP { position: 0.22, color: to_d2d_color(color) },
-                D2D1_GRADIENT_STOP { position: 0.50, color: to_d2d_color(color.with_alpha(color.a * 0.58)) },
-                D2D1_GRADIENT_STOP { position: 0.78, color: to_d2d_color(color.with_alpha(color.a * 0.18)) },
                 D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color.with_alpha(0.0)) },
             ]
         } else {
             [
                 D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color.with_alpha(0.0)) },
-                D2D1_GRADIENT_STOP { position: 0.22, color: to_d2d_color(color.with_alpha(color.a * 0.18)) },
-                D2D1_GRADIENT_STOP { position: 0.50, color: to_d2d_color(color.with_alpha(color.a * 0.58)) },
-                D2D1_GRADIENT_STOP { position: 0.78, color: to_d2d_color(color) },
                 D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color) },
             ]
         };
@@ -671,7 +665,7 @@ impl Renderer {
             let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
                 &self.d2d_ctx,
                 &stops,
-                D2D1_GAMMA_2_2,
+                D2D1_GAMMA_1_0,
                 D2D1_EXTEND_MODE_CLAMP,
             ) else {
                 return;
