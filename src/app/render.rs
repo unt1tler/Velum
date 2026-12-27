@@ -6564,8 +6564,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             overwrite,
             ..
         } => {
-            let mw = 520.0f32.min(win.w - 32.0);
-            let mh = 330.0f32.min(win.h - 32.0);
+            let mw = 640.0f32.min(win.w - 32.0);
+            let mh = 436.0f32.min(win.h - 32.0);
             let mr = draw_modal_shell(app, gfx, win, mw, mh, "Extract Archive To", Some(archive_sub.as_str()), pal);
             let (_, border_dim, inp_bg, _, inp_focus) = modal_card_colors(pal);
             let panel_bg = if pal.is_dark { Color::rgb(0x1D, 0x1E, 0x22) } else { pal.bg_main };
@@ -6584,7 +6584,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 gfx.fill_rounded_rect(dest_r, 4.5, inp_bg);
                 gfx.stroke_rounded_rect(dest_r, 4.5, inp_focus.with_alpha(0.55), 1.0);
             }
-            dest_input.draw(gfx, dest_r.inset(7.0, 0.0), FontKey::Mono115, pal);
+            dest_input.draw(gfx, dest_r.inset(7.0, 0.0), FontKey::Ui12, pal);
             push_hit(app, dest_r, HitAction::ExtractModalFocusDest, CursorKind::Text, None);
 
             let new_r = Rect::new(exp_r.x + exp_r.w - new_btn_w - 7.0, exp_r.y + 5.0, new_btn_w, 24.0);
@@ -6612,7 +6612,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
 
             let split_y = exp_r.y + top_h;
             let split_h = (exp_r.h - top_h).max(80.0);
-            let rail_w = 132.0;
+            let rail_w = 152.0;
             let rail_r = Rect::new(exp_r.x, split_y, rail_w, split_h);
             gfx.draw_line(exp_r.x + rail_w, split_y, exp_r.x + rail_w, exp_r.y + exp_r.h, border_dim, 1.0);
 

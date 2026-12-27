@@ -6298,7 +6298,7 @@ impl VelumApp {
                     *new_folder_input = None;
                     dest_input.focused = true;
                     if let (Some(gfx), Some(r)) = (&self.gfx, dest_hit) {
-                        dest_input.on_mouse_down(gfx, FontKey::Mono115, r.inset(11.0, 0.0), mouse_x, Modifiers::default());
+                        dest_input.on_mouse_down(gfx, FontKey::Ui12, r.inset(7.0, 0.0), mouse_x, Modifiers::default());
                     }
                 }
             }
