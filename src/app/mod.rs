@@ -95,6 +95,7 @@ pub struct VelumApp {
     last_has_clip_files: bool,
     pub batch_previews: HashMap<PathBuf, render::BatchPreview>,
     pub dir_non_empty: HashMap<PathBuf, bool>,
+    pub(crate) dir_exists_cache: std::cell::RefCell<HashMap<PathBuf, bool>>,
     pub(crate) probed_dirs: HashSet<PathBuf>,
     pub folder_sizes: HashMap<PathBuf, (u64, bool)>,
     pub undo_stack: Vec<UndoAction>,
@@ -311,6 +312,7 @@ impl VelumApp {
             last_has_clip_files: false,
             batch_previews: HashMap::new(),
             dir_non_empty: HashMap::new(),
+            dir_exists_cache: std::cell::RefCell::new(HashMap::with_capacity(32)),
             probed_dirs: HashSet::new(),
             folder_sizes: HashMap::new(),
             undo_stack: Vec::new(),
@@ -984,6 +986,19 @@ impl VelumApp {
         } else {
             Some(DropSplitSide::Right)
         }
+    }
+
+    pub(crate) fn cached_is_dir(&self, path: &Path) -> bool {
+        if let Some(&v) = self.dir_exists_cache.borrow().get(path) {
+            return v;
+        }
+        let v = path.is_dir();
+        let mut guard = self.dir_exists_cache.borrow_mut();
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), v);
+        v
     }
 
     pub(crate) fn cached_lnk_target(&self, lnk_path: &Path) -> Option<PathBuf> {
@@ -1943,6 +1958,7 @@ impl VelumApp {
 
     fn navigate_to(&mut self, pane_idx: usize, dir: PathBuf, push_history: bool) {
         self.batch_rename = None;
+        self.dir_exists_cache.borrow_mut().clear();
         if !dir.is_dir() {
             self.show_toast("Directory does not exist");
             return;
@@ -6606,6 +6622,7 @@ impl VelumApp {
                 }
                 FsEvent::DirChanged { dir } => {
                     self.fs.invalidate_search_index();
+                    self.dir_exists_cache.borrow_mut().clear();
                     self.folder_sizes.remove(&dir);
                     self.folder_sizes.retain(|p, _| p.parent() != Some(dir.as_path()));
                     self.dir_non_empty.remove(&dir);
@@ -7939,12 +7956,21 @@ impl WindowHandler for VelumApp {
                         self.path_input.on_mouse_move(gfx, FontKey::Ui12, ar, x);
                     }
                 }
+                let mut menu_sub_changed = false;
                 if matches!(
                     self.active_menu,
                     Some(ActiveMenu::Context { .. })
                         | Some(ActiveMenu::HomeContext { .. })
                         | Some(ActiveMenu::SidebarContext { .. })
                 ) {
+                    let prev_flags = match self.active_menu {
+                        Some(ActiveMenu::Context { show_more, show_new_sub, show_extract_sub, .. }) => {
+                            (show_more, show_new_sub, show_extract_sub)
+                        }
+                        Some(ActiveMenu::HomeContext { show_more, .. })
+                        | Some(ActiveMenu::SidebarContext { show_more, .. }) => (show_more, false, false),
+                        _ => (false, false, false),
+                    };
                     let in_sub = self.ctx_menu_sub_rect.w > 0.0 && self.ctx_menu_sub_rect.contains(x, y);
                     let in_parent = self.ctx_menu_parent_rect.contains(x, y);
                     let hovered = self.hit_test(x, y).map(|h| h.action.clone());
@@ -7992,6 +8018,15 @@ impl WindowHandler for VelumApp {
                         }
                         _ => {}
                     }
+                    let next_flags = match self.active_menu {
+                        Some(ActiveMenu::Context { show_more, show_new_sub, show_extract_sub, .. }) => {
+                            (show_more, show_new_sub, show_extract_sub)
+                        }
+                        Some(ActiveMenu::HomeContext { show_more, .. })
+                        | Some(ActiveMenu::SidebarContext { show_more, .. }) => (show_more, false, false),
+                        _ => (false, false, false),
+                    };
+                    menu_sub_changed = next_flags != prev_flags;
                 }
                 if let Some((kind, sx, sw)) = self.active_pane().git_tree.drag_resize {
                     let dx = x - sx;
@@ -8018,6 +8053,7 @@ impl WindowHandler for VelumApp {
                         }
                     }
                 }
+                let prev_scroll_active = self.scroll_active_at.is_some();
                 {
                     let near_sb = self.layout.pane_primary.contains(x, y) && x >= self.layout.pane_primary.x + self.layout.pane_primary.w - 20.0
                         || self.layout.pane_secondary.is_some_and(|r| r.contains(x, y) && x >= r.x + r.w - 20.0)
@@ -8031,6 +8067,7 @@ impl WindowHandler for VelumApp {
                         self.scroll_active_at = Some(Instant::now());
                     }
                 }
+                let scroll_just_activated = !prev_scroll_active && self.scroll_active_at.is_some();
                 if self.diff_sel.dragging {
                     if let Some((key, side)) = self
                         .diff_sel
@@ -8167,11 +8204,11 @@ impl WindowHandler for VelumApp {
                     || self.file_drag.as_ref().is_some_and(|f| f.active)
                     || self.diff_sel.dragging
                     || self.active_pane().git_tree.drag_resize.is_some()
-                    || self.active_menu.is_some()
+                    || menu_sub_changed
                     || self.active_modal.is_some()
-                    || self.scroll_active_at.is_some()
+                    || scroll_just_activated
                     || toast_hov_changed
-                    || matches!(self.focus, FocusField::PathInput | FocusField::SearchInput | FocusField::InlineRename)
+                    || (self.mouse_down && matches!(self.focus, FocusField::PathInput | FocusField::SearchInput | FocusField::InlineRename))
                     || hover_sig != self.last_hover_sig;
                 self.last_hover_sig = hover_sig;
                 if drag_dirty {

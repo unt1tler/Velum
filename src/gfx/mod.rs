@@ -482,7 +482,7 @@ impl Renderer {
                 self.recreate();
                 return;
             }
-            let hr_pres = self.swapchain.Present(1, DXGI_PRESENT(0));
+            let hr_pres = self.swapchain.Present(0, DXGI_PRESENT(0));
             if hr_pres == DXGI_ERROR_DEVICE_REMOVED || hr_pres == DXGI_ERROR_DEVICE_RESET {
                 let _ = self.d3d_device.GetDeviceRemovedReason();
                 self.recreate();

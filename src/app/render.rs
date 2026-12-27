@@ -390,7 +390,7 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
             let is_drop_dest = if let Some((paths, mx, my)) = drag_info {
                 if row.contains(mx, my) {
                     match &item.target {
-                        SidebarTarget::Path(p) => p.is_dir() && !crate::app::is_drag_target_forbidden(paths, p),
+                        SidebarTarget::Path(p) => app.cached_is_dir(p) && !crate::app::is_drag_target_forbidden(paths, p),
                         SidebarTarget::RecycleBin => !drag_from_archive,
                         _ => false,
                     }
@@ -2168,6 +2168,8 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
     };
 
     gfx.push_clip(body);
+    let entries = std::mem::take(&mut app.panes[pane_idx].visible_entries);
+    let mut inline_rename = app.inline_rename.take();
     for disp in visible_iter {
         let (idx, y) = match disp {
             ListDisplayRow::Header { group, collapsed, y } => {
@@ -2177,8 +2179,8 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             ListDisplayRow::Entry { idx, y } => (idx, body.y + y - scroll_y),
         };
         let row_r = Rect::new(body.x + 8.0, y + 1.0, body.w - 16.0, row_h - 2.0);
-        let entry = app.panes[pane_idx].visible_entries[idx].clone();
-        ensure_icon_for_entry(app, &entry, false);
+        let entry = &entries[idx];
+        ensure_icon_for_entry(app, entry, false);
 
         let is_sel = app.panes[pane_idx].selected.contains(&entry.path);
         let is_hov = ui_hovered(app, row_r);
@@ -2207,18 +2209,17 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
         let mut cx = body.x + x_pad;
         let icon_r = Rect::new(cx, row_r.y, list_icon_side + 2.0, row_r.h);
-        draw_entry_icon(app, gfx, &entry, icon_r, list_icon_side, pal);
+        draw_entry_icon(app, gfx, entry, icon_r, list_icon_side, pal);
 
         let git_badge = if git_mode {
-            git_state_for_entry(&app.panes[pane_idx], &entry)
+            git_state_for_entry(&app.panes[pane_idx], entry)
         } else {
             None
         };
         let badge_w = if git_badge.is_some() { 18.0 } else { 0.0 };
         let name_r = Rect::new(cx + 10.0 + list_icon_side, row_r.y, (w_name - 18.0 - list_icon_side - badge_w).max(30.0), row_r.h);
 
-        let renaming_here = app
-            .inline_rename
+        let renaming_here = inline_rename
             .as_ref()
             .map(|ir| ir.pane_id == pane_idx && ir.path == entry.path)
             .unwrap_or(false);
@@ -2227,13 +2228,13 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             let box_r = Rect::new(name_r.x - 4.0, row_r.y + 3.0, name_r.w + 8.0, row_r.h - 6.0);
             gfx.fill_rounded_rect(box_r, 4.0, pal.bg_input_focus);
             gfx.stroke_rounded_rect(box_r, 4.0, pal.border_focus, 1.0);
-            if let Some(ref mut ir) = app.inline_rename {
+            if let Some(ref mut ir) = inline_rename {
                 ir.input.draw(gfx, name_r, FontKey::Ui13, pal);
             }
         } else if let Some(prev) = batch_preview_for_path(app, pane_idx, &entry.path) {
             draw_inline_batch_preview(gfx, name_r, FontKey::Ui13, &prev, false, pal);
         } else {
-            let label = display_entry_name(&entry, app.show_extensions, git_changes_view);
+            let label = display_entry_name(entry, app.show_extensions, git_changes_view);
             let search_q = app.search_input.text.trim();
             if is_search && !search_q.is_empty() {
                 draw_text_highlighted(
@@ -2262,7 +2263,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         if let Some(st) = git_badge {
             let br = Rect::new(cx + w_name - 24.0, row_r.y, 16.0, row_r.h);
             let pill = Rect::new(br.x - 1.0, row_r.y + (row_r.h - 18.0) * 0.5, 18.0, 18.0);
-            let (badge_col, badge_tip) = git_badge_spec(&app.panes[pane_idx], &entry, st);
+            let (badge_col, badge_tip) = git_badge_spec(&app.panes[pane_idx], entry, st);
             if git_mode && ui_hovered(app, pill) {
                 gfx.fill_rounded_rect(pill, 4.0, pal.bg_hover);
             }
@@ -2285,7 +2286,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
         if git_changes_view {
             if let Some(st) = git_badge {
-                let (badge_col, _) = git_badge_spec(&app.panes[pane_idx], &entry, st);
+                let (badge_col, _) = git_badge_spec(&app.panes[pane_idx], entry, st);
                 let status_lbl = if let Some(ref g) = app.panes[pane_idx].git {
                     let staged = g.staged_paths.contains(&entry.path);
                     let unstaged = g.unstaged_paths.contains(&entry.path);
@@ -2452,6 +2453,8 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             }
         }
     }
+    app.panes[pane_idx].visible_entries = entries;
+    app.inline_rename = inline_rename;
     gfx.pop_clip();
 
     draw_scrollbar_interactive(app, gfx, body, content_h, scroll_y, Some(ScrollTarget::PaneVertical(pane_idx)), pal);
@@ -2594,6 +2597,7 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
     };
 
     gfx.push_clip(rect);
+    let entries = std::mem::take(&mut app.panes[pane_idx].visible_entries);
     for disp in visible_grid {
         let (idx, c, y_off) = match disp {
             GridDisplayItem::Header { group, collapsed, y } => {
@@ -2605,8 +2609,8 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         let x = rect.x + pad + c as f32 * (cell_w + gap);
         let y = rect.y + y_off - scroll_y;
         let card = Rect::new(x, y, cell_w, cell_h);
-        let entry = app.panes[pane_idx].visible_entries[idx].clone();
-        ensure_icon_for_entry_px(app, &entry, icon_px);
+        let entry = &entries[idx];
+        ensure_icon_for_entry_px(app, entry, icon_px);
 
         let is_sel = app.panes[pane_idx].selected.contains(&entry.path);
         let is_hov = ui_hovered(app, card);
@@ -2632,7 +2636,7 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             }
         }
 
-        let label = display_entry_name(&entry, app.show_extensions, false);
+        let label = display_entry_name(entry, app.show_extensions, false);
         let sub: String = if !app.show_file_sizes {
             if entry.is_dir {
                 "File folder".into()
@@ -2663,7 +2667,7 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
         if matches!(view_mode, ViewMode::SmallIcons) {
             let icon_box = Rect::new(card.x + 8.0, card.y + (card.h - 20.0) * 0.5, 20.0, 20.0);
-            draw_entry_icon_px(app, gfx, &entry, icon_box, icon_side, icon_px, pal);
+            draw_entry_icon_px(app, gfx, entry, icon_box, icon_side, icon_px, pal);
             let name_r = Rect::new(card.x + 34.0, card.y, (card.w - 42.0).max(20.0), card.h);
             if let Some(prev) = batch_preview_for_path(app, pane_idx, &entry.path) {
                 draw_inline_batch_preview(gfx, name_r, FontKey::Ui125, &prev, false, pal);
@@ -2693,7 +2697,7 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             }
         } else if matches!(view_mode, ViewMode::Tiles) {
             let icon_box = Rect::new(card.x + 12.0, card.y + (card.h - 42.0) * 0.5, 42.0, 42.0);
-            draw_entry_icon_px(app, gfx, &entry, icon_box, icon_side, icon_px, pal);
+            draw_entry_icon_px(app, gfx, entry, icon_box, icon_side, icon_px, pal);
             let tx = card.x + 64.0;
             let tw = (card.w - 74.0).max(40.0);
             let name_r = Rect::new(tx, card.y + 12.0, tw, 18.0);
@@ -2768,6 +2772,7 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             push_hit(app, clipped_card, HitAction::FileRow { pane_id: pane_idx, idx }, CursorKind::Pointer, None);
         }
     }
+    app.panes[pane_idx].visible_entries = entries;
     gfx.pop_clip();
 
     draw_scrollbar_interactive(app, gfx, rect, content_h, scroll_y, Some(ScrollTarget::PaneVertical(pane_idx)), pal);
@@ -2859,6 +2864,7 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
     };
 
     gfx.push_clip(rect);
+    let entries = std::mem::take(&mut app.panes[pane_idx].visible_entries);
     for disp in visible_rows {
         let (idx, y) = match disp {
             ContentRow::Header { group, collapsed, y } => {
@@ -2868,8 +2874,8 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
             ContentRow::Entry { idx, y } => (idx, rect.y + y - scroll_y),
         };
         let row_r = Rect::new(rect.x + pad_x, y + 2.0, (rect.w - pad_x * 2.0 - 8.0).max(160.0), row_h - 4.0);
-        let entry = app.panes[pane_idx].visible_entries[idx].clone();
-        ensure_icon_for_entry_px(app, &entry, 64);
+        let entry = &entries[idx];
+        ensure_icon_for_entry_px(app, entry, 64);
 
         let is_sel = app.panes[pane_idx].selected.contains(&entry.path);
         let is_hov = ui_hovered(app, row_r);
@@ -2887,9 +2893,9 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
 
         let c_side = (34.0 * app.settings.icon_size.scale()).clamp(26.0, 42.0);
         let icon_box = Rect::new(row_r.x + 10.0, row_r.y + (row_r.h - c_side) * 0.5, c_side, c_side);
-        draw_entry_icon_px(app, gfx, &entry, icon_box, c_side, 64, pal);
+        draw_entry_icon_px(app, gfx, entry, icon_box, c_side, 64, pal);
 
-        let label = display_entry_name(&entry, app.show_extensions, false);
+        let label = display_entry_name(entry, app.show_extensions, false);
         let left_x = row_r.x + 56.0;
         let right_w = 180.0;
         let left_w = (row_r.w - 64.0 - right_w).max(80.0);
@@ -2954,6 +2960,7 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
             push_hit(app, Rect::new(row_r.x, hy0, row_r.w, hy1 - hy0), HitAction::FileRow { pane_id: pane_idx, idx }, CursorKind::Pointer, None);
         }
     }
+    app.panes[pane_idx].visible_entries = entries;
     gfx.pop_clip();
     draw_scrollbar_interactive(app, gfx, rect, content_h, scroll_y, Some(ScrollTarget::PaneVertical(pane_idx)), pal);
 }
@@ -3325,12 +3332,12 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         ("Videos", "qa:videos", app.places.videos.clone()),
     ];
     for (label, icon_key, path) in standard_qa {
-        if is_pinned_in_quick_access(&app.places, &app.settings, &path) && path.is_dir() {
+        if is_pinned_in_quick_access(&app.places, &app.settings, &path) && app.cached_is_dir(&path) {
             qa_items.push((label.into(), "Stored locally".into(), icon_key.into(), path, true));
         }
     }
     if let Some(ref repos) = app.places.repos {
-        if is_pinned_in_quick_access(&app.places, &app.settings, repos) && repos.is_dir() {
+        if is_pinned_in_quick_access(&app.places, &app.settings, repos) && app.cached_is_dir(repos) {
             let label = repos.file_name().and_then(|s| s.to_str()).unwrap_or("Projects").to_string();
             let sub = repos
                 .strip_prefix(&app.places.home)
@@ -3343,7 +3350,7 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         }
     }
     for custom in &app.settings.pinned_qa_paths {
-        if custom.is_dir()
+        if app.cached_is_dir(custom)
             && is_pinned_in_quick_access(&app.places, &app.settings, custom)
             && !qa_items
                 .iter()
@@ -3656,6 +3663,7 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                 gfx.draw_text(msg, Rect::new(rect.x + x_pad, cy, avail_w, row_h), FontKey::Ui125, pal.text_dim, TextAlign::Left);
             }
         } else {
+            let entries = std::mem::take(&mut app.panes[pane_idx].visible_entries);
             for idx in 0..recent_len {
                 let ry = cy + idx as f32 * row_h;
                 if ry + row_h < rect.y {
@@ -3664,8 +3672,8 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                 if ry > rect.y + rect.h {
                     break;
                 }
-                let entry = app.panes[pane_idx].visible_entries[idx].clone();
-                ensure_icon_for_entry(app, &entry, false);
+                let entry = &entries[idx];
+                ensure_icon_for_entry(app, entry, false);
                 let row_r = Rect::new(rect.x + x_pad - 6.0, ry + 1.0, avail_w + 12.0, row_h - 2.0);
                 let is_sel = app.panes[pane_idx].selected.contains(&entry.path);
                 let is_hov = ui_hovered(app, row_r);
@@ -3685,8 +3693,8 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
                 let hx = rect.x + x_pad;
                 let icon_r = Rect::new(hx, row_r.y, 20.0, row_r.h);
-                draw_entry_icon(app, gfx, &entry, icon_r, 18.0, pal);
-                let recent_label = display_entry_name(&entry, app.show_extensions, false);
+                draw_entry_icon(app, gfx, entry, icon_r, 18.0, pal);
+                let recent_label = display_entry_name(entry, app.show_extensions, false);
                 gfx.draw_text(
                     recent_label,
                     Rect::new(hx + 28.0, row_r.y, (w_name - 36.0).max(40.0), row_r.h),
@@ -3719,6 +3727,7 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                 }
                 push_hit(app, row_r, HitAction::FileRow { pane_id: pane_idx, idx }, CursorKind::Pointer, None);
             }
+            app.panes[pane_idx].visible_entries = entries;
         }
     }
 
