@@ -315,7 +315,6 @@ pub fn contains_text_in_file(path: &Path, file_size: u64, needle_lower: &[u8]) -
 fn should_skip_search_dir(name: &str, multi_root: bool) -> bool {
     if name.eq_ignore_ascii_case(".git")
         || name.eq_ignore_ascii_case("node_modules")
-        || name.eq_ignore_ascii_case("target")
     {
         return true;
     }
@@ -355,6 +354,23 @@ fn should_skip_search_dir(name: &str, multi_root: bool) -> bool {
             || name.eq_ignore_ascii_case("mozilla-build");
     }
     false
+}
+
+fn should_skip_target_inner(parent_dir: &str, name: &str) -> bool {
+    let low_parent = parent_dir.to_ascii_lowercase();
+    let in_target = low_parent.ends_with("\\target")
+        || low_parent.ends_with("/target")
+        || low_parent.contains("\\target\\")
+        || low_parent.contains("/target/");
+    if !in_target {
+        return false;
+    }
+    name.eq_ignore_ascii_case("deps")
+        || name.eq_ignore_ascii_case("incremental")
+        || name.eq_ignore_ascii_case(".fingerprint")
+        || name.eq_ignore_ascii_case("build")
+        || name.eq_ignore_ascii_case("examples")
+        || name.eq_ignore_ascii_case("tmp")
 }
 
 #[inline]
@@ -843,6 +859,7 @@ impl PcSearchIndex {
                                                         && item.max_depth > 0
                                                         && !is_reparse
                                                         && !should_skip_search_dir(&name_buf, true)
+                                                        && !should_skip_target_inner(&item.dir, &name_buf)
                                                     {
                                                         let mut next_dir = String::with_capacity(
                                                             item.dir.len() + 1 + name_buf.len(),
@@ -1230,6 +1247,7 @@ pub fn recursive_search_roots(
                                                     && item.max_depth > 0
                                                     && !is_reparse
                                                     && !should_skip_search_dir(&name, multi_root)
+                                                    && !should_skip_target_inner(&item.dir, &name)
                                                 {
                                                     let mut next_dir = String::with_capacity(
                                                         item.dir.len() + 1 + name.len(),
@@ -1540,6 +1558,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(both.len(), 2);
         assert!(both.iter().all(|e| e.display_rel.contains('\\')));
+
+        let proj = std::env::temp_dir().join("velum_target_search_test");
+        let rel = proj.join("target").join("release");
+        let deps = rel.join("deps");
+        let _ = std::fs::remove_dir_all(&proj);
+        std::fs::create_dir_all(&deps).unwrap();
+        std::fs::write(rel.join("deadstream.exe"), b"bin").unwrap();
+        std::fs::write(deps.join("deadstream.rlib"), b"lib").unwrap();
+        let tq = parse_query("deadstream");
+        let target_hits = recursive_search_roots(&[proj.clone()], &tq, 1, &gen_id, 50, |_| {});
+        let _ = std::fs::remove_dir_all(&proj);
+        assert_eq!(target_hits.len(), 1);
+        assert_eq!(target_hits[0].name, "deadstream.exe");
     }
 
     #[test]

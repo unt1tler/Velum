@@ -722,11 +722,17 @@ pub fn looks_like_url(q: &str) -> Option<String> {
     if low.starts_with("http://") || low.starts_with("https://") {
         return Some(t.to_string());
     }
-    if let Some((host, _)) = t.split_once('/').or(Some((t, ""))) {
-        if let Some((_, tld)) = host.rsplit_once('.') {
-            if (2..=8).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic()) {
-                return Some(format!("https://{t}"));
-            }
+    let host = t.split_once('/').map(|(h, _)| h).unwrap_or(t);
+    if host.starts_with("localhost:") {
+        return Some(format!("http://{t}"));
+    }
+    if let Some((_, tld)) = host.rsplit_once('.') {
+        const TLDS: &[&str] = &[
+            "com", "org", "net", "io", "dev", "app", "ai", "co", "me", "gg", "tv", "edu", "gov",
+            "uk", "de", "fr", "jp", "in", "us", "ca", "au", "xyz", "info", "biz", "sh", "cloud",
+        ];
+        if TLDS.contains(&tld.to_ascii_lowercase().as_str()) {
+            return Some(format!("https://{t}"));
         }
     }
     None
@@ -770,6 +776,7 @@ mod tests {
         assert!(c.color.is_some());
 
         assert_eq!(looks_like_url("github.com/rust-lang"), Some("https://github.com/rust-lang".into()));
+        assert_eq!(looks_like_url("deadstream.exe"), None);
         assert_eq!(looks_like_url("hello world"), None);
     }
 }

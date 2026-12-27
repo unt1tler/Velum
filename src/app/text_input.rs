@@ -339,7 +339,7 @@ impl TextInput {
                 gfx.draw_text(&self.placeholder, rect, font, pal.text_dim, TextAlign::Left);
             }
             if self.focused {
-                self.draw_caret(gfx, rect, rect.x + 1.0, pal.text_primary);
+                self.draw_caret(gfx, rect, rect.x + 1.0, font, pal.text_primary);
             }
             return;
         }
@@ -368,8 +368,10 @@ impl TextInput {
             let x0 = rect.x + Renderer::caret_x_in_layout(&layout, s16) - self.scroll_x;
             let x1 = rect.x + Renderer::caret_x_in_layout(&layout, e16) - self.scroll_x;
             if x1 > x0 {
+                let sel_h = (font_caret_height(font) + 4.0).min((rect.h - 4.0).max(12.0));
+                let sel_y = rect.y + (rect.h - sel_h) * 0.5;
                 gfx.fill_rounded_rect(
-                    Rect::new(x0, rect.y + 3.0, x1 - x0, (rect.h - 6.0).max(12.0)),
+                    Rect::new(x0, sel_y, x1 - x0, sel_h),
                     3.0,
                     pal.selection_fill,
                 );
@@ -380,7 +382,7 @@ impl TextInput {
         gfx.draw_text(&self.text, text_draw_rect, font, pal.text_primary, TextAlign::Left);
 
         if self.focused {
-            self.draw_caret(gfx, rect, rect.x + caret_x - self.scroll_x, pal.text_primary);
+            self.draw_caret(gfx, rect, rect.x + caret_x - self.scroll_x, font, pal.text_primary);
         }
 
         gfx.pop_clip();
@@ -486,13 +488,25 @@ impl TextInput {
         }
     }
 
-    fn draw_caret(&self, gfx: &Renderer, rect: Rect, x: f32, caret_color: Color) {
+    fn draw_caret(&self, gfx: &Renderer, rect: Rect, x: f32, font: FontKey, caret_color: Color) {
         let elapsed = self.last_blink.elapsed().as_millis();
         if (elapsed / 530) % 2 == 0 {
-            let cy = rect.y + 4.0;
-            let ch = (rect.h - 8.0).max(10.0);
+            let ch = font_caret_height(font).min((rect.h - 4.0).max(10.0));
+            let cy = rect.y + (rect.h - ch) * 0.5;
             gfx.fill_rect(Rect::new(x.round(), cy, 1.5, ch), caret_color);
         }
+    }
+}
+
+fn font_caret_height(font: FontKey) -> f32 {
+    match font {
+        FontKey::Ui14Semi => 20.0,
+        FontKey::Ui13 | FontKey::Mono13 => 18.0,
+        FontKey::Ui125 | FontKey::Ui125Semi => 17.5,
+        FontKey::Ui12 | FontKey::Ui12Medium | FontKey::Mono12 => 17.0,
+        FontKey::Ui115 | FontKey::Mono115 => 16.0,
+        FontKey::Ui11 | FontKey::Ui105Semi | FontKey::Mono11 => 15.0,
+        _ => 17.0,
     }
 }
 
