@@ -605,14 +605,14 @@ impl SpotlightApp {
         self.native_dwm_border = false;
     }
 
+    fn is_preview_layout_open(&self) -> bool {
+        self.show_preview || self.preview_anim > 0.005
+    }
+
     fn target_window_size(&self) -> (f32, f32) {
         let has_rows = !self.results.is_empty();
-        let t = ease_out_cubic(self.preview_anim);
-        let inner_w = if has_rows && t > 0.001 {
-            BASE_W + (PREVIEW_W - BASE_W) * t
-        } else {
-            BASE_W
-        };
+        let expanded = has_rows && self.is_preview_layout_open();
+        let inner_w = if expanded { PREVIEW_W } else { BASE_W };
         let inner_h = if !has_rows {
             if self.input.text.trim().is_empty() {
                 HEADER_H
@@ -623,12 +623,7 @@ impl SpotlightApp {
             let layout = build_spotlight_layout(&self.results);
             let body_h = (layout.total_h + 8.0).min(MAX_BODY_H);
             let raw = HEADER_H + body_h + FOOTER_H;
-            if t > 0.001 {
-                let min_p = 356.0;
-                raw.max(raw + (min_p - raw).max(0.0) * t)
-            } else {
-                raw
-            }
+            if expanded { raw.max(356.0) } else { raw }
         };
         (inner_w + SHELL_PAD * 2.0, inner_h + SHELL_PAD * 2.0)
     }
@@ -1655,13 +1650,12 @@ impl SpotlightApp {
             &pal,
         );
         if !self.input.text.is_empty() {
-            gfx.draw_text(
-                theme::icons::CLOSE,
-                clear_r,
-                FontKey::Icon10,
-                if self.hovered_clear { pal.text_primary } else { pal.text_muted },
-                TextAlign::Center,
-            );
+            let cx = clear_r.x + clear_r.w * 0.5;
+            let cy = clear_r.y + clear_r.h * 0.5;
+            let r = 3.8_f32;
+            let col = if self.hovered_clear { pal.text_primary } else { pal.text_muted };
+            gfx.draw_round_line(cx - r, cy - r, cx + r, cy + r, col, 1.35);
+            gfx.draw_round_line(cx + r, cy - r, cx - r, cy + r, col, 1.35);
             self.hits.push(HitBox {
                 rect: clear_r,
                 kind: HitKind::ClearQuery,
@@ -1688,9 +1682,8 @@ impl SpotlightApp {
 
         let preview_t = ease_out_cubic(self.preview_anim);
         let list_x = panel_r.x;
-        let preview_panel_w = 300.0 * preview_t;
-        let list_w = if has_rows && preview_t > 0.001 {
-            (panel_r.w - preview_panel_w).max(290.0)
+        let list_w = if has_rows && self.is_preview_layout_open() {
+            (panel_r.w - 300.0).max(290.0)
         } else {
             panel_r.w
         };
@@ -1842,28 +1835,20 @@ impl SpotlightApp {
             }
 
             if scroll_y > 1.0 {
-                let fade_h = 14.0_f32;
-                let step_h = fade_h / 4.0;
-                let alphas = [1.0_f32, 0.70, 0.40, 0.16];
-                for (si, a) in alphas.iter().enumerate() {
-                    gfx.fill_rect(
-                        Rect::new(list_x + 1.0, list_top + (si as f32) * step_h, list_w - 2.0, step_h + 0.5),
-                        panel_bg.with_alpha(panel_bg.a * *a),
-                    );
-                }
+                gfx.fill_vertical_fade(
+                    Rect::new(list_x + 1.0, list_top, list_w - 2.0, 18.0),
+                    panel_bg,
+                    true,
+                );
             }
 
             if scroll_y + view_h < layout.total_h - 1.0 {
                 let fade_h = 26.0_f32;
-                let step_h = fade_h / 5.0;
-                let base_y = list_bottom - fade_h;
-                let alphas = [0.14_f32, 0.34, 0.60, 0.85, 1.0];
-                for (si, a) in alphas.iter().enumerate() {
-                    gfx.fill_rect(
-                        Rect::new(list_x + 1.0, base_y + (si as f32) * step_h, list_w - 2.0, step_h + 0.5),
-                        panel_bg.with_alpha(panel_bg.a * *a),
-                    );
-                }
+                gfx.fill_vertical_fade(
+                    Rect::new(list_x + 1.0, list_bottom - fade_h, list_w - 2.0, fade_h),
+                    panel_bg,
+                    false,
+                );
             }
             gfx.pop_clip();
 
@@ -1901,7 +1886,7 @@ impl SpotlightApp {
                 }
             }
 
-            if preview_t > 0.02 {
+            if self.is_preview_layout_open() && preview_t > 0.01 {
                 let px = list_x + list_w;
                 let pw = ((panel_r.x + panel_r.w) - px).max(1.0);
                 let pr = Rect::new(px + 1.0, panel_r.y + 4.0, (pw - 2.0).max(1.0), (panel_r.h - 8.0).max(20.0));
@@ -1910,13 +1895,13 @@ impl SpotlightApp {
                     panel_r.y + 8.0,
                     px,
                     panel_r.y + panel_r.h - 8.0,
-                    pal.border_subtle.with_alpha(preview_t),
+                    pal.border_subtle.with_alpha(pal.border_subtle.a * preview_t),
                     1.0,
                 );
                 gfx.push_clip(pr);
                 let slide_x = (1.0 - preview_t) * 14.0;
-                let content_w = (300.0_f32 - 34.0).max(120.0);
-                let inner = Rect::new(pr.x + 16.0 + slide_x, pr.y + 14.0, content_w, pr.h - 28.0);
+                let inner = Rect::new(pr.x + 16.0 + slide_x, pr.y + 14.0, (pr.w - 32.0).max(80.0), pr.h - 28.0);
+                let fade = |c: Color| c.with_alpha(c.a * preview_t);
                 let sel_is_shell = self.results.get(self.selected_idx).is_some_and(|r| {
                     matches!(r.action, ResultAction::RunShellInline(_) | ResultAction::OpenShellTerminal { .. })
                 });
@@ -1939,20 +1924,20 @@ impl SpotlightApp {
                             &cmd_hdr,
                             Rect::new(inner.x, inner.y, inner.w, 18.0),
                             FontKey::Mono115,
-                            pal.text_primary.with_alpha(preview_t),
+                            fade(pal.text_primary),
                             TextAlign::Left,
                         );
                         let (status_lbl, status_col, badge_bg) = if st.running {
                             (
                                 format!("{} · Running...", st.shell_label),
-                                theme::ACCENT_AMBER.with_alpha(preview_t),
-                                theme::ACCENT_AMBER_BG.with_alpha(preview_t * 0.8),
+                                fade(theme::ACCENT_AMBER),
+                                fade(theme::ACCENT_AMBER_BG),
                             )
                         } else if st.exit_code == Some(0) {
                             (
                                 format!("{} · Exit 0 · {} ms", st.shell_label, st.elapsed_ms),
-                                theme::ACCENT_GREEN.with_alpha(preview_t),
-                                theme::ACCENT_GREEN_BG.with_alpha(preview_t * 0.8),
+                                fade(theme::ACCENT_GREEN),
+                                fade(theme::ACCENT_GREEN_BG),
                             )
                         } else {
                             (
@@ -1962,8 +1947,8 @@ impl SpotlightApp {
                                     st.exit_code.unwrap_or(-1),
                                     st.elapsed_ms
                                 ),
-                                theme::ACCENT_RED.with_alpha(preview_t),
-                                theme::ACCENT_RED_BG.with_alpha(preview_t * 0.8),
+                                fade(theme::ACCENT_RED),
+                                fade(theme::ACCENT_RED_BG),
                             )
                         };
                         let badge_r = Rect::new(inner.x, inner.y + 22.0, inner.w.min(200.0), 20.0);
@@ -1976,8 +1961,8 @@ impl SpotlightApp {
                             TextAlign::Left,
                         );
                         let out_box = Rect::new(inner.x, inner.y + 50.0, inner.w, (inner.h - 54.0).max(40.0));
-                        gfx.fill_rounded_rect(out_box, 6.0, pal.bg_input.with_alpha(preview_t));
-                        gfx.stroke_rounded_rect(out_box, 6.0, pal.border_subtle.with_alpha(preview_t), 0.8);
+                        gfx.fill_rounded_rect(out_box, 6.0, fade(pal.bg_input));
+                        gfx.stroke_rounded_rect(out_box, 6.0, fade(pal.border_subtle), 0.8);
                         let out_clip = out_box.inset(8.0, 6.0);
                         gfx.push_clip(out_clip);
                         let scrolled_rect = Rect::new(
@@ -1990,21 +1975,21 @@ impl SpotlightApp {
                             &st.output,
                             scrolled_rect,
                             FontKey::Mono11,
-                            pal.text_body.with_alpha(preview_t),
+                            fade(pal.text_body),
                         );
                         gfx.pop_clip();
                     }
                 } else if let Some(sel) = self.results.get(self.selected_idx) {
                     if let Some(ref c) = sel.color {
                         let sw_r = Rect::new(inner.x, inner.y, inner.w, 84.0);
-                        gfx.fill_rounded_rect(sw_r, 8.0, Color::rgb(c.r, c.g, c.b).with_alpha(preview_t));
-                        gfx.stroke_rounded_rect(sw_r, 8.0, pal.border_subtle.with_alpha(preview_t), 1.0);
-                        gfx.draw_text(&c.hex, Rect::new(inner.x, inner.y + 96.0, inner.w, 20.0), FontKey::Ui14Semi, pal.text_primary.with_alpha(preview_t), TextAlign::Left);
-                        gfx.draw_text(&c.rgb_str, Rect::new(inner.x, inner.y + 120.0, inner.w, 18.0), FontKey::Mono115, pal.text_secondary.with_alpha(preview_t), TextAlign::Left);
-                        gfx.draw_text(&c.hsl_str, Rect::new(inner.x, inner.y + 140.0, inner.w, 18.0), FontKey::Mono115, pal.text_secondary.with_alpha(preview_t), TextAlign::Left);
+                        gfx.fill_rounded_rect(sw_r, 8.0, fade(Color::rgb(c.r, c.g, c.b)));
+                        gfx.stroke_rounded_rect(sw_r, 8.0, fade(pal.border_subtle), 1.0);
+                        gfx.draw_text(&c.hex, Rect::new(inner.x, inner.y + 96.0, inner.w, 20.0), FontKey::Ui14Semi, fade(pal.text_primary), TextAlign::Left);
+                        gfx.draw_text(&c.rgb_str, Rect::new(inner.x, inner.y + 120.0, inner.w, 18.0), FontKey::Mono115, fade(pal.text_secondary), TextAlign::Left);
+                        gfx.draw_text(&c.hsl_str, Rect::new(inner.x, inner.y + 140.0, inner.w, 18.0), FontKey::Mono115, fade(pal.text_secondary), TextAlign::Left);
                     } else if let Some(ref clip_txt) = sel.preview_text {
-                        gfx.draw_text("Clipboard Text", Rect::new(inner.x, inner.y, inner.w, 18.0), FontKey::Ui125Semi, pal.text_primary.with_alpha(preview_t), TextAlign::Left);
-                        gfx.draw_text_wrapped(clip_txt, Rect::new(inner.x, inner.y + 26.0, inner.w, (inner.h - 32.0).max(40.0)), FontKey::Mono11, pal.text_body.with_alpha(preview_t));
+                        gfx.draw_text("Clipboard Text", Rect::new(inner.x, inner.y, inner.w, 18.0), FontKey::Ui125Semi, fade(pal.text_primary), TextAlign::Left);
+                        gfx.draw_text_wrapped(clip_txt, Rect::new(inner.x, inner.y + 26.0, inner.w, (inner.h - 32.0).max(40.0)), FontKey::Mono11, fade(pal.text_body));
                     } else if let Some(ref p) = sel.preview_path {
                         let mut y_cur = inner.y;
                         if let Some(ref cache) = self.preview_cache {
@@ -2021,15 +2006,15 @@ impl SpotlightApp {
                                     y_cur += dh + 12.0;
                                 } else if let Some(ref snip) = cache.snippet {
                                     let box_r = Rect::new(inner.x, y_cur, inner.w, 132.0);
-                                    gfx.fill_rounded_rect(box_r, 6.0, pal.bg_input.with_alpha(preview_t));
-                                    gfx.stroke_rounded_rect(box_r, 6.0, pal.border_subtle.with_alpha(preview_t), 0.8);
-                                    gfx.draw_text_wrapped(snip, box_r.inset(8.0, 6.0), FontKey::Mono11, pal.text_body.with_alpha(preview_t));
+                                    gfx.fill_rounded_rect(box_r, 6.0, fade(pal.bg_input));
+                                    gfx.stroke_rounded_rect(box_r, 6.0, fade(pal.border_subtle), 0.8);
+                                    gfx.draw_text_wrapped(snip, box_r.inset(8.0, 6.0), FontKey::Mono11, fade(pal.text_body));
                                     y_cur += 142.0;
                                 }
                             }
                         }
                         let _ = self.preview_cache.as_ref().map(|c| c.image_attempted);
-                        gfx.draw_text(&sel.title, Rect::new(inner.x, y_cur, inner.w, 20.0), FontKey::Ui13, pal.text_primary.with_alpha(preview_t), TextAlign::Left);
+                        gfx.draw_text(&sel.title, Rect::new(inner.x, y_cur, inner.w, 20.0), FontKey::Ui13, fade(pal.text_primary), TextAlign::Left);
                         y_cur += 24.0;
                         let meta_lbl = if sel.preview_is_dir {
                             "Folder".to_string()
@@ -2038,27 +2023,27 @@ impl SpotlightApp {
                         } else {
                             sel.category.to_string()
                         };
-                        gfx.draw_text(&meta_lbl, Rect::new(inner.x, y_cur, inner.w, 16.0), FontKey::Ui115, pal.text_secondary.with_alpha(preview_t), TextAlign::Left);
+                        gfx.draw_text(&meta_lbl, Rect::new(inner.x, y_cur, inner.w, 16.0), FontKey::Ui115, fade(pal.text_secondary), TextAlign::Left);
                         y_cur += 20.0;
-                        gfx.draw_text_wrapped(&p.to_string_lossy(), Rect::new(inner.x, y_cur, inner.w, 48.0), FontKey::Mono11, pal.text_dim.with_alpha(preview_t));
+                        gfx.draw_text_wrapped(&p.to_string_lossy(), Rect::new(inner.x, y_cur, inner.w, 48.0), FontKey::Mono11, fade(pal.text_dim));
                     } else if let ResultAction::RunShellInline(ref spec) | ResultAction::OpenShellTerminal { ref spec, .. } = sel.action {
                         gfx.draw_text(
                             &format!("$ {}", spec.command),
                             Rect::new(inner.x, inner.y, inner.w, 20.0),
                             FontKey::Mono115,
-                            pal.text_primary.with_alpha(preview_t),
+                            fade(pal.text_primary),
                             TextAlign::Left,
                         );
                         gfx.draw_text_wrapped(
                             "Press Enter to run inline and capture stdout/stderr, or choose Open in Terminal to run interactively.\n\nTip: Press Ctrl+K for Actions.",
                             Rect::new(inner.x, inner.y + 30.0, inner.w, 120.0),
                             FontKey::Ui12,
-                            pal.text_secondary.with_alpha(preview_t),
+                            fade(pal.text_secondary),
                         );
                     } else {
-                        gfx.draw_text(&sel.title, Rect::new(inner.x, inner.y + 8.0, inner.w, 26.0), FontKey::Ui14Semi, pal.text_primary.with_alpha(preview_t), TextAlign::Left);
-                        gfx.draw_text_wrapped(&sel.subtitle, Rect::new(inner.x, inner.y + 40.0, inner.w, 48.0), FontKey::Ui12, pal.text_secondary.with_alpha(preview_t));
-                        gfx.draw_text(sel.category, Rect::new(inner.x, inner.y + 92.0, inner.w, 18.0), FontKey::Ui11, pal.text_dim.with_alpha(preview_t), TextAlign::Left);
+                        gfx.draw_text(&sel.title, Rect::new(inner.x, inner.y + 8.0, inner.w, 26.0), FontKey::Ui14Semi, fade(pal.text_primary), TextAlign::Left);
+                        gfx.draw_text_wrapped(&sel.subtitle, Rect::new(inner.x, inner.y + 40.0, inner.w, 48.0), FontKey::Ui12, fade(pal.text_secondary));
+                        gfx.draw_text(sel.category, Rect::new(inner.x, inner.y + 92.0, inner.w, 18.0), FontKey::Ui11, fade(pal.text_dim), TextAlign::Left);
                     }
                 }
                 gfx.pop_clip();
@@ -2244,12 +2229,15 @@ impl WindowHandler for SpotlightApp {
                 }
                 let pdiff = self.preview_target - self.preview_anim;
                 if pdiff.abs() > 0.005 {
-                    let k = 1.0 - (-34.0 * dt).exp();
+                    let rate = if self.preview_target > self.preview_anim { 28.0 } else { 36.0 };
+                    let k = 1.0 - (-rate * dt).exp();
                     self.preview_anim += pdiff * k;
                     if (self.preview_target - self.preview_anim).abs() <= 0.005 {
                         self.preview_anim = self.preview_target;
+                        if self.preview_anim <= 0.001 {
+                            self.sync_window_size(win);
+                        }
                     }
-                    self.sync_window_size(win);
                     need_paint = true;
                 } else if (self.preview_anim - self.preview_target).abs() > 0.0001 {
                     self.preview_anim = self.preview_target;
@@ -2279,12 +2267,11 @@ impl WindowHandler for SpotlightApp {
             PlatformEvent::MouseMove { x, y, .. } => {
                 let shell_w = (self.visible_size.0 - SHELL_PAD * 2.0).max(80.0);
                 let panel_w = (shell_w - CARD_PAD_X * 2.0).max(80.0);
-                let sb_right = SHELL_PAD + CARD_PAD_X + if preview_t_w(self.preview_anim) > 0.01 && !self.results.is_empty() {
-                    (panel_w - 300.0 * ease_out_cubic(self.preview_anim)).max(290.0)
+                let sb_right = SHELL_PAD + CARD_PAD_X + if self.is_preview_layout_open() && !self.results.is_empty() {
+                    (panel_w - 300.0).max(290.0)
                 } else {
                     panel_w
                 };
-                fn preview_t_w(p: f32) -> f32 { p }
                 let list_top = SHELL_PAD + HEADER_H + 4.0;
                 let list_bottom = (self.visible_size.1 - SHELL_PAD - FOOTER_H - 4.0).max(list_top);
                 let near_sb = |mx: f32, my: f32| {
@@ -2404,8 +2391,8 @@ impl WindowHandler for SpotlightApp {
             }
             PlatformEvent::MouseWheel { x, y, delta_y, .. } => {
                 let panel_w = (self.visible_size.0 - SHELL_PAD * 2.0 - CARD_PAD_X * 2.0).max(80.0);
-                let prev_split = SHELL_PAD + CARD_PAD_X + (panel_w - 300.0 * ease_out_cubic(self.preview_anim)).max(290.0);
-                if self.preview_anim > 0.5 && x >= prev_split && y > SHELL_PAD + HEADER_H {
+                let prev_split = SHELL_PAD + CARD_PAD_X + (panel_w - 300.0).max(290.0);
+                if self.is_preview_layout_open() && x >= prev_split && y > SHELL_PAD + HEADER_H {
                     if let Some(ref mut st) = self.shell_output {
                         let wheel_mul = (platform::wheel_scroll_lines() / 3.0).clamp(0.5, 4.0);
                         st.scroll_y = (st.scroll_y - delta_y * 56.0 * wheel_mul).clamp(0.0, 2400.0);

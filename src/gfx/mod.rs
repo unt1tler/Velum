@@ -6,12 +6,14 @@ use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, HMODULE, HWN
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED,
     D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
     ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry,
@@ -639,6 +641,45 @@ impl Renderer {
                 width,
                 &self._stroke_round,
             );
+        }
+    }
+
+    pub fn fill_vertical_fade(&self, rect: Rect, color: Color, opaque_at_top: bool) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        let stops = if opaque_at_top {
+            [
+                D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color) },
+                D2D1_GRADIENT_STOP { position: 0.25, color: to_d2d_color(color.with_alpha(color.a * 0.78)) },
+                D2D1_GRADIENT_STOP { position: 0.65, color: to_d2d_color(color.with_alpha(color.a * 0.28)) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color.with_alpha(0.0)) },
+            ]
+        } else {
+            [
+                D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color.with_alpha(0.0)) },
+                D2D1_GRADIENT_STOP { position: 0.35, color: to_d2d_color(color.with_alpha(color.a * 0.28)) },
+                D2D1_GRADIENT_STOP { position: 0.75, color: to_d2d_color(color.with_alpha(color.a * 0.78)) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color) },
+            ]
+        };
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: D2D_POINT_2F { x: rect.x, y: rect.y },
+            endPoint: D2D_POINT_2F { x: rect.x, y: rect.y + rect.h },
+        };
+        unsafe {
+            let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.d2d_ctx,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return;
+            };
+            let Ok(brush) = self.d2d_ctx.CreateLinearGradientBrush(&props, None, &coll) else {
+                return;
+            };
+            self.d2d_ctx.FillRectangle(&rect.to_d2d(), &brush);
         }
     }
 
