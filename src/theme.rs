@@ -405,7 +405,7 @@ impl Default for AppSettings {
             open_tabs_in_dual_pane: false,
             ctx_open_in_new_pane: true,
             replace_win_e: false,
-            spotlight_enabled: true,
+            spotlight_enabled: false,
             spotlight_autostart: false,
             setup_prompted: false,
             hidden_qa_paths: Vec::new(),

@@ -7091,32 +7091,67 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
             push_hit(app, ok_r, HitAction::ConfirmSubmit, CursorKind::Pointer, None);
         }
-        ActiveModal::InitialSetup => {
-            let mw = 448.0f32.min(win.w - 32.0);
-            let mh = 192.0;
-            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Replace Windows File Explorer?", Some("Shortcut Integration"), pal);
+        ActiveModal::InitialSetup {
+            win_e,
+            spotlight,
+            spotlight_autostart,
+        } => {
+            let mw = 468.0f32.min(win.w - 32.0);
+            let mh = 258.0;
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Welcome to Velum", Some("Choose your system integrations"), pal);
+
+            let opts = [
+                (
+                    "Replace Windows File Explorer (Win + E)",
+                    *win_e,
+                    HitAction::InitialSetupToggleWinE,
+                ),
+                (
+                    "Enable Global Spotlight Launcher (Alt + Space)",
+                    *spotlight,
+                    HitAction::InitialSetupToggleSpotlight,
+                ),
+                (
+                    "Start Spotlight automatically on Windows login",
+                    *spotlight_autostart,
+                    HitAction::InitialSetupToggleSpotlightAutostart,
+                ),
+            ];
+            let mut ry = mr.y + 68.0;
+            for (label, enabled, action) in opts {
+                let row_r = Rect::new(mr.x + 16.0, ry, mw - 32.0, 32.0);
+                let hov = modal_hovered(app, row_r);
+                let press = modal_pressed(app, row_r);
+                if let Some(bg) = interactive_bg(hov, press, false, false, pal) {
+                    gfx.fill_rounded_rect(row_r, 6.0, bg);
+                }
+                let cb_r = Rect::new(row_r.x + 6.0, row_r.y + 9.0, 14.0, 14.0);
+                draw_ui_checkbox(gfx, cb_r, enabled, hov || press, pal);
+                gfx.draw_text(
+                    label,
+                    Rect::new(row_r.x + 28.0, row_r.y, row_r.w - 34.0, row_r.h),
+                    FontKey::Ui125,
+                    if hov || press || enabled { pal.text_primary } else { pal.text_body },
+                    TextAlign::Left,
+                );
+                push_hit(app, row_r, action, CursorKind::Pointer, None);
+                ry += 36.0;
+            }
 
             gfx.draw_text(
-                "Pressing Win + E will open Velum instead of Windows File Explorer.",
-                Rect::new(mr.x + 20.0, mr.y + 68.0, mw - 40.0, 20.0),
-                FontKey::Ui125,
-                pal.text_body,
-                TextAlign::Left,
-            );
-            gfx.draw_text(
-                "You can change this anytime in Settings.",
-                Rect::new(mr.x + 20.0, mr.y + 92.0, mw - 40.0, 18.0),
-                FontKey::Ui12,
+                "You can change any of these anytime in Settings.",
+                Rect::new(mr.x + 20.0, mr.y + 180.0, mw - 40.0, 16.0),
+                FontKey::Ui115,
                 pal.text_muted,
                 TextAlign::Left,
             );
 
-            let yes_r = Rect::new(mr.x + mr.w - 20.0 - 114.0, mr.y + mh - 46.0, 114.0, 28.0);
-            let skip_r = Rect::new(yes_r.x - 8.0 - 74.0, mr.y + mh - 46.0, 74.0, 28.0);
-            draw_ui_button(app, gfx, skip_r, "Not now", UiBtnVariant::Secondary, true, pal);
-            draw_ui_button(app, gfx, yes_r, "Replace Win + E", UiBtnVariant::Primary, true, pal);
+            let ok_r = Rect::new(mr.x + mr.w - 20.0 - 118.0, mr.y + mh - 46.0, 118.0, 28.0);
+            let skip_r = Rect::new(ok_r.x - 8.0 - 66.0, mr.y + mh - 46.0, 66.0, 28.0);
+            draw_ui_button(app, gfx, skip_r, "Skip", UiBtnVariant::Secondary, true, pal);
+            draw_ui_button(app, gfx, ok_r, "Save & Continue", UiBtnVariant::Primary, true, pal);
             push_hit(app, skip_r, HitAction::InitialSetupDecision(false), CursorKind::Pointer, None);
-            push_hit(app, yes_r, HitAction::InitialSetupDecision(true), CursorKind::Pointer, None);
+            push_hit(app, ok_r, HitAction::InitialSetupDecision(true), CursorKind::Pointer, None);
         }
     }
 

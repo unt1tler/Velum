@@ -375,10 +375,14 @@ impl VelumApp {
             app.relayout(win);
         }
         if show_initial_setup {
-            app.active_modal = Some(ActiveModal::InitialSetup);
+            app.active_modal = Some(ActiveModal::InitialSetup {
+                win_e: true,
+                spotlight: true,
+                spotlight_autostart: false,
+            });
             app.focus = FocusField::Modal;
         }
-        if app.settings.spotlight_enabled {
+        if !show_initial_setup && app.settings.spotlight_enabled {
             platform::spawn_spotlight_daemon(false);
         }
         app
@@ -5484,20 +5488,79 @@ impl VelumApp {
                     "Removed Spotlight from Windows login"
                 });
             }
+            HitAction::InitialSetupToggleWinE => {
+                if let Some(ActiveModal::InitialSetup { ref mut win_e, .. }) = self.active_modal {
+                    *win_e = !*win_e;
+                }
+            }
+            HitAction::InitialSetupToggleSpotlight => {
+                if let Some(ActiveModal::InitialSetup {
+                    ref mut spotlight,
+                    ref mut spotlight_autostart,
+                    ..
+                }) = self.active_modal
+                {
+                    *spotlight = !*spotlight;
+                    if !*spotlight {
+                        *spotlight_autostart = false;
+                    }
+                }
+            }
+            HitAction::InitialSetupToggleSpotlightAutostart => {
+                if let Some(ActiveModal::InitialSetup {
+                    ref mut spotlight,
+                    ref mut spotlight_autostart,
+                    ..
+                }) = self.active_modal
+                {
+                    *spotlight_autostart = !*spotlight_autostart;
+                    if *spotlight_autostart {
+                        *spotlight = true;
+                    }
+                }
+            }
             HitAction::InitialSetupDecision(accept) => {
-                self.active_modal = None;
+                let choices = match self.active_modal.take() {
+                    Some(ActiveModal::InitialSetup { win_e, spotlight, spotlight_autostart }) => {
+                        (win_e, spotlight, spotlight_autostart)
+                    }
+                    _ => (true, true, false),
+                };
                 self.focus = FocusField::Pane(self.active_pane_idx);
                 self.settings.setup_prompted = true;
                 if accept {
-                    match ops::set_win_e_explorer_replaced(true) {
-                        Ok(()) => {
-                            self.settings.replace_win_e = true;
-                            self.show_toast("Win+E shortcut now opens Velum");
+                    let (want_win_e, want_spotlight, want_autostart) = choices;
+                    if want_win_e {
+                        match ops::set_win_e_explorer_replaced(true) {
+                            Ok(()) => self.settings.replace_win_e = true,
+                            Err(e) => self.show_toast(e),
                         }
-                        Err(e) => self.show_toast(e),
+                    } else {
+                        self.settings.replace_win_e = false;
                     }
+                    self.settings.spotlight_enabled = want_spotlight;
+                    self.settings.spotlight_autostart = want_spotlight && want_autostart;
+                    platform::set_spotlight_autostart(self.settings.spotlight_autostart);
+                    if want_spotlight {
+                        platform::spawn_spotlight_daemon(false);
+                    } else {
+                        platform::stop_spotlight_daemon();
+                    }
+                    self.settings.save();
+                    let msg = match (self.settings.replace_win_e, self.settings.spotlight_enabled) {
+                        (true, true) => "Win+E and Global Spotlight (Alt+Space) enabled",
+                        (true, false) => "Win+E shortcut now opens Velum",
+                        (false, true) => "Global Spotlight (Alt+Space) enabled",
+                        (false, false) => "Setup preferences saved",
+                    };
+                    self.show_toast(msg);
+                } else {
+                    self.settings.spotlight_enabled = false;
+                    self.settings.spotlight_autostart = false;
+                    platform::set_spotlight_autostart(false);
+                    platform::stop_spotlight_daemon();
+                    self.settings.save();
                 }
-                self.settings.save();
             }
             HitAction::SettingsApplyCustomHex => {
                 let raw = match self.active_modal {
@@ -5919,7 +5982,7 @@ impl VelumApp {
                 }
             }
             HitAction::ModalClose => {
-                if matches!(self.active_modal, Some(ActiveModal::InitialSetup)) {
+                if matches!(self.active_modal, Some(ActiveModal::InitialSetup { .. })) {
                     self.settings.setup_prompted = true;
                     self.settings.save();
                 }
@@ -8313,6 +8376,9 @@ impl WindowHandler for VelumApp {
                             | HitAction::SettingsToggleReplaceWinE
                             | HitAction::SettingsToggleSpotlight
                             | HitAction::SettingsToggleSpotlightAutostart
+                            | HitAction::InitialSetupToggleWinE
+                            | HitAction::InitialSetupToggleSpotlight
+                            | HitAction::InitialSetupToggleSpotlightAutostart
                             | HitAction::MenuToggleHidden
                             | HitAction::MenuToggleExtensions
                             | HitAction::MenuToggleFileSizes
@@ -8712,7 +8778,7 @@ impl VelumApp {
                         return;
                     }
                 }
-                if matches!(self.active_modal, Some(ActiveModal::InitialSetup)) {
+                if matches!(self.active_modal, Some(ActiveModal::InitialSetup { .. })) {
                     self.settings.setup_prompted = true;
                     self.settings.save();
                 }
@@ -8892,7 +8958,7 @@ impl VelumApp {
                     }
                     return;
                 }
-                Some(ActiveModal::InitialSetup) => {
+                Some(ActiveModal::InitialSetup { .. }) => {
                     if vk == VK_RETURN {
                         self.handle_hit_action(HitAction::InitialSetupDecision(true), win, mods, MouseButton::Left);
                     }
@@ -9288,7 +9354,7 @@ impl VelumApp {
                     custom_hex_input.on_char(ch, mods);
                 }
                 Some(ActiveModal::Confirm { .. }) => {}
-                Some(ActiveModal::InitialSetup) => {}
+                Some(ActiveModal::InitialSetup { .. }) => {}
                 None => {}
             },
             FocusField::InlineRename => {

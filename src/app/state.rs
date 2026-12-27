@@ -588,7 +588,11 @@ pub enum ActiveModal {
         danger: bool,
         action: ConfirmAction,
     },
-    InitialSetup,
+    InitialSetup {
+        win_e: bool,
+        spotlight: bool,
+        spotlight_autostart: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -746,6 +750,9 @@ pub enum HitAction {
     SettingsToggleSpotlight,
     SettingsToggleSpotlightAutostart,
     SettingsApplyCustomHex,
+    InitialSetupToggleWinE,
+    InitialSetupToggleSpotlight,
+    InitialSetupToggleSpotlightAutostart,
     InitialSetupDecision(bool),
     CtxOpen,
     CtxOpenInNewPane(PathBuf),
