@@ -4132,6 +4132,10 @@ fn extract_ext_hicon(ext: &str, size_px: i32) -> Option<windows::Win32::UI::Wind
     }
 }
 
+pub fn extract_ext_icon_payload(ext: &str, size_px: i32) -> Option<IconPayload> {
+    extract_ext_hicon(ext, size_px).map(|h| IconPayload::Icon(h.0 as isize))
+}
+
 fn extract_folder_hicon(size_px: i32, stuffed: bool) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
     let _guard = SHELL_IMGLIST_LOCK.lock();
     unsafe {

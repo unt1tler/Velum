@@ -1,0 +1,388 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::HBITMAP;
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, RRF_RT_REG_DWORD, RegCloseKey,
+    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory, KF_FLAG_DEFAULT,
+    SHCreateItemFromParsingName, SHGetKnownFolderItem, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEFORADDRESSBAR, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
+};
+use windows::core::{GUID, Interface, PCWSTR, w};
+
+use super::eval::SystemCmdKind;
+use crate::fs::IconPayload;
+use crate::platform::{set_clipboard_text, to_wide_null};
+
+#[derive(Clone, Debug)]
+pub struct InstalledApp {
+    pub name: String,
+    pub subtitle: String,
+    pub aumid: Option<String>,
+    pub path: Option<PathBuf>,
+}
+
+const FOLDERID_APPS: GUID = GUID::from_u128(0x1e87508d_89c2_42f0_8a7e_645a0f50ca58);
+
+pub fn discover_installed_apps() -> Vec<InstalledApp> {
+    let mut apps = Vec::with_capacity(128);
+    let mut seen: HashSet<String> = HashSet::with_capacity(128);
+
+    let _com = crate::fs::init_sta();
+    unsafe {
+        if let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_APPS, KF_FLAG_DEFAULT, None) {
+            if let Ok(enum_items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) {
+                let mut batch: [Option<IShellItem>; 1] = [None];
+                let mut fetched = 0u32;
+                while enum_items.Next(&mut batch, Some(&mut fetched)).is_ok() && fetched == 1 {
+                    if let Some(item) = batch[0].take() {
+                        let name = item
+                            .GetDisplayName(SIGDN_NORMALDISPLAY)
+                            .ok()
+                            .and_then(|pw| {
+                                let s = pw.to_string().ok();
+                                windows::Win32::System::Com::CoTaskMemFree(Some(pw.0 as *const _));
+                                s
+                            })
+                            .unwrap_or_default();
+                        let trimmed = name.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let key = trimmed.to_ascii_lowercase();
+                        if key.contains("uninstall") || key.starts_with("help ") {
+                            continue;
+                        }
+                        let fs_path = item
+                            .GetDisplayName(SIGDN_FILESYSPATH)
+                            .ok()
+                            .and_then(|pw| {
+                                let s = pw.to_string().ok();
+                                windows::Win32::System::Com::CoTaskMemFree(Some(pw.0 as *const _));
+                                s
+                            })
+                            .map(PathBuf::from)
+                            .filter(|p| p.exists());
+                        let aumid = item
+                            .GetDisplayName(SIGDN_PARENTRELATIVEFORADDRESSBAR)
+                            .ok()
+                            .and_then(|pw| {
+                                let s = pw.to_string().ok();
+                                windows::Win32::System::Com::CoTaskMemFree(Some(pw.0 as *const _));
+                                s
+                            });
+                        if (fs_path.is_some() || aumid.is_some()) && seen.insert(key) {
+                            let subtitle = fs_path
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "Windows Application".to_string());
+                            apps.push(InstalledApp {
+                                name: trimmed.to_string(),
+                                subtitle,
+                                aumid,
+                                path: fs_path,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut start_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        start_dirs.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(ad) = std::env::var_os("APPDATA") {
+        start_dirs.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    for root in start_dirs {
+        collect_start_menu_links(&root, 0, &mut seen, &mut apps);
+    }
+
+    apps.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    apps
+}
+
+fn collect_start_menu_links(
+    dir: &Path,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<InstalledApp>,
+) {
+    if depth > 4 || !dir.is_dir() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            collect_start_menu_links(&p, depth + 1, seen, out);
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "lnk" | "appref-ms" | "url") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let key = stem.trim().to_ascii_lowercase();
+        if key.is_empty() || key.contains("uninstall") || key.contains("readme") {
+            continue;
+        }
+        if seen.insert(key) {
+            out.push(InstalledApp {
+                name: stem.trim().to_string(),
+                subtitle: p.to_string_lossy().to_string(),
+                aumid: None,
+                path: Some(p),
+            });
+        }
+    }
+}
+
+pub fn extract_app_icon_payload(app: &InstalledApp, size_px: i32) -> Option<IconPayload> {
+    let target_str = if let Some(ref p) = app.path {
+        p.to_string_lossy().to_string()
+    } else if let Some(ref aumid) = app.aumid {
+        format!("shell:AppsFolder\\{aumid}")
+    } else {
+        return None;
+    };
+    let wide = to_wide_null(&target_str);
+    let sz = size_px.clamp(32, 96);
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let factory: IShellItemImageFactory = Interface::cast(&item).ok()?;
+        let flags = if app.path.is_some() {
+            SIIGBF_ICONONLY
+        } else {
+            SIIGBF_RESIZETOFIT | SIIGBF_ICONONLY
+        };
+        let hbmp: HBITMAP = factory
+            .GetImage(
+                windows::Win32::Foundation::SIZE { cx: sz, cy: sz },
+                flags,
+            )
+            .ok()?;
+        Some(IconPayload::Bitmap(hbmp.0 as isize))
+    }
+}
+
+pub fn launch_installed_app(app: &InstalledApp) {
+    if let Some(ref p) = app.path {
+        let _ = crate::fs::ops::open_item(p);
+    } else if let Some(ref aumid) = app.aumid {
+        let arg = to_wide_null(&format!("shell:AppsFolder\\{aumid}"));
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                w!("explorer.exe"),
+                PCWSTR(arg.as_ptr()),
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+pub fn open_url_in_browser(url: &str) {
+    let w_url = to_wide_null(url);
+    unsafe {
+        let _ = ShellExecuteW(None, w!("open"), PCWSTR(w_url.as_ptr()), None, None, SW_SHOWNORMAL);
+    }
+}
+
+pub fn launch_velum_at(path: Option<&Path>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    if let Some(p) = path {
+        cmd.arg(p);
+    }
+    let _ = cmd.spawn();
+}
+
+pub fn primary_local_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    Some(ip.to_string())
+}
+
+pub fn execute_system_command(kind: SystemCmdKind, hwnd: HWND) -> Option<String> {
+    let shell_open = |target: &str| {
+        let wt = to_wide_null(target);
+        unsafe {
+            let _ = ShellExecuteW(None, w!("open"), PCWSTR(wt.as_ptr()), None, None, SW_SHOWNORMAL);
+        }
+    };
+    match kind {
+        SystemCmdKind::OpenVelum => {
+            launch_velum_at(None);
+            None
+        }
+        SystemCmdKind::OpenTerminal => {
+            let places = crate::fs::discover_places();
+            crate::fs::ops::open_terminal_at(&places.home);
+            None
+        }
+        SystemCmdKind::Screenshot => {
+            shell_open("ms-screenclip:");
+            None
+        }
+        SystemCmdKind::LockScreen => {
+            let _ = Command::new("rundll32.exe")
+                .arg("user32.dll,LockWorkStation")
+                .spawn();
+            None
+        }
+        SystemCmdKind::SleepPc => {
+            let _ = Command::new("rundll32.exe")
+                .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+                .spawn();
+            None
+        }
+        SystemCmdKind::EmptyRecycleBin => {
+            let _ = crate::fs::ops::empty_recycle_bin(hwnd);
+            Some("Recycle Bin emptied".into())
+        }
+        SystemCmdKind::OpenRecycleBin => {
+            shell_open("shell:RecycleBinFolder");
+            None
+        }
+        SystemCmdKind::OpenDownloads => {
+            let places = crate::fs::discover_places();
+            launch_velum_at(Some(&places.downloads));
+            None
+        }
+        SystemCmdKind::OpenDesktop => {
+            let places = crate::fs::discover_places();
+            launch_velum_at(Some(&places.desktop));
+            None
+        }
+        SystemCmdKind::OpenDocuments => {
+            let places = crate::fs::discover_places();
+            launch_velum_at(Some(&places.documents));
+            None
+        }
+        SystemCmdKind::Settings => {
+            shell_open("ms-settings:");
+            None
+        }
+        SystemCmdKind::DisplaySettings => {
+            shell_open("ms-settings:display");
+            None
+        }
+        SystemCmdKind::SoundSettings => {
+            shell_open("ms-settings:sound");
+            None
+        }
+        SystemCmdKind::NetworkSettings => {
+            shell_open("ms-settings:network");
+            None
+        }
+        SystemCmdKind::BluetoothSettings => {
+            shell_open("ms-settings:bluetooth");
+            None
+        }
+        SystemCmdKind::TaskManager => {
+            shell_open("taskmgr.exe");
+            None
+        }
+        SystemCmdKind::DeviceManager => {
+            shell_open("devmgmt.msc");
+            None
+        }
+        SystemCmdKind::ControlPanel => {
+            shell_open("control.exe");
+            None
+        }
+        SystemCmdKind::ToggleWindowsTheme => {
+            toggle_windows_personalize_theme();
+            None
+        }
+        SystemCmdKind::ClearClipboard => {
+            set_clipboard_text("");
+            Some("Clipboard cleared".into())
+        }
+        SystemCmdKind::CopyLocalIp => {
+            if let Some(ip) = primary_local_ipv4() {
+                set_clipboard_text(&ip);
+                Some(format!("Copied {ip}"))
+            } else {
+                Some("No network address found".into())
+            }
+        }
+        SystemCmdKind::NewGuid => {
+            let g = super::eval::new_uuid_v4();
+            set_clipboard_text(&g);
+            Some(format!("Copied {g}"))
+        }
+        SystemCmdKind::QuitSpotlight => {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            None
+        }
+    }
+}
+
+fn toggle_windows_personalize_theme() {
+    unsafe {
+        let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let mut cur_val: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let _ = RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut cur_val as *mut u32 as *mut _),
+            Some(&mut size),
+        );
+        let next_val: u32 = if cur_val == 0 { 1 } else { 0 };
+        let mut hkey = windows::Win32::System::Registry::HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_READ | KEY_WRITE, &mut hkey).is_ok() {
+            let bytes = next_val.to_le_bytes();
+            let _ = RegSetValueExW(hkey, w!("AppsUseLightTheme"), Some(0), REG_DWORD, Some(&bytes));
+            let _ = RegSetValueExW(hkey, w!("SystemUsesLightTheme"), Some(0), REG_DWORD, Some(&bytes));
+            let _ = RegCloseKey(hkey);
+        }
+        let param = to_wide_null("ImmersiveColorSet");
+        let mut res = 0usize;
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(param.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            250,
+            Some(&mut res),
+        );
+    }
+    let _ = HANDLE::default();
+}

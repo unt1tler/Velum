@@ -378,6 +378,9 @@ impl VelumApp {
             app.active_modal = Some(ActiveModal::InitialSetup);
             app.focus = FocusField::Modal;
         }
+        if app.settings.spotlight_enabled {
+            platform::spawn_spotlight_daemon(false);
+        }
         app
     }
 
@@ -3774,6 +3777,7 @@ impl VelumApp {
                 self.settings.save();
                 self.apply_filter_and_sort(self.active_pane_idx);
             }
+            PaletteCmd::OpenSpotlight => platform::spawn_spotlight_daemon(true),
             PaletteCmd::OpenSettings => self.open_settings_modal(),
             PaletteCmd::OpenSettingsFile => {
                 let p = std::env::var_os("LOCALAPPDATA")
@@ -5453,6 +5457,32 @@ impl VelumApp {
                     }
                     Err(e) => self.show_toast(e),
                 }
+            }
+            HitAction::SettingsToggleSpotlight => {
+                self.settings.spotlight_enabled = !self.settings.spotlight_enabled;
+                self.settings.save();
+                if self.settings.spotlight_enabled {
+                    platform::spawn_spotlight_daemon(false);
+                    self.show_toast("Global Spotlight enabled (Alt+Space)");
+                } else {
+                    platform::stop_spotlight_daemon();
+                    self.show_toast("Global Spotlight stopped");
+                }
+            }
+            HitAction::SettingsToggleSpotlightAutostart => {
+                let next = !self.settings.spotlight_autostart;
+                self.settings.spotlight_autostart = next;
+                if next && !self.settings.spotlight_enabled {
+                    self.settings.spotlight_enabled = true;
+                    platform::spawn_spotlight_daemon(false);
+                }
+                self.settings.save();
+                platform::set_spotlight_autostart(next);
+                self.show_toast(if next {
+                    "Spotlight will start on Windows login"
+                } else {
+                    "Removed Spotlight from Windows login"
+                });
             }
             HitAction::InitialSetupDecision(accept) => {
                 self.active_modal = None;
@@ -8281,6 +8311,8 @@ impl WindowHandler for VelumApp {
                             | HitAction::SettingsToggleOpenTabsDualPane
                             | HitAction::SettingsToggleCtxOpenInNewPane
                             | HitAction::SettingsToggleReplaceWinE
+                            | HitAction::SettingsToggleSpotlight
+                            | HitAction::SettingsToggleSpotlightAutostart
                             | HitAction::MenuToggleHidden
                             | HitAction::MenuToggleExtensions
                             | HitAction::MenuToggleFileSizes
@@ -8626,6 +8658,10 @@ impl WindowHandler for VelumApp {
                 }
                 win.request_paint();
             }
+            PlatformEvent::SpotlightToggle
+            | PlatformEvent::SpotlightShow
+            | PlatformEvent::WindowDeactivated
+            | PlatformEvent::ClipboardChanged => {}
         }
     }
 }

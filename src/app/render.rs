@@ -6878,7 +6878,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             gfx.draw_line(mr.x + 16.0, mr.y + 46.0, mr.x + mr.w - 16.0, mr.y + 46.0, pal.border_subtle, 1.0);
 
             let body_r = Rect::new(mr.x, mr.y + 48.0, mr.w, (mh - 102.0).max(80.0));
-            let content_h = 408.0_f32;
+            let content_h = 474.0_f32;
             let sc_max = (content_h - body_r.h).max(0.0);
             *max_scroll = sc_max;
             *scroll_y = (*scroll_y).clamp(0.0, sc_max);
@@ -7029,6 +7029,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 ("Open new tabs in dual pane", app.settings.open_tabs_in_dual_pane, HitAction::SettingsToggleOpenTabsDualPane),
                 ("'Open in new pane' menu", app.settings.ctx_open_in_new_pane, HitAction::SettingsToggleCtxOpenInNewPane),
                 ("Replace Win+E Explorer shortcut", app.settings.replace_win_e, HitAction::SettingsToggleReplaceWinE),
+                ("Global Spotlight (Alt+Space)", app.settings.spotlight_enabled, HitAction::SettingsToggleSpotlight),
+                ("Start Spotlight on login", app.settings.spotlight_autostart, HitAction::SettingsToggleSpotlightAutostart),
             ];
             let mut ty = base_y + 26.0;
             for (label, enabled, action) in toggles {

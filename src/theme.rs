@@ -376,6 +376,8 @@ pub struct AppSettings {
     pub open_tabs_in_dual_pane: bool,
     pub ctx_open_in_new_pane: bool,
     pub replace_win_e: bool,
+    pub spotlight_enabled: bool,
+    pub spotlight_autostart: bool,
     pub setup_prompted: bool,
     pub hidden_qa_paths: Vec<std::path::PathBuf>,
     pub pinned_qa_paths: Vec<std::path::PathBuf>,
@@ -403,6 +405,8 @@ impl Default for AppSettings {
             open_tabs_in_dual_pane: false,
             ctx_open_in_new_pane: true,
             replace_win_e: false,
+            spotlight_enabled: true,
+            spotlight_autostart: false,
             setup_prompted: false,
             hidden_qa_paths: Vec::new(),
             pinned_qa_paths: Vec::new(),
@@ -464,6 +468,8 @@ impl AppSettings {
                     "open_tabs_in_dual_pane" => s.open_tabs_in_dual_pane = val == "1",
                     "ctx_open_in_new_pane" => s.ctx_open_in_new_pane = val != "0",
                     "replace_win_e" => s.replace_win_e = val == "1",
+                    "spotlight_enabled" => s.spotlight_enabled = val != "0",
+                    "spotlight_autostart" => s.spotlight_autostart = val == "1",
                     "setup_prompted" => s.setup_prompted = val == "1",
                     "hidden_qa_path" => push_unique_path(&mut s.hidden_qa_paths, raw_val),
                     "pinned_qa_path" => push_unique_path(&mut s.pinned_qa_paths, raw_val),
@@ -500,6 +506,8 @@ impl AppSettings {
         let _ = writeln!(body, "open_tabs_in_dual_pane={}", u8::from(self.open_tabs_in_dual_pane));
         let _ = writeln!(body, "ctx_open_in_new_pane={}", u8::from(self.ctx_open_in_new_pane));
         let _ = writeln!(body, "replace_win_e={}", u8::from(self.replace_win_e));
+        let _ = writeln!(body, "spotlight_enabled={}", u8::from(self.spotlight_enabled));
+        let _ = writeln!(body, "spotlight_autostart={}", u8::from(self.spotlight_autostart));
         let _ = writeln!(body, "setup_prompted={}", u8::from(self.setup_prompted));
         let write_sanitized = |out: &mut String, key: &str, val: &str| {
             let _ = write!(out, "{key}=");

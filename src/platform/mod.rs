@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 mod ole_dnd;
 
 use windows::Win32::Foundation::{
-    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -16,56 +17,70 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
-    ValidateRect,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    ScreenToClient, ValidateRect,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetKeyState, MOD_ALT, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_MENU,
+    VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    DragFinish, DragQueryFileW, HDROP,
+    DragFinish, DragQueryFileW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, CS_DBLCLKS, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HCURSOR, HICON, IMAGE_ICON,
-    IsIconic, IsWindowVisible, IsZoomed, LR_SHARED, LoadCursorW, LoadImageW, NCCALCSIZE_PARAMS,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, CS_DBLCLKS, DefWindowProcW, DestroyMenu,
+    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, HCURSOR, HICON, IMAGE_ICON, IsIconic, IsWindowVisible,
+    IsZoomed, LR_SHARED, LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, NCCALCSIZE_PARAMS,
     PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWHEELSCROLLLINES,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, KillTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SystemParametersInfoW, TranslateMessage, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer, KillTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    TranslateMessage, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE,
+    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCPAINT, WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEWE, IDC_SIZENS, HWND_NOTOPMOST,
-    HWND_TOPMOST, MINMAXINFO, MSG, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
-    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+    WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, IDC_ARROW, IDC_HAND,
+    IDC_IBEAM, IDC_NO, IDC_SIZEWE, IDC_SIZENS, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, MSG,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT,
 };
 use windows::core::{PCWSTR, w};
 
 pub const WM_VELUM_WAKE: u32 = WM_APP + 1;
 const WM_VELUM_OLE_DRAG: u32 = WM_APP + 2;
+const WM_VELUM_SPOTLIGHT_SHOW: u32 = WM_APP + 3;
+const WM_VELUM_TRAY_ICON: u32 = WM_APP + 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ANIM_ID: usize = 1;
+const HOTKEY_SPOTLIGHT_ID: i32 = 1;
 const CF_UNICODETEXT_U32: u32 = 13;
 const CF_HDROP_U32: u32 = 15;
 
@@ -144,6 +159,10 @@ pub enum PlatformEvent {
     OleDragFinished { moved: bool },
     SystemThemeChanged { is_light: bool },
     DeviceChange,
+    SpotlightToggle,
+    SpotlightShow,
+    WindowDeactivated,
+    ClipboardChanged,
 }
 
 pub trait WindowHandler {
@@ -291,6 +310,82 @@ impl Window {
         }
     }
 
+    pub fn hide_window(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
+    pub fn show_spotlight_centered(&self, dip_w: f32, dip_h: f32) {
+        unsafe {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                mi.rcWork
+            } else {
+                RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+            };
+            let scale = self.dpi / 96.0;
+            let px_w = (dip_w * scale).round() as i32;
+            let px_h = (dip_h * scale).round() as i32;
+            let x = work.left + ((work.right - work.left - px_w) / 2).max(8);
+            let y = work.top + (((work.bottom - work.top) as f32 * 0.21).round() as i32).max(24);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                px_w,
+                px_h,
+                SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
+        }
+    }
+
+    pub fn resize_spotlight(&self, dip_w: f32, dip_h: f32) {
+        let rc = self.window_rect_px();
+        let cur_w = (rc.right - rc.left).max(1);
+        let scale = self.dpi / 96.0;
+        let px_w = (dip_w * scale).round() as i32;
+        let px_h = (dip_h * scale).round() as i32;
+        let new_x = rc.left + (cur_w - px_w) / 2;
+        let pt = POINT { x: rc.left + cur_w / 2, y: rc.top + 10 };
+        unsafe {
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                mi.rcWork
+            } else {
+                RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+            };
+            let clamped_x = new_x.clamp(work.left + 8, (work.right - px_w - 8).max(work.left + 8));
+            let clamped_y = rc.top.clamp(work.top + 8, (work.bottom - px_h - 8).max(work.top + 8));
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                clamped_x,
+                clamped_y,
+                px_w,
+                px_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub fn monitor_rect_px(&self) -> RECT {
         unsafe {
             let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
@@ -353,6 +448,7 @@ struct WindowState<H: WindowHandler> {
     timer_ms: Option<u32>,
     current_cursor: CursorKind,
     tracking_leave: bool,
+    is_spotlight: bool,
     pending_high_surrogate: Option<u16>,
     last_frame_at: std::time::Instant,
     cursors: [HCURSOR; 6],
@@ -382,23 +478,85 @@ fn preferred_drop_effect_fmt() -> u32 {
     *FMT.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) })
 }
 
+#[derive(Clone, Copy)]
+enum WindowMode {
+    Normal,
+    Spotlight { start_hidden: bool },
+}
+
 pub fn run_app<H: WindowHandler + 'static>(
     title: &str,
     width: i32,
     height: i32,
     init_handler: impl FnOnce(&Window) -> H,
 ) {
+    run_window(title, width, height, WindowMode::Normal, init_handler);
+}
+
+pub fn run_spotlight<H: WindowHandler + 'static>(
+    start_hidden: bool,
+    width: i32,
+    height: i32,
+    init_handler: impl FnOnce(&Window) -> H,
+) {
+    run_window(
+        "Velum Spotlight",
+        width,
+        height,
+        WindowMode::Spotlight { start_hidden },
+        init_handler,
+    );
+}
+
+fn run_window<H: WindowHandler + 'static>(
+    title: &str,
+    width: i32,
+    height: i32,
+    mode: WindowMode,
+    init_handler: impl FnOnce(&Window) -> H,
+) {
+    let is_spotlight = matches!(mode, WindowMode::Spotlight { .. });
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let ole_init_ok = OleInitialize(None).is_ok();
 
+        let _spotlight_mutex = if let WindowMode::Spotlight { start_hidden } = mode {
+            let m = CreateMutexW(None, false, w!("Local\\VelumSpotlightSingleton")).ok();
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if !start_hidden {
+                    if let Ok(existing) = FindWindowW(w!("VelumSpotlightWindowClass"), None) {
+                        if !existing.is_invalid() {
+                            let _ = PostMessageW(Some(existing), WM_VELUM_SPOTLIGHT_SHOW, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+                if let Some(h) = m {
+                    let _ = CloseHandle(h);
+                }
+                if ole_init_ok {
+                    OleUninitialize();
+                }
+                return;
+            }
+            m
+        } else {
+            None
+        };
+
         let Ok(hinstance) = GetModuleHandleW(None) else {
+            if let Some(h) = _spotlight_mutex {
+                let _ = CloseHandle(h);
+            }
             if ole_init_ok {
                 OleUninitialize();
             }
             return;
         };
-        let class_name = w!("VelumMainWindowClass");
+        let class_name = if is_spotlight {
+            w!("VelumSpotlightWindowClass")
+        } else {
+            w!("VelumMainWindowClass")
+        };
 
         let icon_big = LoadImageW(
             Some(hinstance.into()),
@@ -435,11 +593,22 @@ pub fn run_app<H: WindowHandler + 'static>(
         RegisterClassExW(&wc);
 
         let title_w = to_wide_null(title);
+        let (ex_style, win_style) = if is_spotlight {
+            (
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_POPUP,
+            )
+        } else {
+            (
+                WS_EX_NOREDIRECTIONBITMAP,
+                WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+            )
+        };
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP,
+            ex_style,
             class_name,
             PCWSTR(title_w.as_ptr()),
-            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+            win_style,
             120,
             80,
             width,
@@ -449,6 +618,9 @@ pub fn run_app<H: WindowHandler + 'static>(
             Some(hinstance.into()),
             None,
         ) else {
+            if let Some(h) = _spotlight_mutex {
+                let _ = CloseHandle(h);
+            }
             if ole_init_ok {
                 OleUninitialize();
             }
@@ -486,9 +658,17 @@ pub fn run_app<H: WindowHandler + 'static>(
             std::mem::size_of_val(&backdrop) as u32,
         );
 
-        let drop_target: windows::Win32::System::Ole::IDropTarget =
-            ole_dnd::VelumDropTarget::new(WindowDropCallback::<H>::new(hwnd)).into();
-        let _ = RegisterDragDrop(hwnd, &drop_target);
+        let _drop_target: Option<windows::Win32::System::Ole::IDropTarget> = if !is_spotlight {
+            let dt: windows::Win32::System::Ole::IDropTarget =
+                ole_dnd::VelumDropTarget::new(WindowDropCallback::<H>::new(hwnd)).into();
+            let _ = RegisterDragDrop(hwnd, &dt);
+            Some(dt)
+        } else {
+            let _ = RegisterHotKey(Some(hwnd), HOTKEY_SPOTLIGHT_ID, MOD_ALT | MOD_NOREPEAT, 0x20);
+            let _ = AddClipboardFormatListener(hwnd);
+            add_tray_icon(hwnd, icon_sm);
+            None
+        };
 
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         let win = Window { hwnd, dpi };
@@ -509,6 +689,7 @@ pub fn run_app<H: WindowHandler + 'static>(
             timer_ms: None,
             current_cursor: CursorKind::Arrow,
             tracking_leave: false,
+            is_spotlight,
             pending_high_surrogate: None,
             last_frame_at: std::time::Instant::now(),
             cursors,
@@ -525,7 +706,16 @@ pub fn run_app<H: WindowHandler + 'static>(
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
 
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        match mode {
+            WindowMode::Normal => {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            WindowMode::Spotlight { start_hidden } => {
+                if !start_hidden {
+                    let _ = PostMessageW(Some(hwnd), WM_VELUM_SPOTLIGHT_SHOW, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
 
         let mut msg = MSG::default();
         'msg_loop: loop {
@@ -849,7 +1039,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 let _ = GetClientRect(hwnd, &mut rc);
                 let border = (6.0 * scale).round() as i32;
 
-                if !IsZoomed(hwnd).as_bool() {
+                if !state.is_spotlight && !IsZoomed(hwnd).as_bool() {
                     let left = pt.x < border;
                     let right = pt.x >= rc.right - border;
                     let top = pt.y < border;
@@ -939,6 +1129,67 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             WM_VELUM_WAKE => {
                 state.handler.on_event(&win, PlatformEvent::Wake);
                 sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_VELUM_SPOTLIGHT_SHOW => {
+                state.handler.on_event(&win, PlatformEvent::SpotlightShow);
+                sync_anim_timer(state);
+                return LRESULT(0);
+            }
+            WM_HOTKEY => {
+                if wparam.0 as i32 == HOTKEY_SPOTLIGHT_ID {
+                    state.handler.on_event(&win, PlatformEvent::SpotlightToggle);
+                    sync_anim_timer(state);
+                }
+                return LRESULT(0);
+            }
+            WM_ACTIVATE => {
+                if state.is_spotlight && (wparam.0 & 0xFFFF) == 0 {
+                    state.handler.on_event(&win, PlatformEvent::WindowDeactivated);
+                    sync_anim_timer(state);
+                }
+                return LRESULT(0);
+            }
+            WM_CLIPBOARDUPDATE => {
+                if state.is_spotlight {
+                    state.handler.on_event(&win, PlatformEvent::ClipboardChanged);
+                    sync_anim_timer(state);
+                }
+                return LRESULT(0);
+            }
+            WM_VELUM_TRAY_ICON => {
+                let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+                if mouse_msg == WM_LBUTTONUP {
+                    state.handler.on_event(&win, PlatformEvent::SpotlightToggle);
+                    sync_anim_timer(state);
+                } else if mouse_msg == WM_RBUTTONUP {
+                    if let Ok(menu) = CreatePopupMenu() {
+                        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open Spotlight (Alt+Space)"));
+                        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Open Velum Explorer"));
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Quit Spotlight"));
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = SetForegroundWindow(hwnd);
+                        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None);
+                        let _ = DestroyMenu(menu);
+                        match cmd.0 {
+                            1 => {
+                                state.handler.on_event(&win, PlatformEvent::SpotlightShow);
+                                sync_anim_timer(state);
+                            }
+                            2 => {
+                                if let Ok(exe) = std::env::current_exe() {
+                                    let _ = std::process::Command::new(exe).spawn();
+                                }
+                            }
+                            3 => {
+                                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
@@ -1133,7 +1384,13 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 return LRESULT(0);
             }
             WM_DESTROY => {
-                let _ = RevokeDragDrop(hwnd);
+                if state.is_spotlight {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SPOTLIGHT_ID);
+                    let _ = RemoveClipboardFormatListener(hwnd);
+                    remove_tray_icon(hwnd);
+                } else {
+                    let _ = RevokeDragDrop(hwnd);
+                }
                 let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
                 MAIN_HWND.store(0, Ordering::Relaxed);
                 PostQuitMessage(0);
@@ -1296,5 +1553,110 @@ pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
         } else {
             Some((paths, is_cut))
         }
+    }
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_VELUM_TRAY_ICON,
+        hIcon: hicon,
+        ..Default::default()
+    };
+    let tip = to_wide_null("Velum Spotlight (Alt+Space)");
+    let len = tip.len().min(nid.szTip.len());
+    nid.szTip[..len].copy_from_slice(&tip[..len]);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+pub fn spawn_spotlight_daemon(show_immediately: bool) {
+    unsafe {
+        if let Ok(existing) = FindWindowW(w!("VelumSpotlightWindowClass"), None) {
+            if !existing.is_invalid() {
+                if show_immediately {
+                    let _ = PostMessageW(Some(existing), WM_VELUM_SPOTLIGHT_SHOW, WPARAM(0), LPARAM(0));
+                }
+                return;
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--spotlight");
+        if !show_immediately {
+            cmd.arg("--hidden");
+        }
+        let _ = cmd.spawn();
+    }
+}
+
+pub fn stop_spotlight_daemon() {
+    unsafe {
+        if let Ok(existing) = FindWindowW(w!("VelumSpotlightWindowClass"), None) {
+            if !existing.is_invalid() {
+                let _ = PostMessageW(Some(existing), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+pub fn set_spotlight_autostart(enabled: bool) {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        )
+        .is_err()
+        {
+            return;
+        }
+        if enabled {
+            if let Ok(exe) = std::env::current_exe() {
+                let val = format!("\"{}\" --spotlight --hidden", exe.to_string_lossy());
+                let wide = to_wide_null(&val);
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                let _ = RegSetValueExW(key, w!("VelumSpotlight"), Some(0), REG_SZ, Some(bytes));
+            }
+        } else {
+            let mut open_key = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                Some(0),
+                KEY_WRITE,
+                &mut open_key,
+            )
+            .is_ok()
+            {
+                let _ = RegDeleteValueW(open_key, w!("VelumSpotlight"));
+                let _ = RegCloseKey(open_key);
+            }
+        }
+        let _ = RegCloseKey(key);
     }
 }

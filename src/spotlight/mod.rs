@@ -1,0 +1,1319 @@
+pub mod apps;
+pub mod eval;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use parking_lot::RwLock;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
+use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+
+use crate::app::text_input::TextInput;
+use crate::fs::search::{PcSearchIndex, parse_query};
+use crate::fs::{IconPayload, enumerate_drives, format_size};
+use crate::gfx::{FontKey, Rect, Renderer, TextAlign};
+use crate::platform::{
+    self, CursorKind, Modifiers, MouseButton, PlatformEvent, Window, WindowHandler, post_wake,
+};
+use crate::theme::{self, AppSettings, Color, IconStyle, Palette};
+
+use apps::{
+    InstalledApp, discover_installed_apps, execute_system_command, extract_app_icon_payload,
+    launch_installed_app, launch_velum_at, open_url_in_browser,
+};
+use eval::{ColorSwatch, SYSTEM_COMMANDS, SystemCmdKind, evaluate_instant, looks_like_url, url_encode};
+
+const BASE_W: f32 = 640.0;
+const PREVIEW_W: f32 = 900.0;
+const HEADER_H: f32 = 54.0;
+const ROW_H: f32 = 44.0;
+const FOOTER_H: f32 = 30.0;
+const MAX_VIS_ROWS: usize = 8;
+
+#[derive(Clone)]
+enum ResultAction {
+    CopyText(String),
+    LaunchApp(usize),
+    OpenFile(PathBuf),
+    OpenFolderInVelum(PathBuf),
+    OpenUrl(String),
+    RunCommand(SystemCmdKind),
+}
+
+#[derive(Clone)]
+struct SpotlightResult {
+    title: String,
+    subtitle: String,
+    category: &'static str,
+    icon_glyph: &'static str,
+    icon_key: Option<String>,
+    color: Option<ColorSwatch>,
+    action: ResultAction,
+    preview_path: Option<PathBuf>,
+    preview_is_dir: bool,
+    preview_size: u64,
+    preview_text: Option<String>,
+}
+
+#[derive(Clone)]
+struct PreviewData {
+    path: PathBuf,
+    snippet: Option<String>,
+    image: Option<ID2D1Bitmap1>,
+    image_attempted: bool,
+}
+
+#[derive(Clone, Copy)]
+enum HitKind {
+    ClearQuery,
+    Row(usize),
+    TogglePreview,
+}
+
+struct HitBox {
+    rect: Rect,
+    kind: HitKind,
+    cursor: CursorKind,
+}
+
+enum BgEvent {
+    AppsReady(Vec<InstalledApp>),
+    IndexReady { complete: bool },
+    IconReady { key: String, payload: IconPayload },
+}
+
+enum IconJob {
+    App { key: String, app: InstalledApp },
+    Path { key: String, path: PathBuf, is_dir: bool, ext: String },
+}
+
+pub fn run_spotlight_app(start_hidden: bool) {
+    platform::run_spotlight(start_hidden, BASE_W as i32, HEADER_H as i32, SpotlightApp::new);
+}
+
+pub struct SpotlightApp {
+    hwnd: HWND,
+    gfx: Option<Renderer>,
+    settings: AppSettings,
+    palette: Palette,
+    input: TextInput,
+    results: Vec<SpotlightResult>,
+    selected_idx: usize,
+    scroll_offset: usize,
+    show_preview: bool,
+    visible_size: (f32, f32),
+    hovered_row: Option<usize>,
+    hovered_clear: bool,
+    hovered_preview_toggle: bool,
+    hits: Vec<HitBox>,
+
+    apps: Vec<InstalledApp>,
+    pc_index: Arc<RwLock<Option<Arc<PcSearchIndex>>>>,
+    index_complete: bool,
+    search_gen: Arc<AtomicU64>,
+    clipboard_history: VecDeque<String>,
+    last_clip_seq: u32,
+
+    icon_cache: HashMap<String, ID2D1Bitmap1>,
+    requested_icons: HashSet<String>,
+    icon_tx: Sender<IconJob>,
+    bg_rx: Receiver<BgEvent>,
+    preview_cache: Option<PreviewData>,
+    matcher: Matcher,
+    last_device_gen: u64,
+}
+
+impl SpotlightApp {
+    fn new(win: &Window) -> Self {
+        let mut settings = AppSettings::load();
+        let is_light = platform::is_windows_light_theme();
+        let palette = if is_light {
+            Palette::light_mica()
+        } else {
+            Palette::dark_mica()
+        }
+        .with_selection_accent(settings.selection_accent);
+        win.set_mica_dark_mode(palette.is_dark);
+
+        let (cw, ch) = win.client_size_px();
+        let gfx = Renderer::new(win.hwnd, cw, ch, win.dpi).ok();
+
+        let (bg_tx, bg_rx) = unbounded::<BgEvent>();
+        let (icon_tx, icon_rx) = unbounded::<IconJob>();
+        let pc_index: Arc<RwLock<Option<Arc<PcSearchIndex>>>> = Arc::new(RwLock::new(None));
+
+        {
+            let tx = bg_tx.clone();
+            thread::spawn(move || {
+                let apps = discover_installed_apps();
+                let _ = tx.send(BgEvent::AppsReady(apps));
+                post_wake();
+            });
+        }
+
+        {
+            let idx_lock = pc_index.clone();
+            let tx = bg_tx.clone();
+            thread::spawn(move || {
+                let cancel = AtomicBool::new(false);
+                let roots: Vec<PathBuf> = enumerate_drives().into_iter().map(|d| d.path).collect();
+                if let Some(fast) = PcSearchIndex::build(&roots, false, &cancel) {
+                    *idx_lock.write() = Some(Arc::new(fast));
+                    let _ = tx.send(BgEvent::IndexReady { complete: false });
+                    post_wake();
+                }
+                if let Some(full) = PcSearchIndex::build(&roots, true, &cancel) {
+                    *idx_lock.write() = Some(Arc::new(full));
+                    let _ = tx.send(BgEvent::IndexReady { complete: true });
+                    post_wake();
+                }
+            });
+        }
+
+        for _ in 0..2 {
+            let rx = icon_rx.clone();
+            let tx = bg_tx.clone();
+            thread::spawn(move || {
+                let _com = crate::fs::init_sta();
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        IconJob::App { key, app } => {
+                            if let Some(payload) = extract_app_icon_payload(&app, 48) {
+                                let _ = tx.send(BgEvent::IconReady { key, payload });
+                                post_wake();
+                            }
+                        }
+                        IconJob::Path { key, ext, .. } => {
+                            if let Some(payload) = crate::fs::extract_ext_icon_payload(&ext, 48) {
+                                let _ = tx.send(BgEvent::IconReady { key, payload });
+                                post_wake();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut input = TextInput::new("Search apps, files, math, units, or commands...");
+        input.focus(false);
+
+        let mut app = Self {
+            hwnd: win.hwnd,
+            gfx,
+            settings: std::mem::take(&mut settings),
+            palette,
+            input,
+            results: Vec::new(),
+            selected_idx: 0,
+            scroll_offset: 0,
+            show_preview: false,
+            visible_size: (BASE_W, HEADER_H),
+            hovered_row: None,
+            hovered_clear: false,
+            hovered_preview_toggle: false,
+            hits: Vec::with_capacity(16),
+            apps: Vec::new(),
+            pc_index,
+            index_complete: false,
+            search_gen: Arc::new(AtomicU64::new(0)),
+            clipboard_history: VecDeque::with_capacity(25),
+            last_clip_seq: u32::MAX,
+            icon_cache: HashMap::new(),
+            requested_icons: HashSet::new(),
+            icon_tx,
+            bg_rx,
+            preview_cache: None,
+            matcher: Matcher::new(Config::DEFAULT),
+            last_device_gen: 0,
+        };
+        app.seed_core_icons();
+        app.capture_clipboard();
+        app
+    }
+
+    fn seed_core_icons(&mut self) {
+        for (k, payload) in crate::fs::preload_core_icons_sync() {
+            self.requested_icons.insert(k.clone());
+            self.upload_icon(k, payload);
+        }
+    }
+
+    fn upload_icon(&mut self, key: String, payload: IconPayload) {
+        match payload {
+            IconPayload::Bitmap(raw) => {
+                let h = HBITMAP(raw as *mut _);
+                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h)) {
+                    self.icon_cache.insert(key, bmp);
+                }
+                unsafe {
+                    let _ = DeleteObject(h.into());
+                }
+            }
+            IconPayload::Icon(raw) => {
+                let h = windows::Win32::UI::WindowsAndMessaging::HICON(raw as *mut _);
+                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hicon(h)) {
+                    self.icon_cache.insert(key, bmp);
+                }
+                unsafe {
+                    let _ = DestroyIcon(h);
+                }
+            }
+            IconPayload::File(path) => {
+                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&path, 48)) {
+                    self.icon_cache.insert(key, bmp);
+                }
+            }
+        }
+    }
+
+    fn capture_clipboard(&mut self) {
+        let seq = platform::clipboard_sequence_number();
+        if seq == self.last_clip_seq {
+            return;
+        }
+        self.last_clip_seq = seq;
+        if let Some(txt) = platform::get_clipboard_text() {
+            let trimmed = txt.trim().to_string();
+            if !trimmed.is_empty() && trimmed.len() <= 8192 {
+                self.clipboard_history.retain(|x| x != &trimmed);
+                self.clipboard_history.push_front(trimmed);
+                while self.clipboard_history.len() > 25 {
+                    self.clipboard_history.pop_back();
+                }
+            }
+        }
+    }
+
+    fn refresh_theme(&mut self, win: &Window) {
+        self.settings = AppSettings::load();
+        let is_light = platform::is_windows_light_theme();
+        self.palette = if is_light {
+            Palette::light_mica()
+        } else {
+            Palette::dark_mica()
+        }
+        .with_selection_accent(self.settings.selection_accent);
+        win.set_mica_dark_mode(self.palette.is_dark);
+    }
+
+    fn target_window_size(&self) -> (f32, f32) {
+        let has_rows = !self.results.is_empty();
+        let w = if self.show_preview && has_rows { PREVIEW_W } else { BASE_W };
+        let h = if !has_rows {
+            if self.input.text.trim().is_empty() {
+                HEADER_H
+            } else {
+                HEADER_H + FOOTER_H + 54.0
+            }
+        } else {
+            let vis = self.results.len().min(MAX_VIS_ROWS) as f32;
+            let raw = HEADER_H + 10.0 + vis * ROW_H + FOOTER_H;
+            if self.show_preview { raw.max(300.0) } else { raw }
+        };
+        (w, h)
+    }
+
+    fn sync_window_size(&mut self, win: &Window) {
+        let next = self.target_window_size();
+        if (next.0 - self.visible_size.0).abs() > 0.5 || (next.1 - self.visible_size.1).abs() > 0.5 {
+            self.visible_size = next;
+            if win.is_visible() {
+                win.resize_spotlight(next.0, next.1);
+            }
+        }
+    }
+
+    fn show_bar(&mut self, win: &Window) {
+        self.refresh_theme(win);
+        self.capture_clipboard();
+        self.input.set_text("", false);
+        self.input.focus(false);
+        self.results.clear();
+        self.selected_idx = 0;
+        self.scroll_offset = 0;
+        self.show_preview = false;
+        self.preview_cache = None;
+        let (w, h) = self.target_window_size();
+        self.visible_size = (w, h);
+        win.show_spotlight_centered(w, h);
+        win.request_paint();
+    }
+
+    fn hide_bar(&mut self, win: &Window) {
+        self.preview_cache = None;
+        win.hide_window();
+    }
+
+    fn rebuild_results(&mut self, win: &Window) {
+        let raw = self.input.text.trim();
+        let mut out = Vec::with_capacity(20);
+        if raw.is_empty() {
+            self.results = out;
+            self.selected_idx = 0;
+            self.scroll_offset = 0;
+            self.preview_cache = None;
+            self.sync_window_size(win);
+            return;
+        }
+
+        if let Some(ev) = evaluate_instant(raw) {
+            let icon_glyph = match ev.kind {
+                eval::EvalKind::Conversion => theme::icons::SPLIT,
+                eval::EvalKind::Calculation => theme::icons::CODE,
+                eval::EvalKind::Color => theme::icons::TAG,
+                eval::EvalKind::DateTime => theme::icons::REFRESH,
+                eval::EvalKind::Utility => theme::icons::COPY,
+            };
+            out.push(SpotlightResult {
+                title: ev.title,
+                subtitle: ev.subtitle,
+                category: ev.category,
+                icon_glyph,
+                icon_key: None,
+                color: ev.color,
+                action: ResultAction::CopyText(ev.copy_value),
+                preview_path: None,
+                preview_is_dir: false,
+                preview_size: 0,
+                preview_text: None,
+            });
+        }
+
+        if let Some(url) = looks_like_url(raw) {
+            out.push(SpotlightResult {
+                title: format!("Open {url}"),
+                subtitle: "Open URL in default browser".into(),
+                category: "Web",
+                icon_glyph: theme::icons::GLOBE,
+                icon_key: None,
+                color: None,
+                action: ResultAction::OpenUrl(url),
+                preview_path: None,
+                preview_is_dir: false,
+                preview_size: 0,
+                preview_text: None,
+            });
+        }
+
+        let pat = Pattern::parse(raw, CaseMatching::Ignore, Normalization::Smart);
+        let mut utf_buf = Vec::new();
+
+        let mut app_scored: Vec<(u32, usize)> = Vec::new();
+        for (idx, app_item) in self.apps.iter().enumerate() {
+            utf_buf.clear();
+            let hay = Utf32Str::new(&app_item.name, &mut utf_buf);
+            if let Some(score) = pat.score(hay, &mut self.matcher) {
+                app_scored.push((score, idx));
+            }
+        }
+        app_scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, idx) in app_scored.into_iter().take(5) {
+            let app_item = &self.apps[idx];
+            let icon_key = format!("app:{idx}");
+            if self.requested_icons.insert(icon_key.clone()) {
+                let _ = self.icon_tx.send(IconJob::App {
+                    key: icon_key.clone(),
+                    app: app_item.clone(),
+                });
+            }
+            out.push(SpotlightResult {
+                title: app_item.name.clone(),
+                subtitle: app_item.subtitle.clone(),
+                category: "Application",
+                icon_glyph: theme::icons::COMMAND,
+                icon_key: Some(icon_key),
+                color: None,
+                action: ResultAction::LaunchApp(idx),
+                preview_path: app_item.path.clone(),
+                preview_is_dir: false,
+                preview_size: 0,
+                preview_text: None,
+            });
+        }
+
+        let low = raw.to_ascii_lowercase();
+        let cb_trigger = low == "cb" || low.starts_with("clip");
+        let cb_query = low
+            .strip_prefix("clipboard")
+            .or_else(|| low.strip_prefix("clip"))
+            .or_else(|| low.strip_prefix("cb"))
+            .unwrap_or("")
+            .trim();
+        let mut cb_added = 0usize;
+        for clip in &self.clipboard_history {
+            if cb_added >= 4 {
+                break;
+            }
+            let matches = if cb_trigger {
+                cb_query.is_empty() || clip.to_ascii_lowercase().contains(cb_query)
+            } else {
+                raw.len() >= 2 && clip.to_ascii_lowercase().contains(&low)
+            };
+            if matches {
+                cb_added += 1;
+                let single_line: String = clip
+                    .lines()
+                    .next()
+                    .unwrap_or(clip)
+                    .chars()
+                    .take(80)
+                    .collect();
+                out.push(SpotlightResult {
+                    title: single_line,
+                    subtitle: format!("Clipboard · {} chars", clip.len()),
+                    category: "Clipboard",
+                    icon_glyph: theme::icons::PASTE,
+                    icon_key: None,
+                    color: None,
+                    action: ResultAction::CopyText(clip.clone()),
+                    preview_path: None,
+                    preview_is_dir: false,
+                    preview_size: 0,
+                    preview_text: Some(clip.clone()),
+                });
+            }
+        }
+
+        let mut cmd_scored: Vec<(u32, usize)> = Vec::new();
+        for (i, cmd) in SYSTEM_COMMANDS.iter().enumerate() {
+            let mut best = 0u32;
+            utf_buf.clear();
+            if let Some(s) = pat.score(Utf32Str::new(cmd.name, &mut utf_buf), &mut self.matcher) {
+                best = best.max(s + 20);
+            }
+            utf_buf.clear();
+            if let Some(s) = pat.score(Utf32Str::new(cmd.keywords, &mut utf_buf), &mut self.matcher) {
+                best = best.max(s);
+            }
+            if best > 0 {
+                cmd_scored.push((best, i));
+            }
+        }
+        cmd_scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (_, idx) in cmd_scored.into_iter().take(4) {
+            let c = &SYSTEM_COMMANDS[idx];
+            out.push(SpotlightResult {
+                title: c.name.into(),
+                subtitle: c.subtitle.into(),
+                category: "Command",
+                icon_glyph: theme::icons::TERMINAL,
+                icon_key: None,
+                color: None,
+                action: ResultAction::RunCommand(c.kind),
+                preview_path: None,
+                preview_is_dir: false,
+                preview_size: 0,
+                preview_text: None,
+            });
+        }
+
+        if raw.len() >= 2 && out.iter().all(|r| r.category != "Conversion" && r.category != "Calculator") {
+            let idx_opt = self.pc_index.read().clone();
+            if let Some(idx) = idx_opt {
+                let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                let parsed = parse_query(raw);
+                let hits = idx.query(&[], true, &parsed, 6, gen_id, &self.search_gen);
+                for entry in hits {
+                    let icon_key = if entry.is_dir {
+                        Some("__folder_sm__".to_string())
+                    } else {
+                        let k = format!("ext_sm:{}", entry.ext);
+                        if !self.icon_cache.contains_key(&k) && self.requested_icons.insert(k.clone()) {
+                            let _ = self.icon_tx.send(IconJob::Path {
+                                key: k.clone(),
+                                path: entry.path.clone(),
+                                is_dir: false,
+                                ext: entry.ext.clone(),
+                            });
+                        }
+                        Some(k)
+                    };
+                    let parent_str = entry
+                        .path
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| entry.path.to_string_lossy().to_string());
+                    let is_dir = entry.is_dir;
+                    let sz = entry.size;
+                    let p = entry.path;
+                    out.push(SpotlightResult {
+                        title: entry.name,
+                        subtitle: parent_str,
+                        category: if is_dir { "Folder" } else { "File" },
+                        icon_glyph: if is_dir { theme::icons::FOLDER } else { theme::icons::FILE },
+                        icon_key,
+                        color: None,
+                        action: if is_dir {
+                            ResultAction::OpenFolderInVelum(p.clone())
+                        } else {
+                            ResultAction::OpenFile(p.clone())
+                        },
+                        preview_path: Some(p),
+                        preview_is_dir: is_dir,
+                        preview_size: sz,
+                        preview_text: None,
+                    });
+                }
+            }
+        }
+
+        let enc = url_encode(raw);
+        let (web_q, force_yt, force_gh) = if let Some(rest) = low.strip_prefix("yt ").or_else(|| low.strip_prefix("youtube ")) {
+            (url_encode(rest.trim()), true, false)
+        } else if let Some(rest) = low.strip_prefix("gh ").or_else(|| low.strip_prefix("github ")) {
+            (url_encode(rest.trim()), false, true)
+        } else if let Some(rest) = low.strip_prefix("g ").or_else(|| low.strip_prefix("google ")) {
+            (url_encode(rest.trim()), false, false)
+        } else {
+            (enc, false, false)
+        };
+
+        let google_res = SpotlightResult {
+            title: format!("Search Google for \"{raw}\""),
+            subtitle: "google.com".into(),
+            category: "Web",
+            icon_glyph: theme::icons::GLOBE,
+            icon_key: None,
+            color: None,
+            action: ResultAction::OpenUrl(format!("https://www.google.com/search?q={web_q}")),
+            preview_path: None,
+            preview_is_dir: false,
+            preview_size: 0,
+            preview_text: None,
+        };
+        let yt_res = SpotlightResult {
+            title: format!("Search YouTube for \"{raw}\""),
+            subtitle: "youtube.com".into(),
+            category: "Web",
+            icon_glyph: theme::icons::VIDEO,
+            icon_key: None,
+            color: None,
+            action: ResultAction::OpenUrl(format!("https://www.youtube.com/results?search_query={web_q}")),
+            preview_path: None,
+            preview_is_dir: false,
+            preview_size: 0,
+            preview_text: None,
+        };
+        let gh_res = SpotlightResult {
+            title: format!("Search GitHub for \"{raw}\""),
+            subtitle: "github.com".into(),
+            category: "Web",
+            icon_glyph: theme::icons::GIT_BRANCH,
+            icon_key: None,
+            color: None,
+            action: ResultAction::OpenUrl(format!("https://github.com/search?q={web_q}")),
+            preview_path: None,
+            preview_is_dir: false,
+            preview_size: 0,
+            preview_text: None,
+        };
+        if force_yt {
+            out.insert(0, yt_res);
+        } else if force_gh {
+            out.insert(0, gh_res);
+        } else {
+            out.push(google_res);
+            out.push(yt_res);
+            if out.len() <= 5 {
+                out.push(gh_res);
+            }
+        }
+
+        self.results = out;
+        self.selected_idx = 0;
+        self.scroll_offset = 0;
+        self.refresh_preview_cache();
+        self.sync_window_size(win);
+    }
+
+    fn refresh_preview_cache(&mut self) {
+        if !self.show_preview {
+            return;
+        }
+        let Some(res) = self.results.get(self.selected_idx) else {
+            self.preview_cache = None;
+            return;
+        };
+        let Some(ref p) = res.preview_path else {
+            self.preview_cache = None;
+            return;
+        };
+        if self.preview_cache.as_ref().is_some_and(|c| &c.path == p) {
+            return;
+        }
+        let mut snippet = None;
+        let mut image = None;
+        let mut image_attempted = false;
+        if !res.preview_is_dir && p.is_file() {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif") {
+                image_attempted = true;
+                image = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(p, 240));
+            } else if res.preview_size <= 256 * 1024 {
+                if let Ok(bytes) = std::fs::read(p) {
+                    let slice = &bytes[..bytes.len().min(2048)];
+                    if !slice.contains(&0) {
+                        if let Ok(text) = std::str::from_utf8(slice) {
+                            let lines: Vec<&str> = text.lines().take(12).collect();
+                            if !lines.is_empty() {
+                                snippet = Some(lines.join("\n"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.preview_cache = Some(PreviewData {
+            path: p.clone(),
+            snippet,
+            image,
+            image_attempted,
+        });
+    }
+
+    fn activate_selected(&mut self, win: &Window, mods: Modifiers) {
+        let Some(item) = self.results.get(self.selected_idx).cloned() else {
+            return;
+        };
+        if mods.ctrl {
+            if let Some(ref p) = item.preview_path {
+                let target = if item.preview_is_dir {
+                    p.as_path()
+                } else {
+                    p.parent().unwrap_or(p.as_path())
+                };
+                launch_velum_at(Some(target));
+                self.hide_bar(win);
+                return;
+            }
+        }
+        match item.action {
+            ResultAction::CopyText(txt) => {
+                platform::set_clipboard_text(&txt);
+                self.hide_bar(win);
+            }
+            ResultAction::LaunchApp(idx) => {
+                if let Some(app_item) = self.apps.get(idx) {
+                    launch_installed_app(app_item);
+                }
+                self.hide_bar(win);
+            }
+            ResultAction::OpenFolderInVelum(dir) => {
+                launch_velum_at(Some(&dir));
+                self.hide_bar(win);
+            }
+            ResultAction::OpenFile(path) => {
+                let _ = crate::fs::ops::open_item(&path);
+                self.hide_bar(win);
+            }
+            ResultAction::OpenUrl(url) => {
+                open_url_in_browser(&url);
+                self.hide_bar(win);
+            }
+            ResultAction::RunCommand(cmd) => {
+                self.hide_bar(win);
+                let _ = execute_system_command(cmd, self.hwnd);
+            }
+        }
+    }
+
+    fn copy_selected_quick(&mut self) {
+        let Some(item) = self.results.get(self.selected_idx) else {
+            return;
+        };
+        match &item.action {
+            ResultAction::CopyText(t) => platform::set_clipboard_text(t),
+            ResultAction::OpenUrl(u) => platform::set_clipboard_text(u),
+            ResultAction::OpenFile(p) | ResultAction::OpenFolderInVelum(p) => {
+                platform::set_clipboard_text(&p.to_string_lossy());
+            }
+            ResultAction::LaunchApp(idx) => {
+                if let Some(a) = self.apps.get(*idx) {
+                    if let Some(ref p) = a.path {
+                        platform::set_clipboard_text(&p.to_string_lossy());
+                    } else {
+                        platform::set_clipboard_text(&a.name);
+                    }
+                }
+            }
+            ResultAction::RunCommand(_) => {}
+        }
+    }
+
+    fn drain_bg(&mut self, win: &Window) {
+        let mut need_rebuild = false;
+        let mut need_paint = false;
+        while let Ok(evt) = self.bg_rx.try_recv() {
+            match evt {
+                BgEvent::AppsReady(apps) => {
+                    self.apps = apps;
+                    if !self.input.text.trim().is_empty() {
+                        need_rebuild = true;
+                    }
+                }
+                BgEvent::IndexReady { complete } => {
+                    self.index_complete = complete;
+                    if !self.input.text.trim().is_empty() {
+                        need_rebuild = true;
+                    }
+                }
+                BgEvent::IconReady { key, payload } => {
+                    self.upload_icon(key, payload);
+                    need_paint = true;
+                }
+            }
+        }
+        if need_rebuild {
+            self.rebuild_results(win);
+            need_paint = true;
+        }
+        if need_paint && win.is_visible() {
+            win.request_paint();
+        }
+    }
+
+    fn render(&mut self, win: &Window) {
+        let Some(mut gfx) = self.gfx.take() else {
+            return;
+        };
+        if gfx.device_generation != self.last_device_gen {
+            self.last_device_gen = gfx.device_generation;
+            self.icon_cache.clear();
+            self.requested_icons.clear();
+            self.preview_cache = None;
+            self.gfx = Some(gfx);
+            self.seed_core_icons();
+            let Some(taken) = self.gfx.take() else { return; };
+            gfx = taken;
+        }
+
+        let (w, h) = win.client_size_dip();
+        self.hits.clear();
+        let pal = self.palette;
+        let card_bg = if pal.is_dark {
+            Color::rgba(0x16, 0x18, 0x1D, 0.78)
+        } else {
+            Color::rgba(0xF8, 0xFA, 0xFC, 0.84)
+        };
+        let border_col = pal.border_menu;
+
+        gfx.begin_draw(theme::TRANSPARENT);
+        let full_r = Rect::new(0.0, 0.0, w, h);
+        gfx.fill_rounded_rect(full_r, 12.0, card_bg);
+        gfx.stroke_rounded_rect(full_r, 12.0, border_col, 1.0);
+
+        let clear_r = Rect::new(w - 34.0, 17.0, 20.0, 20.0);
+        gfx.draw_text(
+            theme::icons::SEARCH,
+            Rect::new(16.0, 0.0, 22.0, HEADER_H),
+            FontKey::Icon14,
+            pal.text_secondary,
+            TextAlign::Center,
+        );
+        let inp_w = if self.input.text.is_empty() { w - 58.0 } else { w - 84.0 };
+        self.input.draw(
+            &gfx,
+            Rect::new(44.0, 0.0, inp_w.max(80.0), HEADER_H),
+            FontKey::Ui14Semi,
+            &pal,
+        );
+        if !self.input.text.is_empty() {
+            let c_bg = if self.hovered_clear { pal.bg_hover } else { pal.bg_input };
+            gfx.fill_rounded_rect(clear_r, 10.0, c_bg);
+            gfx.draw_text(
+                theme::icons::CLOSE,
+                clear_r,
+                FontKey::Icon10,
+                if self.hovered_clear { pal.text_primary } else { pal.text_muted },
+                TextAlign::Center,
+            );
+            self.hits.push(HitBox {
+                rect: clear_r,
+                kind: HitKind::ClearQuery,
+                cursor: CursorKind::Pointer,
+            });
+        }
+
+        let has_rows = !self.results.is_empty();
+        if has_rows || !self.input.text.trim().is_empty() {
+            gfx.draw_line(0.0, HEADER_H, w, HEADER_H, pal.border_subtle, 1.0);
+        }
+
+        let list_w = if self.show_preview && has_rows {
+            (w - 300.0).max(320.0)
+        } else {
+            w
+        };
+        let list_top = HEADER_H + 5.0;
+        let list_bottom = (h - FOOTER_H).max(list_top);
+
+        if !has_rows && !self.input.text.trim().is_empty() {
+            gfx.draw_text(
+                "No results found",
+                Rect::new(0.0, HEADER_H, w, (h - HEADER_H - FOOTER_H).max(24.0)),
+                FontKey::Ui125,
+                pal.text_dim,
+                TextAlign::Center,
+            );
+        } else if has_rows {
+            gfx.push_clip(Rect::new(0.0, list_top, list_w, list_bottom - list_top));
+            let vis_count = self.results.len().min(MAX_VIS_ROWS);
+            let start = self.scroll_offset.min(self.results.len().saturating_sub(1));
+            for i in 0..vis_count {
+                let idx = start + i;
+                let Some(item) = self.results.get(idx) else {
+                    break;
+                };
+                let ry = list_top + (i as f32) * ROW_H;
+                let rr = Rect::new(8.0, ry, list_w - 16.0, ROW_H - 2.0);
+                let selected = idx == self.selected_idx;
+                let hovered = self.hovered_row == Some(idx);
+                if selected {
+                    gfx.fill_rounded_rect(rr, 8.0, pal.bg_selected);
+                    gfx.stroke_rounded_rect(rr, 8.0, pal.border_selected, 0.8);
+                } else if hovered {
+                    gfx.fill_rounded_rect(rr, 8.0, pal.bg_hover);
+                }
+
+                let icon_box = Rect::new(rr.x + 10.0, rr.y + 9.0, 24.0, 24.0);
+                if let Some(ref c) = item.color {
+                    let sw = Color::rgb(c.r, c.g, c.b);
+                    gfx.fill_rounded_rect(Rect::new(icon_box.x + 2.0, icon_box.y + 2.0, 20.0, 20.0), 5.0, sw);
+                    gfx.stroke_rounded_rect(Rect::new(icon_box.x + 2.0, icon_box.y + 2.0, 20.0, 20.0), 5.0, pal.border_subtle, 1.0);
+                } else if self.settings.icon_style == IconStyle::Windows {
+                    let bmp = item
+                        .icon_key
+                        .as_ref()
+                        .and_then(|k| self.icon_cache.get(k));
+                    if let Some(b) = bmp {
+                        let (bw, bh) = Renderer::bitmap_size(b);
+                        let sc = (20.0 / bw.max(1.0)).min(20.0 / bh.max(1.0));
+                        let dw = bw * sc;
+                        let dh = bh * sc;
+                        gfx.draw_bitmap(
+                            b,
+                            Rect::new(icon_box.x + (24.0 - dw) * 0.5, icon_box.y + (24.0 - dh) * 0.5, dw, dh),
+                            1.0,
+                        );
+                    } else {
+                        gfx.draw_text(
+                            item.icon_glyph,
+                            icon_box,
+                            FontKey::Icon14,
+                            if selected { pal.text_primary } else { pal.text_secondary },
+                            TextAlign::Center,
+                        );
+                    }
+                } else {
+                    gfx.draw_text(
+                        item.icon_glyph,
+                        icon_box,
+                        FontKey::Icon14,
+                        if selected { pal.text_primary } else { pal.text_secondary },
+                        TextAlign::Center,
+                    );
+                }
+
+                let cat_w = (gfx.measure_text(item.category, FontKey::Ui11) + 16.0).clamp(48.0, 96.0);
+                let text_x = rr.x + 44.0;
+                let text_w = (rr.w - 44.0 - cat_w - 8.0).max(80.0);
+                gfx.draw_text(
+                    &item.title,
+                    Rect::new(text_x, rr.y + 5.0, text_w, 18.0),
+                    FontKey::Ui125Semi,
+                    if selected { pal.text_primary } else { pal.text_body },
+                    TextAlign::Left,
+                );
+                gfx.draw_text(
+                    &item.subtitle,
+                    Rect::new(text_x, rr.y + 23.0, text_w, 15.0),
+                    FontKey::Ui11,
+                    pal.text_muted,
+                    TextAlign::Left,
+                );
+                gfx.draw_text(
+                    item.category,
+                    Rect::new(rr.x + rr.w - cat_w - 10.0, rr.y, cat_w, rr.h),
+                    FontKey::Ui11,
+                    pal.text_dim,
+                    TextAlign::Right,
+                );
+
+                self.hits.push(HitBox {
+                    rect: rr,
+                    kind: HitKind::Row(idx),
+                    cursor: CursorKind::Pointer,
+                });
+            }
+            gfx.pop_clip();
+
+            if self.results.len() > MAX_VIS_ROWS {
+                let track_h = (list_bottom - list_top - 4.0).max(20.0);
+                let ratio = MAX_VIS_ROWS as f32 / self.results.len() as f32;
+                let thumb_h = (track_h * ratio).max(22.0);
+                let max_off = self.results.len().saturating_sub(MAX_VIS_ROWS).max(1) as f32;
+                let prog = (start as f32 / max_off).clamp(0.0, 1.0);
+                let ty = list_top + prog * (track_h - thumb_h);
+                gfx.fill_rounded_rect(Rect::new(list_w - 6.0, ty, 3.0, thumb_h), 1.5, pal.scrollbar_thumb);
+            }
+
+            if self.show_preview {
+                let px = list_w;
+                let pw = (w - px).max(120.0);
+                let pr = Rect::new(px, HEADER_H, pw, (list_bottom - HEADER_H).max(40.0));
+                gfx.draw_line(px, HEADER_H, px, list_bottom, pal.border_subtle, 1.0);
+                gfx.push_clip(pr);
+                if let Some(sel) = self.results.get(self.selected_idx) {
+                    let inner = Rect::new(pr.x + 16.0, pr.y + 14.0, (pr.w - 32.0).max(60.0), pr.h - 28.0);
+                    if let Some(ref c) = sel.color {
+                        let sw_r = Rect::new(inner.x, inner.y, inner.w, 84.0);
+                        gfx.fill_rounded_rect(sw_r, 8.0, Color::rgb(c.r, c.g, c.b));
+                        gfx.stroke_rounded_rect(sw_r, 8.0, pal.border_subtle, 1.0);
+                        gfx.draw_text(&c.hex, Rect::new(inner.x, inner.y + 96.0, inner.w, 20.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
+                        gfx.draw_text(&c.rgb_str, Rect::new(inner.x, inner.y + 120.0, inner.w, 18.0), FontKey::Mono115, pal.text_secondary, TextAlign::Left);
+                        gfx.draw_text(&c.hsl_str, Rect::new(inner.x, inner.y + 140.0, inner.w, 18.0), FontKey::Mono115, pal.text_secondary, TextAlign::Left);
+                    } else if let Some(ref clip_txt) = sel.preview_text {
+                        gfx.draw_text("Clipboard Text", Rect::new(inner.x, inner.y, inner.w, 18.0), FontKey::Ui125Semi, pal.text_primary, TextAlign::Left);
+                        gfx.draw_text_wrapped(clip_txt, Rect::new(inner.x, inner.y + 26.0, inner.w, (inner.h - 32.0).max(40.0)), FontKey::Mono11, pal.text_body);
+                    } else if let Some(ref p) = sel.preview_path {
+                        let mut y_cur = inner.y;
+                        if let Some(ref cache) = self.preview_cache {
+                            if cache.path == *p {
+                                if let Some(ref img) = cache.image {
+                                    let (bw, bh) = Renderer::bitmap_size(img);
+                                    let max_w = inner.w;
+                                    let max_h = 136.0;
+                                    let sc = (max_w / bw.max(1.0)).min(max_h / bh.max(1.0));
+                                    let dw = bw * sc;
+                                    let dh = bh * sc;
+                                    let dst = Rect::new(inner.x + (inner.w - dw) * 0.5, y_cur, dw, dh);
+                                    gfx.draw_bitmap(img, dst, 1.0);
+                                    y_cur += dh + 12.0;
+                                } else if let Some(ref snip) = cache.snippet {
+                                    let box_r = Rect::new(inner.x, y_cur, inner.w, 132.0);
+                                    gfx.fill_rounded_rect(box_r, 6.0, pal.bg_input);
+                                    gfx.stroke_rounded_rect(box_r, 6.0, pal.border_subtle, 0.8);
+                                    gfx.draw_text_wrapped(snip, box_r.inset(8.0, 6.0), FontKey::Mono11, pal.text_body);
+                                    y_cur += 142.0;
+                                }
+                            }
+                        }
+                        let _ = self.preview_cache.as_ref().map(|c| c.image_attempted);
+                        gfx.draw_text(&sel.title, Rect::new(inner.x, y_cur, inner.w, 20.0), FontKey::Ui13, pal.text_primary, TextAlign::Left);
+                        y_cur += 24.0;
+                        let meta_lbl = if sel.preview_is_dir {
+                            "Folder".to_string()
+                        } else if sel.preview_size > 0 {
+                            format!("{} · {}", sel.category, format_size(sel.preview_size))
+                        } else {
+                            sel.category.to_string()
+                        };
+                        gfx.draw_text(&meta_lbl, Rect::new(inner.x, y_cur, inner.w, 16.0), FontKey::Ui115, pal.text_secondary, TextAlign::Left);
+                        y_cur += 20.0;
+                        gfx.draw_text_wrapped(&p.to_string_lossy(), Rect::new(inner.x, y_cur, inner.w, 48.0), FontKey::Mono11, pal.text_dim);
+                    } else {
+                        gfx.draw_text(&sel.title, Rect::new(inner.x, inner.y + 8.0, inner.w, 26.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
+                        gfx.draw_text_wrapped(&sel.subtitle, Rect::new(inner.x, inner.y + 40.0, inner.w, 48.0), FontKey::Ui12, pal.text_secondary);
+                        gfx.draw_text(sel.category, Rect::new(inner.x, inner.y + 92.0, inner.w, 18.0), FontKey::Ui11, pal.text_dim, TextAlign::Left);
+                    }
+                }
+                gfx.pop_clip();
+            }
+        }
+
+        if has_rows || !self.input.text.trim().is_empty() {
+            let fy = h - FOOTER_H;
+            gfx.draw_line(0.0, fy, w, fy, pal.border_subtle, 1.0);
+            let count_txt = if self.index_complete {
+                format!("{} results", self.results.len())
+            } else {
+                format!("{} results · indexing PC...", self.results.len())
+            };
+            gfx.draw_text(&count_txt, Rect::new(14.0, fy, 200.0, FOOTER_H), FontKey::Ui11, pal.text_dim, TextAlign::Left);
+
+            let tab_lbl = if self.show_preview { "tab hide preview" } else { "tab show preview" };
+            let hints_tail = "↑↓ navigate   ↵ open   esc close";
+            let tail_w = gfx.measure_text(hints_tail, FontKey::Ui11) + 8.0;
+            let tab_w = gfx.measure_text(tab_lbl, FontKey::Ui11) + 12.0;
+            let tail_r = Rect::new(w - tail_w - 12.0, fy, tail_w, FOOTER_H);
+            let tab_r = Rect::new(tail_r.x - tab_w - 8.0, fy + 4.0, tab_w, FOOTER_H - 8.0);
+            if self.hovered_preview_toggle {
+                gfx.fill_rounded_rect(tab_r, 4.0, pal.bg_hover);
+            }
+            gfx.draw_text(tab_lbl, tab_r, FontKey::Ui11, if self.hovered_preview_toggle { pal.text_primary } else { pal.text_dim }, TextAlign::Center);
+            gfx.draw_text(hints_tail, tail_r, FontKey::Ui11, pal.text_dim, TextAlign::Right);
+            self.hits.push(HitBox {
+                rect: tab_r,
+                kind: HitKind::TogglePreview,
+                cursor: CursorKind::Pointer,
+            });
+        }
+
+        gfx.end_draw();
+        self.gfx = Some(gfx);
+    }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<HitKind> {
+        self.hits.iter().rev().find(|h| h.rect.contains(x, y)).map(|h| h.kind)
+    }
+}
+
+impl WindowHandler for SpotlightApp {
+    fn on_event(&mut self, win: &Window, event: PlatformEvent) {
+        const VK_BACK: u16 = 0x08;
+        const VK_TAB: u16 = 0x09;
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
+        const VK_UP: u16 = 0x26;
+        const VK_DOWN: u16 = 0x28;
+        const VK_PRIOR: u16 = 0x21;
+        const VK_NEXT: u16 = 0x22;
+        const VK_C: u16 = 0x43;
+
+        match event {
+            PlatformEvent::Resize { width, height, dpi } => {
+                if let Some(ref mut gfx) = self.gfx {
+                    gfx.resize(width, height, dpi);
+                }
+                win.request_paint();
+            }
+            PlatformEvent::DpiChanged { dpi } => {
+                if let Some(ref mut gfx) = self.gfx {
+                    let (cw, ch) = win.client_size_px();
+                    gfx.resize(cw, ch, dpi);
+                }
+                win.request_paint();
+            }
+            PlatformEvent::SystemThemeChanged { .. } => {
+                self.refresh_theme(win);
+                win.request_paint();
+            }
+            PlatformEvent::SpotlightToggle => {
+                if win.is_visible() {
+                    self.hide_bar(win);
+                } else {
+                    self.show_bar(win);
+                }
+            }
+            PlatformEvent::SpotlightShow => {
+                self.show_bar(win);
+            }
+            PlatformEvent::WindowDeactivated => {
+                self.hide_bar(win);
+            }
+            PlatformEvent::ClipboardChanged => {
+                self.capture_clipboard();
+            }
+            PlatformEvent::Wake => {
+                self.drain_bg(win);
+            }
+            PlatformEvent::Paint => {
+                self.drain_bg(win);
+                self.render(win);
+            }
+            PlatformEvent::MouseMove { x, y, .. } => {
+                let mut next_row = None;
+                let mut next_clr = false;
+                let mut next_tab = false;
+                if let Some(kind) = self.hit_at(x, y) {
+                    match kind {
+                        HitKind::Row(idx) => next_row = Some(idx),
+                        HitKind::ClearQuery => next_clr = true,
+                        HitKind::TogglePreview => next_tab = true,
+                    }
+                }
+                if next_row != self.hovered_row
+                    || next_clr != self.hovered_clear
+                    || next_tab != self.hovered_preview_toggle
+                {
+                    self.hovered_row = next_row;
+                    self.hovered_clear = next_clr;
+                    self.hovered_preview_toggle = next_tab;
+                    win.request_paint();
+                }
+            }
+            PlatformEvent::MouseLeave => {
+                self.hovered_row = None;
+                self.hovered_clear = false;
+                self.hovered_preview_toggle = false;
+                win.request_paint();
+            }
+            PlatformEvent::MouseDown { x, y, button: MouseButton::Left, mods } => {
+                match self.hit_at(x, y) {
+                    Some(HitKind::ClearQuery) => {
+                        self.input.set_text("", false);
+                        self.rebuild_results(win);
+                        win.request_paint();
+                    }
+                    Some(HitKind::Row(idx)) => {
+                        self.selected_idx = idx;
+                        self.activate_selected(win, mods);
+                    }
+                    Some(HitKind::TogglePreview) => {
+                        self.show_preview = !self.show_preview;
+                        self.refresh_preview_cache();
+                        self.sync_window_size(win);
+                        win.request_paint();
+                    }
+                    None => {
+                        if y <= HEADER_H {
+                            if let Some(ref gfx) = self.gfx {
+                                let inp_w = if self.input.text.is_empty() {
+                                    self.visible_size.0 - 58.0
+                                } else {
+                                    self.visible_size.0 - 84.0
+                                };
+                                self.input.on_mouse_down(
+                                    gfx,
+                                    FontKey::Ui14Semi,
+                                    Rect::new(44.0, 0.0, inp_w.max(80.0), HEADER_H),
+                                    x,
+                                    mods,
+                                );
+                                win.request_paint();
+                            }
+                        }
+                    }
+                }
+            }
+            PlatformEvent::MouseWheel { delta_y, .. } => {
+                if self.results.len() > MAX_VIS_ROWS {
+                    let step = if delta_y > 0.0 { -1isize } else if delta_y < 0.0 { 1isize } else { 0 };
+                    let max_off = self.results.len().saturating_sub(MAX_VIS_ROWS) as isize;
+                    self.scroll_offset = ((self.scroll_offset as isize) + step * 2).clamp(0, max_off) as usize;
+                    self.selected_idx = self.selected_idx.clamp(self.scroll_offset, (self.scroll_offset + MAX_VIS_ROWS - 1).min(self.results.len() - 1));
+                    self.refresh_preview_cache();
+                    win.request_paint();
+                }
+            }
+            PlatformEvent::KeyDown { vk, mods } => {
+                if vk == VK_ESCAPE {
+                    if !self.input.text.is_empty() {
+                        self.input.set_text("", false);
+                        self.rebuild_results(win);
+                        win.request_paint();
+                    } else {
+                        self.hide_bar(win);
+                    }
+                    return;
+                }
+                if vk == VK_TAB {
+                    if !self.results.is_empty() {
+                        self.show_preview = !self.show_preview;
+                        self.refresh_preview_cache();
+                        self.sync_window_size(win);
+                        win.request_paint();
+                    }
+                    return;
+                }
+                if vk == VK_UP {
+                    if !self.results.is_empty() {
+                        self.selected_idx = self.selected_idx.saturating_sub(1);
+                        if self.selected_idx < self.scroll_offset {
+                            self.scroll_offset = self.selected_idx;
+                        }
+                        self.refresh_preview_cache();
+                        win.request_paint();
+                    }
+                    return;
+                }
+                if vk == VK_DOWN {
+                    if !self.results.is_empty() {
+                        self.selected_idx = (self.selected_idx + 1).min(self.results.len() - 1);
+                        if self.selected_idx >= self.scroll_offset + MAX_VIS_ROWS {
+                            self.scroll_offset = self.selected_idx + 1 - MAX_VIS_ROWS;
+                        }
+                        self.refresh_preview_cache();
+                        win.request_paint();
+                    }
+                    return;
+                }
+                if vk == VK_PRIOR {
+                    self.selected_idx = self.selected_idx.saturating_sub(MAX_VIS_ROWS);
+                    if self.selected_idx < self.scroll_offset {
+                        self.scroll_offset = self.selected_idx;
+                    }
+                    self.refresh_preview_cache();
+                    win.request_paint();
+                    return;
+                }
+                if vk == VK_NEXT && !self.results.is_empty() {
+                    self.selected_idx = (self.selected_idx + MAX_VIS_ROWS).min(self.results.len() - 1);
+                    if self.selected_idx >= self.scroll_offset + MAX_VIS_ROWS {
+                        self.scroll_offset = self.selected_idx + 1 - MAX_VIS_ROWS;
+                    }
+                    self.refresh_preview_cache();
+                    win.request_paint();
+                    return;
+                }
+                if vk == VK_RETURN {
+                    self.activate_selected(win, mods);
+                    return;
+                }
+                if mods.ctrl && vk == VK_C && self.input.selection_range().is_none() {
+                    self.copy_selected_quick();
+                    return;
+                }
+                if vk == VK_BACK && self.input.text.is_empty() {
+                    return;
+                }
+                let (changed, handled) = self.input.on_key_down(vk, mods);
+                if changed {
+                    self.rebuild_results(win);
+                    win.request_paint();
+                } else if handled {
+                    win.request_paint();
+                }
+            }
+            PlatformEvent::Char { ch, mods } => {
+                if self.input.on_char(ch, mods) {
+                    self.rebuild_results(win);
+                    win.request_paint();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_caption_area(&self, _x: f32, _y: f32) -> bool {
+        false
+    }
+
+    fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
+        if let Some(kind) = self.hit_at(x, y) {
+            for h in self.hits.iter().rev() {
+                if matches!((&h.kind, &kind), (HitKind::ClearQuery, HitKind::ClearQuery) | (HitKind::TogglePreview, HitKind::TogglePreview)) {
+                    return h.cursor;
+                }
+                if let (HitKind::Row(a), HitKind::Row(b)) = (&h.kind, &kind) {
+                    if a == b {
+                        return h.cursor;
+                    }
+                }
+            }
+        }
+        if y <= HEADER_H {
+            CursorKind::Text
+        } else {
+            CursorKind::Arrow
+        }
+    }
+
+    fn next_wakeup_ms(&self) -> Option<u32> {
+        let _ = (Duration::from_millis(16), Instant::now());
+        None
+    }
+}
