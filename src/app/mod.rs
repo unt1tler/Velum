@@ -3512,7 +3512,7 @@ impl VelumApp {
             if sync_dest {
                 dest_input.set_text(next_dir.to_string_lossy().as_ref(), false);
             }
-            dest_input.focus(false);
+            dest_input.blur();
         }
     }
 
@@ -5180,7 +5180,7 @@ impl VelumApp {
                 let default_dest = init_dir.join(stem);
                 let mut dest_input = TextInput::new("Destination folder path");
                 dest_input.set_text(default_dest.to_string_lossy().as_ref(), false);
-                dest_input.focus(false);
+                dest_input.blur();
                 let load_gen = self.fs.request_extract_dir(init_dir.clone(), self.show_hidden);
                 self.active_modal = Some(ActiveModal::ExtractTo {
                     archive: target,
@@ -6214,7 +6214,7 @@ impl VelumApp {
                         if entry.is_dir {
                             dest_input.set_text(entry.path.to_string_lossy().as_ref(), false);
                         }
-                        dest_input.focus(false);
+                        dest_input.blur();
                     }
                 }
             }
@@ -6239,7 +6239,7 @@ impl VelumApp {
             HitAction::ExtractModalNewFolderCancel => {
                 if let Some(ActiveModal::ExtractTo { ref mut new_folder_input, ref mut dest_input, .. }) = self.active_modal {
                     *new_folder_input = None;
-                    dest_input.focus(false);
+                    dest_input.blur();
                 }
             }
             HitAction::ExtractModalNewFolderCreate => {
@@ -6256,7 +6256,7 @@ impl VelumApp {
                         .unwrap_or_default();
                     if name.is_empty() {
                         *new_folder_input = None;
-                        dest_input.focus(false);
+                        dest_input.blur();
                         None
                     } else {
                         let target = browse_dir.join(&name);
@@ -6271,7 +6271,7 @@ impl VelumApp {
                             if let Some(ActiveModal::ExtractTo { ref mut dest_input, ref mut new_folder_input, .. }) = self.active_modal {
                                 *new_folder_input = None;
                                 dest_input.set_text(target.to_string_lossy().as_ref(), false);
-                                dest_input.focus(false);
+                                dest_input.blur();
                             }
                             self.navigate_extract_modal_dir(parent, false, false);
                         }
@@ -8069,6 +8069,11 @@ impl WindowHandler for VelumApp {
                 }
 
                 if let Some(hit) = self.hit_test(x, y).cloned() {
+                    if !matches!(hit.action, HitAction::ExtractModalFocusDest) {
+                        if let Some(ActiveModal::ExtractTo { ref mut dest_input, .. }) = self.active_modal {
+                            dest_input.blur();
+                        }
+                    }
                     let is_menu_hit = matches!(
                         hit.action,
                         HitAction::MenuNewFolder
@@ -8667,7 +8672,7 @@ impl VelumApp {
                 if let Some(ActiveModal::ExtractTo { ref mut new_folder_input, ref mut dest_input, .. }) = self.active_modal {
                     if new_folder_input.is_some() {
                         *new_folder_input = None;
-                        dest_input.focus(false);
+                        dest_input.blur();
                         return;
                     }
                 }
@@ -8832,7 +8837,9 @@ impl VelumApp {
                         self.handle_hit_action(HitAction::ExtractModalSubmit, win, mods, MouseButton::Left);
                         return;
                     }
-                    dest_input.on_key_down(vk, mods);
+                    if dest_input.focused {
+                        dest_input.on_key_down(vk, mods);
+                    }
                     return;
                 }
                 Some(ActiveModal::Settings { ref mut custom_hex_input, .. }) => {
@@ -9237,7 +9244,7 @@ impl VelumApp {
                 Some(ActiveModal::ExtractTo { ref mut dest_input, ref mut new_folder_input, .. }) => {
                     if let Some(ref mut nf) = *new_folder_input {
                         nf.on_char(ch, mods);
-                    } else {
+                    } else if dest_input.focused {
                         dest_input.on_char(ch, mods);
                     }
                 }

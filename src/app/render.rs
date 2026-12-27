@@ -6565,12 +6565,11 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             ..
         } => {
             let mw = 520.0f32.min(win.w - 32.0);
-            let mh = 352.0f32.min(win.h - 32.0);
+            let mh = 330.0f32.min(win.h - 32.0);
             let mr = draw_modal_shell(app, gfx, win, mw, mh, "Extract Archive To", Some(archive_sub.as_str()), pal);
             let (_, border_dim, inp_bg, _, inp_focus) = modal_card_colors(pal);
             let panel_bg = if pal.is_dark { Color::rgb(0x1D, 0x1E, 0x22) } else { pal.bg_main };
             let bar_bg = if pal.is_dark { Color::rgb(0x20, 0x21, 0x25) } else { pal.bg_sidebar };
-            let crumb_bg = if pal.is_dark { Color::rgba(0x23, 0x24, 0x28, 0.72) } else { pal.bg_subtoolbar };
 
             let exp_r = Rect::new(mr.x + 20.0, mr.y + 62.0, mw - 40.0, mh - 122.0);
             gfx.fill_rounded_rect(exp_r, 8.0, bar_bg);
@@ -6580,7 +6579,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
 
             let new_btn_w = 72.0;
             let dest_r = Rect::new(exp_r.x + 7.0, exp_r.y + 5.0, (exp_r.w - new_btn_w - 20.0).max(120.0), 24.0);
-            let dest_focused = new_folder_input.is_none();
+            let dest_focused = dest_input.focused && new_folder_input.is_none();
             if dest_focused {
                 gfx.fill_rounded_rect(dest_r, 4.5, inp_bg);
                 gfx.stroke_rounded_rect(dest_r, 4.5, inp_focus.with_alpha(0.55), 1.0);
@@ -6731,93 +6730,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             gfx.fill_rect(Rect::new(right_area.x, right_area.y, 10.0, 10.0), panel_bg);
             gfx.fill_rect(Rect::new(right_area.x + right_area.w - 10.0, right_area.y, 10.0, 10.0), panel_bg);
             gfx.fill_rect(Rect::new(right_area.x, right_area.y + right_area.h - 10.0, 10.0, 10.0), panel_bg);
-            let crumb_h = 26.0;
-            let crumb_r = Rect::new(right_x, split_y + 1.0, right_w, crumb_h);
-            gfx.fill_rect(crumb_r, crumb_bg);
-            gfx.draw_line(crumb_r.x, crumb_r.y + crumb_h, crumb_r.x + crumb_r.w, crumb_r.y + crumb_h, border_dim, 1.0);
 
-            let can_up = browse_dir.parent().is_some();
-            let up_r = Rect::new(crumb_r.x + crumb_r.w - 24.0, crumb_r.y + 3.0, 20.0, 20.0);
-            if can_up {
-                if modal_hovered(app, up_r) {
-                    gfx.fill_rounded_rect(up_r, 4.0, pal.bg_hover);
-                }
-                gfx.draw_text(theme::icons::CHEVRON_UP, up_r, FontKey::Icon10, pal.text_secondary, TextAlign::Center);
-                push_hit(app, up_r, HitAction::ExtractModalUp, CursorKind::Pointer, Some("Up one folder"));
-            }
-
-            let mut crumbs: Vec<(String, Option<PathBuf>)> = Vec::with_capacity(5);
-            crumbs.push(("This PC".into(), None));
-            let mut acc = PathBuf::new();
-            let mut raw_parts: Vec<(String, PathBuf)> = Vec::new();
-            for comp in browse_dir.components() {
-                use std::path::Component;
-                match comp {
-                    Component::Prefix(p) => {
-                        acc.push(p.as_os_str());
-                    }
-                    Component::RootDir => {
-                        acc.push(comp.as_os_str());
-                        let s = acc.to_string_lossy().trim_end_matches('\\').to_string();
-                        if !s.is_empty() {
-                            raw_parts.push((s, acc.clone()));
-                        }
-                    }
-                    Component::Normal(seg) => {
-                        acc.push(seg);
-                        raw_parts.push((seg.to_string_lossy().to_string(), acc.clone()));
-                    }
-                    _ => {}
-                }
-            }
-            if raw_parts.len() > 2 {
-                crumbs.push(("...".into(), raw_parts.get(raw_parts.len() - 3).map(|p| p.1.clone())));
-                for (lbl, p) in raw_parts.into_iter().rev().take(2).collect::<Vec<_>>().into_iter().rev() {
-                    crumbs.push((lbl, Some(p)));
-                }
-            } else {
-                for (lbl, p) in raw_parts {
-                    crumbs.push((lbl, Some(p)));
-                }
-            }
-
-            gfx.push_clip(Rect::new(crumb_r.x + 8.0, crumb_r.y, crumb_r.w - 34.0, crumb_r.h));
-            let mut cx = crumb_r.x + 10.0;
-            let crumb_max_x = crumb_r.x + crumb_r.w - 28.0;
-            for (ci, (clbl, cpath)) in crumbs.into_iter().enumerate() {
-                if ci > 0 {
-                    let sep_w = 12.0;
-                    if cx + sep_w > crumb_max_x {
-                        break;
-                    }
-                    gfx.draw_text("›", Rect::new(cx, crumb_r.y, sep_w, crumb_r.h), FontKey::Ui11, pal.text_dim, TextAlign::Center);
-                    cx += sep_w;
-                }
-                let tw = gfx.measure_text(&clbl, FontKey::Mono11).ceil() + 4.0;
-                if cx + tw > crumb_max_x {
-                    break;
-                }
-                let seg_r = Rect::new(cx, crumb_r.y + 2.0, tw, crumb_r.h - 4.0);
-                let clickable = cpath.is_some();
-                let seg_hov = clickable && modal_hovered(app, seg_r);
-                if seg_hov {
-                    gfx.fill_rounded_rect(seg_r, 3.5, pal.bg_hover);
-                }
-                gfx.draw_text(
-                    &clbl,
-                    seg_r,
-                    FontKey::Mono11,
-                    if seg_hov { pal.text_primary } else { pal.text_muted },
-                    TextAlign::Center,
-                );
-                if let Some(target_p) = cpath {
-                    push_hit(app, seg_r, HitAction::ExtractModalNavigate(target_p), CursorKind::Pointer, None);
-                }
-                cx += tw;
-            }
-            gfx.pop_clip();
-
-            let list_r = Rect::new(right_x, crumb_r.y + crumb_h, right_w, (split_h - crumb_h - 1.0).max(40.0));
+            let list_r = right_area;
             let row_h = 26.0;
             let row_step = 28.0;
             let inline_h = if new_folder_input.is_some() { 30.0 } else { 0.0 };
