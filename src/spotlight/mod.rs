@@ -217,6 +217,8 @@ pub struct SpotlightApp {
     results: Vec<SpotlightResult>,
     selected_idx: usize,
     scroll_y: f32,
+    target_scroll_y: f32,
+    last_anim_at: Instant,
     show_preview: bool,
     visible_size: (f32, f32),
     hovered_row: Option<usize>,
@@ -375,6 +377,8 @@ impl SpotlightApp {
             results: Vec::new(),
             selected_idx: 0,
             scroll_y: 0.0,
+            target_scroll_y: 0.0,
+            last_anim_at: Instant::now(),
             show_preview: false,
             visible_size: (BASE_W + SHELL_PAD * 2.0, HEADER_H + SHELL_PAD * 2.0),
             hovered_row: None,
@@ -487,7 +491,7 @@ impl SpotlightApp {
             }
         } else {
             let layout = build_spotlight_layout(&self.results);
-            let body_h = layout.total_h.min(MAX_BODY_H);
+            let body_h = (layout.total_h + 8.0).min(MAX_BODY_H);
             let raw = HEADER_H + body_h + FOOTER_H;
             if self.show_preview { raw.max(320.0) } else { raw }
         };
@@ -495,22 +499,22 @@ impl SpotlightApp {
     }
 
     fn body_view_height(&self) -> f32 {
-        (self.visible_size.1 - SHELL_PAD * 2.0 - HEADER_H - FOOTER_H).max(32.0)
+        (self.visible_size.1 - SHELL_PAD * 2.0 - HEADER_H - FOOTER_H - 8.0).max(24.0)
     }
 
     fn ensure_selected_visible(&mut self) {
         let layout = build_spotlight_layout(&self.results);
-        let view_h = layout.total_h.min(MAX_BODY_H).max(self.body_view_height());
+        let view_h = layout.total_h.min(MAX_BODY_H - 8.0).max(self.body_view_height());
         let max_scroll = (layout.total_h - view_h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+        self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_scroll);
         if let Some(&(top_y, bot_y)) = layout.item_bounds.get(self.selected_idx) {
-            if top_y - CARD_INNER_PAD_Y < self.scroll_y {
-                self.scroll_y = (top_y - CARD_INNER_PAD_Y).clamp(0.0, max_scroll);
-            } else if bot_y + CARD_INNER_PAD_Y > self.scroll_y + view_h {
-                self.scroll_y = (bot_y + CARD_INNER_PAD_Y - view_h).clamp(0.0, max_scroll);
-            }
-            if max_scroll > 0.5 {
-                self.scroll_active_at = Some(Instant::now());
+            if top_y - CARD_INNER_PAD_Y < self.target_scroll_y {
+                self.target_scroll_y = (top_y - CARD_INNER_PAD_Y).clamp(0.0, max_scroll);
+                self.scroll_y = self.target_scroll_y;
+            } else if bot_y + CARD_INNER_PAD_Y > self.target_scroll_y + view_h {
+                self.target_scroll_y = (bot_y + CARD_INNER_PAD_Y - view_h).clamp(0.0, max_scroll);
+                self.scroll_y = self.target_scroll_y;
             }
         }
     }
@@ -537,6 +541,8 @@ impl SpotlightApp {
         self.results.clear();
         self.selected_idx = 0;
         self.scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
+        self.last_anim_at = Instant::now();
         self.scroll_active_at = None;
         self.show_preview = false;
         self.preview_cache = None;
@@ -567,6 +573,7 @@ impl SpotlightApp {
             self.results = out;
             self.selected_idx = 0;
             self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
             self.preview_cache = None;
             self.sync_window_size(win);
             return;
@@ -862,6 +869,7 @@ impl SpotlightApp {
         self.results = out;
         self.selected_idx = 0;
         self.scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
         self.refresh_preview_cache();
         self.sync_window_size(win);
     }
@@ -1051,16 +1059,8 @@ impl SpotlightApp {
         let (cw, ch) = win.client_size_dip();
         self.hits.clear();
         let pal = self.palette;
-        let card_bg = if pal.is_dark {
-            Color::rgb(0x16, 0x18, 0x1C)
-        } else {
-            Color::rgb(0xF3, 0xF5, 0xF8)
-        };
-        let panel_bg = if pal.is_dark {
-            Color::rgb(0x1D, 0x1F, 0x25)
-        } else {
-            Color::rgb(0xFF, 0xFF, 0xFF)
-        };
+        let card_bg = if pal.is_dark { pal.bg_main } else { pal.bg_status_bar };
+        let panel_bg = if pal.is_dark { pal.bg_status_bar } else { pal.bg_main };
         let border_col = pal.border_menu;
         let _ = self.native_dwm_border;
 
@@ -1132,8 +1132,8 @@ impl SpotlightApp {
         } else {
             panel_r.w
         };
-        let list_top = panel_r.y + 1.0;
-        let list_bottom = (panel_r.y + panel_r.h - 1.0).max(list_top);
+        let list_top = panel_r.y + 4.0;
+        let list_bottom = (panel_r.y + panel_r.h - 4.0).max(list_top);
         let view_h = (list_bottom - list_top).max(1.0);
 
         if !has_rows {
@@ -1147,6 +1147,7 @@ impl SpotlightApp {
         } else {
             let layout = build_spotlight_layout(&self.results);
             let max_scroll = (layout.total_h - view_h).max(0.0);
+            self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_scroll);
             let scroll_y = self.scroll_y.clamp(0.0, max_scroll);
             self.scroll_y = scroll_y;
 
@@ -1264,9 +1265,11 @@ impl SpotlightApp {
                             TextAlign::Right,
                         );
 
-                        if sy + ROW_H > list_top + 4.0 && sy < list_bottom - 4.0 {
+                        let hit_y0 = sy.max(list_top);
+                        let hit_y1 = (sy + ROW_H).min(list_bottom);
+                        if hit_y1 > hit_y0 + 2.0 {
                             self.hits.push(HitBox {
-                                rect: rr,
+                                rect: Rect::new(rr.x, hit_y0, rr.w, hit_y1 - hit_y0),
                                 kind: HitKind::Row(idx),
                                 cursor: CursorKind::Pointer,
                             });
@@ -1275,14 +1278,26 @@ impl SpotlightApp {
                 }
             }
 
-            if scroll_y + view_h < layout.total_h - 1.0 {
-                let fade_h = 22.0_f32;
-                let step_h = fade_h * 0.25;
-                let base_y = list_bottom - fade_h;
-                let alphas = [0.16_f32, 0.36, 0.64, 0.90];
+            if scroll_y > 1.0 {
+                let fade_h = 14.0_f32;
+                let step_h = fade_h / 4.0;
+                let alphas = [1.0_f32, 0.70, 0.40, 0.16];
                 for (si, a) in alphas.iter().enumerate() {
                     gfx.fill_rect(
-                        Rect::new(list_x + 2.0, base_y + (si as f32) * step_h, list_w - 4.0, step_h + 0.5),
+                        Rect::new(list_x + 1.0, list_top + (si as f32) * step_h, list_w - 2.0, step_h + 0.5),
+                        panel_bg.with_alpha(panel_bg.a * *a),
+                    );
+                }
+            }
+
+            if scroll_y + view_h < layout.total_h - 1.0 {
+                let fade_h = 26.0_f32;
+                let step_h = fade_h / 5.0;
+                let base_y = list_bottom - fade_h;
+                let alphas = [0.14_f32, 0.34, 0.60, 0.85, 1.0];
+                for (si, a) in alphas.iter().enumerate() {
+                    gfx.fill_rect(
+                        Rect::new(list_x + 1.0, base_y + (si as f32) * step_h, list_w - 2.0, step_h + 0.5),
                         panel_bg.with_alpha(panel_bg.a * *a),
                     );
                 }
@@ -1326,7 +1341,7 @@ impl SpotlightApp {
             if self.show_preview {
                 let px = list_x + list_w;
                 let pw = ((panel_r.x + panel_r.w) - px).max(120.0);
-                let pr = Rect::new(px, panel_r.y, pw, panel_r.h);
+                let pr = Rect::new(px + 1.0, panel_r.y + 4.0, (pw - 2.0).max(40.0), (panel_r.h - 8.0).max(20.0));
                 gfx.draw_line(px, panel_r.y + 8.0, px, panel_r.y + panel_r.h - 8.0, pal.border_subtle, 1.0);
                 gfx.push_clip(pr);
                 if let Some(sel) = self.results.get(self.selected_idx) {
@@ -1518,14 +1533,30 @@ impl WindowHandler for SpotlightApp {
                 self.render(win);
             }
             PlatformEvent::AnimTick => {
+                let now = Instant::now();
+                let dt = now.duration_since(self.last_anim_at).as_secs_f32().clamp(0.001, 0.05);
+                self.last_anim_at = now;
+                let mut need_paint = false;
+                let diff = self.target_scroll_y - self.scroll_y;
+                if diff.abs() > 0.25 {
+                    let k = 1.0 - (-22.0 * dt).exp();
+                    self.scroll_y += diff * k;
+                    need_paint = true;
+                } else if diff.abs() > 0.001 {
+                    self.scroll_y = self.target_scroll_y;
+                    need_paint = true;
+                }
                 if let Some(ts) = self.scroll_active_at {
-                    let el = ts.elapsed().as_secs_f32();
+                    let el = now.duration_since(ts).as_secs_f32();
                     if el >= 1.25 {
                         self.scroll_active_at = None;
-                        win.request_paint();
+                        need_paint = true;
                     } else if el >= 0.85 {
-                        win.request_paint();
+                        need_paint = true;
                     }
+                }
+                if need_paint {
+                    win.request_paint();
                 }
             }
             PlatformEvent::MouseMove { x, y, .. } => {
@@ -1536,8 +1567,8 @@ impl WindowHandler for SpotlightApp {
                 } else {
                     panel_w
                 };
-                let list_top = SHELL_PAD + HEADER_H + 1.0;
-                let list_bottom = (self.visible_size.1 - SHELL_PAD - FOOTER_H - 1.0).max(list_top);
+                let list_top = SHELL_PAD + HEADER_H + 4.0;
+                let list_bottom = (self.visible_size.1 - SHELL_PAD - FOOTER_H - 4.0).max(list_top);
                 let near_sb = |mx: f32, my: f32| {
                     mx >= sb_right - 16.0 && mx <= sb_right && my >= list_top && my <= list_bottom
                 };
@@ -1636,12 +1667,16 @@ impl WindowHandler for SpotlightApp {
             PlatformEvent::MouseWheel { delta_y, .. } => {
                 if !self.results.is_empty() && delta_y.abs() > 0.001 {
                     let layout = build_spotlight_layout(&self.results);
-                    let view_h = layout.total_h.min(MAX_BODY_H).max(self.body_view_height());
+                    let view_h = layout.total_h.min(MAX_BODY_H - 8.0).max(self.body_view_height());
                     let max_scroll = (layout.total_h - view_h).max(0.0);
                     if max_scroll > 0.5 {
-                        self.scroll_y = (self.scroll_y - delta_y * (ROW_H * 1.5)).clamp(0.0, max_scroll);
+                        let wheel_mul = (platform::wheel_scroll_lines() / 3.0).clamp(0.5, 4.0);
+                        self.target_scroll_y = (self.target_scroll_y - delta_y * (ROW_H * 1.45) * wheel_mul)
+                            .clamp(0.0, max_scroll);
                         self.scroll_active_at = Some(Instant::now());
-                        win.request_paint();
+                        if self.next_wakeup_ms().is_none_or(|ms| ms > 16) {
+                            win.request_paint();
+                        }
                     }
                 }
             }
@@ -1758,6 +1793,9 @@ impl WindowHandler for SpotlightApp {
     }
 
     fn next_wakeup_ms(&self) -> Option<u32> {
+        if (self.target_scroll_y - self.scroll_y).abs() > 0.25 {
+            return Some(16);
+        }
         if let Some(ts) = self.scroll_active_at {
             let el = ts.elapsed().as_secs_f32();
             if el < 0.85 {
