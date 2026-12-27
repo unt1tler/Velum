@@ -1012,19 +1012,12 @@ pub fn extract_all_smart(archive: &Path) -> Result<PathBuf, String> {
     extract_all_with_mode(archive, ExtractMode::Smart, None)
 }
 
-pub fn extract_all_with_mode(
-    archive: &Path,
-    mode: ExtractMode,
-    custom_dest: Option<&Path>,
-) -> Result<PathBuf, String> {
-    let parent = archive
-        .parent()
-        .ok_or_else(|| "Archive has no parent directory".to_string())?;
+pub fn archive_stem(archive: &Path) -> String {
     let raw_name = archive
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("Extracted");
-    let stem = raw_name
+    raw_name
         .strip_suffix(".tar.gz")
         .or_else(|| raw_name.strip_suffix(".tar.bz2"))
         .or_else(|| raw_name.strip_suffix(".tar.xz"))
@@ -1034,7 +1027,19 @@ pub fn extract_all_with_mode(
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Extracted")
-        });
+        })
+        .to_string()
+}
+
+pub fn extract_all_with_mode(
+    archive: &Path,
+    mode: ExtractMode,
+    custom_dest: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let parent = archive
+        .parent()
+        .ok_or_else(|| "Archive has no parent directory".to_string())?;
+    let stem = archive_stem(archive);
 
     let mut single_root: Option<String> = None;
     if custom_dest.is_none() && mode == ExtractMode::Smart {
@@ -1074,14 +1079,14 @@ pub fn extract_all_with_mode(
         parent.to_path_buf()
     } else if mode == ExtractMode::Subfolder {
         created_dir = true;
-        let folder = super::ops::unique_path_in_dir(parent, stem, None);
+        let folder = super::ops::unique_path_in_dir(parent, &stem, None);
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         folder
     } else if let Some(ref root_name) = single_root {
         let candidate = parent.join(root_name);
         if candidate.exists() {
             created_dir = true;
-            let folder = super::ops::unique_path_in_dir(parent, stem, None);
+            let folder = super::ops::unique_path_in_dir(parent, &stem, None);
             std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
             folder
         } else {
@@ -1090,7 +1095,7 @@ pub fn extract_all_with_mode(
         }
     } else {
         created_dir = true;
-        let folder = super::ops::unique_path_in_dir(parent, stem, None);
+        let folder = super::ops::unique_path_in_dir(parent, &stem, None);
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         folder
     };

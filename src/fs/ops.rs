@@ -20,14 +20,14 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMINVOKECOMMANDINFOEX, CMF_NORMAL,
-    FOLDERID_RecycleBinFolder, FileOpenDialog, FileOperation, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR,
-    FOF_RENAMEONCOLLISION, FOFX_RECYCLEONDELETE, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-    FOS_PICKFOLDERS, IContextMenu, IEnumShellItems, IFileOpenDialog, IFileOperation,
-    IShellFolder, IShellItem, IShellItemArray, IShellLinkW, KF_FLAG_DEFAULT, SHBindToParent,
-    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHCreateItemFromParsingName,
-    SHCreateShellItemArrayFromIDLists, SHEmptyRecycleBinW, SHGetKnownFolderItem, SHParseDisplayName,
-    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, SLGP_RAWPATH, ShellExecuteExW,
-    ShellLink,
+    FOLDERID_RecycleBinFolder, FileOpenDialog, FileOperation, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOFX_RECYCLEONDELETE,
+    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, IContextMenu, IEnumShellItems,
+    IFileOpenDialog, IFileOperation, IShellFolder, IShellItem, IShellItemArray, IShellLinkW,
+    KF_FLAG_DEFAULT, SHBindToParent, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
+    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHEmptyRecycleBinW,
+    SHGetKnownFolderItem, SHParseDisplayName, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
+    SIGDN_FILESYSPATH, SLGP_RAWPATH, ShellExecuteExW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
@@ -234,9 +234,9 @@ pub fn delete_items(paths: &[PathBuf], permanent: bool) -> Result<(), String> {
     let _com = super::init_sta();
     let res = (|| -> Result<(), windows::core::Error> {
         let flags = if permanent {
-            FOF_NOCONFIRMMKDIR.0
+            FOF_NOCONFIRMATION.0 | FOF_NOCONFIRMMKDIR.0 | FOF_NOERRORUI.0
         } else {
-            FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0
+            FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0
         };
         let op = new_file_op(flags)?;
         let arr = create_shell_item_array(paths)?;
@@ -320,17 +320,18 @@ pub fn open_properties(path: &Path) {
 
 pub fn empty_recycle_bin(hwnd: HWND) -> Result<(), String> {
     let _com = super::init_sta();
-    unsafe { SHEmptyRecycleBinW(Some(hwnd), PCWSTR::null(), 0).map_err(|e| e.message()) }
+    const SHERB_NOCONFIRMATION: u32 = 0x0000_0001;
+    unsafe {
+        SHEmptyRecycleBinW(Some(hwnd), PCWSTR::null(), SHERB_NOCONFIRMATION)
+            .map_err(|e| e.message())
+    }
 }
 
-pub fn invoke_recycle_verb(hwnd: HWND, disk_paths: &[PathBuf], verb: PCSTR) -> Result<usize, String> {
-    if disk_paths.is_empty() {
-        return Ok(0);
-    }
-    let _com = super::init_sta();
+unsafe fn collect_recycle_items(disk_paths: &[PathBuf]) -> Result<Vec<IShellItem>, String> {
     unsafe {
-        let rb_item: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
-            .map_err(|e| e.message())?;
+        let rb_item: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+                .map_err(|e| e.message())?;
         let enum_items: IEnumShellItems = rb_item
             .BindToHandler(None, &BHID_EnumItems)
             .map_err(|e| e.message())?;
@@ -354,6 +355,17 @@ pub fn invoke_recycle_verb(hwnd: HWND, disk_paths: &[PathBuf], verb: PCSTR) -> R
                 }
             }
         }
+        Ok(matched_items)
+    }
+}
+
+pub fn invoke_recycle_verb(hwnd: HWND, disk_paths: &[PathBuf], verb: PCSTR) -> Result<usize, String> {
+    if disk_paths.is_empty() {
+        return Ok(0);
+    }
+    let _com = super::init_sta();
+    unsafe {
+        let matched_items = collect_recycle_items(disk_paths)?;
         let count = matched_items.len();
         for item in matched_items {
             if let Ok(ctx) = item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) {
@@ -376,8 +388,24 @@ pub fn restore_recycle_items(hwnd: HWND, disk_paths: &[PathBuf]) -> Result<usize
     invoke_recycle_verb(hwnd, disk_paths, s!("undelete"))
 }
 
-pub fn delete_recycle_items(hwnd: HWND, disk_paths: &[PathBuf]) -> Result<usize, String> {
-    invoke_recycle_verb(hwnd, disk_paths, s!("delete"))
+pub fn delete_recycle_items(_hwnd: HWND, disk_paths: &[PathBuf]) -> Result<usize, String> {
+    if disk_paths.is_empty() {
+        return Ok(0);
+    }
+    let _com = super::init_sta();
+    unsafe {
+        let matched_items = collect_recycle_items(disk_paths)?;
+        let count = matched_items.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let op = new_file_op(FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0).map_err(|e| e.message())?;
+        for item in matched_items {
+            op.DeleteItem(&item, None).map_err(|e| e.message())?;
+        }
+        op.PerformOperations().map_err(|e| e.message())?;
+        Ok(count)
+    }
 }
 
 pub fn open_terminal_at(dir: &Path) {

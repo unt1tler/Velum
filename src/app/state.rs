@@ -557,6 +557,11 @@ pub enum ActiveModal {
         repo_root: PathBuf,
         input: TextInput,
     },
+    ExtractTo {
+        archive: PathBuf,
+        dest_input: TextInput,
+        open_after: bool,
+    },
     Settings {
         custom_hex_input: TextInput,
         scroll_y: f32,
@@ -794,6 +799,10 @@ pub enum HitAction {
     FtpConnectSubmit,
     FtpAuthField(usize),
     FtpAuthSubmit,
+    ExtractModalBrowse,
+    ExtractModalPreset(PathBuf),
+    ExtractModalToggleOpenAfter,
+    ExtractModalSubmit,
     CloudOpenDownload(usize),
     LaunchCloud { name: String, provider: crate::fs::CloudProvider, exe: PathBuf },
     CtxEjectDrive(PathBuf),

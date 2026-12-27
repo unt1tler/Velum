@@ -3452,7 +3452,7 @@ impl VelumApp {
         }
     }
 
-    fn start_extract(&mut self, target: PathBuf, mode: crate::fs::archive::ExtractMode, custom_dest: Option<PathBuf>) {
+    fn start_extract(&mut self, target: PathBuf, mode: crate::fs::archive::ExtractMode, custom_dest: Option<PathBuf>, open_after: bool) {
         let name = target
             .file_name()
             .and_then(|s| s.to_str())
@@ -3465,7 +3465,7 @@ impl VelumApp {
         };
         let tkey = crate::fs::archive_extract_toast_key(&target);
         self.show_toast_keyed(tkey, ToastKind::Loading, msg);
-        self.fs.request_extract(target, mode, custom_dest);
+        self.fs.request_extract(target, mode, custom_dest, open_after);
     }
 
     fn smart_extract_selected(&mut self) {
@@ -3477,7 +3477,7 @@ impl VelumApp {
             self.show_toast("Select an archive first");
             return;
         };
-        self.start_extract(target, crate::fs::archive::ExtractMode::Smart, None);
+        self.start_extract(target, crate::fs::archive::ExtractMode::Smart, None, false);
     }
 
     fn open_command_palette(&mut self) {
@@ -5084,15 +5084,15 @@ impl VelumApp {
             }
             HitAction::MenuExtractSmart(target) => {
                 self.active_menu = None;
-                self.start_extract(target, crate::fs::archive::ExtractMode::Smart, None);
+                self.start_extract(target, crate::fs::archive::ExtractMode::Smart, None, false);
             }
             HitAction::MenuExtractHere(target) => {
                 self.active_menu = None;
-                self.start_extract(target, crate::fs::archive::ExtractMode::Here, None);
+                self.start_extract(target, crate::fs::archive::ExtractMode::Here, None, false);
             }
             HitAction::MenuExtractSubfolder(target) => {
                 self.active_menu = None;
-                self.start_extract(target, crate::fs::archive::ExtractMode::Subfolder, None);
+                self.start_extract(target, crate::fs::archive::ExtractMode::Subfolder, None, false);
             }
             HitAction::MenuExtractChooseFolder(target) => {
                 self.active_menu = None;
@@ -5100,9 +5100,17 @@ impl VelumApp {
                     .parent()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| self.active_pane().dir.clone());
-                if let Some(dest) = ops::pick_folder_dialog(self.hwnd, Some(&init_dir), "Extract archive to...") {
-                    self.start_extract(target, crate::fs::archive::ExtractMode::Here, Some(dest));
-                }
+                let stem = crate::fs::archive::archive_stem(&target);
+                let default_dest = init_dir.join(stem);
+                let mut dest_input = TextInput::new("Destination folder path...");
+                dest_input.set_text(default_dest.to_string_lossy().as_ref(), false);
+                dest_input.focus(false);
+                self.active_modal = Some(ActiveModal::ExtractTo {
+                    archive: target,
+                    dest_input,
+                    open_after: false,
+                });
+                self.focus = FocusField::Modal;
             }
             HitAction::MenuSortField(f) => {
                 self.active_menu = None;
@@ -6079,6 +6087,51 @@ impl VelumApp {
                     self.navigate_ftp(pane_id, loc, false);
                 }
             }
+            HitAction::ExtractModalBrowse => {
+                let seed = if let Some(ActiveModal::ExtractTo { ref dest_input, ref archive, .. }) = self.active_modal {
+                    let typed = PathBuf::from(dest_input.text.trim());
+                    if typed.is_dir() {
+                        Some(typed)
+                    } else if let Some(p) = typed.parent().filter(|p| p.is_dir()) {
+                        Some(p.to_path_buf())
+                    } else {
+                        archive.parent().map(|p| p.to_path_buf())
+                    }
+                } else {
+                    None
+                };
+                if let Some(picked) = ops::pick_folder_dialog(self.hwnd, seed.as_deref(), "Select destination folder") {
+                    if let Some(ActiveModal::ExtractTo { ref mut dest_input, .. }) = self.active_modal {
+                        dest_input.set_text(picked.to_string_lossy().as_ref(), false);
+                        dest_input.focus(false);
+                    }
+                }
+            }
+            HitAction::ExtractModalPreset(path) => {
+                if let Some(ActiveModal::ExtractTo { ref mut dest_input, .. }) = self.active_modal {
+                    dest_input.set_text(path.to_string_lossy().as_ref(), false);
+                    dest_input.focus(false);
+                }
+            }
+            HitAction::ExtractModalToggleOpenAfter => {
+                if let Some(ActiveModal::ExtractTo { ref mut open_after, .. }) = self.active_modal {
+                    *open_after = !*open_after;
+                }
+            }
+            HitAction::ExtractModalSubmit => {
+                if let Some(ActiveModal::ExtractTo { archive, mut dest_input, open_after }) = self.active_modal.take() {
+                    let trimmed = dest_input.text.trim().to_string();
+                    if trimmed.is_empty() {
+                        dest_input.focus(false);
+                        self.active_modal = Some(ActiveModal::ExtractTo { archive, dest_input, open_after });
+                        self.focus = FocusField::Modal;
+                        self.show_toast_kind(ToastKind::Error, "Enter a destination folder");
+                    } else {
+                        self.focus = FocusField::Pane(self.active_pane_idx);
+                        self.start_extract(archive, crate::fs::archive::ExtractMode::Here, Some(PathBuf::from(trimmed)), open_after);
+                    }
+                }
+            }
             HitAction::CloudOpenDownload(idx) => {
                 if let Some(spec) = crate::fs::SUPPORTED_CLOUD_PROVIDERS.get(idx) {
                     let spec_provider = crate::fs::CloudProvider::from_name(spec.name);
@@ -6256,7 +6309,8 @@ impl VelumApp {
                 FsEvent::IconReady { key, payload } => {
                     self.pending_icon_uploads.push_back((key, payload));
                 }
-                FsEvent::OpToast { message, toast_key, ok, refresh_dir, select_path } => {
+                FsEvent::OpToast { message, toast_key, ok, refresh_dir, select_path, open_dir } => {
+                    let nav_dir = if ok == Some(true) { open_dir } else { None };
                     if let Some(rdir) = refresh_dir {
                         if let Some(sel) = select_path {
                             let is_active_dir = self.active_pane().archive.is_none()
@@ -6278,6 +6332,9 @@ impl VelumApp {
                                 self.load_pane_dir(i, rdir.clone(), false);
                             }
                         }
+                    }
+                    if let Some(dir) = nav_dir {
+                        self.navigate_to(self.active_pane_idx, dir, true);
                     }
                     let kind = ok
                         .map(|b| if b { ToastKind::Success } else { ToastKind::Error })
@@ -7942,6 +7999,8 @@ impl WindowHandler for VelumApp {
                             | HitAction::GitStagePaths(_)
                             | HitAction::GitUnstagePaths(_)
                             | HitAction::GitCommitToggleStageAll
+                            | HitAction::ExtractModalToggleOpenAfter
+                            | HitAction::ExtractModalPreset(_)
                             | HitAction::PreviewToggleDiff(_)
                             | HitAction::SettingsSelectAccent(_)
                             | HitAction::SettingsSetIconStyle(_)
@@ -8480,6 +8539,14 @@ impl VelumApp {
                     input.on_key_down(vk, mods);
                     return;
                 }
+                Some(ActiveModal::ExtractTo { ref mut dest_input, .. }) => {
+                    if vk == VK_RETURN {
+                        self.handle_hit_action(HitAction::ExtractModalSubmit, win, mods, MouseButton::Left);
+                        return;
+                    }
+                    dest_input.on_key_down(vk, mods);
+                    return;
+                }
                 Some(ActiveModal::Settings { ref mut custom_hex_input, .. }) => {
                     if vk == VK_RETURN {
                         self.handle_hit_action(HitAction::SettingsApplyCustomHex, win, mods, MouseButton::Left);
@@ -8878,6 +8945,9 @@ impl VelumApp {
                 }
                 Some(ActiveModal::GitCreateBranch { ref mut input, .. }) => {
                     input.on_char(ch, mods);
+                }
+                Some(ActiveModal::ExtractTo { ref mut dest_input, .. }) => {
+                    dest_input.on_char(ch, mods);
                 }
                 Some(ActiveModal::Settings { ref mut custom_hex_input, .. }) => {
                     custom_hex_input.on_char(ch, mods);

@@ -6548,6 +6548,100 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
             push_hit(app, ok_r, if can_submit { HitAction::GitCreateBranchSubmit } else { HitAction::Noop }, if can_submit { CursorKind::Pointer } else { CursorKind::Arrow }, None);
         }
+        ActiveModal::ExtractTo { archive, dest_input, open_after } => {
+            let mw = 468.0f32.min(win.w - 32.0);
+            let mh = 232.0;
+            let sub = archive
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Archive");
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Extract Archive To", Some(sub), pal);
+            let (_, _, inp_bg, inp_border, inp_focus) = modal_card_colors(pal);
+
+            let browse_w = 70.0;
+            let box_r = Rect::new(mr.x + 20.0, mr.y + 68.0, mr.w - 40.0 - browse_w - 8.0, 30.0);
+            gfx.fill_rounded_rect(box_r, 8.0, inp_bg);
+            gfx.stroke_rounded_rect(box_r, 8.0, inp_focus, 1.0);
+            dest_input.draw(gfx, box_r.inset(11.0, 0.0), FontKey::Mono115, pal);
+            push_hit(app, box_r, HitAction::Noop, CursorKind::Text, None);
+
+            let browse_r = Rect::new(box_r.x + box_r.w + 8.0, mr.y + 69.0, browse_w, 28.0);
+            draw_ui_button(app, gfx, browse_r, "Browse", UiBtnVariant::Secondary, true, pal);
+            push_hit(app, browse_r, HitAction::ExtractModalBrowse, CursorKind::Pointer, Some("Choose folder"));
+
+            let mut presets: Vec<(&'static str, PathBuf)> = Vec::with_capacity(4);
+            if let Some(parent) = archive.parent() {
+                let stem = crate::fs::archive::archive_stem(archive);
+                presets.push(("Subfolder", parent.join(stem)));
+                presets.push(("Here", parent.to_path_buf()));
+                if app.places.downloads != parent && !app.places.downloads.as_os_str().is_empty() {
+                    presets.push(("Downloads", app.places.downloads.clone()));
+                }
+                if app.places.desktop != parent && !app.places.desktop.as_os_str().is_empty() {
+                    presets.push(("Desktop", app.places.desktop.clone()));
+                }
+            }
+
+            let cur_typed = dest_input.text.trim();
+            let mut px = mr.x + 20.0;
+            let max_px = mr.x + mr.w - 20.0;
+            let py = mr.y + 108.0;
+            for (lbl, path) in presets {
+                let pw = (gfx.measure_text(lbl, FontKey::Ui115) + 18.0).round();
+                if px + pw > max_px {
+                    break;
+                }
+                let pr = Rect::new(px, py, pw, 24.0);
+                let active = cur_typed.eq_ignore_ascii_case(&path.to_string_lossy());
+                let hov = modal_hovered(app, pr);
+                let fill = if active {
+                    pal.bg_selected
+                } else if hov {
+                    pal.bg_hover
+                } else {
+                    inp_bg
+                };
+                let stroke = if active { pal.border_focus } else { inp_border };
+                gfx.fill_rounded_rect(pr, 6.0, fill);
+                gfx.stroke_rounded_rect(pr, 6.0, stroke, 1.0);
+                gfx.draw_text(
+                    lbl,
+                    pr,
+                    FontKey::Ui115,
+                    if active || hov { pal.text_primary } else { pal.text_secondary },
+                    TextAlign::Center,
+                );
+                push_hit(app, pr, HitAction::ExtractModalPreset(path), CursorKind::Pointer, None);
+                px += pw + 6.0;
+            }
+
+            let tg_r = Rect::new(mr.x + 20.0, mr.y + 146.0, mr.w - 40.0, 22.0);
+            let tg_hov = modal_hovered(app, tg_r);
+            let cb_r = Rect::new(tg_r.x, tg_r.y + 4.0, 14.0, 14.0);
+            draw_ui_checkbox(gfx, cb_r, *open_after, tg_hov, pal);
+            gfx.draw_text(
+                "Open destination folder after extracting",
+                Rect::new(tg_r.x + 22.0, tg_r.y, tg_r.w - 22.0, tg_r.h),
+                FontKey::Ui12,
+                if tg_hov { pal.text_primary } else { pal.text_body },
+                TextAlign::Left,
+            );
+            push_hit(app, tg_r, HitAction::ExtractModalToggleOpenAfter, CursorKind::Pointer, None);
+
+            let can_submit = !dest_input.text.trim().is_empty();
+            let ok_r = Rect::new(mr.x + mr.w - 20.0 - 76.0, mr.y + mh - 46.0, 76.0, 28.0);
+            let cancel_r = Rect::new(ok_r.x - 8.0 - 64.0, mr.y + mh - 46.0, 64.0, 28.0);
+            draw_ui_button(app, gfx, cancel_r, "Cancel", UiBtnVariant::Secondary, true, pal);
+            draw_ui_button(app, gfx, ok_r, "Extract", UiBtnVariant::Primary, can_submit, pal);
+            push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
+            push_hit(
+                app,
+                ok_r,
+                if can_submit { HitAction::ExtractModalSubmit } else { HitAction::Noop },
+                if can_submit { CursorKind::Pointer } else { CursorKind::Arrow },
+                None,
+            );
+        }
         ActiveModal::Settings { custom_hex_input, scroll_y, target_scroll_y, max_scroll } => {
             use crate::theme::{IconSizePreset, IconStyle, RowDensity, SelectionAccent};
             let mw = 656.0f32.min(win.w - 32.0);

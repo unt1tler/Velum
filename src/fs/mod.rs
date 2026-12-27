@@ -977,6 +977,7 @@ pub enum FsEvent {
         ok: Option<bool>,
         refresh_dir: Option<PathBuf>,
         select_path: Option<PathBuf>,
+        open_dir: Option<PathBuf>,
     },
     DriveEjected {
         path: PathBuf,
@@ -1091,6 +1092,7 @@ pub enum FsCommand {
         archive: PathBuf,
         mode: archive::ExtractMode,
         custom_dest: Option<PathBuf>,
+        open_after: bool,
     },
     CompressZip {
         paths: Vec<PathBuf>,
@@ -1343,6 +1345,7 @@ impl FsEngine {
                                     ok: Some(ok),
                                     refresh_dir,
                                     select_path: Some(path),
+                                    open_dir: None,
                                 });
                                 post_wake();
                             }
@@ -1498,6 +1501,7 @@ impl FsEngine {
                                             ok: Some(ok),
                                             refresh_dir: Some(dest_dir),
                                             select_path,
+                                            open_dir: None,
                                         });
                                         post_wake();
                                     }
@@ -1516,6 +1520,7 @@ impl FsEngine {
                                             ok: Some(ok),
                                             refresh_dir: None,
                                             select_path: None,
+                                            open_dir: None,
                                         });
                                         post_wake();
                                     }
@@ -1555,12 +1560,12 @@ impl FsEngine {
                                     }
                                 }
                             }
-                            FsCommand::SmartExtract { archive, mode, custom_dest } => {
+                            FsCommand::SmartExtract { archive, mode, custom_dest, open_after } => {
                                 let tkey = archive_extract_toast_key(&archive);
                                 let refresh_dir = custom_dest
                                     .clone()
                                     .or_else(|| archive.parent().map(|p| p.to_path_buf()));
-                                let (message, ok, select_path) = match archive::extract_all_with_mode(
+                                let (message, ok, select_path, open_dir) = match archive::extract_all_with_mode(
                                     &archive,
                                     mode,
                                     custom_dest.as_deref(),
@@ -1571,9 +1576,10 @@ impl FsEngine {
                                             out_dir.file_name().and_then(|s| s.to_str()).unwrap_or("folder")
                                         ),
                                         true,
-                                        Some(out_dir),
+                                        Some(out_dir.clone()),
+                                        if open_after { Some(out_dir) } else { None },
                                     ),
-                                    Err(e) => (format!("Extract failed: {e}"), false, None),
+                                    Err(e) => (format!("Extract failed: {e}"), false, None, None),
                                 };
                                 let _ = evt_tx.send(FsEvent::OpToast {
                                     message,
@@ -1581,6 +1587,7 @@ impl FsEngine {
                                     ok: Some(ok),
                                     refresh_dir,
                                     select_path,
+                                    open_dir,
                                 });
                                 post_wake();
                             }
@@ -1616,6 +1623,7 @@ impl FsEngine {
                                     ok: Some(ok),
                                     refresh_dir,
                                     select_path,
+                                    open_dir: None,
                                 });
                                 post_wake();
                             }
@@ -2220,7 +2228,7 @@ impl FsEngine {
     }
 
     pub fn request_smart_extract(&self, archive: PathBuf) {
-        self.request_extract(archive, archive::ExtractMode::Smart, None);
+        self.request_extract(archive, archive::ExtractMode::Smart, None, false);
     }
 
     pub fn request_extract(
@@ -2228,11 +2236,13 @@ impl FsEngine {
         archive: PathBuf,
         mode: archive::ExtractMode,
         custom_dest: Option<PathBuf>,
+        open_after: bool,
     ) {
         let _ = self.tx.send(FsCommand::SmartExtract {
             archive,
             mode,
             custom_dest,
+            open_after,
         });
     }
 
