@@ -190,7 +190,7 @@ impl VelumApp {
                 network_container: None,
                 ftp: None,
                 archive: None,
-                view_mode: ViewMode::List,
+                view_mode: preset_to_view_mode(settings.default_view_mode),
                 sort_by: SortBy::Name,
                 sort_asc: true,
                 group_by: GroupBy::None,
@@ -212,7 +212,7 @@ impl VelumApp {
                 network_container: None,
                 ftp: None,
                 archive: None,
-                view_mode: ViewMode::List,
+                view_mode: preset_to_view_mode(settings.default_view_mode),
                 sort_by: SortBy::Name,
                 sort_asc: true,
                 group_by: GroupBy::None,
@@ -351,6 +351,9 @@ impl VelumApp {
             last_anim: Instant::now(),
         };
 
+        let default_vm = preset_to_view_mode(app.settings.default_view_mode);
+        app.panes[0].view_mode = default_vm;
+        app.panes[1].view_mode = default_vm;
         app.preload_shell_icons();
         app.request_cloud_usage(false);
         if let Some(dir) = cli_dir {
@@ -358,21 +361,37 @@ impl VelumApp {
             app.apply_dir_sort_defaults(0, &dir, true);
             app.load_pane_dir(0, dir, false);
         } else {
-            match saved_loc.as_str() {
-                "recycle" => app.load_recycle_bin_view(0, false),
-                "cloud" => app.load_cloud_view(0, false),
-                "network" => app.load_network_view(0, None),
-                "" | "home" => app.load_home_view(0, false),
-                other => {
-                    let p = PathBuf::from(other);
-                    if p.is_dir() {
-                        app.sync_sidebar_highlight(&p);
-                        app.apply_dir_sort_defaults(0, &p, true);
-                        app.load_pane_dir(0, p, false);
-                    } else {
-                        app.load_home_view(0, false);
+            let startup_dir = match app.settings.startup_page {
+                theme::StartupPage::Home => None,
+                theme::StartupPage::Downloads => Some(app.places.downloads.clone()),
+                theme::StartupPage::Desktop => Some(app.places.desktop.clone()),
+                theme::StartupPage::Documents => Some(app.places.documents.clone()),
+                theme::StartupPage::LastLocation => match saved_loc.as_str() {
+                    "recycle" => {
+                        app.load_recycle_bin_view(0, false);
+                        Some(PathBuf::new())
                     }
+                    "cloud" => {
+                        app.load_cloud_view(0, false);
+                        Some(PathBuf::new())
+                    }
+                    "network" => {
+                        app.load_network_view(0, None);
+                        Some(PathBuf::new())
+                    }
+                    "" | "home" => None,
+                    other => Some(PathBuf::from(other)),
+                },
+            };
+            match startup_dir {
+                None => app.load_home_view(0, false),
+                Some(p) if p.as_os_str().is_empty() => {}
+                Some(p) if p.is_dir() => {
+                    app.sync_sidebar_highlight(&p);
+                    app.apply_dir_sort_defaults(0, &p, true);
+                    app.load_pane_dir(0, p, false);
                 }
+                Some(_) => app.load_home_view(0, false),
             }
         }
         if app.settings.open_tabs_in_dual_pane {
@@ -738,11 +757,16 @@ impl VelumApp {
 
     pub(crate) fn open_settings_modal(&mut self) {
         let hex = self.settings.selection_accent.to_hex();
+        let mut search_input = TextInput::new("Search Settings");
+        search_input.focus(false);
         let mut custom_hex_input = TextInput::new("#FFFFFF");
         custom_hex_input.set_text(hex, false);
         self.active_menu = None;
         self.active_modal = Some(ActiveModal::Settings {
+            category: SettingsCategory::Appearance,
+            search_input,
             custom_hex_input,
+            focus_search: true,
             scroll_y: 0.0,
             target_scroll_y: 0.0,
             max_scroll: 0.0,
@@ -884,7 +908,7 @@ impl VelumApp {
             network_container: None,
             ftp: None,
             archive: None,
-            view_mode: ViewMode::List,
+            view_mode: preset_to_view_mode(self.settings.default_view_mode),
             sort_by: SortBy::Name,
             sort_asc: true,
             group_by: GroupBy::None,
@@ -3282,6 +3306,16 @@ impl VelumApp {
             return;
         }
         if permanent {
+            if !self.settings.confirm_permanent_delete {
+                match ops::delete_items(&paths, true) {
+                    Ok(()) => {
+                        self.show_toast(format!("Permanently deleted {} item(s)", paths.len()));
+                        self.refresh_active_pane();
+                    }
+                    Err(e) => self.show_toast_kind(ToastKind::Error, format!("Delete failed: {e}")),
+                }
+                return;
+            }
             let n = paths.len();
             self.active_modal = Some(ActiveModal::Confirm {
                 title: "Delete permanently?".into(),
@@ -4220,7 +4254,7 @@ impl VelumApp {
                     network_container: None,
                     ftp: None,
                     archive: None,
-                    view_mode: ViewMode::List,
+                    view_mode: preset_to_view_mode(self.settings.default_view_mode),
                     sort_by: SortBy::Name,
                     sort_asc: true,
                     group_by: GroupBy::None,
@@ -5426,6 +5460,134 @@ impl VelumApp {
             }
             HitAction::OpenSettingsModal => {
                 self.open_settings_modal();
+            }
+            HitAction::SettingsSelectCategory(cat) => {
+                if let Some(ActiveModal::Settings {
+                    ref mut category,
+                    ref mut search_input,
+                    ref mut custom_hex_input,
+                    ref mut focus_search,
+                    ref mut scroll_y,
+                    ref mut target_scroll_y,
+                    ref mut recording_hotkey,
+                    ..
+                }) = self.active_modal
+                {
+                    *category = cat;
+                    search_input.set_text("", false);
+                    *focus_search = false;
+                    search_input.blur();
+                    custom_hex_input.blur();
+                    *scroll_y = 0.0;
+                    *target_scroll_y = 0.0;
+                    *recording_hotkey = false;
+                }
+            }
+            HitAction::SettingsFocusSearch => {
+                if let Some(ActiveModal::Settings {
+                    ref mut search_input,
+                    ref mut custom_hex_input,
+                    ref mut focus_search,
+                    ref mut recording_hotkey,
+                    ..
+                }) = self.active_modal
+                {
+                    *focus_search = true;
+                    *recording_hotkey = false;
+                    custom_hex_input.blur();
+                    search_input.focus(false);
+                }
+            }
+            HitAction::SettingsClearSearch => {
+                if let Some(ActiveModal::Settings {
+                    ref mut search_input,
+                    ref mut custom_hex_input,
+                    ref mut focus_search,
+                    ref mut scroll_y,
+                    ref mut target_scroll_y,
+                    ..
+                }) = self.active_modal
+                {
+                    search_input.set_text("", true);
+                    *focus_search = true;
+                    custom_hex_input.blur();
+                    *scroll_y = 0.0;
+                    *target_scroll_y = 0.0;
+                }
+            }
+            HitAction::SettingsFocusHex => {
+                if let Some(ActiveModal::Settings {
+                    ref mut search_input,
+                    ref mut custom_hex_input,
+                    ref mut focus_search,
+                    ref mut recording_hotkey,
+                    ..
+                }) = self.active_modal
+                {
+                    *focus_search = false;
+                    *recording_hotkey = false;
+                    search_input.blur();
+                    custom_hex_input.focus(true);
+                }
+            }
+            HitAction::SettingsCycleStartupPage => {
+                self.settings.startup_page = self.settings.startup_page.next();
+                self.settings.save();
+            }
+            HitAction::SettingsCycleDefaultView => {
+                self.settings.default_view_mode = self.settings.default_view_mode.next();
+                self.settings.save();
+                let vm = preset_to_view_mode(self.settings.default_view_mode);
+                self.set_view_mode(vm);
+            }
+            HitAction::SettingsToggleSingleClickOpen => {
+                self.settings.single_click_open = !self.settings.single_click_open;
+                self.settings.save();
+            }
+            HitAction::SettingsToggleConfirmPermDelete => {
+                self.settings.confirm_permanent_delete = !self.settings.confirm_permanent_delete;
+                self.settings.save();
+            }
+            HitAction::SettingsOpenIni => {
+                self.execute_palette_cmd(PaletteCmd::OpenSettingsFile, win);
+            }
+            HitAction::SettingsResetPins => {
+                self.settings.hidden_qa_paths.clear();
+                self.settings.pinned_qa_paths.clear();
+                self.settings.hidden_sidebar_ids.clear();
+                self.settings.pinned_sidebar_paths.clear();
+                self.settings.save();
+                self.sidebar_groups = build_sidebar_groups(&self.places, &self.settings);
+                self.show_toast("Quick Access and Sidebar pins reset");
+            }
+            HitAction::SettingsResetDefaults => {
+                let mut next = theme::AppSettings::default();
+                next.setup_prompted = true;
+                next.replace_win_e = self.settings.replace_win_e;
+                next.spotlight_enabled = self.settings.spotlight_enabled;
+                next.spotlight_autostart = self.settings.spotlight_autostart;
+                next.spotlight_hotkey = self.settings.spotlight_hotkey.clone();
+                self.settings = next;
+                self.show_hidden = self.settings.show_hidden;
+                self.show_file_sizes = self.settings.show_file_sizes;
+                self.show_folder_sizes = self.settings.show_folder_sizes;
+                self.show_tags = self.settings.show_tags;
+                self.apply_selection_accent(self.settings.selection_accent);
+                self.sidebar_groups = build_sidebar_groups(&self.places, &self.settings);
+                self.settings.save();
+                if let Some(ActiveModal::Settings {
+                    ref mut search_input,
+                    ref mut custom_hex_input,
+                    ref mut recording_hotkey,
+                    ..
+                }) = self.active_modal
+                {
+                    search_input.set_text("", false);
+                    custom_hex_input.set_text(self.settings.selection_accent.to_hex(), false);
+                    *recording_hotkey = false;
+                }
+                self.refresh_active_pane();
+                self.show_toast("Settings reset to defaults");
             }
             HitAction::SettingsSelectAccent(accent) => {
                 self.apply_selection_accent(accent);
@@ -8499,6 +8661,17 @@ impl WindowHandler for VelumApp {
                             | HitAction::ExtractModalToggleOpenAfter
                             | HitAction::ExtractModalToggleOverwrite
                             | HitAction::PreviewToggleDiff(_)
+                            | HitAction::SettingsSelectCategory(_)
+                            | HitAction::SettingsFocusSearch
+                            | HitAction::SettingsClearSearch
+                            | HitAction::SettingsFocusHex
+                            | HitAction::SettingsCycleStartupPage
+                            | HitAction::SettingsCycleDefaultView
+                            | HitAction::SettingsToggleSingleClickOpen
+                            | HitAction::SettingsToggleConfirmPermDelete
+                            | HitAction::SettingsOpenIni
+                            | HitAction::SettingsResetPins
+                            | HitAction::SettingsResetDefaults
                             | HitAction::SettingsSelectAccent(_)
                             | HitAction::SettingsSetIconStyle(_)
                             | HitAction::SettingsSetIconSize(_)
@@ -8602,6 +8775,17 @@ impl WindowHandler for VelumApp {
                     if !drag_was_active && !mods.ctrl && !mods.shift {
                         self.select_index(pane_id, idx, Modifiers::default());
                     }
+                }
+                if self.settings.single_click_open
+                    && button == MouseButton::Left
+                    && !drag_was_active
+                    && !mods.ctrl
+                    && !mods.shift
+                    && self.active_modal.is_none()
+                    && self.active_menu.is_none()
+                    && matches!(self.hit_test(x, y).map(|h| &h.action), Some(HitAction::FileRow { .. }))
+                {
+                    self.open_selected();
                 }
 
                 if let Some(td) = self.tab_drag.take() {
@@ -9091,7 +9275,11 @@ impl VelumApp {
                     return;
                 }
                 Some(ActiveModal::Settings {
+                    ref mut search_input,
                     ref mut custom_hex_input,
+                    ref mut focus_search,
+                    ref mut scroll_y,
+                    ref mut target_scroll_y,
                     ref mut recording_hotkey,
                     ..
                 }) => {
@@ -9108,6 +9296,15 @@ impl VelumApp {
                             self.settings.save();
                             platform::reload_spotlight_hotkey();
                             self.show_toast(format!("Spotlight shortcut set to {hk}"));
+                        }
+                        return;
+                    }
+                    if *focus_search {
+                        let prev = search_input.text.clone();
+                        search_input.on_key_down(vk, mods);
+                        if search_input.text != prev {
+                            *scroll_y = 0.0;
+                            *target_scroll_y = 0.0;
                         }
                         return;
                     }
@@ -9573,9 +9770,26 @@ impl VelumApp {
                         dest_input.on_char(ch, mods);
                     }
                 }
-                Some(ActiveModal::Settings { ref mut custom_hex_input, recording_hotkey, .. }) => {
+                Some(ActiveModal::Settings {
+                    ref mut search_input,
+                    ref mut custom_hex_input,
+                    focus_search,
+                    ref mut scroll_y,
+                    ref mut target_scroll_y,
+                    recording_hotkey,
+                    ..
+                }) => {
                     if !recording_hotkey {
-                        custom_hex_input.on_char(ch, mods);
+                        if focus_search {
+                            let prev = search_input.text.clone();
+                            search_input.on_char(ch, mods);
+                            if search_input.text != prev {
+                                *scroll_y = 0.0;
+                                *target_scroll_y = 0.0;
+                            }
+                        } else {
+                            custom_hex_input.on_char(ch, mods);
+                        }
                     }
                 }
                 Some(ActiveModal::Confirm { .. }) => {}
@@ -9864,6 +10078,17 @@ fn build_changed_git_entry(
         ext,
         tag: None,
         cloud_state: crate::fs::CloudSyncState::None,
+    }
+}
+
+fn preset_to_view_mode(preset: theme::DefaultViewPreset) -> ViewMode {
+    match preset {
+        theme::DefaultViewPreset::List => ViewMode::List,
+        theme::DefaultViewPreset::Details => ViewMode::Details,
+        theme::DefaultViewPreset::MediumIcons => ViewMode::MediumIcons,
+        theme::DefaultViewPreset::LargeIcons => ViewMode::LargeIcons,
+        theme::DefaultViewPreset::Tiles => ViewMode::Tiles,
+        theme::DefaultViewPreset::Columns => ViewMode::Columns,
     }
 }
 

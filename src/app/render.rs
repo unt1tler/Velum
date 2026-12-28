@@ -6955,225 +6955,694 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             );
         }
         ActiveModal::Settings {
+            category,
+            search_input,
             custom_hex_input,
+            focus_search,
             scroll_y,
             target_scroll_y,
             max_scroll,
             recording_hotkey,
         } => {
+            use crate::app::state::SettingsCategory;
             use crate::theme::{IconSizePreset, IconStyle, RowDensity, SelectionAccent};
-            let mw = 656.0f32.min(win.w - 32.0);
-            let mh = 516.0f32.min(win.h - 32.0);
-            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Settings", None, pal);
-            let (_, _, inp_bg, _, inp_focus) = modal_card_colors(pal);
-            gfx.draw_line(mr.x + 16.0, mr.y + 46.0, mr.x + mr.w - 16.0, mr.y + 46.0, pal.border_subtle, 1.0);
 
-            let body_r = Rect::new(mr.x, mr.y + 48.0, mr.w, (mh - 102.0).max(80.0));
-            let content_h = 508.0_f32;
+            let mw = 880.0f32.min(win.w - 32.0);
+            let mh = 600.0f32.min(win.h - 32.0);
+            let mr = Rect::new(
+                ((win.w - mw) * 0.5).round(),
+                ((win.h - mh) * 0.5).round(),
+                mw,
+                mh,
+            );
+
+            gfx.fill_rect(win, Color::rgba(0, 0, 0, 0.54));
+            let (card_bg, card_border, inp_bg, _, inp_focus) = modal_card_colors(pal);
+            let side_bg = if pal.is_dark {
+                Color::rgb(0x1B, 0x1C, 0x20)
+            } else {
+                pal.bg_sidebar
+            };
+            let row_card_bg = if pal.is_dark {
+                Color::rgb(0x27, 0x29, 0x2E)
+            } else {
+                pal.bg_main
+            };
+            let switch_off = if pal.is_dark {
+                Color::rgb(0x42, 0x45, 0x4D)
+            } else {
+                Color::rgb(0xC6, 0xCA, 0xD2)
+            };
+
+            let sh = Rect::new(mr.x - 1.0, mr.y + 4.0, mr.w + 2.0, mr.h + 4.0);
+            gfx.fill_rounded_rect(sh, 13.0, Color::rgba(0, 0, 0, 0.28));
+            gfx.fill_rounded_rect(mr, 12.0, card_bg);
+            push_hit(app, mr, HitAction::Noop, CursorKind::Arrow, None);
+
+            let side_w = (mw * 0.26).clamp(192.0, 228.0);
+            let side_r = Rect::new(mr.x, mr.y, side_w, mh);
+            gfx.push_clip(side_r);
+            gfx.fill_rounded_rect(mr, 12.0, side_bg);
+            gfx.pop_clip();
+            gfx.draw_line(mr.x + side_w, mr.y + 1.0, mr.x + side_w, mr.y + mh - 1.0, pal.border_subtle, 1.0);
+
+            let search_r = Rect::new(mr.x + 12.0, mr.y + 14.0, side_w - 24.0, 32.0);
+            let s_hov = modal_hovered(app, search_r);
+            gfx.fill_rounded_rect(search_r, 7.0, inp_bg);
+            gfx.stroke_rounded_rect(
+                search_r,
+                7.0,
+                if *focus_search { inp_focus } else if s_hov { pal.border_focus } else { pal.border_subtle },
+                1.0,
+            );
+            gfx.draw_text(
+                theme::icons::SEARCH,
+                Rect::new(search_r.x + 6.0, search_r.y, 20.0, search_r.h),
+                FontKey::Icon12,
+                pal.text_muted,
+                TextAlign::Center,
+            );
+            let has_sq = !search_input.text.is_empty();
+            let s_inp_r = Rect::new(
+                search_r.x + 28.0,
+                search_r.y,
+                (search_r.w - if has_sq { 54.0 } else { 36.0 }).max(40.0),
+                search_r.h,
+            );
+            search_input.draw(gfx, s_inp_r, FontKey::Ui12, pal);
+            push_hit(app, search_r, HitAction::SettingsFocusSearch, CursorKind::Text, None);
+            if has_sq {
+                let clr_r = Rect::new(search_r.x + search_r.w - 24.0, search_r.y + 4.0, 20.0, 24.0);
+                let clr_hov = modal_hovered(app, clr_r);
+                gfx.draw_text(
+                    theme::icons::CLOSE,
+                    clr_r,
+                    FontKey::Icon10,
+                    if clr_hov { pal.text_primary } else { pal.text_muted },
+                    TextAlign::Center,
+                );
+                push_hit(app, clr_r, HitAction::SettingsClearSearch, CursorKind::Pointer, Some("Clear"));
+            }
+
+            let nav_groups: &[(&str, &[(SettingsCategory, &str)])] = &[
+                ("Interface", &[(SettingsCategory::Appearance, theme::icons::SUN)]),
+                (
+                    "Workspace",
+                    &[
+                        (SettingsCategory::FilesBrowsing, theme::icons::FOLDER),
+                        (SettingsCategory::LayoutNavigation, theme::icons::SPLIT),
+                    ],
+                ),
+                ("System", &[(SettingsCategory::SpotlightSystem, theme::icons::GEAR)]),
+                ("Reference", &[(SettingsCategory::ShortcutsAbout, theme::icons::INFO)]),
+            ];
+            let mut ny = mr.y + 58.0;
+            let query = search_input.text.trim().to_ascii_lowercase();
+            let searching = !query.is_empty();
+            for (grp_lbl, items) in nav_groups {
+                gfx.draw_text(
+                    grp_lbl,
+                    Rect::new(mr.x + 18.0, ny, side_w - 32.0, 18.0),
+                    FontKey::Ui11,
+                    pal.text_dim,
+                    TextAlign::Left,
+                );
+                ny += 21.0;
+                for &(cat, icon) in *items {
+                    let row_r = Rect::new(mr.x + 10.0, ny, side_w - 20.0, 32.0);
+                    let active = !searching && *category == cat;
+                    let hov = modal_hovered(app, row_r);
+                    let press = modal_pressed(app, row_r);
+                    if active {
+                        gfx.fill_rounded_rect(row_r, 6.5, pal.bg_selected);
+                    } else if press {
+                        gfx.fill_rounded_rect(row_r, 6.5, pal.bg_pressed);
+                    } else if hov {
+                        gfx.fill_rounded_rect(row_r, 6.5, pal.bg_hover);
+                    }
+                    gfx.draw_text(
+                        icon,
+                        Rect::new(row_r.x + 8.0, row_r.y, 18.0, row_r.h),
+                        FontKey::Icon12,
+                        if active || hov { pal.text_primary } else { pal.text_muted },
+                        TextAlign::Center,
+                    );
+                    gfx.draw_text(
+                        cat.label(),
+                        Rect::new(row_r.x + 32.0, row_r.y, row_r.w - 40.0, row_r.h),
+                        FontKey::Ui125,
+                        if active || hov { pal.text_primary } else { pal.text_body },
+                        TextAlign::Left,
+                    );
+                    push_hit(app, row_r, HitAction::SettingsSelectCategory(cat), CursorKind::Pointer, None);
+                    ny += 35.0;
+                }
+                ny += 8.0;
+            }
+
+            let reset_r = Rect::new(mr.x + 10.0, mr.y + mh - 42.0, side_w - 20.0, 32.0);
+            let rs_hov = modal_hovered(app, reset_r);
+            let rs_press = modal_pressed(app, reset_r);
+            if let Some(bg) = interactive_bg(rs_hov, rs_press, false, false, pal) {
+                gfx.fill_rounded_rect(reset_r, 6.5, bg);
+            }
+            gfx.draw_text(
+                theme::icons::REFRESH,
+                Rect::new(reset_r.x + 8.0, reset_r.y, 18.0, reset_r.h),
+                FontKey::Icon12,
+                if rs_hov { pal.text_primary } else { pal.text_muted },
+                TextAlign::Center,
+            );
+            gfx.draw_text(
+                "Reset to Defaults",
+                Rect::new(reset_r.x + 32.0, reset_r.y, reset_r.w - 40.0, reset_r.h),
+                FontKey::Ui12,
+                if rs_hov { pal.text_primary } else { pal.text_secondary },
+                TextAlign::Left,
+            );
+            push_hit(app, reset_r, HitAction::SettingsResetDefaults, CursorKind::Pointer, None);
+
+            let content_x = mr.x + side_w;
+            let content_w = mw - side_w;
+            let hdr_r = Rect::new(content_x, mr.y, content_w, 58.0);
+            let hdr_title = if searching { "Search Results" } else { category.label() };
+            let hdr_sub = if searching {
+                "Matching settings across all categories"
+            } else {
+                category.subtitle()
+            };
+            gfx.draw_text(
+                hdr_title,
+                Rect::new(hdr_r.x + 24.0, hdr_r.y + 11.0, hdr_r.w - 64.0, 20.0),
+                FontKey::Ui14Semi,
+                pal.text_primary,
+                TextAlign::Left,
+            );
+            gfx.draw_text(
+                hdr_sub,
+                Rect::new(hdr_r.x + 24.0, hdr_r.y + 33.0, hdr_r.w - 64.0, 16.0),
+                FontKey::Ui11,
+                pal.text_muted,
+                TextAlign::Left,
+            );
+
+            let close_r = Rect::new(mr.x + mr.w - 40.0, mr.y + 14.0, 28.0, 28.0);
+            let cl_hov = modal_hovered(app, close_r);
+            let cl_press = modal_pressed(app, close_r);
+            if let Some(bg) = interactive_bg(cl_hov, cl_press, false, false, pal) {
+                gfx.fill_rounded_rect(close_r, 6.0, bg);
+            }
+            gfx.draw_text(
+                theme::icons::CLOSE,
+                close_r,
+                FontKey::Icon12,
+                if cl_hov { pal.text_primary } else { pal.text_muted },
+                TextAlign::Center,
+            );
+            push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, Some("Close"));
+            gfx.draw_line(content_x + 1.0, mr.y + 58.0, mr.x + mr.w - 1.0, mr.y + 58.0, pal.border_subtle, 1.0);
+
+            let body_r = Rect::new(content_x + 1.0, mr.y + 59.0, content_w - 2.0, (mh - 60.0).max(80.0));
+            let sy_off = *scroll_y;
+            let px = body_r.x + 24.0;
+            let pw = (body_r.w - 48.0).max(260.0);
+            let mut cy = body_r.y + 16.0 - sy_off;
+
+            let matches_q = |title: &str, desc: &str, kw: &str| -> bool {
+                if !searching {
+                    return true;
+                }
+                title.to_ascii_lowercase().contains(&query)
+                    || desc.to_ascii_lowercase().contains(&query)
+                    || kw.to_ascii_lowercase().contains(&query)
+            };
+
+            let draw_switch = |gfx: &Renderer, sw_r: Rect, on: bool, hov: bool| {
+                let track = if on {
+                    theme::ACCENT_GREEN
+                } else if hov {
+                    pal.border_focus
+                } else {
+                    switch_off
+                };
+                gfx.fill_rounded_rect(sw_r, sw_r.h * 0.5, track);
+                let pad = 3.0;
+                let knob_d = sw_r.h - pad * 2.0;
+                let kx = if on { sw_r.x + sw_r.w - pad - knob_d } else { sw_r.x + pad };
+                gfx.fill_rounded_rect(
+                    Rect::new(kx, sw_r.y + pad, knob_d, knob_d),
+                    knob_d * 0.5,
+                    Color::rgb(255, 255, 255),
+                );
+            };
+
+            let draw_section_hdr = |gfx: &Renderer, title: &str, y: &mut f32| {
+                gfx.draw_text(
+                    title,
+                    Rect::new(px + 2.0, *y, pw, 18.0),
+                    FontKey::Ui12,
+                    pal.text_secondary,
+                    TextAlign::Left,
+                );
+                *y += 24.0;
+            };
+
+            let row_h = 56.0_f32;
+            let push_clipped = |app: &mut VelumApp, r: Rect, act: HitAction, cur: CursorKind, tip: Option<&'static str>| {
+                let y0 = r.y.max(body_r.y);
+                let y1 = (r.y + r.h).min(body_r.y + body_r.h);
+                if y1 > y0 {
+                    push_hit(app, Rect::new(r.x, y0, r.w, y1 - y0), act, cur, tip);
+                }
+            };
+
+            enum RowControl<'a> {
+                Switch(bool, HitAction),
+                Cycle(&'a str, HitAction),
+                Button(&'a str, HitAction),
+                Hotkey,
+                Shortcut(&'a str),
+                TextValue(&'a str),
+                Segmented(Vec<(&'a str, bool, HitAction)>),
+            }
+
+            let draw_card_rows = |app: &mut VelumApp, y: &mut f32, rows: Vec<(&str, &str, RowControl<'_>)>| {
+                if rows.is_empty() {
+                    return;
+                }
+                let card_h = rows.len() as f32 * row_h;
+                let card_r = Rect::new(px, *y, pw, card_h);
+                gfx.fill_rounded_rect(card_r, 8.0, row_card_bg);
+                gfx.stroke_rounded_rect(card_r, 8.0, pal.border_subtle, 1.0);
+                for (i, (title, desc, ctrl)) in rows.into_iter().enumerate() {
+                    let ry = *y + i as f32 * row_h;
+                    let rr = Rect::new(px, ry, pw, row_h);
+                    if i > 0 {
+                        gfx.draw_line(px + 14.0, ry, px + pw - 14.0, ry, pal.border_subtle, 1.0);
+                    }
+                    let clickable_row = matches!(ctrl, RowControl::Switch(..) | RowControl::Cycle(..));
+                    let hov = modal_hovered(app, rr);
+                    let press = modal_pressed(app, rr);
+                    if clickable_row && (hov || press) {
+                        let bg = if press { pal.bg_pressed } else { pal.bg_hover };
+                        gfx.fill_rounded_rect(rr.inset(2.0, 2.0), 6.0, bg);
+                    }
+                    let ctrl_reserve = match &ctrl {
+                        RowControl::Segmented(opts) => (opts.len() as f32 * 82.0).clamp(164.0, 260.0),
+                        RowControl::Cycle(..) => 172.0,
+                        RowControl::Hotkey => 140.0,
+                        RowControl::Shortcut(_) | RowControl::TextValue(_) => 150.0,
+                        RowControl::Button(..) => 96.0,
+                        RowControl::Switch(..) => 56.0,
+                    };
+                    let text_w = (pw - 32.0 - ctrl_reserve - 12.0).max(140.0);
+                    gfx.draw_text(
+                        title,
+                        Rect::new(px + 16.0, ry + 10.0, text_w, 18.0),
+                        FontKey::Ui125,
+                        pal.text_primary,
+                        TextAlign::Left,
+                    );
+                    gfx.draw_text(
+                        desc,
+                        Rect::new(px + 16.0, ry + 30.0, text_w, 16.0),
+                        FontKey::Ui11,
+                        pal.text_muted,
+                        TextAlign::Left,
+                    );
+
+                    match ctrl {
+                        RowControl::Switch(on, act) => {
+                            let sw_r = Rect::new(px + pw - 16.0 - 38.0, ry + (row_h - 20.0) * 0.5, 38.0, 20.0);
+                            draw_switch(gfx, sw_r, on, hov);
+                            push_clipped(app, rr, act, CursorKind::Pointer, None);
+                        }
+                        RowControl::Cycle(val, act) => {
+                            let pill_w = (gfx.measure_text(val, FontKey::Ui12) + 34.0).clamp(108.0, 176.0);
+                            let pill_r = Rect::new(px + pw - 16.0 - pill_w, ry + (row_h - 28.0) * 0.5, pill_w, 28.0);
+                            gfx.fill_rounded_rect(pill_r, 6.0, inp_bg);
+                            gfx.stroke_rounded_rect(
+                                pill_r,
+                                6.0,
+                                if hov { pal.border_focus } else { pal.border_subtle },
+                                1.0,
+                            );
+                            gfx.draw_text(
+                                val,
+                                Rect::new(pill_r.x + 10.0, pill_r.y, pill_r.w - 28.0, pill_r.h),
+                                FontKey::Ui12,
+                                pal.text_primary,
+                                TextAlign::Left,
+                            );
+                            gfx.draw_text(
+                                theme::icons::CHEVRON_DOWN,
+                                Rect::new(pill_r.x + pill_r.w - 20.0, pill_r.y, 14.0, pill_r.h),
+                                FontKey::Icon10,
+                                pal.text_muted,
+                                TextAlign::Center,
+                            );
+                            push_clipped(app, rr, act, CursorKind::Pointer, None);
+                        }
+                        RowControl::Button(lbl, act) => {
+                            let bw = (gfx.measure_text(lbl, FontKey::Ui12) + 26.0).max(74.0);
+                            let br = Rect::new(px + pw - 16.0 - bw, ry + (row_h - 28.0) * 0.5, bw, 28.0);
+                            draw_ui_button(app, gfx, br, lbl, UiBtnVariant::Secondary, true, pal);
+                            push_clipped(app, br, act, CursorKind::Pointer, None);
+                        }
+                        RowControl::Hotkey => {
+                            let hk_pill = Rect::new(px + pw - 16.0 - 132.0, ry + (row_h - 26.0) * 0.5, 132.0, 26.0);
+                            let hk_y0 = hk_pill.y.max(body_r.y);
+                            let hk_y1 = (hk_pill.y + hk_pill.h).min(body_r.y + body_r.h);
+                            draw_hotkey_recorder_pill(
+                                app,
+                                gfx,
+                                hk_pill,
+                                &app.settings.spotlight_hotkey.clone(),
+                                *recording_hotkey,
+                                Some((hk_y0, hk_y1)),
+                                pal,
+                            );
+                        }
+                        RowControl::Shortcut(keys) => {
+                            let kw = (gfx.measure_text(keys, FontKey::Mono11) + 18.0).max(48.0);
+                            let kr = Rect::new(px + pw - 16.0 - kw, ry + (row_h - 24.0) * 0.5, kw, 24.0);
+                            gfx.fill_rounded_rect(kr, 5.0, inp_bg);
+                            gfx.stroke_rounded_rect(kr, 5.0, pal.border_subtle, 1.0);
+                            gfx.draw_text(keys, kr, FontKey::Mono11, pal.text_primary, TextAlign::Center);
+                        }
+                        RowControl::TextValue(val) => {
+                            gfx.draw_text(
+                                val,
+                                Rect::new(px + pw - 16.0 - 140.0, ry, 140.0, row_h),
+                                FontKey::Ui12,
+                                pal.text_secondary,
+                                TextAlign::Right,
+                            );
+                        }
+                        RowControl::Segmented(opts) => {
+                            let seg_total = (opts.len() as f32 * 80.0).clamp(160.0, 256.0);
+                            let seg_bg = Rect::new(px + pw - 16.0 - seg_total, ry + (row_h - 28.0) * 0.5, seg_total, 28.0);
+                            gfx.fill_rounded_rect(seg_bg, 6.0, inp_bg);
+                            gfx.stroke_rounded_rect(seg_bg, 6.0, pal.border_subtle, 1.0);
+                            let sw = seg_total / opts.len() as f32;
+                            for (si, (olbl, active, act)) in opts.into_iter().enumerate() {
+                                let sr = Rect::new(seg_bg.x + si as f32 * sw + 2.0, seg_bg.y + 2.0, sw - 4.0, 24.0);
+                                let s_hov = modal_hovered(app, sr);
+                                let s_press = modal_pressed(app, sr);
+                                if active {
+                                    gfx.fill_rounded_rect(sr, 4.5, pal.bg_selected);
+                                    gfx.stroke_rounded_rect(sr, 4.5, pal.border_selected, 1.0);
+                                } else if s_press {
+                                    gfx.fill_rounded_rect(sr, 4.5, pal.bg_pressed);
+                                } else if s_hov {
+                                    gfx.fill_rounded_rect(sr, 4.5, pal.bg_hover);
+                                }
+                                gfx.draw_text(
+                                    olbl,
+                                    sr,
+                                    FontKey::Ui115,
+                                    if active || s_press { pal.text_primary } else { pal.text_muted },
+                                    TextAlign::Center,
+                                );
+                                push_clipped(app, sr, act, CursorKind::Pointer, None);
+                            }
+                        }
+                    }
+                }
+                *y += card_h + 16.0;
+            };
+
+            gfx.push_clip(body_r);
+
+            let show_app = searching || *category == SettingsCategory::Appearance;
+            let show_files = searching || *category == SettingsCategory::FilesBrowsing;
+            let show_layout = searching || *category == SettingsCategory::LayoutNavigation;
+            let show_sys = searching || *category == SettingsCategory::SpotlightSystem;
+            let show_about = searching || *category == SettingsCategory::ShortcutsAbout;
+            let mut rendered_any = false;
+
+            if show_app {
+                if matches_q("Color theme", "Switch between dark and light Windows Mica appearance", "dark light mica theme") {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Theme", &mut cy);
+                    draw_card_rows(
+                        app,
+                        &mut cy,
+                        vec![(
+                            "Window theme",
+                            "Switch between dark and light Windows Mica surfaces",
+                            RowControl::Segmented(vec![
+                                ("Dark Mica", pal.is_dark, HitAction::SettingsToggleTheme),
+                                ("Light Mica", !pal.is_dark, HitAction::SettingsToggleTheme),
+                            ]),
+                        )],
+                    );
+                }
+
+                if matches_q("Selection highlight", "Accent color for selected items, active tabs, and focus borders", "accent hex color highlight") {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Selection Highlight", &mut cy);
+                    let card_r = Rect::new(px, cy, pw, 98.0);
+                    gfx.fill_rounded_rect(card_r, 8.0, row_card_bg);
+                    gfx.stroke_rounded_rect(card_r, 8.0, pal.border_subtle, 1.0);
+                    gfx.draw_text(
+                        "Accent color & custom hex",
+                        Rect::new(px + 16.0, cy + 10.0, pw - 160.0, 18.0),
+                        FontKey::Ui125,
+                        pal.text_primary,
+                        TextAlign::Left,
+                    );
+                    let prev_r = Rect::new(px + pw - 16.0 - 124.0, cy + 10.0, 124.0, 24.0);
+                    gfx.fill_rounded_rect(prev_r, 5.5, pal.bg_selected);
+                    gfx.stroke_rounded_rect(prev_r, 5.5, pal.border_selected, 1.0);
+                    gfx.draw_text("Selected preview", prev_r, FontKey::Ui11, pal.text_primary, TextAlign::Center);
+
+                    let mut sx = px + 16.0;
+                    let sw_y = cy + 48.0;
+                    for (label, accent) in SelectionAccent::PRESETS {
+                        let sw_r = Rect::new(sx, sw_y, 24.0, 24.0);
+                        let active = app.settings.selection_accent == accent;
+                        let hov = modal_hovered(app, sw_r);
+                        let col = accent.swatch_color(pal.is_dark);
+                        gfx.fill_rounded_rect(sw_r, 12.0, col);
+                        if active {
+                            gfx.stroke_rounded_rect(sw_r.inset(-2.5, -2.5), 14.5, pal.text_primary, 1.6);
+                        } else if hov {
+                            gfx.stroke_rounded_rect(sw_r.inset(-1.5, -1.5), 13.5, pal.border_focus, 1.0);
+                        } else {
+                            gfx.stroke_rounded_rect(sw_r, 12.0, pal.border_subtle, 1.0);
+                        }
+                        push_clipped(app, sw_r, HitAction::SettingsSelectAccent(accent), CursorKind::Pointer, Some(label));
+                        sx += 34.0;
+                    }
+
+                    let hex_box = Rect::new(px + pw - 16.0 - 156.0, cy + 46.0, 92.0, 28.0);
+                    gfx.fill_rounded_rect(hex_box, 6.0, inp_bg);
+                    gfx.stroke_rounded_rect(hex_box, 6.0, if !*focus_search { inp_focus } else { pal.border_subtle }, 1.0);
+                    custom_hex_input.draw(gfx, hex_box.inset(8.0, 0.0), FontKey::Mono115, pal);
+                    push_clipped(app, hex_box, HitAction::SettingsFocusHex, CursorKind::Text, None);
+
+                    let apply_r = Rect::new(px + pw - 16.0 - 58.0, cy + 46.0, 58.0, 28.0);
+                    draw_ui_button(app, gfx, apply_r, "Apply", UiBtnVariant::Secondary, true, pal);
+                    push_clipped(app, apply_r, HitAction::SettingsApplyCustomHex, CursorKind::Pointer, None);
+                    cy += 98.0 + 16.0;
+                }
+
+                let mut icon_rows = Vec::new();
+                if matches_q("Icon style", "Choose full Windows shell icons or clean minimal outlines", "icon style windows minimal") {
+                    icon_rows.push((
+                        "Icon style",
+                        "Use rich Windows shell icons or minimal vector glyphs",
+                        RowControl::Segmented(vec![
+                            ("Windows 11", app.settings.icon_style == IconStyle::Windows, HitAction::SettingsSetIconStyle(IconStyle::Windows)),
+                            ("Minimal", app.settings.icon_style == IconStyle::Minimal, HitAction::SettingsSetIconStyle(IconStyle::Minimal)),
+                        ]),
+                    ));
+                }
+                if matches_q("Icon size", "Adjust file and folder icon scale in list and grid views", "icon size compact large") {
+                    icon_rows.push((
+                        "Icon size",
+                        "Scale file and folder icon dimensions across views",
+                        RowControl::Segmented(vec![
+                            ("Compact", app.settings.icon_size == IconSizePreset::Compact, HitAction::SettingsSetIconSize(IconSizePreset::Compact)),
+                            ("Default", app.settings.icon_size == IconSizePreset::Default, HitAction::SettingsSetIconSize(IconSizePreset::Default)),
+                            ("Large", app.settings.icon_size == IconSizePreset::Large, HitAction::SettingsSetIconSize(IconSizePreset::Large)),
+                        ]),
+                    ));
+                }
+                if matches_q("Row density", "Control vertical spacing between rows in list and details view", "row density spacing compact relaxed") {
+                    icon_rows.push((
+                        "Row density",
+                        "Adjust vertical padding between rows in file lists",
+                        RowControl::Segmented(vec![
+                            ("Compact", app.settings.row_density == RowDensity::Compact, HitAction::SettingsSetRowDensity(RowDensity::Compact)),
+                            ("Default", app.settings.row_density == RowDensity::Default, HitAction::SettingsSetRowDensity(RowDensity::Default)),
+                            ("Relaxed", app.settings.row_density == RowDensity::Relaxed, HitAction::SettingsSetRowDensity(RowDensity::Relaxed)),
+                        ]),
+                    ));
+                }
+                if !icon_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Iconography & Density", &mut cy);
+                    draw_card_rows(app, &mut cy, icon_rows);
+                }
+            }
+
+            if show_files {
+                let mut vis_rows = Vec::new();
+                if matches_q("Image & video thumbnails", "Render live thumbnails for images, videos, and PDFs", "thumbnails preview") {
+                    vis_rows.push(("Image & video thumbnails", "Render live previews for images, videos, and PDFs", RowControl::Switch(app.settings.show_thumbnails, HitAction::SettingsToggleThumbnails)));
+                }
+                if matches_q("Show hidden items", "Display hidden and system files in folder listings", "hidden dotfiles") {
+                    vis_rows.push(("Show hidden items", "Include hidden files and folders in directory views", RowControl::Switch(app.show_hidden, HitAction::SettingsToggleHidden)));
+                }
+                if matches_q("File name extensions", "Show file extensions such as .txt, .rs, or .zip", "extensions suffix") {
+                    vis_rows.push(("File name extensions", "Always display file extensions alongside item names", RowControl::Switch(app.show_extensions, HitAction::MenuToggleExtensions)));
+                }
+                if matches_q("Show file sizes", "Display file size values in list, tiles, and content views", "file sizes bytes") {
+                    vis_rows.push(("Show file sizes", "Display item size columns and metadata labels", RowControl::Switch(app.show_file_sizes, HitAction::SettingsToggleFileSizes)));
+                }
+                if matches_q("Compute folder sizes", "Calculate total size of subdirectories asynchronously", "folder sizes directory") {
+                    vis_rows.push(("Compute folder sizes", "Calculate folder sizes in the background when browsing", RowControl::Switch(app.show_folder_sizes, HitAction::SettingsToggleFolderSizes)));
+                }
+                if matches_q("Color Tags column & sidebar", "Show file color tags column and tag filters in sidebar", "color tags labels") {
+                    vis_rows.push(("Color Tags column & sidebar", "Enable color tag badges and sidebar tag filters", RowControl::Switch(app.show_tags, HitAction::SettingsToggleTags)));
+                }
+                if !vis_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Visibility & Metadata", &mut cy);
+                    draw_card_rows(app, &mut cy, vis_rows);
+                }
+
+                let mut beh_rows = Vec::new();
+                if matches_q("Single-click to open items", "Open files and folders with a single click instead of double-click", "single click open") {
+                    beh_rows.push(("Single-click to open items", "Open files and folders with one click (Ctrl/Shift still selects)", RowControl::Switch(app.settings.single_click_open, HitAction::SettingsToggleSingleClickOpen)));
+                }
+                if matches_q("Confirm permanent delete", "Show a confirmation dialog before permanently deleting items", "confirm delete shift permanent") {
+                    beh_rows.push(("Confirm permanent delete", "Ask before permanently deleting items with Shift+Del", RowControl::Switch(app.settings.confirm_permanent_delete, HitAction::SettingsToggleConfirmPermDelete)));
+                }
+                if !beh_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Interaction & Safety", &mut cy);
+                    draw_card_rows(app, &mut cy, beh_rows);
+                }
+            }
+
+            if show_layout {
+                let mut lay_rows = Vec::new();
+                if matches_q("Startup destination", "Choose which folder or view Velum opens on launch", "startup home last downloads desktop documents") {
+                    lay_rows.push(("Startup destination", "Folder or view opened when launching Velum", RowControl::Cycle(app.settings.startup_page.label(), HitAction::SettingsCycleStartupPage)));
+                }
+                if matches_q("Default view layout", "Default layout mode for new tabs and windows", "default view list details grid tiles columns") {
+                    lay_rows.push(("Default view layout", "Initial view style applied to new tabs and panes", RowControl::Cycle(app.settings.default_view_mode.label(), HitAction::SettingsCycleDefaultView)));
+                }
+                if matches_q("Open new tabs in dual pane", "Automatically split new tabs into a side-by-side dual pane", "dual pane split tabs") {
+                    lay_rows.push(("Open new tabs in dual pane", "Start new tabs with dual-pane split view enabled", RowControl::Switch(app.settings.open_tabs_in_dual_pane, HitAction::SettingsToggleOpenTabsDualPane)));
+                }
+                if matches_q("Drive storage in sidebar", "Display free/used disk space bars under drives in the sidebar", "sidebar drive storage bar") {
+                    lay_rows.push(("Drive storage in sidebar", "Show capacity bars beneath drives in the left sidebar", RowControl::Switch(app.settings.show_sidebar_drive_storage, HitAction::SettingsToggleSidebarDriveStorage)));
+                }
+                if matches_q("'Open in new pane' menu", "Include 'Open in new pane' inside folder context menus", "context menu open in new pane") {
+                    lay_rows.push(("'Open in new pane' menu", "Show split-pane open option in folder context menus", RowControl::Switch(app.settings.ctx_open_in_new_pane, HitAction::SettingsToggleCtxOpenInNewPane)));
+                }
+                if !lay_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Startup & Workspace", &mut cy);
+                    draw_card_rows(app, &mut cy, lay_rows);
+                }
+            }
+
+            if show_sys {
+                let mut sp_rows = Vec::new();
+                if matches_q("Global Spotlight Launcher", "Instant system-wide search, calculator, and command launcher", "spotlight launcher search") {
+                    sp_rows.push(("Global Spotlight Launcher", "Background launcher for apps, files, math, and commands", RowControl::Switch(app.settings.spotlight_enabled, HitAction::SettingsToggleSpotlight)));
+                }
+                if matches_q("Start Spotlight on login", "Launch background Spotlight service automatically with Windows", "spotlight autostart login startup") {
+                    sp_rows.push(("Start Spotlight on login", "Run Spotlight daemon automatically when Windows starts", RowControl::Switch(app.settings.spotlight_autostart, HitAction::SettingsToggleSpotlightAutostart)));
+                }
+                if matches_q("Spotlight shortcut", "Global keyboard shortcut used to summon Spotlight anywhere", "hotkey keybind shortcut alt+space") {
+                    sp_rows.push(("Spotlight shortcut", "Click the keybind pill and press your desired shortcut", RowControl::Hotkey));
+                }
+                if !sp_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Global Spotlight", &mut cy);
+                    draw_card_rows(app, &mut cy, sp_rows);
+                }
+
+                let mut win_rows = Vec::new();
+                if matches_q("Replace Win+E Explorer shortcut", "Open Velum instead of Windows Explorer when pressing Win+E", "win+e explorer replace default") {
+                    win_rows.push(("Replace Win+E Explorer shortcut", "Launch Velum whenever you press Win+E", RowControl::Switch(app.settings.replace_win_e, HitAction::SettingsToggleReplaceWinE)));
+                }
+                if matches_q("Open settings.ini", "Edit raw Velum configuration file directly", "settings.ini config file") {
+                    win_rows.push(("Configuration file", "Open Velum's settings.ini in your default editor", RowControl::Button("Open file", HitAction::SettingsOpenIni)));
+                }
+                if matches_q("Reset pinned folders", "Restore default Quick Access and Sidebar pins", "reset pins quick access sidebar") {
+                    win_rows.push(("Reset Quick Access & Sidebar", "Restore all default pinned folders and sidebar groups", RowControl::Button("Reset pins", HitAction::SettingsResetPins)));
+                }
+                if !win_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Windows Integration & Data", &mut cy);
+                    draw_card_rows(app, &mut cy, win_rows);
+                }
+            }
+
+            if show_about {
+                let mut sc_rows = Vec::new();
+                let shortcuts = [
+                    ("Command Palette", "Open quick actions and commands", "Ctrl+K"),
+                    ("Focus Search", "Search files in the current scope", "Ctrl+F"),
+                    ("Focus Address Bar", "Edit or paste a folder path", "Ctrl+L"),
+                    ("New Tab / Close Tab", "Create or close the active browser tab", "Ctrl+T / W"),
+                    ("Split Dual Pane", "Toggle side-by-side dual pane view", "Ctrl+Shift+S"),
+                    ("Quick Preview", "Toggle file & code preview pane", "Alt+P"),
+                    ("Git Repository Tree", "Inspect commit graph and working diffs", "Ctrl+Shift+G"),
+                    ("Rename / Batch Rename", "Rename one item or batch rename selection", "F2"),
+                ];
+                for (t, d, k) in shortcuts {
+                    if matches_q(t, d, k) {
+                        sc_rows.push((t, d, RowControl::Shortcut(k)));
+                    }
+                }
+                if !sc_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Keyboard Shortcuts", &mut cy);
+                    draw_card_rows(app, &mut cy, sc_rows);
+                }
+
+                if matches_q("Velum File Manager", "Native Rust + Direct2D file manager", "about version build") {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "About", &mut cy);
+                    draw_card_rows(
+                        app,
+                        &mut cy,
+                        vec![(
+                            "Velum File Manager",
+                            "Native Rust + Direct2D Windows explorer & launcher",
+                            RowControl::TextValue(concat!("v", env!("CARGO_PKG_VERSION"))),
+                        )],
+                    );
+                }
+            }
+
+            if searching && !rendered_any {
+                gfx.draw_text(
+                    "No matching settings",
+                    Rect::new(px, body_r.y + 40.0, pw, 24.0),
+                    FontKey::Ui13,
+                    pal.text_muted,
+                    TextAlign::Center,
+                );
+            }
+
+            let content_h = (cy + sy_off - (body_r.y + 16.0) + 12.0).max(0.0);
             let sc_max = (content_h - body_r.h).max(0.0);
             *max_scroll = sc_max;
             *scroll_y = (*scroll_y).clamp(0.0, sc_max);
             *target_scroll_y = (*target_scroll_y).clamp(0.0, sc_max);
-            let sy_off = *scroll_y;
 
-            gfx.push_clip(body_r);
-            let base_y = body_r.y + 10.0 - sy_off;
-            let col_gap = 24.0;
-            let left_w = ((mw - 40.0 - col_gap) * 0.51).max(240.0);
-            let right_w = (mw - 40.0 - col_gap - left_w).max(220.0);
-            let lx = mr.x + 20.0;
-            let rx_col = lx + left_w + col_gap;
-            gfx.draw_line(rx_col - col_gap * 0.5, base_y, rx_col - col_gap * 0.5, base_y + 392.0, pal.border_subtle, 1.0);
-
-            gfx.draw_text("Selection Highlight", Rect::new(lx, base_y, left_w, 18.0), FontKey::Ui125Semi, pal.text_primary, TextAlign::Left);
-
-            let mut sx = lx;
-            let sw_y = base_y + 26.0;
-            for (label, accent) in SelectionAccent::PRESETS {
-                let sw_r = Rect::new(sx, sw_y, 24.0, 24.0);
-                let active = app.settings.selection_accent == accent;
-                let hov = modal_hovered(app, sw_r);
-                let col = accent.swatch_color(pal.is_dark);
-                gfx.fill_rounded_rect(sw_r, 12.0, col);
-                if active {
-                    gfx.stroke_rounded_rect(sw_r.inset(-2.5, -2.5), 14.5, pal.text_primary, 1.6);
-                } else if hov {
-                    gfx.stroke_rounded_rect(sw_r.inset(-1.5, -1.5), 13.5, pal.border_focus, 1.0);
-                } else {
-                    gfx.stroke_rounded_rect(sw_r, 12.0, pal.border_subtle, 1.0);
-                }
-                if sw_r.y + sw_r.h > body_r.y && sw_r.y < body_r.y + body_r.h {
-                    push_hit(app, sw_r, HitAction::SettingsSelectAccent(accent), CursorKind::Pointer, Some(label));
-                }
-                sx += 34.0;
-            }
-
-            let hex_box = Rect::new(lx, base_y + 62.0, 92.0, 28.0);
-            gfx.fill_rounded_rect(hex_box, 6.0, inp_bg);
-            gfx.stroke_rounded_rect(hex_box, 6.0, inp_focus, 1.0);
-            custom_hex_input.draw(gfx, hex_box.inset(8.0, 0.0), FontKey::Mono115, pal);
-
-            let apply_r = Rect::new(lx + 98.0, base_y + 62.0, 56.0, 28.0);
-            draw_ui_button(app, gfx, apply_r, "Apply", UiBtnVariant::Secondary, true, pal);
-            if apply_r.y + apply_r.h > body_r.y && apply_r.y < body_r.y + body_r.h {
-                push_hit(app, apply_r, HitAction::SettingsApplyCustomHex, CursorKind::Pointer, None);
-            }
-
-            let prev_r = Rect::new(lx + 162.0, base_y + 62.0, left_w - 162.0, 28.0);
-            gfx.fill_rounded_rect(prev_r, 6.0, pal.bg_selected);
-            gfx.stroke_rounded_rect(prev_r, 6.0, pal.border_selected, 1.0);
-            gfx.draw_text("Selected preview", prev_r.inset(8.0, 0.0), FontKey::Ui115, pal.text_primary, TextAlign::Center);
-
-            gfx.draw_line(lx, base_y + 104.0, lx + left_w, base_y + 104.0, pal.border_subtle, 1.0);
-
-            gfx.draw_text("Icons & Layout", Rect::new(lx, base_y + 116.0, left_w, 18.0), FontKey::Ui125Semi, pal.text_primary, TextAlign::Left);
-
-            let mut iy = base_y + 144.0;
-            let seg_row = |app: &mut VelumApp, label: &str, y: f32, opts: &[(&str, bool, HitAction)]| {
-                gfx.draw_text(label, Rect::new(lx, y, 88.0, 28.0), FontKey::Ui12, pal.text_secondary, TextAlign::Left);
-                let ctrl_x = lx + 92.0;
-                let ctrl_w = (left_w - 92.0).max(120.0);
-                let bg = Rect::new(ctrl_x, y, ctrl_w, 28.0);
-                gfx.fill_rounded_rect(bg, 6.0, inp_bg);
-                gfx.stroke_rounded_rect(bg, 6.0, pal.border_subtle, 1.0);
-                let seg_w = ctrl_w / opts.len() as f32;
-                for (i, (olbl, active, act)) in opts.iter().enumerate() {
-                    let sr = Rect::new(ctrl_x + i as f32 * seg_w + 2.0, y + 2.0, seg_w - 4.0, 24.0);
-                    let hov = modal_hovered(app, sr);
-                    let press = modal_pressed(app, sr);
-                    if *active {
-                        gfx.fill_rounded_rect(sr, 4.5, pal.bg_selected);
-                        gfx.stroke_rounded_rect(sr, 4.5, pal.border_selected, 1.0);
-                    } else if press {
-                        gfx.fill_rounded_rect(sr, 4.5, pal.bg_pressed);
-                    } else if hov {
-                        gfx.fill_rounded_rect(sr, 4.5, pal.bg_hover);
-                    }
-                    gfx.draw_text(
-                        olbl,
-                        sr,
-                        FontKey::Ui12,
-                        if *active || press { pal.text_primary } else { pal.text_muted },
-                        TextAlign::Center,
-                    );
-                    if sr.y + sr.h > body_r.y && sr.y < body_r.y + body_r.h {
-                        push_hit(app, sr, act.clone(), CursorKind::Pointer, None);
-                    }
-                }
-            };
-
-            seg_row(
-                app,
-                "Icon Style",
-                iy,
-                &[
-                    ("Windows 11", app.settings.icon_style == IconStyle::Windows, HitAction::SettingsSetIconStyle(IconStyle::Windows)),
-                    ("Minimal", app.settings.icon_style == IconStyle::Minimal, HitAction::SettingsSetIconStyle(IconStyle::Minimal)),
-                ],
-            );
-            iy += 38.0;
-
-            seg_row(
-                app,
-                "Icon Size",
-                iy,
-                &[
-                    ("Compact", app.settings.icon_size == IconSizePreset::Compact, HitAction::SettingsSetIconSize(IconSizePreset::Compact)),
-                    ("Default", app.settings.icon_size == IconSizePreset::Default, HitAction::SettingsSetIconSize(IconSizePreset::Default)),
-                    ("Large", app.settings.icon_size == IconSizePreset::Large, HitAction::SettingsSetIconSize(IconSizePreset::Large)),
-                ],
-            );
-            iy += 38.0;
-
-            seg_row(
-                app,
-                "Row Density",
-                iy,
-                &[
-                    ("Compact", app.settings.row_density == RowDensity::Compact, HitAction::SettingsSetRowDensity(RowDensity::Compact)),
-                    ("Default", app.settings.row_density == RowDensity::Default, HitAction::SettingsSetRowDensity(RowDensity::Default)),
-                    ("Relaxed", app.settings.row_density == RowDensity::Relaxed, HitAction::SettingsSetRowDensity(RowDensity::Relaxed)),
-                ],
-            );
-            iy += 38.0;
-
-            seg_row(
-                app,
-                "Theme",
-                iy,
-                &[
-                    ("Dark Mica", pal.is_dark, HitAction::SettingsToggleTheme),
-                    ("Light Mica", !pal.is_dark, HitAction::SettingsToggleTheme),
-                ],
-            );
-
-            gfx.draw_text("Preferences", Rect::new(rx_col, base_y, right_w, 18.0), FontKey::Ui125Semi, pal.text_primary, TextAlign::Left);
-
-            let toggles = [
-                ("Image & video thumbnails", app.settings.show_thumbnails, HitAction::SettingsToggleThumbnails),
-                ("Show hidden items", app.show_hidden, HitAction::SettingsToggleHidden),
-                ("File name extensions", app.show_extensions, HitAction::MenuToggleExtensions),
-                ("Show file sizes", app.show_file_sizes, HitAction::SettingsToggleFileSizes),
-                ("Compute folder sizes", app.show_folder_sizes, HitAction::SettingsToggleFolderSizes),
-                ("Color Tags column & sidebar", app.show_tags, HitAction::SettingsToggleTags),
-                ("Drive storage in sidebar", app.settings.show_sidebar_drive_storage, HitAction::SettingsToggleSidebarDriveStorage),
-                ("Open new tabs in dual pane", app.settings.open_tabs_in_dual_pane, HitAction::SettingsToggleOpenTabsDualPane),
-                ("'Open in new pane' menu", app.settings.ctx_open_in_new_pane, HitAction::SettingsToggleCtxOpenInNewPane),
-                ("Replace Win+E Explorer shortcut", app.settings.replace_win_e, HitAction::SettingsToggleReplaceWinE),
-                ("Global Spotlight Launcher", app.settings.spotlight_enabled, HitAction::SettingsToggleSpotlight),
-                ("Start Spotlight on login", app.settings.spotlight_autostart, HitAction::SettingsToggleSpotlightAutostart),
-            ];
-            let mut ty = base_y + 26.0;
-            for (label, enabled, action) in toggles {
-                let row_r = Rect::new(rx_col, ty, right_w, 30.0);
-                let r_hov = modal_hovered(app, row_r);
-                let r_press = modal_pressed(app, row_r);
-                if let Some(bg) = interactive_bg(r_hov, r_press, false, false, pal) {
-                    gfx.fill_rounded_rect(row_r, 6.0, bg);
-                }
-                let cb_r = Rect::new(row_r.x + 6.0, row_r.y + 8.0, 14.0, 14.0);
-                draw_ui_checkbox(gfx, cb_r, enabled, r_hov || r_press, pal);
-                gfx.draw_text(
-                    label,
-                    Rect::new(row_r.x + 28.0, row_r.y, row_r.w - 34.0, row_r.h),
-                    FontKey::Ui12,
-                    if r_hov || r_press { pal.text_primary } else { pal.text_body },
-                    TextAlign::Left,
-                );
-                let hy0 = row_r.y.max(body_r.y);
-                let hy1 = (row_r.y + row_r.h).min(body_r.y + body_r.h);
-                if hy1 > hy0 {
-                    push_hit(app, Rect::new(row_r.x, hy0, row_r.w, hy1 - hy0), action, CursorKind::Pointer, None);
-                }
-                ty += 33.0;
-            }
-            let hk_row_r = Rect::new(rx_col, ty, right_w, 30.0);
-            gfx.draw_text(
-                "Spotlight keybind",
-                Rect::new(hk_row_r.x + 6.0, hk_row_r.y, 120.0, hk_row_r.h),
-                FontKey::Ui12,
-                pal.text_secondary,
-                TextAlign::Left,
-            );
-            let hk_label = app.settings.spotlight_hotkey.clone();
-            let hk_pill = Rect::new(hk_row_r.x + hk_row_r.w - 134.0, hk_row_r.y + 3.0, 128.0, 24.0);
-            let hk_hy0 = hk_pill.y.max(body_r.y);
-            let hk_hy1 = (hk_pill.y + hk_pill.h).min(body_r.y + body_r.h);
-            draw_hotkey_recorder_pill(
-                app,
-                gfx,
-                hk_pill,
-                &hk_label,
-                *recording_hotkey,
-                Some((hk_hy0, hk_hy1)),
-                pal,
-            );
             gfx.pop_clip();
-            draw_scrollbar_interactive(app, gfx, body_r, content_h, sy_off, Some(ScrollTarget::SettingsModal), pal);
-
-            let done_r = Rect::new(mr.x + mr.w - 20.0 - 66.0, mr.y + mh - 46.0, 66.0, 28.0);
-            draw_ui_button(app, gfx, done_r, "Done", UiBtnVariant::Primary, true, pal);
-            push_hit(app, done_r, HitAction::ModalClose, CursorKind::Pointer, None);
+            draw_scrollbar_interactive(app, gfx, body_r, content_h, *scroll_y, Some(ScrollTarget::SettingsModal), pal);
+            gfx.stroke_rounded_rect(mr, 12.0, card_border, 1.0);
         }
         ActiveModal::Confirm { title, message, confirm_label, danger, .. } => {
             let mw = 440.0f32.min(win.w - 32.0);

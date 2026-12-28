@@ -360,6 +360,113 @@ impl RowDensity {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupPage {
+    LastLocation,
+    Home,
+    Downloads,
+    Desktop,
+    Documents,
+}
+
+impl StartupPage {
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::LastLocation => "last",
+            Self::Home => "home",
+            Self::Downloads => "downloads",
+            Self::Desktop => "desktop",
+            Self::Documents => "documents",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LastLocation => "Last visited folder",
+            Self::Home => "Home",
+            Self::Downloads => "Downloads",
+            Self::Desktop => "Desktop",
+            Self::Documents => "Documents",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::LastLocation => Self::Home,
+            Self::Home => Self::Downloads,
+            Self::Downloads => Self::Desktop,
+            Self::Desktop => Self::Documents,
+            Self::Documents => Self::LastLocation,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "home" => Self::Home,
+            "downloads" => Self::Downloads,
+            "desktop" => Self::Desktop,
+            "documents" => Self::Documents,
+            _ => Self::LastLocation,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultViewPreset {
+    List,
+    Details,
+    MediumIcons,
+    LargeIcons,
+    Tiles,
+    Columns,
+}
+
+impl DefaultViewPreset {
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Details => "details",
+            Self::MediumIcons => "medium",
+            Self::LargeIcons => "large",
+            Self::Tiles => "tiles",
+            Self::Columns => "columns",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::List => "List",
+            Self::Details => "Details",
+            Self::MediumIcons => "Medium icons",
+            Self::LargeIcons => "Large icons",
+            Self::Tiles => "Tiles",
+            Self::Columns => "Miller Columns",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::List => Self::Details,
+            Self::Details => Self::MediumIcons,
+            Self::MediumIcons => Self::LargeIcons,
+            Self::LargeIcons => Self::Tiles,
+            Self::Tiles => Self::Columns,
+            Self::Columns => Self::List,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "details" => Self::Details,
+            "medium" => Self::MediumIcons,
+            "large" => Self::LargeIcons,
+            "tiles" => Self::Tiles,
+            "columns" => Self::Columns,
+            _ => Self::List,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppSettings {
     pub selection_accent: SelectionAccent,
@@ -380,6 +487,10 @@ pub struct AppSettings {
     pub spotlight_autostart: bool,
     pub spotlight_hotkey: String,
     pub setup_prompted: bool,
+    pub startup_page: StartupPage,
+    pub default_view_mode: DefaultViewPreset,
+    pub single_click_open: bool,
+    pub confirm_permanent_delete: bool,
     pub hidden_qa_paths: Vec<std::path::PathBuf>,
     pub pinned_qa_paths: Vec<std::path::PathBuf>,
     pub hidden_recent_paths: Vec<std::path::PathBuf>,
@@ -410,6 +521,10 @@ impl Default for AppSettings {
             spotlight_autostart: false,
             spotlight_hotkey: "Alt+Space".into(),
             setup_prompted: false,
+            startup_page: StartupPage::LastLocation,
+            default_view_mode: DefaultViewPreset::List,
+            single_click_open: false,
+            confirm_permanent_delete: true,
             hidden_qa_paths: Vec::new(),
             pinned_qa_paths: Vec::new(),
             hidden_recent_paths: Vec::new(),
@@ -478,6 +593,10 @@ impl AppSettings {
                         }
                     }
                     "setup_prompted" => s.setup_prompted = val == "1",
+                    "startup_page" => s.startup_page = StartupPage::parse(val),
+                    "default_view_mode" => s.default_view_mode = DefaultViewPreset::parse(val),
+                    "single_click_open" => s.single_click_open = val == "1",
+                    "confirm_permanent_delete" => s.confirm_permanent_delete = val != "0",
                     "hidden_qa_path" => push_unique_path(&mut s.hidden_qa_paths, raw_val),
                     "pinned_qa_path" => push_unique_path(&mut s.pinned_qa_paths, raw_val),
                     "hidden_recent_path" => push_unique_path(&mut s.hidden_recent_paths, raw_val),
@@ -517,6 +636,10 @@ impl AppSettings {
         let _ = writeln!(body, "spotlight_autostart={}", u8::from(self.spotlight_autostart));
         let _ = writeln!(body, "spotlight_hotkey={}", self.spotlight_hotkey);
         let _ = writeln!(body, "setup_prompted={}", u8::from(self.setup_prompted));
+        let _ = writeln!(body, "startup_page={}", self.startup_page.serialize());
+        let _ = writeln!(body, "default_view_mode={}", self.default_view_mode.serialize());
+        let _ = writeln!(body, "single_click_open={}", u8::from(self.single_click_open));
+        let _ = writeln!(body, "confirm_permanent_delete={}", u8::from(self.confirm_permanent_delete));
         let write_sanitized = |out: &mut String, key: &str, val: &str| {
             let _ = write!(out, "{key}=");
             for ch in val.chars() {

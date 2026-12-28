@@ -518,6 +518,37 @@ pub struct BatchRenameState {
     pub id_seed: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsCategory {
+    Appearance,
+    FilesBrowsing,
+    LayoutNavigation,
+    SpotlightSystem,
+    ShortcutsAbout,
+}
+
+impl SettingsCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::FilesBrowsing => "Files & Browsing",
+            Self::LayoutNavigation => "Tabs & Layout",
+            Self::SpotlightSystem => "Spotlight & System",
+            Self::ShortcutsAbout => "Shortcuts & About",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Appearance => "Theme, selection highlight, icons, and row density",
+            Self::FilesBrowsing => "File visibility, metadata columns, thumbnails, and open behavior",
+            Self::LayoutNavigation => "Startup destination, default views, tabs, and sidebar options",
+            Self::SpotlightSystem => "Global Spotlight launcher, keybinds, and Windows Explorer integration",
+            Self::ShortcutsAbout => "Keyboard shortcuts reference and Velum configuration",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum ActiveModal {
     CommandPalette {
@@ -576,7 +607,10 @@ pub enum ActiveModal {
         overwrite: bool,
     },
     Settings {
+        category: SettingsCategory,
+        search_input: TextInput,
         custom_hex_input: TextInput,
+        focus_search: bool,
         scroll_y: f32,
         target_scroll_y: f32,
         max_scroll: f32,
@@ -736,6 +770,17 @@ pub enum HitAction {
     MenuSwitchBranch(String),
     MenuCreateBranch,
     OpenSettingsModal,
+    SettingsSelectCategory(SettingsCategory),
+    SettingsFocusSearch,
+    SettingsClearSearch,
+    SettingsFocusHex,
+    SettingsCycleStartupPage,
+    SettingsCycleDefaultView,
+    SettingsToggleSingleClickOpen,
+    SettingsToggleConfirmPermDelete,
+    SettingsOpenIni,
+    SettingsResetPins,
+    SettingsResetDefaults,
     SettingsSelectAccent(crate::theme::SelectionAccent),
     SettingsSetIconStyle(crate::theme::IconStyle),
     SettingsSetIconSize(crate::theme::IconSizePreset),
