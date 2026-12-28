@@ -418,8 +418,12 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
                 None
             };
             let custom_pin_folder = item.id.starts_with("pin-sb-").then(|| {
-                app.icon_cache
-                    .get("__folder_jumbo__")
+                let special = match &item.target {
+                    SidebarTarget::Path(p) => special_folder_bitmap(app, p),
+                    _ => None,
+                };
+                special
+                    .or_else(|| app.icon_cache.get("__folder_jumbo__"))
                     .or_else(|| app.icon_cache.get("__folder_sm__"))
             }).flatten();
             let shell_bmp = cloud_brand_bmp
@@ -684,17 +688,20 @@ fn draw_tab_bar(
             app.icon_cache.get("stock:network")
         } else if tab.is_cloud_view {
             None
-        } else if let Some((idx, info)) = app.cloud_drive_for_path(&tab.dir) {
-            if info.provider == crate::fs::CloudProvider::OneDrive {
-                app.icon_cache
-                    .get(&format!("nav:cloud-{idx}"))
-                    .or_else(|| app.icon_cache.get("stock:onedrive"))
-            } else {
-                app.icon_cache.get(&format!("nav:cloud-{idx}"))
-            }
-        } else {
+        } else if let Some(ref arc) = tab.archive {
+            let ext = arc
+                .archive_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             app.icon_cache
-                .get("__folder_full_sm__")
+                .get(&format!("ext_sm:{ext}"))
+                .or_else(|| app.icon_cache.get(&format!("ext_lg:{ext}")))
+                .or_else(|| app.icon_cache.get("__folder_sm__"))
+        } else {
+            special_folder_bitmap(app, &tab.dir)
+                .or_else(|| app.icon_cache.get("__folder_full_sm__"))
                 .or_else(|| app.icon_cache.get("__folder_sm__"))
                 .or_else(|| app.icon_cache.get("__folder_full_jumbo__"))
                 .or_else(|| app.icon_cache.get("__folder_jumbo__"))
@@ -8255,6 +8262,59 @@ fn draw_entry_icon(app: &VelumApp, gfx: &Renderer, entry: &FileEntry, rect: Rect
     draw_entry_icon_px(app, gfx, entry, rect, size, if size >= 40.0 { 128 } else { 48 }, pal);
 }
 
+#[inline]
+fn same_dir_ci(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let sa = a.to_string_lossy();
+    let sb = b.to_string_lossy();
+    let ta = sa.trim_end_matches(['\\', '/']);
+    let tb = sb.trim_end_matches(['\\', '/']);
+    !ta.is_empty() && ta.eq_ignore_ascii_case(tb)
+}
+
+fn special_folder_bitmap<'a>(
+    app: &'a VelumApp,
+    path: &std::path::Path,
+) -> Option<&'a windows::Win32::Graphics::Direct2D::ID2D1Bitmap1> {
+    let places = &app.places;
+    let pair = if same_dir_ci(path, &places.desktop) {
+        Some(("qa:desktop", "nav:desktop"))
+    } else if same_dir_ci(path, &places.downloads) {
+        Some(("qa:downloads", "nav:downloads"))
+    } else if same_dir_ci(path, &places.documents) {
+        Some(("qa:documents", "nav:documents"))
+    } else if same_dir_ci(path, &places.pictures) {
+        Some(("qa:pictures", "nav:pictures"))
+    } else if same_dir_ci(path, &places.music) {
+        Some(("qa:music", "nav:music"))
+    } else if same_dir_ci(path, &places.videos) {
+        Some(("qa:videos", "nav:videos"))
+    } else if places.repos.as_ref().is_some_and(|r| same_dir_ci(path, r)) {
+        Some(("qa:repos", "nav:repos"))
+    } else {
+        None
+    };
+    if let Some((qa_key, nav_key)) = pair {
+        return app.icon_cache.get(qa_key).or_else(|| app.icon_cache.get(nav_key));
+    }
+    if let Some(d) = places.drives.iter().find(|d| same_dir_ci(path, &d.path)) {
+        let drv_key = format!("drive:{}", d.id);
+        let nav_key = format!("nav:drv-{}", d.id);
+        return app.icon_cache.get(&drv_key).or_else(|| app.icon_cache.get(&nav_key));
+    }
+    if let Some((idx, info)) = app.cloud_drive_for_path(path) {
+        if same_dir_ci(path, &info.path) {
+            if info.provider == crate::fs::CloudProvider::OneDrive {
+                return app
+                    .icon_cache
+                    .get(&format!("nav:cloud-{idx}"))
+                    .or_else(|| app.icon_cache.get("stock:onedrive"));
+            }
+            return app.icon_cache.get(&format!("nav:cloud-{idx}"));
+        }
+    }
+    None
+}
+
 fn draw_entry_icon_px(app: &VelumApp, gfx: &Renderer, entry: &FileEntry, rect: Rect, size: f32, thumb_px: i32, pal: &Palette) {
     let is_non_empty_dir = if entry.is_dir {
         app.dir_non_empty
@@ -8292,6 +8352,7 @@ fn draw_entry_icon_px(app: &VelumApp, gfx: &Renderer, entry: &FileEntry, rect: R
             if is_non_empty_dir {
                 lookup_thumb_px(thumb_px)
                     .or_else(|| lookup_thumb_px(256))
+                    .or_else(|| special_folder_bitmap(app, &entry.path))
                     .or_else(|| app.icon_cache.get("__folder_full_jumbo__"))
                     .or_else(|| app.icon_cache.get("__folder_jumbo__"))
                     .or_else(|| app.icon_cache.get("__folder_full_sm__"))
@@ -8299,6 +8360,7 @@ fn draw_entry_icon_px(app: &VelumApp, gfx: &Renderer, entry: &FileEntry, rect: R
             } else {
                 lookup_thumb_px(thumb_px)
                     .or_else(|| lookup_thumb_px(256))
+                    .or_else(|| special_folder_bitmap(app, &entry.path))
                     .or_else(|| app.icon_cache.get("__folder_jumbo__"))
                     .or_else(|| app.icon_cache.get("__folder_sm__"))
             }
