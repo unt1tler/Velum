@@ -6976,63 +6976,46 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 mh,
             );
 
-            gfx.fill_rect(win, Color::rgba(0, 0, 0, 0.54));
-            let (card_bg, card_border, inp_bg, _, inp_focus) = modal_card_colors(pal);
-            let side_bg = if pal.is_dark {
-                Color::rgb(0x1B, 0x1C, 0x20)
-            } else {
-                pal.bg_sidebar
-            };
-            let row_card_bg = if pal.is_dark {
-                Color::rgb(0x27, 0x29, 0x2E)
-            } else {
-                pal.bg_main
-            };
-            let switch_off = if pal.is_dark {
-                Color::rgb(0x42, 0x45, 0x4D)
-            } else {
-                Color::rgb(0xC6, 0xCA, 0xD2)
-            };
+            gfx.fill_rect(win, pal.bg_modal_backdrop);
+            let card_bg = pal.bg_main;
+            let card_border = pal.border_menu;
+            let inp_bg = pal.bg_input;
+            let inp_focus = pal.border_focus;
+            let side_bg = pal.bg_status_bar;
+            let row_card_bg = pal.bg_grid_card;
 
             let sh = Rect::new(mr.x - 1.0, mr.y + 4.0, mr.w + 2.0, mr.h + 4.0);
-            gfx.fill_rounded_rect(sh, 13.0, Color::rgba(0, 0, 0, 0.28));
+            gfx.fill_rounded_rect(sh, 13.0, pal.shadow);
             gfx.fill_rounded_rect(mr, 12.0, card_bg);
             push_hit(app, mr, HitAction::Noop, CursorKind::Arrow, None);
 
-            let side_w = (mw * 0.26).clamp(192.0, 228.0);
+            let side_w = (mw * 0.24).clamp(186.0, 214.0);
             let side_r = Rect::new(mr.x, mr.y, side_w, mh);
             gfx.push_clip(side_r);
             gfx.fill_rounded_rect(mr, 12.0, side_bg);
             gfx.pop_clip();
             gfx.draw_line(mr.x + side_w, mr.y + 1.0, mr.x + side_w, mr.y + mh - 1.0, pal.border_subtle, 1.0);
 
-            let search_r = Rect::new(mr.x + 12.0, mr.y + 14.0, side_w - 24.0, 32.0);
+            let search_r = Rect::new(mr.x + 12.0, mr.y + 14.0, side_w - 24.0, 30.0);
             let s_hov = modal_hovered(app, search_r);
-            gfx.fill_rounded_rect(search_r, 7.0, inp_bg);
+            gfx.fill_rounded_rect(search_r, 6.0, inp_bg);
             gfx.stroke_rounded_rect(
                 search_r,
-                7.0,
+                6.0,
                 if *focus_search { inp_focus } else if s_hov { pal.border_focus } else { pal.border_subtle },
                 1.0,
             );
-            gfx.draw_text(
-                theme::icons::SEARCH,
-                Rect::new(search_r.x + 6.0, search_r.y, 20.0, search_r.h),
-                FontKey::Icon12,
-                pal.text_muted,
-                TextAlign::Center,
-            );
             let has_sq = !search_input.text.is_empty();
             let s_inp_r = Rect::new(
-                search_r.x + 28.0,
+                search_r.x + 10.0,
                 search_r.y,
-                (search_r.w - if has_sq { 54.0 } else { 36.0 }).max(40.0),
+                (search_r.w - if has_sq { 34.0 } else { 18.0 }).max(40.0),
                 search_r.h,
             );
             search_input.draw(gfx, s_inp_r, FontKey::Ui12, pal);
             push_hit(app, search_r, HitAction::SettingsFocusSearch, CursorKind::Text, None);
             if has_sq {
-                let clr_r = Rect::new(search_r.x + search_r.w - 24.0, search_r.y + 4.0, 20.0, 24.0);
+                let clr_r = Rect::new(search_r.x + search_r.w - 24.0, search_r.y + 3.0, 20.0, 24.0);
                 let clr_hov = modal_hovered(app, clr_r);
                 gfx.draw_text(
                     theme::icons::CLOSE,
@@ -7044,78 +7027,64 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 push_hit(app, clr_r, HitAction::SettingsClearSearch, CursorKind::Pointer, Some("Clear"));
             }
 
-            let nav_groups: &[(&str, &[(SettingsCategory, &str)])] = &[
-                ("Interface", &[(SettingsCategory::Appearance, theme::icons::SUN)]),
+            let nav_groups: &[(&str, &[SettingsCategory])] = &[
+                ("Interface", &[SettingsCategory::Appearance]),
                 (
                     "Workspace",
                     &[
-                        (SettingsCategory::FilesBrowsing, theme::icons::FOLDER),
-                        (SettingsCategory::LayoutNavigation, theme::icons::SPLIT),
+                        SettingsCategory::FilesBrowsing,
+                        SettingsCategory::LayoutNavigation,
                     ],
                 ),
-                ("System", &[(SettingsCategory::SpotlightSystem, theme::icons::GEAR)]),
-                ("Reference", &[(SettingsCategory::ShortcutsAbout, theme::icons::INFO)]),
+                ("System", &[SettingsCategory::SpotlightSystem]),
+                ("Reference", &[SettingsCategory::ShortcutsAbout]),
             ];
-            let mut ny = mr.y + 58.0;
+            let mut ny = mr.y + 56.0;
             let query = search_input.text.trim().to_ascii_lowercase();
             let searching = !query.is_empty();
             for (grp_lbl, items) in nav_groups {
                 gfx.draw_text(
                     grp_lbl,
-                    Rect::new(mr.x + 18.0, ny, side_w - 32.0, 18.0),
+                    Rect::new(mr.x + 16.0, ny, side_w - 32.0, 16.0),
                     FontKey::Ui11,
-                    pal.text_dim,
+                    pal.text_muted,
                     TextAlign::Left,
                 );
-                ny += 21.0;
-                for &(cat, icon) in *items {
-                    let row_r = Rect::new(mr.x + 10.0, ny, side_w - 20.0, 32.0);
+                ny += 20.0;
+                for &cat in *items {
+                    let row_r = Rect::new(mr.x + 10.0, ny, side_w - 20.0, 29.0);
                     let active = !searching && *category == cat;
                     let hov = modal_hovered(app, row_r);
                     let press = modal_pressed(app, row_r);
                     if active {
-                        gfx.fill_rounded_rect(row_r, 6.5, pal.bg_selected);
+                        gfx.fill_rounded_rect(row_r, 6.0, pal.bg_nav_active);
                     } else if press {
-                        gfx.fill_rounded_rect(row_r, 6.5, pal.bg_pressed);
+                        gfx.fill_rounded_rect(row_r, 6.0, pal.bg_pressed);
                     } else if hov {
-                        gfx.fill_rounded_rect(row_r, 6.5, pal.bg_hover);
+                        gfx.fill_rounded_rect(row_r, 6.0, pal.bg_hover);
                     }
                     gfx.draw_text(
-                        icon,
-                        Rect::new(row_r.x + 8.0, row_r.y, 18.0, row_r.h),
-                        FontKey::Icon12,
-                        if active || hov { pal.text_primary } else { pal.text_muted },
-                        TextAlign::Center,
-                    );
-                    gfx.draw_text(
                         cat.label(),
-                        Rect::new(row_r.x + 32.0, row_r.y, row_r.w - 40.0, row_r.h),
-                        FontKey::Ui125,
+                        Rect::new(row_r.x + 10.0, row_r.y, row_r.w - 18.0, row_r.h),
+                        FontKey::Ui12,
                         if active || hov { pal.text_primary } else { pal.text_body },
                         TextAlign::Left,
                     );
                     push_hit(app, row_r, HitAction::SettingsSelectCategory(cat), CursorKind::Pointer, None);
-                    ny += 35.0;
+                    ny += 31.0;
                 }
-                ny += 8.0;
+                ny += 10.0;
             }
 
-            let reset_r = Rect::new(mr.x + 10.0, mr.y + mh - 42.0, side_w - 20.0, 32.0);
+            let reset_r = Rect::new(mr.x + 10.0, mr.y + mh - 40.0, side_w - 20.0, 29.0);
             let rs_hov = modal_hovered(app, reset_r);
             let rs_press = modal_pressed(app, reset_r);
             if let Some(bg) = interactive_bg(rs_hov, rs_press, false, false, pal) {
-                gfx.fill_rounded_rect(reset_r, 6.5, bg);
+                gfx.fill_rounded_rect(reset_r, 6.0, bg);
             }
             gfx.draw_text(
-                theme::icons::REFRESH,
-                Rect::new(reset_r.x + 8.0, reset_r.y, 18.0, reset_r.h),
-                FontKey::Icon12,
-                if rs_hov { pal.text_primary } else { pal.text_muted },
-                TextAlign::Center,
-            );
-            gfx.draw_text(
                 "Reset to Defaults",
-                Rect::new(reset_r.x + 32.0, reset_r.y, reset_r.w - 40.0, reset_r.h),
+                Rect::new(reset_r.x + 10.0, reset_r.y, reset_r.w - 18.0, reset_r.h),
                 FontKey::Ui12,
                 if rs_hov { pal.text_primary } else { pal.text_secondary },
                 TextAlign::Left,
@@ -7124,7 +7093,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
 
             let content_x = mr.x + side_w;
             let content_w = mw - side_w;
-            let hdr_r = Rect::new(content_x, mr.y, content_w, 58.0);
+            let hdr_r = Rect::new(content_x, mr.y, content_w, 56.0);
             let hdr_title = if searching { "Search Results" } else { category.label() };
             let hdr_sub = if searching {
                 "Matching settings across all categories"
@@ -7140,8 +7109,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             );
             gfx.draw_text(
                 hdr_sub,
-                Rect::new(hdr_r.x + 24.0, hdr_r.y + 33.0, hdr_r.w - 64.0, 16.0),
-                FontKey::Ui11,
+                Rect::new(hdr_r.x + 24.0, hdr_r.y + 32.0, hdr_r.w - 64.0, 16.0),
+                FontKey::Ui115,
                 pal.text_muted,
                 TextAlign::Left,
             );
@@ -7160,9 +7129,9 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 TextAlign::Center,
             );
             push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, Some("Close"));
-            gfx.draw_line(content_x + 1.0, mr.y + 58.0, mr.x + mr.w - 1.0, mr.y + 58.0, pal.border_subtle, 1.0);
+            gfx.draw_line(content_x + 1.0, mr.y + 56.0, mr.x + mr.w - 1.0, mr.y + 56.0, pal.border_subtle, 1.0);
 
-            let body_r = Rect::new(content_x + 1.0, mr.y + 59.0, content_w - 2.0, (mh - 60.0).max(80.0));
+            let body_r = Rect::new(content_x + 1.0, mr.y + 57.0, content_w - 2.0, (mh - 58.0).max(80.0));
             let sy_off = *scroll_y;
             let px = body_r.x + 24.0;
             let pw = (body_r.w - 48.0).max(260.0);
@@ -7177,37 +7146,18 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     || kw.to_ascii_lowercase().contains(&query)
             };
 
-            let draw_switch = |gfx: &Renderer, sw_r: Rect, on: bool, hov: bool| {
-                let track = if on {
-                    theme::ACCENT_GREEN
-                } else if hov {
-                    pal.border_focus
-                } else {
-                    switch_off
-                };
-                gfx.fill_rounded_rect(sw_r, sw_r.h * 0.5, track);
-                let pad = 3.0;
-                let knob_d = sw_r.h - pad * 2.0;
-                let kx = if on { sw_r.x + sw_r.w - pad - knob_d } else { sw_r.x + pad };
-                gfx.fill_rounded_rect(
-                    Rect::new(kx, sw_r.y + pad, knob_d, knob_d),
-                    knob_d * 0.5,
-                    Color::rgb(255, 255, 255),
-                );
-            };
-
             let draw_section_hdr = |gfx: &Renderer, title: &str, y: &mut f32| {
                 gfx.draw_text(
                     title,
-                    Rect::new(px + 2.0, *y, pw, 18.0),
+                    Rect::new(px + 2.0, *y, pw, 16.0),
                     FontKey::Ui12,
                     pal.text_secondary,
                     TextAlign::Left,
                 );
-                *y += 24.0;
+                *y += 22.0;
             };
 
-            let row_h = 56.0_f32;
+            let row_h = 50.0_f32;
             let push_clipped = |app: &mut VelumApp, r: Rect, act: HitAction, cur: CursorKind, tip: Option<&'static str>| {
                 let y0 = r.y.max(body_r.y);
                 let y1 = (r.y + r.h).min(body_r.y + body_r.h);
@@ -7258,28 +7208,28 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     let text_w = (pw - 32.0 - ctrl_reserve - 12.0).max(140.0);
                     gfx.draw_text(
                         title,
-                        Rect::new(px + 16.0, ry + 10.0, text_w, 18.0),
+                        Rect::new(px + 14.0, ry + 7.0, text_w, 18.0),
                         FontKey::Ui125,
                         pal.text_primary,
                         TextAlign::Left,
                     );
                     gfx.draw_text(
                         desc,
-                        Rect::new(px + 16.0, ry + 30.0, text_w, 16.0),
-                        FontKey::Ui11,
+                        Rect::new(px + 14.0, ry + 26.0, text_w, 16.0),
+                        FontKey::Ui115,
                         pal.text_muted,
                         TextAlign::Left,
                     );
 
                     match ctrl {
                         RowControl::Switch(on, act) => {
-                            let sw_r = Rect::new(px + pw - 16.0 - 38.0, ry + (row_h - 20.0) * 0.5, 38.0, 20.0);
-                            draw_switch(gfx, sw_r, on, hov);
+                            let cb_r = Rect::new(px + pw - 16.0 - 15.0, ry + (row_h - 15.0) * 0.5, 15.0, 15.0);
+                            draw_ui_checkbox(gfx, cb_r, on, hov || press, pal);
                             push_clipped(app, rr, act, CursorKind::Pointer, None);
                         }
                         RowControl::Cycle(val, act) => {
                             let pill_w = (gfx.measure_text(val, FontKey::Ui12) + 34.0).clamp(108.0, 176.0);
-                            let pill_r = Rect::new(px + pw - 16.0 - pill_w, ry + (row_h - 28.0) * 0.5, pill_w, 28.0);
+                            let pill_r = Rect::new(px + pw - 14.0 - pill_w, ry + (row_h - 26.0) * 0.5, pill_w, 26.0);
                             gfx.fill_rounded_rect(pill_r, 6.0, inp_bg);
                             gfx.stroke_rounded_rect(
                                 pill_r,
@@ -7304,13 +7254,13 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                             push_clipped(app, rr, act, CursorKind::Pointer, None);
                         }
                         RowControl::Button(lbl, act) => {
-                            let bw = (gfx.measure_text(lbl, FontKey::Ui12) + 26.0).max(74.0);
-                            let br = Rect::new(px + pw - 16.0 - bw, ry + (row_h - 28.0) * 0.5, bw, 28.0);
+                            let bw = (gfx.measure_text(lbl, FontKey::Ui12) + 24.0).max(72.0);
+                            let br = Rect::new(px + pw - 14.0 - bw, ry + (row_h - 26.0) * 0.5, bw, 26.0);
                             draw_ui_button(app, gfx, br, lbl, UiBtnVariant::Secondary, true, pal);
                             push_clipped(app, br, act, CursorKind::Pointer, None);
                         }
                         RowControl::Hotkey => {
-                            let hk_pill = Rect::new(px + pw - 16.0 - 132.0, ry + (row_h - 26.0) * 0.5, 132.0, 26.0);
+                            let hk_pill = Rect::new(px + pw - 14.0 - 132.0, ry + (row_h - 26.0) * 0.5, 132.0, 26.0);
                             let hk_y0 = hk_pill.y.max(body_r.y);
                             let hk_y1 = (hk_pill.y + hk_pill.h).min(body_r.y + body_r.h);
                             draw_hotkey_recorder_pill(
@@ -7324,8 +7274,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                             );
                         }
                         RowControl::Shortcut(keys) => {
-                            let kw = (gfx.measure_text(keys, FontKey::Mono11) + 18.0).max(48.0);
-                            let kr = Rect::new(px + pw - 16.0 - kw, ry + (row_h - 24.0) * 0.5, kw, 24.0);
+                            let kw = (gfx.measure_text(keys, FontKey::Mono11) + 16.0).max(48.0);
+                            let kr = Rect::new(px + pw - 14.0 - kw, ry + (row_h - 24.0) * 0.5, kw, 24.0);
                             gfx.fill_rounded_rect(kr, 5.0, inp_bg);
                             gfx.stroke_rounded_rect(kr, 5.0, pal.border_subtle, 1.0);
                             gfx.draw_text(keys, kr, FontKey::Mono11, pal.text_primary, TextAlign::Center);
@@ -7333,7 +7283,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         RowControl::TextValue(val) => {
                             gfx.draw_text(
                                 val,
-                                Rect::new(px + pw - 16.0 - 140.0, ry, 140.0, row_h),
+                                Rect::new(px + pw - 14.0 - 140.0, ry, 140.0, row_h),
                                 FontKey::Ui12,
                                 pal.text_secondary,
                                 TextAlign::Right,
@@ -7341,12 +7291,12 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         }
                         RowControl::Segmented(opts) => {
                             let seg_total = (opts.len() as f32 * 80.0).clamp(160.0, 256.0);
-                            let seg_bg = Rect::new(px + pw - 16.0 - seg_total, ry + (row_h - 28.0) * 0.5, seg_total, 28.0);
+                            let seg_bg = Rect::new(px + pw - 14.0 - seg_total, ry + (row_h - 26.0) * 0.5, seg_total, 26.0);
                             gfx.fill_rounded_rect(seg_bg, 6.0, inp_bg);
                             gfx.stroke_rounded_rect(seg_bg, 6.0, pal.border_subtle, 1.0);
                             let sw = seg_total / opts.len() as f32;
                             for (si, (olbl, active, act)) in opts.into_iter().enumerate() {
-                                let sr = Rect::new(seg_bg.x + si as f32 * sw + 2.0, seg_bg.y + 2.0, sw - 4.0, 24.0);
+                                let sr = Rect::new(seg_bg.x + si as f32 * sw + 2.0, seg_bg.y + 2.0, sw - 4.0, 22.0);
                                 let s_hov = modal_hovered(app, sr);
                                 let s_press = modal_pressed(app, sr);
                                 if active {
@@ -7369,7 +7319,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         }
                     }
                 }
-                *y += card_h + 16.0;
+                *y += card_h + 14.0;
             };
 
             gfx.push_clip(body_r);
