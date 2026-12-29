@@ -302,6 +302,7 @@ struct ShellOutputState {
     exit_code: Option<i32>,
     elapsed_ms: u64,
     scroll_y: f32,
+    max_scroll: f32,
 }
 
 struct ActionMenuState {
@@ -383,7 +384,6 @@ pub struct SpotlightApp {
     prev_foreground_hwnd: Option<HWND>,
     matcher: Matcher,
     last_device_gen: u64,
-    native_dwm_border: bool,
     scroll_active_at: Option<Instant>,
     mouse_x: f32,
     mouse_y: f32,
@@ -402,7 +402,6 @@ impl SpotlightApp {
         }
         .with_selection_accent(settings.selection_accent);
         win.set_spotlight_theme_mode(palette.is_dark);
-        let native_dwm_border = false;
 
         let (cw, ch) = win.client_size_px();
         let gfx = Renderer::new(win.hwnd, cw, ch, win.dpi).ok();
@@ -562,7 +561,6 @@ impl SpotlightApp {
             prev_foreground_hwnd: None,
             matcher: Matcher::new(Config::DEFAULT),
             last_device_gen: 0,
-            native_dwm_border,
             scroll_active_at: None,
             mouse_x: -1.0,
             mouse_y: -1.0,
@@ -659,7 +657,8 @@ impl SpotlightApp {
         }
         .with_selection_accent(self.settings.selection_accent);
         win.set_spotlight_theme_mode(self.palette.is_dark);
-        self.native_dwm_border = false;
+        win.set_spotlight_theme_mode(self.palette.is_dark);
+        win.request_paint();
     }
 
     fn is_preview_layout_open(&self) -> bool {
@@ -1299,6 +1298,7 @@ impl SpotlightApp {
             exit_code: None,
             elapsed_ms: 0,
             scroll_y: 0.0,
+            max_scroll: 0.0,
         });
         if self.actions_menu.is_some() {
             self.close_actions_menu(win);
@@ -1663,6 +1663,7 @@ impl SpotlightApp {
                             exit_code: Some(result.exit_code),
                             elapsed_ms: result.elapsed_ms,
                             scroll_y: 0.0,
+                            max_scroll: 0.0,
                         });
                         need_paint = true;
                     }
@@ -1685,6 +1686,7 @@ impl SpotlightApp {
         if gfx.device_generation != self.last_device_gen {
             self.last_device_gen = gfx.device_generation;
             self.icon_cache.clear();
+            self.icon_order.clear();
             self.requested_icons.clear();
             self.preview_cache = None;
             self.gfx = Some(gfx);
@@ -1699,7 +1701,6 @@ impl SpotlightApp {
         let card_bg = if pal.is_dark { pal.bg_main } else { pal.bg_status_bar };
         let panel_bg = if pal.is_dark { pal.bg_status_bar } else { pal.bg_main };
         let border_col = pal.border_menu;
-        let _ = self.native_dwm_border;
 
         gfx.begin_draw(theme::TRANSPARENT);
         let shell_r = self.current_shell_rect(cw, ch);
@@ -1978,9 +1979,6 @@ impl SpotlightApp {
                 gfx.push_clip(pr);
                 let inner = Rect::new(pr.x + 16.0, pr.y + 14.0, (PREVIEW_PANEL_W - 32.0).max(120.0), pr.h - 28.0);
                 let fade = |c: Color| c.with_alpha(c.a * preview_t);
-                let sel_is_shell = self.results.get(self.selected_idx).is_some_and(|r| {
-                    matches!(r.action, ResultAction::RunShellInline(_) | ResultAction::OpenShellTerminal { .. })
-                });
                 let matching_shell = if let Some(ref st) = self.shell_output {
                     let sel_cmd = self.results.get(self.selected_idx).and_then(|r| match &r.action {
                         ResultAction::RunShellInline(s) | ResultAction::OpenShellTerminal { spec: s, .. } => {
@@ -1988,13 +1986,13 @@ impl SpotlightApp {
                         }
                         _ => None,
                     });
-                    sel_cmd.is_some_and(|c| c == st.command) || sel_is_shell
+                    sel_cmd.is_some_and(|c| c == st.command)
                 } else {
                     false
                 };
 
                 if matching_shell {
-                    if let Some(ref st) = self.shell_output {
+                    if let Some(ref mut st) = self.shell_output {
                         let cmd_hdr = format!("$ {}", st.command);
                         gfx.draw_text(
                             &cmd_hdr,
@@ -2040,6 +2038,14 @@ impl SpotlightApp {
                         gfx.fill_rounded_rect(out_box, 6.0, fade(pal.bg_input));
                         gfx.stroke_rounded_rect(out_box, 6.0, fade(pal.border_subtle), 0.8);
                         let out_clip = out_box.inset(8.0, 6.0);
+                        let max_scroll = if let Some(lay) = gfx.create_wrapped_layout(&st.output, FontKey::Mono11, out_clip.w, 8192.0) {
+                            let (_, ch) = Renderer::layout_size(&lay);
+                            (ch - out_clip.h).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        st.max_scroll = max_scroll;
+                        st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
                         gfx.push_clip(out_clip);
                         let scrolled_rect = Rect::new(
                             out_clip.x,
@@ -2311,10 +2317,8 @@ impl WindowHandler for SpotlightApp {
                 let raw_dt = now.duration_since(self.last_anim_at).as_secs_f32();
                 let dt = if raw_dt > 0.08 { 1.0 / 120.0 } else { raw_dt.clamp(0.001, 0.035) };
                 self.last_anim_at = now;
-                let mut need_paint = false;
                 if (self.target_scroll_y - self.scroll_y).abs() > 0.001 {
                     self.scroll_y = self.target_scroll_y;
-                    need_paint = true;
                 }
                 let pdiff = self.preview_target - self.preview_anim;
                 if pdiff.abs() > 0.004 {
@@ -2324,33 +2328,39 @@ impl WindowHandler for SpotlightApp {
                     if (self.preview_target - self.preview_anim).abs() <= 0.004 {
                         self.preview_anim = self.preview_target;
                     }
-                    need_paint = true;
                 } else if (self.preview_anim - self.preview_target).abs() > 0.0001 {
                     self.preview_anim = self.preview_target;
-                    need_paint = true;
                 }
                 if let Some(ts) = self.scroll_active_at {
                     let el = now.duration_since(ts).as_secs_f32();
                     if el >= 1.25 {
                         self.scroll_active_at = None;
-                        need_paint = true;
-                    } else if el >= 0.85 {
-                        need_paint = true;
                     }
                 }
                 if self.input.focused && win.is_visible() {
                     let blink_on = (self.input.last_blink.elapsed().as_millis() / 530) % 2 == 0;
                     if blink_on != self.last_blink_on {
                         self.last_blink_on = blink_on;
-                        need_paint = true;
                     }
-                }
-                if need_paint {
-                    win.request_paint();
                 }
             }
             PlatformEvent::MouseMove { x, y, .. } => {
                 let sr = self.current_shell_rect(self.visible_size.0, self.visible_size.1);
+                let mut input_drag_changed = false;
+                if self.input.is_dragging() {
+                    if let Some(ref gfx) = self.gfx {
+                        let w = sr.w;
+                        let inp_w = if self.input.text.is_empty() { w - 58.0 } else { w - 84.0 };
+                        let old_cur = self.input.cursor;
+                        self.input.on_mouse_move(
+                            gfx,
+                            FontKey::Ui14Semi,
+                            Rect::new(sr.x + 44.0, sr.y, inp_w.max(80.0), HEADER_H),
+                            x,
+                        );
+                        input_drag_changed = self.input.cursor != old_cur;
+                    }
+                }
                 let panel_w = (sr.w - CARD_PAD_X * 2.0).max(80.0);
                 let list_w = (BASE_W - CARD_PAD_X * 2.0).min(panel_w);
                 let sb_right = sr.x + CARD_PAD_X + list_w;
@@ -2387,12 +2397,19 @@ impl WindowHandler for SpotlightApp {
                     || next_acts != self.hovered_actions_toggle
                     || next_act != self.hovered_primary_action
                     || sb_changed
+                    || input_drag_changed
                 {
                     self.hovered_row = next_row;
                     self.hovered_clear = next_clr;
                     self.hovered_preview_toggle = next_tab;
                     self.hovered_actions_toggle = next_acts;
                     self.hovered_primary_action = next_act;
+                    win.request_paint();
+                }
+            }
+            PlatformEvent::MouseUp { button: MouseButton::Left, .. } => {
+                if self.input.is_dragging() {
+                    self.input.on_mouse_up();
                     win.request_paint();
                 }
             }
@@ -2419,8 +2436,8 @@ impl WindowHandler for SpotlightApp {
                 match self.hit_at(x, y) {
                     Some(HitKind::ClearQuery) => {
                         self.actions_menu = None;
-                        self.input.blur();
-        self.input.set_text("", false);
+                        self.input.set_text("", false);
+                        self.input.focus(false);
                         self.rebuild_results(win);
                         win.request_paint();
                     }
@@ -2475,7 +2492,7 @@ impl WindowHandler for SpotlightApp {
                 if self.is_preview_layout_open() && x >= prev_split && y > sr.y + HEADER_H {
                     if let Some(ref mut st) = self.shell_output {
                         let wheel_mul = (platform::wheel_scroll_lines() / 3.0).clamp(0.5, 4.0);
-                        st.scroll_y = (st.scroll_y - delta_y * 56.0 * wheel_mul).clamp(0.0, 2400.0);
+                        st.scroll_y = (st.scroll_y - delta_y * 56.0 * wheel_mul).clamp(0.0, st.max_scroll);
                         win.request_paint();
                         return;
                     }
@@ -2498,8 +2515,8 @@ impl WindowHandler for SpotlightApp {
                     if self.actions_menu.is_some() {
                         self.close_actions_menu(win);
                     } else if !self.input.text.is_empty() {
-                        self.input.blur();
-        self.input.set_text("", false);
+                        self.input.set_text("", false);
+                        self.input.focus(false);
                         self.rebuild_results(win);
                         win.request_paint();
                     } else {
@@ -2598,6 +2615,7 @@ impl WindowHandler for SpotlightApp {
                     (&h.kind, &kind),
                     (HitKind::ClearQuery, HitKind::ClearQuery)
                         | (HitKind::TogglePreview, HitKind::TogglePreview)
+                        | (HitKind::ToggleActions, HitKind::ToggleActions)
                         | (HitKind::ActivatePrimary, HitKind::ActivatePrimary)
                 ) {
                     return h.cursor;

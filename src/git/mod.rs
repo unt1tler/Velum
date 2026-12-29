@@ -1294,7 +1294,7 @@ fn discard_git_paths(root: &Path, paths: &[PathBuf]) -> (bool, String) {
         }
 
         if is_added && !has_tracked_lines {
-            let rm_res = run_git_paths(root, &["rm", "-f", "--"], &[rel_arg.to_path_buf()], "Discarded added file");
+            let rm_res = run_git_paths(root, &["rm", "-f", "-r", "--"], &[rel_arg.to_path_buf()], "Discarded added file");
             if !rm_res.0 {
                 let _ = run_git_paths(root, &["reset", "-q", "HEAD", "--"], &[rel_arg.to_path_buf()], "Discarded");
                 let abs = if p.is_absolute() { p.clone() } else { root.join(rel_arg) };
@@ -1433,12 +1433,37 @@ fn load_working_tree_diffs(
             let adds = ls.iter().filter(|l| l.kind == DiffLineKind::Add).count();
             let bin = ls.iter().any(|l| l.text.contains("Binary"));
             (ls, sr, adds, 0, bin)
-        } else if let Some(d) = unstaged_map.get(&rel_path) {
-            (d.lines.clone(), d.split_rows.clone(), d.additions, d.deletions, d.is_binary)
-        } else if let Some(d) = staged_map.get(&rel_path) {
-            (d.lines.clone(), d.split_rows.clone(), d.additions, d.deletions, d.is_binary)
         } else {
-            (Vec::new(), Vec::new(), 0, 0, false)
+            match (unstaged_map.get(&rel_path), staged_map.get(&rel_path)) {
+                (Some(u), Some(s)) => {
+                    let mut combined = Vec::with_capacity(s.lines.len() + u.lines.len() + 2);
+                    combined.push(DiffLine {
+                        kind: DiffLineKind::Meta,
+                        old_line: None,
+                        new_line: None,
+                        text: "Staged changes".to_string(),
+                    });
+                    combined.extend(s.lines.iter().cloned());
+                    combined.push(DiffLine {
+                        kind: DiffLineKind::Meta,
+                        old_line: None,
+                        new_line: None,
+                        text: "Unstaged changes".to_string(),
+                    });
+                    combined.extend(u.lines.iter().cloned());
+                    let sr = build_split_diff_rows(&combined);
+                    (
+                        combined,
+                        sr,
+                        s.additions + u.additions,
+                        s.deletions + u.deletions,
+                        s.is_binary || u.is_binary,
+                    )
+                }
+                (Some(u), None) => (u.lines.clone(), u.split_rows.clone(), u.additions, u.deletions, u.is_binary),
+                (None, Some(s)) => (s.lines.clone(), s.split_rows.clone(), s.additions, s.deletions, s.is_binary),
+                (None, None) => (Vec::new(), Vec::new(), 0, 0, false),
+            }
         };
 
         out.push(GitWorkingFileDiff {
@@ -1617,16 +1642,23 @@ fn run_git_diff_lines(root: &Path, rel: &Path, staged: bool) -> Vec<DiffLine> {
 }
 
 fn read_untracked_diff_lines(path: &Path) -> Vec<DiffLine> {
-    let Ok(bytes) = std::fs::read(path) else {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
-    if bytes.is_empty() {
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len == 0 {
         return vec![DiffLine {
             kind: DiffLineKind::Meta,
             old_line: None,
             new_line: None,
             text: "Empty untracked file".to_string(),
         }];
+    }
+    const CAP: u64 = 65536;
+    let mut bytes = Vec::with_capacity((file_len.min(CAP)) as usize);
+    if file.take(CAP).read_to_end(&mut bytes).is_err() {
+        return Vec::new();
     }
     let check_len = bytes.len().min(4096);
     if bytes[..check_len].contains(&0) {
@@ -1637,8 +1669,7 @@ fn read_untracked_diff_lines(path: &Path) -> Vec<DiffLine> {
             text: "Binary file (untracked)".to_string(),
         }];
     }
-    let cap = bytes.len().min(65536);
-    let text = String::from_utf8_lossy(&bytes[..cap]);
+    let text = String::from_utf8_lossy(&bytes);
     let raw_lines: Vec<&str> = text.lines().take(160).collect();
     let mut out = Vec::with_capacity(raw_lines.len() + 2);
     out.push(DiffLine {
@@ -1655,7 +1686,7 @@ fn read_untracked_diff_lines(path: &Path) -> Vec<DiffLine> {
             text: (*l).to_string(),
         });
     }
-    if bytes.len() > cap || text.lines().count() > 160 {
+    if file_len > CAP || text.lines().count() > 160 {
         out.push(DiffLine {
             kind: DiffLineKind::Meta,
             old_line: None,
@@ -1896,12 +1927,14 @@ fn read_commit_history(root: &Path, limit: usize) -> (Vec<GitHistoryEntry>, usiz
 }
 
 fn read_commit_detail(root: &Path, sha: &str) -> Option<GitCommitDetail> {
+    use std::io::Read;
+    use std::process::Stdio;
     let sha_trimmed = sha.trim();
     if sha_trimmed.is_empty() || sha_trimmed.starts_with('-') {
         return None;
     }
-    let out = git_cmd()
-        .arg("-C")
+    let mut cmd = git_cmd();
+    cmd.arg("-C")
         .arg(root)
         .args([
             "-c",
@@ -1917,14 +1950,21 @@ fn read_commit_detail(root: &Path, sha: &str) -> Option<GitCommitDetail> {
             sha_trimmed,
             "--",
         ])
-        .creation_flags_no_window()
-        .output()
-        .ok()?;
-    if !out.status.success() {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.creation_flags_no_window().spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+    let mut buf = Vec::new();
+    let _ = (&mut stdout).take(MAX_BYTES).read_to_end(&mut buf);
+    drop(stdout);
+    let _ = child.kill();
+    let _ = child.wait();
+    if buf.is_empty() {
         return None;
     }
 
-    let raw = String::from_utf8_lossy(&out.stdout);
+    let raw = String::from_utf8_lossy(&buf);
     let hdr_payload = raw
         .trim_start()
         .strip_prefix("__VELUM_DET__")
@@ -2204,10 +2244,19 @@ pub fn extract_github_commit_avatars(json: &str) -> Vec<(String, String, String)
                 lookback_start += 1;
             }
             let win = &json[lookback_start..pos + rel];
-            let email = extract_json_field_backward(win, "email").unwrap_or_default();
-            let name = extract_json_field_backward(win, "name").unwrap_or_default();
-            if !email.is_empty() || !name.is_empty() {
-                out.push((email, name, avatar_url.to_string()));
+            let author_key = win.rfind("\"author\":{");
+            let committer_key = win.rfind("\"committer\":{");
+            let is_committer_avatar = match (author_key, committer_key) {
+                (Some(a), Some(c)) => c > a,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if !is_committer_avatar {
+                let email = extract_json_field_backward(win, "email").unwrap_or_default();
+                let name = extract_json_field_backward(win, "name").unwrap_or_default();
+                if !email.is_empty() || !name.is_empty() {
+                    out.push((email, name, avatar_url.to_string()));
+                }
             }
         }
         pos = val_start + rel_end + 1;

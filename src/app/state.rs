@@ -133,6 +133,19 @@ pub struct TabState {
     pub forward: Vec<PathBuf>,
 }
 
+impl TabState {
+    pub fn clear_view_flags(&mut self) {
+        self.active_tag_view = None;
+        self.is_home_view = false;
+        self.is_recycle_view = false;
+        self.is_network_view = false;
+        self.is_cloud_view = false;
+        self.network_container = None;
+        self.ftp = None;
+        self.archive = None;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollTarget {
     PaneVertical(usize),
@@ -146,6 +159,7 @@ pub enum ScrollTarget {
     GitWorkingDiff(usize),
     SettingsModal,
     ExtractModal,
+    CommandPalette,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -424,6 +438,20 @@ impl PaneState {
             back: Vec::new(),
             forward: Vec::new(),
         }
+    }
+
+    pub fn clear_view_flags(&mut self) {
+        self.active_tag_view = None;
+        self.is_home_view = false;
+        self.home_selected = None;
+        self.is_recycle_view = false;
+        self.is_network_view = false;
+        self.network_container = None;
+        self.is_cloud_view = false;
+        self.ftp = None;
+        self.archive = None;
+        self.archive_tree = None;
+        self.is_search_mode = false;
     }
 }
 
@@ -883,6 +911,7 @@ pub enum HitAction {
     GitCommitToggleStageAll,
     GitCloneSubmit,
     GitCreateBranchSubmit,
+    ModalInputClick(usize),
     OpenNetworkConnectModal,
     NetworkConnectDriveCycle,
     NetworkConnectSubmit,

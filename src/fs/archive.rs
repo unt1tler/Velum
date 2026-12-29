@@ -363,27 +363,62 @@ pub fn parse_tar_tvf_output(text: &str) -> Vec<ArchiveEntry> {
             continue;
         }
         let is_dir = line.starts_with('d');
-        let mut parts: Vec<&str> = Vec::with_capacity(9);
+        let mut tokens: Vec<(usize, usize, &str)> = Vec::with_capacity(12);
         let mut in_ws = true;
-        let mut tok_start = 0usize;
-        let mut tail_slice = None;
+        let mut start = 0usize;
         for (idx, ch) in line.char_indices() {
             let ws = ch.is_ascii_whitespace();
             if in_ws && !ws {
-                tok_start = idx;
+                start = idx;
                 in_ws = false;
-                if parts.len() == 8 {
-                    tail_slice = Some(&line[idx..]);
+            } else if !in_ws && ws {
+                tokens.push((start, idx, &line[start..idx]));
+                in_ws = true;
+                if tokens.len() >= 14 {
                     break;
                 }
-            } else if !in_ws && ws {
-                parts.push(&line[tok_start..idx]);
-                in_ws = true;
             }
         }
-        let Some(name_raw) = tail_slice else {
+        if !in_ws && tokens.len() < 14 {
+            tokens.push((start, line.len(), &line[start..]));
+        }
+        if tokens.len() < 7 {
+            continue;
+        }
+        let is_time = |s: &str| {
+            (s.len() == 5 && s.as_bytes()[2] == b':' && s.bytes().enumerate().all(|(i, b)| i == 2 || b.is_ascii_digit()))
+                || (s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let is_iso_date = |s: &str| {
+            s.len() == 10
+                && s.as_bytes()[4] == b'-'
+                && s.as_bytes()[7] == b'-'
+                && s.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+        };
+        let mut found_date: Option<(u64, usize)> = None;
+        for i in 2..tokens.len().saturating_sub(2) {
+            if let Ok(sz) = tokens[i].2.parse::<u64>() {
+                if i + 2 < tokens.len() && is_iso_date(tokens[i + 1].2) && is_time(tokens[i + 2].2) {
+                    found_date = Some((sz, tokens[i + 2].1));
+                    break;
+                }
+                if i + 3 < tokens.len()
+                    && tokens[i + 1].2.len() == 3
+                    && tokens[i + 2].2.bytes().all(|b| b.is_ascii_digit())
+                    && is_time(tokens[i + 3].2)
+                {
+                    found_date = Some((sz, tokens[i + 3].1));
+                    break;
+                }
+            }
+        }
+        let Some((parsed_size, date_end)) = found_date else {
             continue;
         };
+        let name_raw = line[date_end..].trim_start();
+        if name_raw.is_empty() {
+            continue;
+        }
         let clean_name = name_raw
             .split(" -> ")
             .next()
@@ -395,11 +430,7 @@ pub fn parse_tar_tvf_output(text: &str) -> Vec<ArchiveEntry> {
         if rel.is_empty() {
             continue;
         }
-        let size = if is_dir {
-            0
-        } else {
-            parts.get(4).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
-        };
+        let size = if is_dir { 0 } else { parsed_size };
         out.push(ArchiveEntry {
             rel_path: rel,
             is_dir: is_dir || clean_name.ends_with(['/', '\\']),
@@ -852,10 +883,11 @@ pub fn extract_items_to_dir(
                 .arg("-y")
                 .arg("-p")
                 .arg(format!("-o{}", dest_dir.to_string_lossy()))
-                .arg(archive);
+                .arg("-scsUTF-8");
             for item in &clean {
-                cmd.arg(item);
+                cmd.arg(format!("-i!{item}"));
             }
+            cmd.arg("--").arg(archive);
             if let Ok(out) = cmd.creation_flags_no_window().output() {
                 if out.status.success() {
                     ok = true;
@@ -867,29 +899,9 @@ pub fn extract_items_to_dir(
     }
 
     if !ok {
-        let mut tar_items = clean.clone();
-        if let Ok(tree) = list_archive_tree(archive) {
-            let mut expanded = Vec::new();
-            for item in &clean {
-                let prefix = format!("{item}/");
-                let mut matched = false;
-                for e in &tree {
-                    if e.rel_path == *item || e.rel_path.starts_with(&prefix) {
-                        expanded.push(e.rel_path.clone());
-                        matched = true;
-                    }
-                }
-                if !matched {
-                    expanded.push(item.clone());
-                }
-            }
-            if !expanded.is_empty() {
-                tar_items = expanded;
-            }
-        }
         let mut cmd = Command::new("tar.exe");
-        cmd.arg("-xf").arg(archive).arg("-C").arg(dest_dir);
-        for item in &tar_items {
+        cmd.arg("-xf").arg(archive).arg("-C").arg(dest_dir).arg("--");
+        for item in &clean {
             cmd.arg(item);
         }
         if let Ok(out) = cmd.creation_flags_no_window().output() {
@@ -1140,7 +1152,7 @@ pub fn extract_all_with_opts(
         }
     }
 
-    if !ok && (ext == "rar" || (!is_tar_stream(archive) && ext != "zip")) {
+    if !ok && !is_tar_stream(archive) {
         if let Some(exe) = find_7z_exe() {
             if let Ok(out) = Command::new(exe)
                 .arg("x")
@@ -1148,6 +1160,7 @@ pub fn extract_all_with_opts(
                 .arg("-p")
                 .arg(if overwrite { "-aoa" } else { "-aos" })
                 .arg(format!("-o{}", target_dir.to_string_lossy()))
+                .arg("--")
                 .arg(archive)
                 .creation_flags_no_window()
                 .output()
@@ -1175,6 +1188,13 @@ pub fn extract_all_with_opts(
         {
             if out.status.success() {
                 ok = true;
+            } else if !overwrite {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if stderr.contains("Already exists") && !stderr.contains("Error opening") && !stderr.contains("Truncated") {
+                    ok = true;
+                } else if last_err.is_empty() {
+                    last_err = format_tool_error(&out.stderr, &out.stdout, "tar extract failed");
+                }
             } else if last_err.is_empty() {
                 last_err = format_tool_error(&out.stderr, &out.stdout, "tar extract failed");
             }
@@ -1182,24 +1202,6 @@ pub fn extract_all_with_opts(
     }
 
     if !ok && ext == "zip" {
-        if let Some(exe) = find_7z_exe() {
-            if let Ok(out) = Command::new(exe)
-                .arg("x")
-                .arg("-y")
-                .arg("-p")
-                .arg(if overwrite { "-aoa" } else { "-aos" })
-                .arg(format!("-o{}", target_dir.to_string_lossy()))
-                .arg(archive)
-                .creation_flags_no_window()
-                .output()
-            {
-                if out.status.success() {
-                    ok = true;
-                } else if last_err.is_empty() {
-                    last_err = format_tool_error(&out.stderr, &out.stdout, "7-Zip extract failed");
-                }
-            }
-        }
         if !ok {
             let force_flag = if overwrite { " -Force" } else { "" };
             if let Ok(out) = Command::new("powershell.exe")

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const K: [u32; 64] = [
@@ -210,6 +210,8 @@ pub fn inspect_zip(path: &Path, limit: usize) -> Option<Vec<ZipEntryInfo>> {
     }
 
     let cd_end = cd_offset + cd_size;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    reader.seek(SeekFrom::Start(cd_offset)).ok()?;
     let mut cur = cd_offset;
     let mut hdr = [0u8; 46];
     let mut var_buf = Vec::with_capacity(512);
@@ -217,8 +219,7 @@ pub fn inspect_zip(path: &Path, limit: usize) -> Option<Vec<ZipEntryInfo>> {
     let mut entries = Vec::with_capacity(max_entries);
 
     while cur + 46 <= cd_end && entries.len() < limit {
-        file.seek(SeekFrom::Start(cur)).ok()?;
-        file.read_exact(&mut hdr).ok()?;
+        reader.read_exact(&mut hdr).ok()?;
         if hdr[0..4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
         }
@@ -240,7 +241,11 @@ pub fn inspect_zip(path: &Path, limit: usize) -> Option<Vec<ZipEntryInfo>> {
         let need = name_len + if uncomp == 0xFFFF_FFFF { extra_len } else { 0 };
         var_buf.resize(need, 0);
         if need > 0 {
-            file.read_exact(&mut var_buf).ok()?;
+            reader.read_exact(&mut var_buf).ok()?;
+        }
+        let tail_skip = (name_len + extra_len + comment_len).saturating_sub(need);
+        if tail_skip > 0 {
+            reader.seek(SeekFrom::Current(tail_skip as i64)).ok()?;
         }
         if uncomp == 0xFFFF_FFFF && extra_len >= 4 {
             let extra = &var_buf[name_len..name_len + extra_len];

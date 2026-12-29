@@ -78,7 +78,15 @@ impl FtpLocation {
     }
 
     pub fn root_url(&self) -> String {
-        format!("{}://{}:{}/", self.scheme.as_str(), self.host, self.port)
+        format!("{}://{}:{}/", self.curl_scheme(), self.host, self.port)
+    }
+
+    fn curl_scheme(&self) -> &'static str {
+        if self.scheme == FtpScheme::Ftps && self.port != 990 {
+            "ftp"
+        } else {
+            self.scheme.as_str()
+        }
     }
 
     pub fn entry_remote_path(&self, name: &str) -> String {
@@ -94,7 +102,7 @@ impl FtpLocation {
     pub fn entry_url(&self, name: &str) -> String {
         format!(
             "{}://{}:{}{}",
-            self.scheme.as_str(),
+            self.curl_scheme(),
             self.host,
             self.port,
             encode_url_path(&self.entry_remote_path(name))
@@ -185,8 +193,8 @@ pub fn parse_ftp_url(raw: &str) -> Option<FtpLocation> {
 
     let (username, password) = match user_pass {
         Some(up) => match up.split_once(':') {
-            Some((u, p)) => (u.to_string(), p.to_string()),
-            None => (up.to_string(), String::new()),
+            Some((u, p)) => (percent_decode_component(u), percent_decode_component(p)),
+            None => (percent_decode_component(up), String::new()),
         },
         None => (String::new(), String::new()),
     };
@@ -194,10 +202,11 @@ pub fn parse_ftp_url(raw: &str) -> Option<FtpLocation> {
         return None;
     }
 
-    let remote_path = if path_part.is_empty() || path_part == "/" {
+    let decoded_path = percent_decode_component(path_part);
+    let remote_path = if decoded_path.is_empty() || decoded_path == "/" {
         "/".to_string()
     } else {
-        format!("/{}", path_part.trim_matches('/'))
+        format!("/{}", decoded_path.trim_matches('/'))
     };
 
     Some(FtpLocation {
@@ -308,17 +317,21 @@ impl FtpEngine {
                                 }
                             }
                             Err(FtpErr::Auth(msg)) => {
-                                let _ = evt_tx.send(FtpEvent::AuthRequired {
-                                    pane_id,
-                                    gen_id,
-                                    loc,
-                                    message: msg,
-                                });
-                                post_wake();
+                                if worker_gen[slot].load(Ordering::Relaxed) == gen_id {
+                                    let _ = evt_tx.send(FtpEvent::AuthRequired {
+                                        pane_id,
+                                        gen_id,
+                                        loc,
+                                        message: msg,
+                                    });
+                                    post_wake();
+                                }
                             }
                             Err(FtpErr::Msg(msg)) => {
-                                let _ = evt_tx.send(FtpEvent::Error { pane_id, gen_id, message: msg });
-                                post_wake();
+                                if worker_gen[slot].load(Ordering::Relaxed) == gen_id {
+                                    let _ = evt_tx.send(FtpEvent::Error { pane_id, gen_id, message: msg });
+                                    post_wake();
+                                }
                             }
                         }
                     }
@@ -359,6 +372,7 @@ impl FtpEngine {
                                 });
                             }
                             Ok(o) => {
+                                let _ = std::fs::remove_file(&local_target);
                                 let _ = evt_tx.send(FtpEvent::ActionFinished {
                                     pane_id,
                                     loc,
@@ -368,6 +382,7 @@ impl FtpEngine {
                                 });
                             }
                             Err(e) => {
+                                let _ = std::fs::remove_file(&local_target);
                                 let _ = evt_tx.send(FtpEvent::ActionFinished {
                                     pane_id,
                                     loc,
@@ -558,6 +573,29 @@ fn is_safe_windows_filename(name: &str) -> bool {
     )
 }
 
+fn percent_decode_component(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                let decoded = ((h << 4) | l) as u8;
+                if !matches!(decoded, 0 | b'\r' | b'\n') {
+                    out.push(decoded);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn encode_url_path_segment(seg: &str) -> String {
     let mut out = String::with_capacity(seg.len());
     for b in seg.bytes() {
@@ -647,7 +685,7 @@ enum FtpErr {
 fn list_ftp_dir(loc: &FtpLocation) -> Result<Vec<FileEntry>, FtpErr> {
     let dir_url = format!(
         "{}://{}:{}{}",
-        loc.scheme.as_str(),
+        loc.curl_scheme(),
         loc.host,
         loc.port,
         {
@@ -722,15 +760,20 @@ fn parse_unix_ftp_line(line: &str, remote_dir: &str) -> Option<FileEntry> {
     if rest.is_empty() {
         return None;
     }
-    let name_raw = if first == b'l' {
-        rest.split(" -> ").next().unwrap_or(rest).trim()
+    let (name_raw, link_target_dir) = if first == b'l' {
+        let mut it = rest.splitn(2, " -> ");
+        let n = it.next().unwrap_or(rest).trim();
+        let t = it.next().unwrap_or("").trim();
+        let t_dir = t.ends_with('/')
+            || (!t.is_empty() && !t.rsplit(['/', '\\']).next().unwrap_or("").contains('.'));
+        (n, t_dir)
     } else {
-        rest.trim()
+        (rest.trim(), false)
     };
     if name_raw.is_empty() {
         return None;
     }
-    let is_dir = first == b'd';
+    let is_dir = first == b'd' || (first == b'l' && link_target_dir);
     let size: u64 = if is_dir { 0 } else { parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0) };
     let modified_label = format!("{} {} {}", parts.get(5).copied().unwrap_or(""), parts.get(6).copied().unwrap_or(""), parts.get(7).copied().unwrap_or("")).trim().to_string();
     Some(build_ftp_entry(name_raw, remote_dir, is_dir, size, modified_label))

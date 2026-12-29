@@ -419,6 +419,33 @@ impl VelumDropTarget {
     }
 }
 
+fn pick_drop_effect(allowed: u32, desired: u32) -> u32 {
+    if desired == 0 {
+        return 0;
+    }
+    let masked = allowed & desired;
+    let chosen = if masked != 0 {
+        masked
+    } else if (allowed & DROPEFFECT_COPY.0) != 0 {
+        DROPEFFECT_COPY.0
+    } else if (allowed & DROPEFFECT_MOVE.0) != 0 {
+        DROPEFFECT_MOVE.0
+    } else if (allowed & DROPEFFECT_LINK.0) != 0 {
+        DROPEFFECT_LINK.0
+    } else {
+        0
+    };
+    if (chosen & DROPEFFECT_MOVE.0) != 0 {
+        DROPEFFECT_MOVE.0
+    } else if (chosen & DROPEFFECT_COPY.0) != 0 {
+        DROPEFFECT_COPY.0
+    } else if (chosen & DROPEFFECT_LINK.0) != 0 {
+        DROPEFFECT_LINK.0
+    } else {
+        0
+    }
+}
+
 impl IDropTarget_Impl for VelumDropTarget_Impl {
     fn DragEnter(
         &self,
@@ -435,7 +462,7 @@ impl IDropTarget_Impl for VelumDropTarget_Impl {
         *self.cached_paths.lock() = paths;
         if !pdweffect.is_null() {
             unsafe {
-                (*pdweffect).0 &= eff;
+                (*pdweffect).0 = pick_drop_effect((*pdweffect).0, eff);
             }
         }
         Ok(())
@@ -453,7 +480,7 @@ impl IDropTarget_Impl for VelumDropTarget_Impl {
         };
         if !pdweffect.is_null() {
             unsafe {
-                (*pdweffect).0 &= eff;
+                (*pdweffect).0 = pick_drop_effect((*pdweffect).0, eff);
             }
         }
         Ok(())
@@ -483,7 +510,7 @@ impl IDropTarget_Impl for VelumDropTarget_Impl {
         let eff = self.callback.on_drop(pt.x, pt.y, &paths, grfkeystate.0);
         if !pdweffect.is_null() {
             unsafe {
-                (*pdweffect).0 &= eff;
+                (*pdweffect).0 = pick_drop_effect((*pdweffect).0, eff);
             }
         }
         Ok(())

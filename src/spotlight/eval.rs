@@ -709,6 +709,26 @@ fn try_color(raw: &str) -> Option<EvalMatch> {
     })
 }
 
+fn format_unix_zero_local() -> (u16, u16, u16, u16, u16, u16) {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = 11_644_473_600_u64.saturating_mul(10_000_000);
+    let ft = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    unsafe {
+        let mut utc = SYSTEMTIME::default();
+        let mut loc = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&ft, &mut utc).is_ok()
+            && SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).is_ok()
+        {
+            return (loc.wYear, loc.wMonth, loc.wDay, loc.wHour, loc.wMinute, loc.wSecond);
+        }
+    }
+    (1970, 1, 1, 0, 0, 0)
+}
+
 fn try_datetime_or_util(raw: &str) -> Option<EvalMatch> {
     let low = raw.trim().to_ascii_lowercase();
     if matches!(low.as_str(), "now" | "time" | "date" | "timestamp" | "epoch") {
@@ -727,7 +747,11 @@ fn try_datetime_or_util(raw: &str) -> Option<EvalMatch> {
     if let Some(rest) = low.strip_prefix("unix ").or_else(|| low.strip_prefix("epoch ")) {
         if let Ok(ts) = rest.trim().parse::<u64>() {
             let secs = if ts > 10_000_000_000 { ts / 1000 } else { ts };
-            let (yy, mm, dd, hh, min, sec) = crate::fs::format_local_date_parts(secs);
+            let (yy, mm, dd, hh, min, sec) = if secs == 0 {
+                format_unix_zero_local()
+            } else {
+                crate::fs::format_local_date_parts(secs)
+            };
             let human = format!("{yy:04}-{mm:02}-{dd:02} {hh:02}:{min:02}:{sec:02}");
             return Some(EvalMatch {
                 kind: EvalKind::DateTime,

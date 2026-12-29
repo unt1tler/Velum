@@ -93,7 +93,7 @@ pub fn parse_query(raw: &str) -> SearchQuery {
         } else if low.starts_with("in:") {
             let trimmed = token[3..].trim_matches('"');
             if !trimmed.is_empty() {
-                let expanded = if let Some(sub) = trimmed.strip_prefix("~/") {
+                let expanded = if let Some(sub) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
                     dirs_home().join(sub)
                 } else if trimmed == "~" {
                     dirs_home()
@@ -396,8 +396,6 @@ fn should_skip_search_dir(name: &str, multi_root: bool) -> bool {
             || name.eq_ignore_ascii_case(".cache")
             || name.eq_ignore_ascii_case("npm-cache")
             || name.eq_ignore_ascii_case("pnpm-cache")
-            || name.eq_ignore_ascii_case("go")
-            || name.eq_ignore_ascii_case("flutter")
             || name.eq_ignore_ascii_case("mozilla-build");
     }
     false
@@ -1154,16 +1152,22 @@ impl PcSearchIndex {
             return Vec::new();
         }
 
-        let scope_mask: Option<Vec<bool>> = if !multi_root && roots.len() == 1 {
-            let scope = roots[0]
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_ascii_lowercase();
-            let scope_slash = format!("{scope}\\");
+        let scope_mask: Option<Vec<bool>> = if !roots.is_empty() && !roots.iter().all(|r| r.parent().is_none()) {
+            let scopes: Vec<(String, String)> = roots
+                .iter()
+                .map(|r| {
+                    let s = r
+                        .to_string_lossy()
+                        .trim_end_matches(['\\', '/'])
+                        .to_ascii_lowercase();
+                    let slash = format!("{s}\\");
+                    (s, slash)
+                })
+                .collect();
             Some(
                 self.dirs_lower
                     .iter()
-                    .map(|d| d == &scope || d.starts_with(&scope_slash))
+                    .map(|d| scopes.iter().any(|(s, slash)| d == s || d.starts_with(slash)))
                     .collect(),
             )
         } else {

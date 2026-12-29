@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -191,6 +191,8 @@ pub struct Renderer {
     font_states: RefCell<HashMap<FontKey, (i32, i32, i32)>>,
     wide_buf: RefCell<Vec<u16>>,
     measure_buckets: RefCell<[MeasureCacheBucket; 20]>,
+    fade_brushes: RefCell<HashMap<(u32, u32, u32, u32, bool), ID2D1LinearGradientBrush>>,
+    transform_stack: RefCell<Vec<windows::Foundation::Numerics::Matrix3x2>>,
     pub font_names: FontNames,
     pub device_generation: u64,
     width_px: u32,
@@ -205,6 +207,21 @@ impl Drop for Renderer {
                 let _ = CloseHandle(h);
             }
         }
+    }
+}
+
+#[inline]
+fn mul_matrix3x2(
+    a: windows::Foundation::Numerics::Matrix3x2,
+    b: windows::Foundation::Numerics::Matrix3x2,
+) -> windows::Foundation::Numerics::Matrix3x2 {
+    windows::Foundation::Numerics::Matrix3x2 {
+        M11: a.M11 * b.M11 + a.M12 * b.M21,
+        M12: a.M11 * b.M12 + a.M12 * b.M22,
+        M21: a.M21 * b.M11 + a.M22 * b.M21,
+        M22: a.M21 * b.M12 + a.M22 * b.M22,
+        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
+        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
     }
 }
 
@@ -278,6 +295,8 @@ impl Renderer {
                 font_states: RefCell::new(HashMap::new()),
                 wide_buf: RefCell::new(Vec::with_capacity(128)),
                 measure_buckets: RefCell::new(std::array::from_fn(|_| MeasureCacheBucket::new())),
+                fade_brushes: RefCell::new(HashMap::new()),
+                transform_stack: RefCell::new(Vec::with_capacity(4)),
                 font_names,
                 device_generation: 0,
                 width_px: width_px.max(1),
@@ -452,6 +471,8 @@ impl Renderer {
             self._dcomp_visual = dcomp_visual;
             self._d2d_device = d2d_device;
             self.d2d_ctx = d2d_ctx;
+            self.fade_brushes.borrow_mut().clear();
+            self.transform_stack.borrow_mut().clear();
             self.device_generation = self.device_generation.wrapping_add(1);
         }
     }
@@ -650,33 +671,53 @@ impl Renderer {
         if rect.w <= 0.0 || rect.h <= 0.0 || color.a <= 0.0 {
             return;
         }
-        let stops = if opaque_at_top {
-            [
-                D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color.with_alpha(0.0)) },
-            ]
-        } else {
-            [
-                D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color.with_alpha(0.0)) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color) },
-            ]
-        };
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: D2D_POINT_2F { x: rect.x, y: rect.y },
-            endPoint: D2D_POINT_2F { x: rect.x, y: rect.y + rect.h },
-        };
+        let key = (
+            color.r.to_bits(),
+            color.g.to_bits(),
+            color.b.to_bits(),
+            color.a.to_bits(),
+            opaque_at_top,
+        );
         unsafe {
-            let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
-                &self.d2d_ctx,
-                &stops,
-                D2D1_GAMMA_1_0,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) else {
-                return;
+            let mut cache = self.fade_brushes.borrow_mut();
+            let brush = if let Some(b) = cache.get(&key) {
+                b.SetStartPoint(D2D_POINT_2F { x: rect.x, y: rect.y });
+                b.SetEndPoint(D2D_POINT_2F { x: rect.x, y: rect.y + rect.h });
+                b.clone()
+            } else {
+                let stops = if opaque_at_top {
+                    [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color.with_alpha(0.0)) },
+                    ]
+                } else {
+                    [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color.with_alpha(0.0)) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color) },
+                    ]
+                };
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: rect.x, y: rect.y },
+                    endPoint: D2D_POINT_2F { x: rect.x, y: rect.y + rect.h },
+                };
+                let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+                    &self.d2d_ctx,
+                    &stops,
+                    D2D1_GAMMA_1_0,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) else {
+                    return;
+                };
+                let Ok(b) = self.d2d_ctx.CreateLinearGradientBrush(&props, None, &coll) else {
+                    return;
+                };
+                if cache.len() >= 24 {
+                    cache.clear();
+                }
+                cache.insert(key, b.clone());
+                b
             };
-            let Ok(brush) = self.d2d_ctx.CreateLinearGradientBrush(&props, None, &coll) else {
-                return;
-            };
+            drop(cache);
             self.d2d_ctx.FillRectangle(&rect.to_d2d(), &brush);
         }
     }
@@ -846,14 +887,15 @@ impl Renderer {
         unsafe {
             let mut prev = Default::default();
             self.d2d_ctx.GetTransform(&mut prev);
-            let mut m = prev;
-            m.M11 = s;
-            m.M12 = 0.0;
-            m.M21 = 0.0;
-            m.M22 = s;
-            m.M31 = ox;
-            m.M32 = oy;
-            self.d2d_ctx.SetTransform(&m);
+            let local = windows::Foundation::Numerics::Matrix3x2 {
+                M11: s,
+                M12: 0.0,
+                M21: 0.0,
+                M22: s,
+                M31: ox,
+                M32: oy,
+            };
+            self.d2d_ctx.SetTransform(&mul_matrix3x2(local, prev));
             self.set_color(color);
             self.d2d_ctx.FillGeometry(&self.velum_logo_body, &self.brush, None);
             self.d2d_ctx.SetTransform(&prev);
@@ -871,14 +913,15 @@ impl Renderer {
         unsafe {
             let mut prev = Default::default();
             self.d2d_ctx.GetTransform(&mut prev);
-            let mut m = prev;
-            m.M11 = s;
-            m.M12 = 0.0;
-            m.M21 = 0.0;
-            m.M22 = s;
-            m.M31 = ox;
-            m.M32 = oy;
-            self.d2d_ctx.SetTransform(&m);
+            let local = windows::Foundation::Numerics::Matrix3x2 {
+                M11: s,
+                M12: 0.0,
+                M21: 0.0,
+                M22: s,
+                M31: ox,
+                M32: oy,
+            };
+            self.d2d_ctx.SetTransform(&mul_matrix3x2(local, prev));
             self.set_color(color);
             self.d2d_ctx.FillGeometry(&self.github_mark, &self.brush, None);
             self.d2d_ctx.SetTransform(&prev);
@@ -946,12 +989,15 @@ impl Renderer {
         }
         unsafe {
             if has_scale {
+                let mut prev = Default::default();
+                self.d2d_ctx.GetTransform(&mut prev);
+                self.transform_stack.borrow_mut().push(prev);
                 let mut mat = windows::Foundation::Numerics::Matrix3x2::identity();
                 mat.M11 = scale;
                 mat.M22 = scale;
                 mat.M31 = cx * (1.0 - scale);
                 mat.M32 = cy * (1.0 - scale);
-                self.d2d_ctx.SetTransform(&mat);
+                self.d2d_ctx.SetTransform(&mul_matrix3x2(mat, prev));
             }
             if has_layer {
                 let params = D2D1_LAYER_PARAMETERS1 {
@@ -981,8 +1027,12 @@ impl Renderer {
                 self.d2d_ctx.PopLayer();
             }
             if has_scale {
-                self.d2d_ctx
-                    .SetTransform(&windows::Foundation::Numerics::Matrix3x2::identity());
+                let prev = self
+                    .transform_stack
+                    .borrow_mut()
+                    .pop()
+                    .unwrap_or_else(windows::Foundation::Numerics::Matrix3x2::identity);
+                self.d2d_ctx.SetTransform(&prev);
             }
         }
     }
@@ -992,6 +1042,8 @@ impl Renderer {
             return;
         }
         unsafe {
+            let mut prev = Default::default();
+            self.d2d_ctx.GetTransform(&mut prev);
             let mat = windows::Foundation::Numerics::Matrix3x2 {
                 M11: sx,
                 M12: 0.0,
@@ -1001,10 +1053,9 @@ impl Renderer {
                 M32: corner_y,
             };
             self.set_color(color);
-            self.d2d_ctx.SetTransform(&mat);
+            self.d2d_ctx.SetTransform(&mul_matrix3x2(mat, prev));
             self.d2d_ctx.FillGeometry(&self.corner_spandrel, &self.brush, None);
-            self.d2d_ctx
-                .SetTransform(&windows::Foundation::Numerics::Matrix3x2::identity());
+            self.d2d_ctx.SetTransform(&prev);
         }
     }
 
@@ -1081,6 +1132,21 @@ impl Renderer {
                 &self.brush,
                 opts,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    pub fn draw_text_layout(&self, layout: &IDWriteTextLayout, x: f32, y: f32, color: Color) {
+        if color.a <= 0.0 {
+            return;
+        }
+        unsafe {
+            self.set_color(color);
+            self.d2d_ctx.DrawTextLayout(
+                D2D_POINT_2F { x, y },
+                layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
         }
     }
@@ -1198,6 +1264,16 @@ impl Renderer {
             wide.extend(text.encode_utf16());
             self.dwrite.CreateTextLayout(&wide, fmt, 8192.0, 64.0).ok()
         }
+    }
+
+    pub fn layout_size(layout: &IDWriteTextLayout) -> (f32, f32) {
+        unsafe {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_ok() {
+                return (m.widthIncludingTrailingWhitespace, m.height);
+            }
+        }
+        (0.0, 0.0)
     }
 
     pub fn caret_x_in_layout(layout: &IDWriteTextLayout, utf16_pos: u32) -> f32 {

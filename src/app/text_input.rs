@@ -15,9 +15,12 @@ pub struct TextInput {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub focused: bool,
+    pub masked: bool,
+    pub multiline: bool,
     pub last_blink: Instant,
     dragging: bool,
     rev: u64,
+    last_wrapped_max_scroll: f32,
     cached_layout: Option<(u64, FontKey, u32, IDWriteTextLayout)>,
 }
 
@@ -31,11 +34,18 @@ impl TextInput {
             scroll_x: 0.0,
             scroll_y: 0.0,
             focused: false,
+            masked: false,
+            multiline: false,
             last_blink: Instant::now(),
             dragging: false,
             rev: 0,
+            last_wrapped_max_scroll: 0.0,
             cached_layout: None,
         }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
     }
 
     fn bump_rev(&mut self) {
@@ -51,14 +61,41 @@ impl TextInput {
     }
 
     fn get_or_build_single_layout(&mut self, gfx: &Renderer, font: FontKey) -> Option<IDWriteTextLayout> {
+        let mask_flag = if self.masked { 1u32 } else { 0u32 };
         if let Some((r, f, wbits, ref layout)) = self.cached_layout {
-            if r == self.rev && f == font && wbits == u32::MAX {
+            if r == self.rev && f == font && wbits == (u32::MAX - mask_flag) {
                 return Some(layout.clone());
             }
         }
-        let layout = gfx.create_single_line_layout(&self.text, font)?;
-        self.cached_layout = Some((self.rev, font, u32::MAX, layout.clone()));
+        let layout = if self.masked {
+            let masked_str: String = "•".repeat(self.text.chars().count());
+            gfx.create_single_line_layout(&masked_str, font)?
+        } else {
+            gfx.create_single_line_layout(&self.text, font)?
+        };
+        self.cached_layout = Some((self.rev, font, u32::MAX - mask_flag, layout.clone()));
         Some(layout)
+    }
+
+    fn utf16_pos_for_byte(&self, byte_idx: usize) -> u32 {
+        let clamped = self.clamp_cursor(byte_idx);
+        if self.masked {
+            self.text[..clamped].chars().count() as u32
+        } else {
+            byte_to_utf16_offset(&self.text, clamped)
+        }
+    }
+
+    fn byte_for_utf16_pos(&self, utf16_pos: u32) -> usize {
+        if self.masked {
+            self.text
+                .char_indices()
+                .nth(utf16_pos as usize)
+                .map(|(i, _)| i)
+                .unwrap_or(self.text.len())
+        } else {
+            utf16_offset_to_byte(&self.text, utf16_pos)
+        }
     }
 
     fn get_or_build_wrapped_layout(&mut self, gfx: &Renderer, font: FontKey, max_w: f32) -> Option<IDWriteTextLayout> {
@@ -119,6 +156,10 @@ impl TextInput {
             self.text.replace_range(start..end, "");
             self.cursor = start;
             self.anchor = None;
+            if self.text.is_empty() {
+                self.scroll_x = 0.0;
+                self.scroll_y = 0.0;
+            }
             self.bump_rev();
             true
         } else {
@@ -174,14 +215,18 @@ impl TextInput {
                     return (true, false);
                 }
                 b'C' => {
-                    if let Some((s, e)) = self.selection_range() {
-                        platform::set_clipboard_text(&self.text[s..e]);
+                    if !self.masked {
+                        if let Some((s, e)) = self.selection_range() {
+                            platform::set_clipboard_text(&self.text[s..e]);
+                        }
                     }
                     return (true, false);
                 }
                 b'X' => {
                     if let Some((s, e)) = self.selection_range() {
-                        platform::set_clipboard_text(&self.text[s..e]);
+                        if !self.masked {
+                            platform::set_clipboard_text(&self.text[s..e]);
+                        }
                         self.delete_selection();
                         return (true, true);
                     }
@@ -189,7 +234,11 @@ impl TextInput {
                 }
                 b'V' => {
                     if let Some(clip) = platform::get_clipboard_text() {
-                        let clean: String = clip.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+                        let clean: String = if self.multiline {
+                            clip.replace("\r\n", "\n").replace('\r', "\n")
+                        } else {
+                            clip.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+                        };
                         if !clean.is_empty() {
                             self.delete_selection();
                             let pos = self.clamp_cursor(self.cursor);
@@ -212,7 +261,7 @@ impl TextInput {
                 } else {
                     prev_char_boundary(&self.text, self.cursor)
                 };
-                self.move_cursor(next, mods.shift);
+                self.move_cursor_dir(next, mods.shift, -1);
                 (true, false)
             }
             VK_RIGHT => {
@@ -221,15 +270,29 @@ impl TextInput {
                 } else {
                     next_char_boundary(&self.text, self.cursor)
                 };
-                self.move_cursor(next, mods.shift);
+                self.move_cursor_dir(next, mods.shift, 1);
                 (true, false)
             }
             VK_HOME => {
-                self.move_cursor(0, mods.shift);
+                if mods.shift {
+                    if self.anchor.is_none() {
+                        self.anchor = Some(self.clamp_cursor(self.cursor));
+                    }
+                } else {
+                    self.anchor = None;
+                }
+                self.cursor = 0;
                 (true, false)
             }
             VK_END => {
-                self.move_cursor(self.text.len(), mods.shift);
+                if mods.shift {
+                    if self.anchor.is_none() {
+                        self.anchor = Some(self.clamp_cursor(self.cursor));
+                    }
+                } else {
+                    self.anchor = None;
+                }
+                self.cursor = self.text.len();
                 (true, false)
             }
             VK_BACK => {
@@ -245,6 +308,10 @@ impl TextInput {
                     };
                     self.text.replace_range(prev..cur, "");
                     self.cursor = prev;
+                    if self.text.is_empty() {
+                        self.scroll_x = 0.0;
+                        self.scroll_y = 0.0;
+                    }
                     self.bump_rev();
                     return (true, true);
                 }
@@ -262,6 +329,10 @@ impl TextInput {
                         next_char_boundary(&self.text, cur)
                     };
                     self.text.replace_range(cur..next, "");
+                    if self.text.is_empty() {
+                        self.scroll_x = 0.0;
+                        self.scroll_y = 0.0;
+                    }
                     self.bump_rev();
                     return (true, true);
                 }
@@ -271,22 +342,14 @@ impl TextInput {
         }
     }
 
-    fn move_cursor(&mut self, pos: usize, extend_sel: bool) {
+    fn move_cursor_dir(&mut self, pos: usize, extend_sel: bool, dir: i8) {
         let clamped = self.clamp_cursor(pos);
         if extend_sel {
             if self.anchor.is_none() {
                 self.anchor = Some(self.clamp_cursor(self.cursor));
             }
         } else if let Some((s, e)) = self.selection_range() {
-            self.cursor = if clamped == 0 {
-                0
-            } else if clamped >= self.text.len() {
-                self.text.len()
-            } else if clamped < self.clamp_cursor(self.cursor) {
-                s
-            } else {
-                e
-            };
+            self.cursor = if dir < 0 { s } else { e };
             self.anchor = None;
             return;
         } else {
@@ -330,11 +393,12 @@ impl TextInput {
             return self.text.len();
         };
         let utf16_pos = Renderer::hit_test_layout_x(&layout, local_x);
-        utf16_offset_to_byte(&self.text, utf16_pos)
+        self.byte_for_utf16_pos(utf16_pos)
     }
 
     pub fn draw(&mut self, gfx: &Renderer, rect: Rect, font: FontKey, pal: &Palette) {
         if self.text.is_empty() {
+            self.scroll_x = 0.0;
             if !self.placeholder.is_empty() {
                 gfx.draw_text(&self.placeholder, rect, font, pal.text_dim, TextAlign::Left);
             }
@@ -350,21 +414,24 @@ impl TextInput {
         };
 
         let cur = self.clamp_cursor(self.cursor);
-        let cursor_u16 = byte_to_utf16_offset(&self.text, cur);
+        let cursor_u16 = self.utf16_pos_for_byte(cur);
         let caret_x = Renderer::caret_x_in_layout(&layout, cursor_u16);
+        let (text_w, _) = Renderer::layout_size(&layout);
 
         let pad = 4.0;
+        let max_scroll = (text_w - rect.w + pad).max(0.0);
+        self.scroll_x = self.scroll_x.min(max_scroll).max(0.0);
         if caret_x - self.scroll_x > rect.w - pad {
-            self.scroll_x = (caret_x - rect.w + pad).max(0.0);
+            self.scroll_x = (caret_x - rect.w + pad).clamp(0.0, max_scroll);
         } else if caret_x - self.scroll_x < 0.0 {
-            self.scroll_x = (caret_x - pad).max(0.0);
+            self.scroll_x = if caret_x <= pad { 0.0 } else { (caret_x - pad).max(0.0) };
         }
 
         gfx.push_clip(rect);
 
         if let Some((s, e)) = self.selection_range() {
-            let s16 = byte_to_utf16_offset(&self.text, s);
-            let e16 = byte_to_utf16_offset(&self.text, e);
+            let s16 = self.utf16_pos_for_byte(s);
+            let e16 = self.utf16_pos_for_byte(e);
             let x0 = rect.x + Renderer::caret_x_in_layout(&layout, s16) - self.scroll_x;
             let x1 = rect.x + Renderer::caret_x_in_layout(&layout, e16) - self.scroll_x;
             if x1 > x0 {
@@ -378,8 +445,12 @@ impl TextInput {
             }
         }
 
-        let text_draw_rect = Rect::new(rect.x - self.scroll_x, rect.y, rect.w + self.scroll_x + 4000.0, rect.h);
-        gfx.draw_text(&self.text, text_draw_rect, font, pal.text_primary, TextAlign::Left);
+        gfx.draw_text_layout(
+            &layout,
+            rect.x - self.scroll_x,
+            rect.y + (rect.h - 64.0) * 0.5,
+            pal.text_primary,
+        );
 
         if self.focused {
             self.draw_caret(gfx, rect, rect.x + caret_x - self.scroll_x, font, pal.text_primary);
@@ -389,19 +460,21 @@ impl TextInput {
     }
 
     pub fn scroll_wrapped(&mut self, delta_px: f32) {
-        self.scroll_y = (self.scroll_y + delta_px).max(0.0);
+        self.scroll_y = (self.scroll_y + delta_px).clamp(0.0, self.last_wrapped_max_scroll);
     }
 
     pub fn draw_wrapped(&mut self, gfx: &Renderer, rect: Rect, font: FontKey, pal: &Palette) {
         if self.text.is_empty() {
             self.scroll_y = 0.0;
+            self.last_wrapped_max_scroll = 0.0;
             if !self.placeholder.is_empty() {
                 gfx.draw_text_wrapped(&self.placeholder, rect, font, pal.text_dim);
             }
             if self.focused {
                 let elapsed = self.last_blink.elapsed().as_millis();
                 if (elapsed / 530) % 2 == 0 {
-                    gfx.fill_rect(Rect::new(rect.x + 1.0, rect.y + 1.0, 1.5, 14.0), pal.text_primary);
+                    let ch = font_caret_height(font).min((rect.h - 4.0).max(10.0));
+                    gfx.fill_rect(Rect::new(rect.x + 1.0, rect.y + 1.0, 1.5, ch), pal.text_primary);
                 }
             }
             return;
@@ -409,14 +482,18 @@ impl TextInput {
 
         gfx.push_clip(rect);
         if let Some(layout) = self.get_or_build_wrapped_layout(gfx, font, rect.w) {
+            let (_, content_h) = Renderer::layout_size(&layout);
+            self.last_wrapped_max_scroll = (content_h - rect.h).max(0.0);
+            self.scroll_y = self.scroll_y.clamp(0.0, self.last_wrapped_max_scroll);
+
             let cur = self.clamp_cursor(self.cursor);
             let cursor_u16 = byte_to_utf16_offset(&self.text, cur);
             let (cx, cy, ch) = Renderer::caret_pos_in_layout(&layout, cursor_u16);
             if self.focused {
                 if cy + ch - self.scroll_y > rect.h {
-                    self.scroll_y = (cy + ch - rect.h).max(0.0);
+                    self.scroll_y = (cy + ch - rect.h).clamp(0.0, self.last_wrapped_max_scroll);
                 } else if cy - self.scroll_y < 0.0 {
-                    self.scroll_y = cy.max(0.0);
+                    self.scroll_y = cy.clamp(0.0, self.last_wrapped_max_scroll);
                 }
             }
             let sy = self.scroll_y;
@@ -440,8 +517,7 @@ impl TextInput {
                 }
             }
 
-            let draw_r = Rect::new(rect.x, rect.y - sy, rect.w, 1000.0);
-            gfx.draw_text_wrapped(&self.text, draw_r, font, pal.text_primary);
+            gfx.draw_text_layout(&layout, rect.x, rect.y - sy, pal.text_primary);
 
             if self.focused {
                 let elapsed = self.last_blink.elapsed().as_millis();
@@ -485,6 +561,24 @@ impl TextInput {
         } else {
             self.anchor = Some(pos);
             self.cursor = pos;
+        }
+    }
+
+    pub fn on_mouse_move_wrapped(
+        &mut self,
+        gfx: &Renderer,
+        font: FontKey,
+        text_rect: Rect,
+        x: f32,
+        y: f32,
+    ) {
+        if !self.dragging {
+            return;
+        }
+        let sy = self.scroll_y;
+        if let Some(layout) = self.get_or_build_wrapped_layout(gfx, font, text_rect.w) {
+            let u16 = Renderer::hit_test_layout_pt(&layout, x - text_rect.x, y - text_rect.y + sy);
+            self.cursor = utf16_offset_to_byte(&self.text, u16);
         }
     }
 

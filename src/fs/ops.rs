@@ -19,15 +19,14 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, BHID_SFUIObject, CMINVOKECOMMANDINFOEX, CMF_NORMAL,
-    FOLDERID_RecycleBinFolder, FileOpenDialog, FileOperation, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOFX_RECYCLEONDELETE,
-    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, IContextMenu, IEnumShellItems,
-    IFileOpenDialog, IFileOperation, IShellFolder, IShellItem, IShellItemArray, IShellLinkW,
-    KF_FLAG_DEFAULT, SHBindToParent, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
+    BHID_EnumItems, BHID_SFUIObject, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, CMF_NORMAL, FOLDERID_RecycleBinFolder, FileOpenDialog, FileOperation,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION,
+    FOFX_RECYCLEONDELETE, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, IContextMenu,
+    IEnumShellItems, IFileOpenDialog, IFileOperation, IShellFolder, IShellItem, IShellItemArray,
+    IShellLinkW, KF_FLAG_DEFAULT, SHBindToParent, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
     SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHEmptyRecycleBinW,
-    SHGetKnownFolderItem, SHParseDisplayName, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
-    SIGDN_FILESYSPATH, SLGP_RAWPATH, ShellExecuteExW, ShellLink,
+    SHGetKnownFolderItem, SHParseDisplayName, SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE,
+    SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, SLGP_RAWPATH, ShellExecuteExW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
@@ -56,11 +55,19 @@ fn create_shell_item_array(paths: &[PathBuf]) -> Result<IShellItemArray, windows
         for p in paths {
             let wide = to_wide_null(&p.to_string_lossy());
             let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-            if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_ok()
-                && !pidl.is_null()
-            {
-                pidls.push(pidl);
+            if let Err(err) = SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None) {
+                for prev in pidls {
+                    CoTaskMemFree(Some(prev as *const _));
+                }
+                return Err(err);
             }
+            if pidl.is_null() {
+                for prev in pidls {
+                    CoTaskMemFree(Some(prev as *const _));
+                }
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            }
+            pidls.push(pidl);
         }
         let const_pidls: Vec<*const ITEMIDLIST> = pidls.iter().map(|&p| p as *const ITEMIDLIST).collect();
         let res = SHCreateShellItemArrayFromIDLists(&const_pidls);
@@ -120,7 +127,13 @@ pub fn move_items(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<(PathBuf, 
         }
         Ok(())
     })();
-    res.map(|()| moved_pairs).map_err(|e| e.message())
+    res.map(|()| {
+        moved_pairs
+            .into_iter()
+            .filter(|(src, dst)| !src.exists() && dst.exists())
+            .collect()
+    })
+    .map_err(|e| e.message())
 }
 
 pub fn rename_item(path: &Path, new_name: &str) -> Result<PathBuf, String> {
@@ -492,6 +505,7 @@ pub fn show_native_context_menu(hwnd: HWND, path: &Path, screen_pt: POINT) {
                             let id = (cmd.0 - 1) as usize;
                             let mut ici = CMINVOKECOMMANDINFOEX {
                                 cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                                fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
                                 hwnd,
                                 lpVerb: PCSTR(id as *const u8),
                                 lpVerbW: PCWSTR(id as *const u16),
@@ -601,10 +615,9 @@ pub fn set_cloud_pin_state(paths: &[PathBuf], pin: bool) -> Result<(), String> {
 }
 
 pub fn hydrate_cloud_file(path: &Path) -> Result<(), String> {
-    use std::io::Read;
     let mut f = std::fs::File::open(path).map_err(|e| format!("Failed to download: {e}"))?;
-    let mut buf = [0u8; 4096];
-    let _ = f.read(&mut buf).map_err(|e| format!("Failed to download: {e}"))?;
+    let mut sink = std::io::sink();
+    std::io::copy(&mut f, &mut sink).map_err(|e| format!("Failed to download: {e}"))?;
     Ok(())
 }
 
@@ -711,7 +724,7 @@ pub fn eject_drive(path: &Path) -> Result<String, String> {
     let dev = format!("\\\\.\\{letter}");
     let dev_w = to_wide_null(&dev);
     unsafe {
-        let handle = CreateFileW(
+        let handle = match CreateFileW(
             PCWSTR(dev_w.as_ptr()),
             (GENERIC_READ | GENERIC_WRITE).0,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -719,8 +732,15 @@ pub fn eject_drive(path: &Path) -> Result<String, String> {
             OPEN_EXISTING,
             Default::default(),
             None,
-        )
-        .map_err(|e| format!("Could not access {letter}: {}", e.message()))?;
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                if shell_ok.is_ok() {
+                    return Ok(format!("Safe to remove {letter}"));
+                }
+                return Err(format!("Could not access {letter}: {}", e.message()));
+            }
+        };
 
         const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
         const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
@@ -940,11 +960,6 @@ pub fn resolve_shortcut_target(lnk: &Path) -> Option<PathBuf> {
         }
     }
     None
-}
-
-#[allow(dead_code)]
-fn _max_path_guard() -> usize {
-    MAX_PATH as usize
 }
 
 pub fn open_files_with_app(app_path: &Path, files: &[PathBuf]) -> Result<(), String> {

@@ -6,6 +6,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumKeyExW,
     RegOpenKeyExW, RegQueryValueExW, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::UI::Shell::SHLoadIndirectString;
 use windows::core::PCWSTR;
 
 #[cfg(target_os = "windows")]
@@ -191,6 +192,21 @@ fn resolve_template_file(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn load_indirect_label(spec: &str) -> Option<String> {
+    let w_in = to_wide(spec);
+    let mut out = [0u16; 260];
+    unsafe {
+        if SHLoadIndirectString(PCWSTR(w_in.as_ptr()), &mut out, None).is_ok() {
+            let end = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+            let s = String::from_utf16_lossy(&out[..end]).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 fn friendly_label_for_ext(ext: &str, prog_id: Option<&str>) -> String {
     match ext {
         "txt" => return "Text Document".into(),
@@ -201,6 +217,9 @@ fn friendly_label_for_ext(ext: &str, prog_id: Option<&str>) -> String {
     if let Some(pid) = prog_id {
         if let Some(def) = read_reg_string(HKEY_CLASSES_ROOT, pid, "") {
             let trimmed = def.trim();
+            if let Some(resolved) = trimmed.starts_with('@').then(|| load_indirect_label(trimmed)).flatten() {
+                return resolved;
+            }
             if !trimmed.is_empty() && !trimmed.starts_with('@') {
                 return trimmed.to_string();
             }
@@ -498,8 +517,14 @@ pub fn create_shell_new_item(dir: &Path, item: &ShellNewItem) -> Result<Option<P
             c.args(args).current_dir(dir);
             #[cfg(target_os = "windows")]
             c.creation_flags(0x0800_0000);
-            c.spawn().map_err(|e| e.to_string())?;
-            Ok(None)
+            let mut child = c.spawn().map_err(|e| e.to_string())?;
+            for _ in 0..6 {
+                if child.try_wait().ok().flatten().is_some() || target.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Ok(Some(target))
         }
     }
 }

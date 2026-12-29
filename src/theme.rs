@@ -104,7 +104,7 @@ impl Palette {
             text_body: Color::rgb(0x27, 0x27, 0x2a),
             text_secondary: Color::rgb(0x52, 0x52, 0x5b),
             text_muted: Color::rgb(0x71, 0x71, 0x7a),
-            text_dim: Color::rgb(0xa1, 0xa1, 0xaa),
+            text_dim: Color::rgb(0x6e, 0x6e, 0x77),
             scrollbar_thumb: Color::rgba(0, 0, 0, 0.18),
             selection_fill: Color::rgba(0, 0, 0, 0.14),
             shadow: Color::rgba(0, 0, 0, 0.14),
@@ -142,7 +142,7 @@ impl Palette {
             text_body: Color::rgb(0xe4, 0xe4, 0xe7),
             text_secondary: Color::rgb(0xa1, 0xa1, 0xaa),
             text_muted: Color::rgb(0x71, 0x71, 0x7a),
-            text_dim: Color::rgb(0x52, 0x52, 0x5b),
+            text_dim: Color::rgb(0x8e, 0x8e, 0x98),
             scrollbar_thumb: Color::rgba(255, 255, 255, 0.18),
             selection_fill: Color::rgba(255, 255, 255, 0.20),
             shadow: Color::rgba(0, 0, 0, 0.45),
@@ -152,7 +152,7 @@ impl Palette {
     pub fn with_selection_accent(mut self, accent: SelectionAccent) -> Self {
         let (r, g, b) = accent.rgb();
         let is_near_white = r >= 235 && g >= 235 && b >= 235;
-        if matches!(accent, SelectionAccent::White) || (!self.is_dark && is_near_white) {
+        if matches!(accent, SelectionAccent::White) || is_near_white {
             if self.is_dark {
                 self.bg_selected = Color::rgba(255, 255, 255, 0.12);
                 self.bg_grid_selected = Color::rgba(255, 255, 255, 0.12);
@@ -748,8 +748,6 @@ pub const LIST_HEADER_HEIGHT: f32 = 30.0;
 pub const LIST_ROW_HEIGHT: f32 = 34.0;
 pub const MILLER_COL_WIDTH: f32 = 240.0;
 pub const MILLER_ROW_HEIGHT: f32 = 28.0;
-pub const GRID_CELL_MIN_W: f32 = 132.0;
-pub const GRID_CELL_H: f32 = 118.0;
 
 pub mod icons {
     pub const HOME: &str = "\u{E80F}";

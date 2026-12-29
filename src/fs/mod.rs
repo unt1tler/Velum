@@ -7,7 +7,7 @@ pub mod shell_verbs;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -35,8 +35,8 @@ use windows::Win32::Storage::FileSystem::{
     ReadDirectoryChangesW, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-    IPersistFile, STGM,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize, IPersistFile, STGM,
 };
 use windows::Win32::System::IO::GetOverlappedResult;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -63,13 +63,15 @@ pub(crate) fn init_sta() -> ComGuard {
 }
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_NetworkFolder, FOLDERID_RecycleBinFolder, IEnumShellItems, IShellItem,
-    IShellItem2, IShellItemImageFactory, IShellLinkW, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
-    SHGSI_ICON, SHGSI_LARGEICON, SHGSI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList,
-    SHGetKnownFolderItem, SHGetStockIconInfo, SHIL_EXTRALARGE, SHIL_JUMBO, SHSTOCKICONID,
-    SHSTOCKICONINFO, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORADDRESSBAR,
-    SIID_DRIVEFIXED, SIID_FOLDER, SIID_RECYCLER, SIID_STUFFEDFOLDER, SIID_WORLD, SIIGBF_ICONONLY,
+    BHID_EnumItems, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+    FOLDERID_NetworkFolder, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_RecycleBinFolder,
+    FOLDERID_Videos, IEnumShellItems, IShellItem, IShellItem2, IShellItemImageFactory,
+    IShellLinkW, KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_LARGEICON,
+    SHGSI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderItem, SHGetKnownFolderPath,
+    SHGetStockIconInfo, SHIL_EXTRALARGE, SHIL_JUMBO, SHSTOCKICONID, SHSTOCKICONINFO,
+    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORADDRESSBAR, SIID_DRIVEFIXED,
+    SIID_FOLDER, SIID_RECYCLER, SIID_STUFFEDFOLDER, SIID_WORLD, SIIGBF_ICONONLY,
     SIIGBF_RESIZETOFIT, SLGP_RAWPATH, ShellLink,
 };
 use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
@@ -363,20 +365,29 @@ pub struct KnownPlaces {
     pub drives: Vec<DriveInfo>,
 }
 
+fn known_folder_path(id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let raw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.as_ptr() as *const _));
+        s.filter(|v| !v.is_empty()).map(PathBuf::from)
+    }
+}
+
 pub fn discover_places() -> KnownPlaces {
     let sys_drive = std::env::var_os("SystemDrive")
         .map(|d| format!("{}\\", d.to_string_lossy().trim_end_matches(['\\', '/'])))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("C:\\"));
-    let home = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
+    let home = known_folder_path(&FOLDERID_Profile)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
         .unwrap_or(sys_drive);
-    let desktop = home.join("Desktop");
-    let downloads = home.join("Downloads");
-    let documents = home.join("Documents");
-    let pictures = home.join("Pictures");
-    let music = home.join("Music");
-    let videos = home.join("Videos");
+    let desktop = known_folder_path(&FOLDERID_Desktop).unwrap_or_else(|| home.join("Desktop"));
+    let downloads = known_folder_path(&FOLDERID_Downloads).unwrap_or_else(|| home.join("Downloads"));
+    let documents = known_folder_path(&FOLDERID_Documents).unwrap_or_else(|| home.join("Documents"));
+    let pictures = known_folder_path(&FOLDERID_Pictures).unwrap_or_else(|| home.join("Pictures"));
+    let music = known_folder_path(&FOLDERID_Music).unwrap_or_else(|| home.join("Music"));
+    let videos = known_folder_path(&FOLDERID_Videos).unwrap_or_else(|| home.join("Videos"));
 
     let repos_candidates = [
         home.join("repos"),
@@ -436,38 +447,43 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
                 _ => DriveKind::Unknown,
             };
 
-            let mut vol_name = [0u16; 128];
-            let mut fs_buf = [0u16; 32];
-            let ok = GetVolumeInformationW(
-                PCWSTR(root_w.as_ptr()),
-                Some(&mut vol_name),
-                None,
-                None,
-                None,
-                Some(&mut fs_buf),
-            )
-            .is_ok();
-            let vol = if ok {
-                let vend = vol_name.iter().position(|&c| c == 0).unwrap_or(0);
-                String::from_utf16_lossy(&vol_name[..vend])
+            let (vol, fs_name, free_avail, total) = if kind == DriveKind::Network {
+                (String::new(), String::new(), 0u64, 0u64)
             } else {
-                String::new()
-            };
-            let fs_name = if ok {
-                let fend = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
-                String::from_utf16_lossy(&fs_buf[..fend])
-            } else {
-                String::new()
-            };
+                let mut vol_name = [0u16; 128];
+                let mut fs_buf = [0u16; 32];
+                let ok = GetVolumeInformationW(
+                    PCWSTR(root_w.as_ptr()),
+                    Some(&mut vol_name),
+                    None,
+                    None,
+                    None,
+                    Some(&mut fs_buf),
+                )
+                .is_ok();
+                let vol = if ok {
+                    let vend = vol_name.iter().position(|&c| c == 0).unwrap_or(0);
+                    String::from_utf16_lossy(&vol_name[..vend])
+                } else {
+                    String::new()
+                };
+                let fs_name = if ok {
+                    let fend = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                    String::from_utf16_lossy(&fs_buf[..fend])
+                } else {
+                    String::new()
+                };
 
-            let mut free_avail = 0u64;
-            let mut total = 0u64;
-            let _ = GetDiskFreeSpaceExW(
-                PCWSTR(root_w.as_ptr()),
-                Some(&mut free_avail),
-                Some(&mut total),
-                None,
-            );
+                let mut free_avail = 0u64;
+                let mut total = 0u64;
+                let _ = GetDiskFreeSpaceExW(
+                    PCWSTR(root_w.as_ptr()),
+                    Some(&mut free_avail),
+                    Some(&mut total),
+                    None,
+                );
+                (vol, fs_name, free_avail, total)
+            };
 
             let letter = root_str.trim_end_matches('\\');
             let label = if vol.is_empty() {
@@ -653,8 +669,11 @@ pub fn format_relative_time(unix_secs: u64, now_secs: u64) -> String {
 
 pub struct TagStore {
     map: RwLock<HashMap<String, FileTag>>,
+    save_lock: parking_lot::Mutex<()>,
     db_path: PathBuf,
 }
+
+static TAG_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl TagStore {
     pub fn load() -> Arc<Self> {
@@ -675,6 +694,7 @@ impl TagStore {
         }
         Arc::new(Self {
             map: RwLock::new(map),
+            save_lock: parking_lot::Mutex::new(()),
             db_path,
         })
     }
@@ -718,6 +738,7 @@ impl TagStore {
     }
 
     fn save_db(&self) {
+        let _save_guard = self.save_lock.lock();
         if let Some(parent) = self.db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -730,8 +751,9 @@ impl TagStore {
             out.push('\n');
         }
         drop(guard);
+        let seq = TAG_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_os = self.db_path.as_os_str().to_os_string();
-        tmp_os.push(format!(".{}.tmp", std::process::id()));
+        tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
         let tmp = PathBuf::from(tmp_os);
         if std::fs::write(&tmp, out.as_bytes()).is_ok() {
             if std::fs::rename(&tmp, &self.db_path).is_err() {
@@ -1245,28 +1267,19 @@ impl FsEngine {
                             if search_gen.load(Ordering::Relaxed) != req.gen_id {
                                 continue;
                             }
-                            if !idx_hits.is_empty() || (is_pc_scope && idx.complete) {
+                            if !idx_hits.is_empty() {
                                 for e in &mut idx_hits {
                                     e.tag = tags.get(&e.path);
                                 }
-                                let is_done = is_pc_scope && idx.complete;
-                                let emit_hits = if is_done {
-                                    idx_hits
-                                } else {
-                                    seeded_hits = idx_hits;
-                                    seeded_hits.clone()
-                                };
+                                seeded_hits = idx_hits;
                                 let _ = evt_tx.send(FsEvent::SearchResults {
                                     pane_id: req.pane_id,
                                     gen_id: req.gen_id,
                                     query: req.raw_query.clone(),
-                                    entries: emit_hits,
-                                    done: is_done,
+                                    entries: seeded_hits.clone(),
+                                    done: false,
                                 });
                                 post_wake();
-                                if is_done {
-                                    continue;
-                                }
                             }
                         }
                     }
@@ -1333,7 +1346,20 @@ impl FsEngine {
             let extract_gen = extract_gen.clone();
             let preview_gen = preview_gen.clone();
             let (slow_tx, slow_rx) = unbounded::<FsCommand>();
-            let hash_active = Arc::new(AtomicUsize::new(0));
+            let (hash_tx, hash_rx) = unbounded::<PathBuf>();
+            for _ in 0..2 {
+                let evt_tx = evt_tx.clone();
+                let hash_rx = hash_rx.clone();
+                thread::spawn(move || {
+                    while let Ok(path) = hash_rx.recv() {
+                        if let Ok(sha256) = hash::sha256_file(&path) {
+                            let _ = evt_tx.send(FsEvent::HashComputed { path, sha256 });
+                            post_wake();
+                        }
+                    }
+                });
+            }
+            let _ = hash_tx.clone();
             {
                 let evt_tx = evt_tx.clone();
                 let tags = tags.clone();
@@ -1380,32 +1406,10 @@ impl FsEngine {
                                     let _ = evt_tx.send(FsEvent::NetworkLoaded {
                                         pane_id,
                                         gen_id,
-                                        container: container.clone(),
-                                        entries: entries.clone(),
+                                        container,
+                                        entries,
                                     });
                                     post_wake();
-                                }
-                                if container.is_none() && scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
-                                    let evt_tx_bg = evt_tx.clone();
-                                    let scan_gen_bg = scan_gen.clone();
-                                    thread::spawn(move || {
-                                        let _com_bg = init_sta();
-                                        let mut full = entries;
-                                        let mut seen: HashSet<String> = full
-                                            .iter()
-                                            .map(|e| e.display_rel.to_ascii_lowercase())
-                                            .collect();
-                                        collect_shell_network_devices(&mut seen, &mut full);
-                                        if scan_gen_bg[pane_slot].load(Ordering::Relaxed) == gen_id {
-                                            let _ = evt_tx_bg.send(FsEvent::NetworkLoaded {
-                                                pane_id,
-                                                gen_id,
-                                                container: None,
-                                                entries: full,
-                                            });
-                                            post_wake();
-                                        }
-                                    });
                                 }
                             }
                             FsCommand::LoadHome {
@@ -1549,28 +1553,52 @@ impl FsEngine {
                                         if preview_gen.load(Ordering::Relaxed) != gen_id {
                                             continue;
                                         }
-                                        if let Ok(mut paths) = res {
-                                            if let Some(extracted_path) = paths.pop() {
-                                                let is_pdf = extracted_path
-                                                    .extension()
-                                                    .and_then(|e| e.to_str())
-                                                    .map(|e| e.eq_ignore_ascii_case("pdf"))
-                                                    .unwrap_or(false);
-                                                let _ = evt_tx.send(FsEvent::ArchivePreviewReady {
-                                                    gen_id,
-                                                    virtual_path,
-                                                    extracted_path: extracted_path.clone(),
-                                                    kind,
-                                                });
-                                                if is_pdf {
-                                                    let _ = pdf_tx.send(PdfCommand::OpenDoc {
+                                        match res {
+                                            Ok(mut paths) => {
+                                                if let Some(extracted_path) = paths.pop() {
+                                                    let is_pdf = extracted_path
+                                                        .extension()
+                                                        .and_then(|e| e.to_str())
+                                                        .map(|e| e.eq_ignore_ascii_case("pdf"))
+                                                        .unwrap_or(false);
+                                                    let _ = evt_tx.send(FsEvent::ArchivePreviewReady {
                                                         gen_id,
-                                                        path: extracted_path,
+                                                        virtual_path,
+                                                        extracted_path: extracted_path.clone(),
+                                                        kind,
                                                     });
+                                                    if is_pdf {
+                                                        let _ = pdf_tx.send(PdfCommand::OpenDoc {
+                                                            gen_id,
+                                                            path: extracted_path,
+                                                        });
+                                                    } else {
+                                                        let data = build_preview(&extracted_path, false, kind);
+                                                        let _ = evt_tx.send(FsEvent::PreviewLoaded { gen_id, data });
+                                                    }
+                                                    post_wake();
                                                 } else {
-                                                    let data = build_preview(&extracted_path, false, kind);
-                                                    let _ = evt_tx.send(FsEvent::PreviewLoaded { gen_id, data });
+                                                    let _ = evt_tx.send(FsEvent::PreviewLoaded {
+                                                        gen_id,
+                                                        data: QuickPreviewData::Binary {
+                                                            path: virtual_path,
+                                                            size_bytes: 0,
+                                                            kind,
+                                                        },
+                                                    });
+                                                    post_wake();
                                                 }
+                                            }
+                                            Err(err) => {
+                                                let _ = evt_tx.send(FsEvent::PreviewLoaded {
+                                                    gen_id,
+                                                    data: QuickPreviewData::Text {
+                                                        path: virtual_path,
+                                                        lines: vec![format!("Preview failed: {err}")],
+                                                        total_bytes: 0,
+                                                        truncated: false,
+                                                    },
+                                                });
                                                 post_wake();
                                             }
                                         }
@@ -1719,18 +1747,7 @@ impl FsEngine {
                             }
                         }
                         FsCommand::ComputeHash { path } => {
-                            if hash_active.load(Ordering::Acquire) < 4 {
-                                hash_active.fetch_add(1, Ordering::AcqRel);
-                                let evt_tx = evt_tx.clone();
-                                let hash_active = hash_active.clone();
-                                thread::spawn(move || {
-                                    if let Ok(sha256) = hash::sha256_file(&path) {
-                                        let _ = evt_tx.send(FsEvent::HashComputed { path, sha256 });
-                                        post_wake();
-                                    }
-                                    hash_active.fetch_sub(1, Ordering::AcqRel);
-                                });
-                            }
+                            let _ = hash_tx.send(path);
                         }
                         FsCommand::EjectDrive { path } => {
                             let evt_tx_bg = evt_tx.clone();
@@ -1792,12 +1809,18 @@ impl FsEngine {
             let evt_tx = evt_tx.clone();
             let fsize_gen = folder_size_gen.clone();
             thread::spawn(move || {
-                while let Ok((_gen_id, mut folders)) = fsize_rx.recv() {
+                while let Ok((mut batch_gen, mut folders)) = fsize_rx.recv() {
                     let mut seen_batch: HashSet<PathBuf> = folders.iter().cloned().collect();
-                    while let Ok((_newer_gen, newer_folders)) = fsize_rx.try_recv() {
-                        for d in newer_folders {
-                            if seen_batch.insert(d.clone()) {
-                                folders.push(d);
+                    while let Ok((newer_gen, newer_folders)) = fsize_rx.try_recv() {
+                        if newer_gen != batch_gen {
+                            batch_gen = newer_gen;
+                            seen_batch = newer_folders.iter().cloned().collect();
+                            folders = newer_folders;
+                        } else {
+                            for d in newer_folders {
+                                if seen_batch.insert(d.clone()) {
+                                    folders.push(d);
+                                }
                             }
                         }
                     }
@@ -4791,9 +4814,6 @@ unsafe fn pwstr_to_string(p: windows::core::PWSTR) -> String {
         String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
     }
 }
-
-#[allow(dead_code)]
-fn _unused_handle(_: HANDLE) {}
 
 #[cfg(test)]
 mod tests {

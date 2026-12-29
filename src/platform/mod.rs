@@ -33,7 +33,7 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::MARGINS;
@@ -875,13 +875,19 @@ fn run_window<H: WindowHandler + 'static>(
                         state.handler.on_event(&win, PlatformEvent::AnimTick);
                         state.handler.on_event(&win, PlatformEvent::Paint);
                         let _ = ValidateRect(Some(hwnd), None);
-                        sync_anim_timer_state(hwnd, state);
                     }
-                    if t_frame.elapsed().as_millis() < 2 && (&*ptr_now).handler.next_wakeup_ms().is_some_and(|ms| ms <= 16) {
-                        let t_dwm = std::time::Instant::now();
-                        let _ = DwmFlush();
-                        if t_dwm.elapsed().as_micros() < 1000 {
-                            std::thread::sleep(std::time::Duration::from_millis(8));
+                    let ptr_after = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                        as *mut WindowState<H>;
+                    if !ptr_after.is_null() {
+                        let state_after = &mut *ptr_after;
+                        sync_anim_timer_state(hwnd, state_after);
+                        let still_fast = state_after.handler.next_wakeup_ms().is_some_and(|ms| ms <= 16);
+                        if still_fast && t_frame.elapsed().as_millis() < 12 {
+                            let t_dwm = std::time::Instant::now();
+                            let _ = DwmFlush();
+                            if t_dwm.elapsed().as_micros() < 1000 && t_frame.elapsed().as_millis() < 2 {
+                                std::thread::sleep(std::time::Duration::from_millis(8));
+                            }
                         }
                     }
                 }
@@ -1091,24 +1097,28 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             return LRESULT(0);
         }
 
+        if msg == WM_VELUM_OLE_DRAG {
+            let paths = *Box::from_raw(lparam.0 as *mut Vec<PathBuf>);
+            let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if !ptr.is_null() {
+                let moved = ole_dnd::start_ole_file_drag(hwnd, &paths);
+                let ptr2 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                    as *mut WindowState<H>;
+                if !ptr2.is_null() {
+                    let state = &mut *ptr2;
+                    let win = Window { hwnd, dpi: state.dpi };
+                    state.handler.on_event(&win, PlatformEvent::OleDragFinished { moved });
+                    sync_anim_timer_state(hwnd, state);
+                }
+            }
+            return LRESULT(0);
+        }
+
         let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
             as *mut WindowState<H>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-
-        if msg == WM_VELUM_OLE_DRAG {
-            let paths = *Box::from_raw(lparam.0 as *mut Vec<PathBuf>);
-            let moved = ole_dnd::start_ole_file_drag(hwnd, &paths);
-            let ptr2 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
-                as *mut WindowState<H>;
-            if !ptr2.is_null() {
-                let state = &mut *ptr2;
-                let win = Window { hwnd, dpi: state.dpi };
-                state.handler.on_event(&win, PlatformEvent::OleDragFinished { moved });
-                sync_anim_timer_state(hwnd, state);
-            }
-            return LRESULT(0);
         }
 
         if msg == WM_DPICHANGED {
@@ -1229,7 +1239,11 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 WHEEL_LINES_DIRTY.store(true, Ordering::Relaxed);
                 ANIM_ENABLED_DIRTY.store(true, Ordering::Relaxed);
                 let is_light = is_windows_light_theme();
-                win.set_mica_dark_mode(!is_light);
+                if state.is_spotlight {
+                    win.set_spotlight_theme_mode(!is_light);
+                } else {
+                    win.set_mica_dark_mode(!is_light);
+                }
                 state.handler.on_event(&win, PlatformEvent::SystemThemeChanged { is_light });
                 return LRESULT(0);
             }
@@ -1833,19 +1847,7 @@ pub fn set_spotlight_autostart(enabled: bool) {
                 let _ = RegSetValueExW(key, w!("VelumSpotlight"), Some(0), REG_SZ, Some(bytes));
             }
         } else {
-            let mut open_key = HKEY::default();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-                Some(0),
-                KEY_WRITE,
-                &mut open_key,
-            )
-            .is_ok()
-            {
-                let _ = RegDeleteValueW(open_key, w!("VelumSpotlight"));
-                let _ = RegCloseKey(open_key);
-            }
+            let _ = RegDeleteValueW(key, w!("VelumSpotlight"));
         }
         let _ = RegCloseKey(key);
     }
