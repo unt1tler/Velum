@@ -550,6 +550,15 @@ impl SettingsCategory {
 }
 
 #[derive(Clone, Debug)]
+pub struct SettingsKbdTarget {
+    pub action: HitAction,
+    pub left_action: Option<HitAction>,
+    pub right_action: Option<HitAction>,
+    pub scroll_range: Option<(f32, f32)>,
+    pub is_text_input: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum ActiveModal {
     CommandPalette {
         input: TextInput,
@@ -611,6 +620,8 @@ pub enum ActiveModal {
         search_input: TextInput,
         custom_hex_input: TextInput,
         focus_search: bool,
+        hex_error: Option<String>,
+        kbd_focus: Option<usize>,
         scroll_y: f32,
         target_scroll_y: f32,
         max_scroll: f32,

@@ -111,6 +111,7 @@ pub struct VelumApp {
     pub toasts: Vec<ToastState>,
     pub next_toast_id: u64,
     pub hits: Vec<HitRegion>,
+    pub settings_kbd_hits: Vec<SettingsKbdTarget>,
     pub diff_line_hits: Vec<DiffLineHit>,
     pub diff_sel: DiffSelectionState,
     pub palette_cache: (String, Vec<usize>),
@@ -328,6 +329,7 @@ impl VelumApp {
             toasts: Vec::new(),
             next_toast_id: 1,
             hits: Vec::with_capacity(256),
+            settings_kbd_hits: Vec::with_capacity(32),
             diff_line_hits: Vec::with_capacity(128),
             diff_sel: DiffSelectionState::default(),
             palette_cache: (String::new(), (0..PALETTE_COMMANDS.len()).collect()),
@@ -762,11 +764,14 @@ impl VelumApp {
         let mut custom_hex_input = TextInput::new("#FFFFFF");
         custom_hex_input.set_text(hex, false);
         self.active_menu = None;
+        self.settings_kbd_hits.clear();
         self.active_modal = Some(ActiveModal::Settings {
             category: SettingsCategory::Appearance,
             search_input,
             custom_hex_input,
             focus_search: true,
+            hex_error: None,
+            kbd_focus: Some(0),
             scroll_y: 0.0,
             target_scroll_y: 0.0,
             max_scroll: 0.0,
@@ -5467,6 +5472,7 @@ impl VelumApp {
                     ref mut search_input,
                     ref mut custom_hex_input,
                     ref mut focus_search,
+                    ref mut hex_error,
                     ref mut scroll_y,
                     ref mut target_scroll_y,
                     ref mut recording_hotkey,
@@ -5476,6 +5482,7 @@ impl VelumApp {
                     *category = cat;
                     search_input.set_text("", false);
                     *focus_search = false;
+                    *hex_error = None;
                     search_input.blur();
                     custom_hex_input.blur();
                     *scroll_y = 0.0;
@@ -5488,11 +5495,13 @@ impl VelumApp {
                     ref mut search_input,
                     ref mut custom_hex_input,
                     ref mut focus_search,
+                    ref mut kbd_focus,
                     ref mut recording_hotkey,
                     ..
                 }) = self.active_modal
                 {
                     *focus_search = true;
+                    *kbd_focus = Some(0);
                     *recording_hotkey = false;
                     custom_hex_input.blur();
                     search_input.focus(false);
@@ -5503,6 +5512,7 @@ impl VelumApp {
                     ref mut search_input,
                     ref mut custom_hex_input,
                     ref mut focus_search,
+                    ref mut kbd_focus,
                     ref mut scroll_y,
                     ref mut target_scroll_y,
                     ..
@@ -5510,6 +5520,7 @@ impl VelumApp {
                 {
                     search_input.set_text("", true);
                     *focus_search = true;
+                    *kbd_focus = Some(0);
                     custom_hex_input.blur();
                     *scroll_y = 0.0;
                     *target_scroll_y = 0.0;
@@ -5578,12 +5589,16 @@ impl VelumApp {
                 if let Some(ActiveModal::Settings {
                     ref mut search_input,
                     ref mut custom_hex_input,
+                    ref mut hex_error,
+                    ref mut kbd_focus,
                     ref mut recording_hotkey,
                     ..
                 }) = self.active_modal
                 {
                     search_input.set_text("", false);
                     custom_hex_input.set_text(self.settings.selection_accent.to_hex(), false);
+                    *hex_error = None;
+                    *kbd_focus = None;
                     *recording_hotkey = false;
                 }
                 self.refresh_active_pane();
@@ -5591,8 +5606,9 @@ impl VelumApp {
             }
             HitAction::SettingsSelectAccent(accent) => {
                 self.apply_selection_accent(accent);
-                if let Some(ActiveModal::Settings { ref mut custom_hex_input, .. }) = self.active_modal {
+                if let Some(ActiveModal::Settings { ref mut custom_hex_input, ref mut hex_error, .. }) = self.active_modal {
                     custom_hex_input.set_text(accent.to_hex(), false);
+                    *hex_error = None;
                 }
             }
             HitAction::SettingsSetIconStyle(style) => {
@@ -5807,8 +5823,30 @@ impl VelumApp {
                 };
                 if let Some(accent) = theme::SelectionAccent::parse_hex(&raw) {
                     self.apply_selection_accent(accent);
+                    if let Some(ActiveModal::Settings {
+                        ref mut custom_hex_input,
+                        ref mut hex_error,
+                        ..
+                    }) = self.active_modal
+                    {
+                        custom_hex_input.set_text(accent.to_hex(), false);
+                        *hex_error = None;
+                    }
                     self.show_toast(format!("Highlight color set to {}", accent.to_hex()));
                 } else {
+                    if let Some(ActiveModal::Settings {
+                        ref mut custom_hex_input,
+                        ref mut search_input,
+                        ref mut focus_search,
+                        ref mut hex_error,
+                        ..
+                    }) = self.active_modal
+                    {
+                        *focus_search = false;
+                        search_input.blur();
+                        custom_hex_input.focus(true);
+                        *hex_error = Some("Use #RRGGBB".into());
+                    }
                     self.show_toast("Enter a 6-digit hex color (e.g. #E5E7EB)");
                 }
             }
@@ -8424,6 +8462,9 @@ impl WindowHandler for VelumApp {
             PlatformEvent::MouseDown { x, y, button, mods } => {
                 self.mouse_x = x;
                 self.mouse_y = y;
+                if let Some(ActiveModal::Settings { ref mut kbd_focus, .. }) = self.active_modal {
+                    *kbd_focus = None;
+                }
                 if button == MouseButton::Left {
                     self.mouse_down = true;
                     self.mouse_down_pos = Some((x, y));
@@ -9278,8 +9319,10 @@ impl VelumApp {
                     ref mut search_input,
                     ref mut custom_hex_input,
                     ref mut focus_search,
+                    ref mut kbd_focus,
                     ref mut scroll_y,
                     ref mut target_scroll_y,
+                    ref mut max_scroll,
                     ref mut recording_hotkey,
                     ..
                 }) => {
@@ -9299,6 +9342,124 @@ impl VelumApp {
                         }
                         return;
                     }
+                    const VK_F: u16 = b'F' as u16;
+                    if mods.ctrl && vk == VK_F {
+                        *focus_search = true;
+                        *kbd_focus = Some(0);
+                        custom_hex_input.blur();
+                        search_input.focus(true);
+                        return;
+                    }
+                    if vk == VK_PRIOR {
+                        *target_scroll_y = (*target_scroll_y - 320.0).clamp(0.0, *max_scroll);
+                        return;
+                    }
+                    if vk == VK_NEXT {
+                        *target_scroll_y = (*target_scroll_y + 320.0).clamp(0.0, *max_scroll);
+                        return;
+                    }
+                    let n_targets = self.settings_kbd_hits.len();
+                    if vk == VK_TAB && n_targets > 0 {
+                        let cur = kbd_focus.unwrap_or(if *focus_search { 0 } else { n_targets - 1 });
+                        let next = if mods.shift {
+                            (cur + n_targets - 1) % n_targets
+                        } else {
+                            (cur + 1) % n_targets
+                        };
+                        *kbd_focus = Some(next);
+                        let target = self.settings_kbd_hits.get(next).cloned();
+                        if let Some(t) = target {
+                            match t.action {
+                                HitAction::SettingsFocusSearch => {
+                                    *focus_search = true;
+                                    custom_hex_input.blur();
+                                    search_input.focus(false);
+                                }
+                                HitAction::SettingsFocusHex => {
+                                    *focus_search = false;
+                                    search_input.blur();
+                                    custom_hex_input.focus(false);
+                                }
+                                _ => {
+                                    *focus_search = false;
+                                    search_input.blur();
+                                    custom_hex_input.blur();
+                                }
+                            }
+                            if let Some((y0, y1)) = t.scroll_range {
+                                let view_h = 540.0_f32.min(*max_scroll + 480.0);
+                                let cur_top = *target_scroll_y;
+                                if y0 < cur_top {
+                                    *target_scroll_y = (y0 - 12.0).max(0.0);
+                                } else if y1 > cur_top + view_h - 48.0 {
+                                    *target_scroll_y = (y1 - view_h + 64.0).clamp(0.0, *max_scroll);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if (vk == VK_UP || vk == VK_DOWN) && n_targets > 0 && !custom_hex_input.focused {
+                        let cur = kbd_focus.unwrap_or(0);
+                        let next = if vk == VK_UP {
+                            (cur + n_targets - 1) % n_targets
+                        } else {
+                            (cur + 1) % n_targets
+                        };
+                        *kbd_focus = Some(next);
+                        let target = self.settings_kbd_hits.get(next).cloned();
+                        if let Some(t) = target {
+                            match t.action {
+                                HitAction::SettingsFocusSearch => {
+                                    *focus_search = true;
+                                    custom_hex_input.blur();
+                                    search_input.focus(false);
+                                }
+                                HitAction::SettingsFocusHex => {
+                                    *focus_search = false;
+                                    search_input.blur();
+                                    custom_hex_input.focus(false);
+                                }
+                                _ => {
+                                    *focus_search = false;
+                                    search_input.blur();
+                                    custom_hex_input.blur();
+                                }
+                            }
+                            if let Some((y0, y1)) = t.scroll_range {
+                                let view_h = 540.0_f32.min(*max_scroll + 480.0);
+                                let cur_top = *target_scroll_y;
+                                if y0 < cur_top {
+                                    *target_scroll_y = (y0 - 12.0).max(0.0);
+                                } else if y1 > cur_top + view_h - 48.0 {
+                                    *target_scroll_y = (y1 - view_h + 64.0).clamp(0.0, *max_scroll);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if (vk == VK_LEFT || vk == VK_RIGHT) && !*focus_search && !custom_hex_input.focused {
+                        if let Some(idx) = *kbd_focus {
+                            if let Some(t) = self.settings_kbd_hits.get(idx).cloned() {
+                                let act = if vk == VK_LEFT { t.left_action } else { t.right_action };
+                                if let Some(a) = act {
+                                    self.handle_hit_action(a, win, mods, MouseButton::Left);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if (vk == VK_RETURN || (vk == VK_SPACE && !*focus_search && !custom_hex_input.focused))
+                        && kbd_focus.is_some()
+                    {
+                        if let Some(idx) = *kbd_focus {
+                            if let Some(t) = self.settings_kbd_hits.get(idx).cloned() {
+                                if !t.is_text_input {
+                                    self.handle_hit_action(t.action, win, mods, MouseButton::Left);
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     if *focus_search {
                         let prev = search_input.text.clone();
                         search_input.on_key_down(vk, mods);
@@ -9312,7 +9473,9 @@ impl VelumApp {
                         self.handle_hit_action(HitAction::SettingsApplyCustomHex, win, mods, MouseButton::Left);
                         return;
                     }
-                    custom_hex_input.on_key_down(vk, mods);
+                    if custom_hex_input.focused {
+                        custom_hex_input.on_key_down(vk, mods);
+                    }
                     return;
                 }
                 Some(ActiveModal::Confirm { .. }) => {
@@ -9774,6 +9937,7 @@ impl VelumApp {
                     ref mut search_input,
                     ref mut custom_hex_input,
                     focus_search,
+                    ref mut hex_error,
                     ref mut scroll_y,
                     ref mut target_scroll_y,
                     recording_hotkey,
@@ -9787,8 +9951,12 @@ impl VelumApp {
                                 *scroll_y = 0.0;
                                 *target_scroll_y = 0.0;
                             }
-                        } else {
+                        } else if custom_hex_input.focused {
+                            let prev = custom_hex_input.text.clone();
                             custom_hex_input.on_char(ch, mods);
+                            if custom_hex_input.text != prev {
+                                *hex_error = None;
+                            }
                         }
                     }
                 }
