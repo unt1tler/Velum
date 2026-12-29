@@ -6982,22 +6982,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             let side_bg = pal.bg_status_bar;
             let row_card_bg = pal.bg_grid_card;
 
-            if pal.is_dark {
-                let sh = Rect::new(mr.x - 1.0, mr.y + 4.0, mr.w + 2.0, mr.h + 4.0);
-                gfx.fill_rounded_rect(sh, 13.0, Color::rgba(0, 0, 0, 0.36));
-            } else {
-                gfx.fill_rounded_rect(
-                    Rect::new(mr.x - 2.0, mr.y + 6.0, mr.w + 4.0, mr.h + 4.0),
-                    14.0,
-                    Color::rgba(0, 0, 0, 0.06),
-                );
-                gfx.fill_rounded_rect(
-                    Rect::new(mr.x, mr.y + 2.0, mr.w, mr.h + 1.0),
-                    12.0,
-                    Color::rgba(0, 0, 0, 0.08),
-                );
-            }
-            gfx.fill_rounded_rect(mr, 12.0, card_bg);
+            gfx.fill_rounded_rect(mr, 8.0, card_bg);
             push_hit(app, mr, HitAction::Noop, CursorKind::Arrow, None);
 
             let side_w = if mw < 560.0 {
@@ -7009,7 +6994,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             };
             let side_r = Rect::new(mr.x, mr.y, side_w, mh);
             gfx.push_clip(side_r);
-            gfx.fill_rounded_rect(mr, 12.0, side_bg);
+            gfx.fill_rounded_rect(mr, 8.0, side_bg);
             gfx.pop_clip();
             gfx.draw_line(mr.x + side_w, mr.y + 1.0, mr.x + side_w, mr.y + mh - 1.0, pal.border_subtle, 1.0);
 
@@ -7751,12 +7736,12 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
 
             gfx.pop_clip();
             draw_scrollbar_interactive(app, gfx, body_r, content_h, *scroll_y, Some(ScrollTarget::SettingsModal), pal);
-            gfx.stroke_rounded_rect(mr, 12.0, card_border, 1.0);
+            gfx.stroke_rounded_rect(mr, 8.0, card_border, 1.0);
             gfx.pop_opacity_scale(anim_guard);
             if *closing {
                 app.hits.truncate(hits_base);
             } else if *color_picker_open {
-                let scrim = Color::rgba(0, 0, 0, if pal.is_dark { 0.40 } else { 0.18 });
+                let scrim = Color::rgba(0, 0, 0, if pal.is_dark { 0.42 } else { 0.18 });
                 gfx.fill_rect(win, scrim);
                 push_hit(app, win, HitAction::SettingsToggleColorPicker, CursorKind::Arrow, None);
 
@@ -7768,27 +7753,21 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     dw,
                     dh,
                 );
-                if pal.is_dark {
-                    gfx.fill_rounded_rect(Rect::new(dr.x - 1.0, dr.y + 4.0, dr.w + 2.0, dr.h + 4.0), 13.0, Color::rgba(0, 0, 0, 0.42));
-                } else {
-                    gfx.fill_rounded_rect(Rect::new(dr.x - 2.0, dr.y + 5.0, dr.w + 4.0, dr.h + 4.0), 14.0, Color::rgba(0, 0, 0, 0.08));
-                    gfx.fill_rounded_rect(Rect::new(dr.x, dr.y + 2.0, dr.w, dr.h + 1.0), 12.0, Color::rgba(0, 0, 0, 0.10));
-                }
-                gfx.fill_rounded_rect(dr, 12.0, card_bg);
+                gfx.fill_rounded_rect(dr, 8.0, card_bg);
                 push_hit(app, dr, HitAction::Noop, CursorKind::Arrow, None);
 
                 gfx.draw_text(
                     "Custom Color",
-                    Rect::new(dr.x + 16.0, dr.y + 12.0, dr.w - 56.0, 20.0),
+                    Rect::new(dr.x + 16.0, dr.y + 11.0, dr.w - 56.0, 20.0),
                     FontKey::Ui14Semi,
                     pal.text_primary,
                     TextAlign::Left,
                 );
-                let p_close = Rect::new(dr.x + dr.w - 36.0, dr.y + 10.0, 24.0, 24.0);
+                let p_close = Rect::new(dr.x + dr.w - 36.0, dr.y + 9.0, 24.0, 24.0);
                 let pc_hov = modal_hovered(app, p_close);
                 let pc_press = modal_pressed(app, p_close);
                 if let Some(bg) = interactive_bg(pc_hov, pc_press, false, false, pal) {
-                    gfx.fill_rounded_rect(p_close, 6.0, bg);
+                    gfx.fill_rounded_rect(p_close, 5.0, bg);
                 }
                 gfx.draw_text(
                     theme::icons::CLOSE,
@@ -7802,7 +7781,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
 
                 let inner_x = dr.x + 16.0;
                 let inner_w = dr.w - 32.0;
-                let sv_r = Rect::new(inner_x, dr.y + 54.0, inner_w, 114.0);
+                let sv_r = Rect::new(inner_x, dr.y + 56.0, inner_w, 112.0);
                 *picker_sv_rect = sv_r;
 
                 let h_key = (picker_hsv.0 * 2.0).round() as u16;
@@ -7829,8 +7808,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if let Some((_, ref sv_bmp)) = app.color_picker_sv {
                     gfx.draw_bitmap(sv_bmp, sv_r, 1.0);
                 }
-                gfx.mask_rounded_corners(sv_r, 6.0, card_bg);
-                gfx.stroke_rounded_rect(sv_r, 6.0, pal.border_subtle, 1.0);
+                gfx.mask_rounded_corners(sv_r, 4.0, card_bg);
+                gfx.stroke_rounded_rect(sv_r, 4.0, pal.border_subtle, 1.0);
 
                 let cur_rgb = app.settings.selection_accent.rgb();
                 let knob_x = sv_r.x + picker_hsv.1.clamp(0.0, 1.0) * sv_r.w;
@@ -7841,7 +7820,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 gfx.stroke_rounded_rect(ret_r.inset(-1.0, -1.0), 7.0, Color::rgba(0, 0, 0, 0.45), 1.0);
                 push_hit(app, sv_r, HitAction::SettingsColorPickerSvStart, CursorKind::Pointer, None);
 
-                let hue_r = Rect::new(inner_x, sv_r.y + sv_r.h + 12.0, inner_w, 12.0);
+                let hue_r = Rect::new(inner_x, sv_r.y + sv_r.h + 12.0, inner_w, 10.0);
                 *picker_hue_rect = hue_r;
                 if app.color_picker_hue.is_none() {
                     let hw: u32 = 256;
@@ -7860,8 +7839,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if let Some(ref h_bmp) = app.color_picker_hue {
                     gfx.draw_bitmap(h_bmp, hue_r, 1.0);
                 }
-                gfx.mask_rounded_corners(hue_r, 6.0, card_bg);
-                gfx.stroke_rounded_rect(hue_r, 6.0, pal.border_subtle, 1.0);
+                gfx.mask_rounded_corners(hue_r, 4.0, card_bg);
+                gfx.stroke_rounded_rect(hue_r, 4.0, pal.border_subtle, 1.0);
                 let hx = hue_r.x + (picker_hsv.0 / 360.0).clamp(0.0, 1.0) * hue_r.w;
                 let (hr, hg, hb) = crate::theme::hsv_to_rgb(picker_hsv.0, 1.0, 1.0);
                 let h_thumb = Rect::new(hx - 7.0, hue_r.y + (hue_r.h - 14.0) * 0.5, 14.0, 14.0);
@@ -7884,10 +7863,10 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 let hex_box = Rect::new(inner_x + 30.0, foot_y, 88.0, 26.0);
                 let hex_focused = !*focus_search && custom_hex_input.focused;
                 let hex_hov = modal_hovered(app, hex_box);
-                gfx.fill_rounded_rect(hex_box, 6.0, if hex_focused { pal.bg_input_focus } else { inp_bg });
+                gfx.fill_rounded_rect(hex_box, 5.0, if hex_focused { pal.bg_input_focus } else { inp_bg });
                 gfx.stroke_rounded_rect(
                     hex_box,
-                    6.0,
+                    5.0,
                     if hex_error.is_some() {
                         theme::ACCENT_RED
                     } else if hex_focused || hex_hov {
@@ -7902,7 +7881,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
 
                 let apply_r = Rect::new(hex_box.x + hex_box.w + 6.0, foot_y, 54.0, 26.0);
                 draw_ui_button(app, gfx, apply_r, "Apply", UiBtnVariant::Secondary, true, pal);
-                gfx.stroke_rounded_rect(apply_r, 6.0, pal.border_subtle, 1.0);
+                gfx.stroke_rounded_rect(apply_r, 5.0, pal.border_subtle, 1.0);
                 push_hit(app, apply_r, HitAction::SettingsApplyCustomHex, CursorKind::Pointer, None);
 
                 let done_r = Rect::new(dr.x + dr.w - 16.0 - 54.0, foot_y, 54.0, 26.0);
@@ -7919,7 +7898,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     );
                 }
 
-                gfx.stroke_rounded_rect(dr, 12.0, card_border, 1.0);
+                gfx.stroke_rounded_rect(dr, 8.0, card_border, 1.0);
             } else {
                 *picker_sv_rect = Default::default();
                 *picker_hue_rect = Default::default();
