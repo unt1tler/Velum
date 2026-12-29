@@ -422,6 +422,16 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
             let nav_key = format!("nav:{}", item.id);
             let cloud_brand_bmp = if item.id.starts_with("cloud-") {
                 cloud_logo_key(&item.label, pal.is_dark).and_then(|k| app.icon_cache.get(k))
+            } else if item.id.starts_with("drive-") {
+                let by_path = match &item.target {
+                    SidebarTarget::Path(p) => app
+                        .cloud_drive_for_path(p)
+                        .and_then(|(_, c)| cloud_logo_key(&c.name, pal.is_dark)),
+                    _ => None,
+                };
+                by_path
+                    .or_else(|| cloud_logo_key(&item.label, pal.is_dark))
+                    .and_then(|k| app.icon_cache.get(k))
             } else {
                 None
             };
@@ -9096,14 +9106,14 @@ fn special_folder_bitmap<'a>(
     }
     let p_str = path.to_string_lossy();
     let p_trim = p_str.trim_end_matches(['\\', '/']);
-    for (root_low, drv_key, nav_key) in &app.drive_key_cache {
-        if p_trim.len() == root_low.len() && p_trim.eq_ignore_ascii_case(root_low) {
-            return app.icon_cache.get(drv_key.as_str()).or_else(|| app.icon_cache.get(nav_key.as_str()));
-        }
-    }
     if let Some((idx, info)) = app.cloud_drive_for_path(path) {
         if let Some((root_low, nav_key)) = app.cloud_key_cache.get(idx) {
             if !root_low.is_empty() && p_trim.len() == root_low.len() && p_trim.eq_ignore_ascii_case(root_low) {
+                if let Some(logo_bmp) = cloud_logo_key(&info.name, app.palette.is_dark)
+                    .and_then(|k| app.icon_cache.get(k))
+                {
+                    return Some(logo_bmp);
+                }
                 if info.provider == crate::fs::CloudProvider::OneDrive {
                     return app
                         .icon_cache
@@ -9112,6 +9122,11 @@ fn special_folder_bitmap<'a>(
                 }
                 return app.icon_cache.get(nav_key.as_str());
             }
+        }
+    }
+    for (root_low, drv_key, nav_key) in &app.drive_key_cache {
+        if p_trim.len() == root_low.len() && p_trim.eq_ignore_ascii_case(root_low) {
+            return app.icon_cache.get(drv_key.as_str()).or_else(|| app.icon_cache.get(nav_key.as_str()));
         }
     }
     None
@@ -11597,7 +11612,7 @@ fn draw_onedrive_cloud_icon(gfx: &Renderer, r: Rect) {
     gfx.fill_ellipse(r.x + w * 0.68, r.y + h * 0.61, w * 0.25, h * 0.20, sky);
 }
 
-fn cloud_logo_key(name: &str, is_dark: bool) -> Option<&'static str> {
+pub(crate) fn cloud_logo_key(name: &str, is_dark: bool) -> Option<&'static str> {
     let low = name.to_ascii_lowercase();
     if low.contains("onedrive") {
         Some("cloud_logo:onedrive")

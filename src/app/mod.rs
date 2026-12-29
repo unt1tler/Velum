@@ -456,37 +456,93 @@ impl VelumApp {
         app
     }
 
-    fn ensure_cloud_logos_loaded(&mut self) {
-        if self.icon_cache.contains_key("cloud_logo:onedrive") {
+    const CLOUD_LOGOS: &'static [(&'static str, &'static [u8])] = &[
+        ("cloud_logo:onedrive", include_bytes!("../../assets/cloud/onedrive.png")),
+        ("cloud_logo:gdrive", include_bytes!("../../assets/cloud/gdrive.png")),
+        ("cloud_logo:icloud", include_bytes!("../../assets/cloud/icloud.png")),
+        ("cloud_logo:dropbox", include_bytes!("../../assets/cloud/dropbox.png")),
+        ("cloud_logo:proton", include_bytes!("../../assets/cloud/proton.png")),
+        ("cloud_logo:box", include_bytes!("../../assets/cloud/box.png")),
+        ("cloud_logo:mega", include_bytes!("../../assets/cloud/mega.png")),
+        ("cloud_logo:nextcloud", include_bytes!("../../assets/cloud/nextcloud.png")),
+        ("cloud_logo:pcloud", include_bytes!("../../assets/cloud/pcloud.png")),
+        ("cloud_logo:owncloud_light", include_bytes!("../../assets/cloud/owncloud_light.png")),
+        ("cloud_logo:owncloud_dark", include_bytes!("../../assets/cloud/owncloud_dark.png")),
+        ("cloud_logo:synology", include_bytes!("../../assets/cloud/synology.png")),
+        ("cloud_logo:kdrive", include_bytes!("../../assets/cloud/kdrive.png")),
+        ("cloud_logo:lucidlink", include_bytes!("../../assets/cloud/lucidlink.png")),
+        ("cloud_logo:jottacloud", include_bytes!("../../assets/cloud/jottacloud.png")),
+        ("cloud_logo:sync", include_bytes!("../../assets/cloud/sync.png")),
+        ("cloud_logo:magentacloud", include_bytes!("../../assets/cloud/magentacloud.png")),
+        ("cloud_logo:yandex", include_bytes!("../../assets/cloud/yandex.png")),
+        ("cloud_logo:seadrive", include_bytes!("../../assets/cloud/seadrive.png")),
+        ("cloud_logo:nutstore", include_bytes!("../../assets/cloud/nutstore.png")),
+        ("cloud_logo:oxdrive", include_bytes!("../../assets/cloud/oxdrive.png")),
+    ];
+
+    fn ensure_cloud_logo_key(&mut self, key: &str) {
+        if self.icon_cache.contains_key(key) {
             return;
         }
         let Some(ref gfx) = self.gfx else {
             return;
         };
-        const CLOUD_LOGOS: &[(&str, &[u8])] = &[
-            ("cloud_logo:onedrive", include_bytes!("../../assets/cloud/onedrive.png")),
-            ("cloud_logo:gdrive", include_bytes!("../../assets/cloud/gdrive.png")),
-            ("cloud_logo:icloud", include_bytes!("../../assets/cloud/icloud.png")),
-            ("cloud_logo:dropbox", include_bytes!("../../assets/cloud/dropbox.png")),
-            ("cloud_logo:proton", include_bytes!("../../assets/cloud/proton.png")),
-            ("cloud_logo:box", include_bytes!("../../assets/cloud/box.png")),
-            ("cloud_logo:mega", include_bytes!("../../assets/cloud/mega.png")),
-            ("cloud_logo:nextcloud", include_bytes!("../../assets/cloud/nextcloud.png")),
-            ("cloud_logo:pcloud", include_bytes!("../../assets/cloud/pcloud.png")),
-            ("cloud_logo:owncloud_light", include_bytes!("../../assets/cloud/owncloud_light.png")),
-            ("cloud_logo:owncloud_dark", include_bytes!("../../assets/cloud/owncloud_dark.png")),
-            ("cloud_logo:synology", include_bytes!("../../assets/cloud/synology.png")),
-            ("cloud_logo:kdrive", include_bytes!("../../assets/cloud/kdrive.png")),
-            ("cloud_logo:lucidlink", include_bytes!("../../assets/cloud/lucidlink.png")),
-            ("cloud_logo:jottacloud", include_bytes!("../../assets/cloud/jottacloud.png")),
-            ("cloud_logo:sync", include_bytes!("../../assets/cloud/sync.png")),
-            ("cloud_logo:magentacloud", include_bytes!("../../assets/cloud/magentacloud.png")),
-            ("cloud_logo:yandex", include_bytes!("../../assets/cloud/yandex.png")),
-            ("cloud_logo:seadrive", include_bytes!("../../assets/cloud/seadrive.png")),
-            ("cloud_logo:nutstore", include_bytes!("../../assets/cloud/nutstore.png")),
-            ("cloud_logo:oxdrive", include_bytes!("../../assets/cloud/oxdrive.png")),
-        ];
-        for &(key, bytes) in CLOUD_LOGOS {
+        if let Some(&(_, bytes)) = Self::CLOUD_LOGOS.iter().find(|&&(k, _)| k == key) {
+            if let Some(bmp) = gfx.load_bitmap_from_bytes(bytes, 96) {
+                self.icon_cache.insert(key.into(), bmp);
+            }
+        }
+    }
+
+    fn ensure_installed_cloud_logos_loaded(&mut self) {
+        let mut keys: Vec<&'static str> = Vec::new();
+        for c in &self.places.cloud_drives {
+            let k = match c.provider {
+                crate::fs::CloudProvider::OneDrive => Some("cloud_logo:onedrive"),
+                crate::fs::CloudProvider::GoogleDrive => Some("cloud_logo:gdrive"),
+                crate::fs::CloudProvider::ICloud => Some("cloud_logo:icloud"),
+                crate::fs::CloudProvider::Dropbox => Some("cloud_logo:dropbox"),
+                crate::fs::CloudProvider::ProtonDrive => Some("cloud_logo:proton"),
+                crate::fs::CloudProvider::Box => Some("cloud_logo:box"),
+                crate::fs::CloudProvider::Mega => Some("cloud_logo:mega"),
+                crate::fs::CloudProvider::Nextcloud => Some("cloud_logo:nextcloud"),
+                crate::fs::CloudProvider::PCloud => Some("cloud_logo:pcloud"),
+                crate::fs::CloudProvider::OwnCloud => Some(if self.palette.is_dark {
+                    "cloud_logo:owncloud_light"
+                } else {
+                    "cloud_logo:owncloud_dark"
+                }),
+                crate::fs::CloudProvider::SynologyDrive => Some("cloud_logo:synology"),
+                crate::fs::CloudProvider::Other => {
+                    render::cloud_logo_key(&c.name, self.palette.is_dark)
+                }
+            };
+            if let Some(key) = k {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        for d in &self.places.drives {
+            if let Some(key) = render::cloud_logo_key(&d.label, self.palette.is_dark) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        for key in keys {
+            self.ensure_cloud_logo_key(key);
+        }
+    }
+
+    fn ensure_cloud_logos_loaded(&mut self) {
+        if self.icon_cache.contains_key("cloud_logo:oxdrive") {
+            return;
+        }
+        let Some(ref gfx) = self.gfx else {
+            return;
+        };
+        for &(key, bytes) in Self::CLOUD_LOGOS {
             if !self.icon_cache.contains_key(key) {
                 if let Some(bmp) = gfx.load_bitmap_from_bytes(bytes, 96) {
                     self.icon_cache.insert(key.into(), bmp);
@@ -496,6 +552,7 @@ impl VelumApp {
     }
 
     fn preload_shell_icons(&mut self) {
+        self.ensure_installed_cloud_logos_loaded();
         for key in [
             "__folder_sm__",
             "__folder_jumbo__",
@@ -1690,6 +1747,7 @@ impl VelumApp {
         self.places.cloud_drives = crate::fs::discover_cloud_drives(&self.places.home, &self.places.drives);
         self.cloud_key_cache = Self::build_cloud_key_cache(&self.places);
         self.drive_key_cache = Self::build_drive_key_cache(&self.places);
+        self.ensure_installed_cloud_logos_loaded();
         self.sidebar_groups = build_sidebar_groups(&self.places, &self.settings);
         for pane in &mut self.panes {
             if pane.is_home_view {
