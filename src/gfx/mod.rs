@@ -126,6 +126,8 @@ pub enum FontKey {
     Icon22,
     Icon32,
     Icon44,
+    Emoji16,
+    Emoji36,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +141,7 @@ pub struct FontNames {
     pub ui: Vec<u16>,
     pub mono: Vec<u16>,
     pub icon: Vec<u16>,
+    pub emoji: Vec<u16>,
     pub has_fluent_icons: bool,
 }
 
@@ -190,7 +193,7 @@ pub struct Renderer {
     fonts: HashMap<FontKey, IDWriteTextFormat>,
     font_states: RefCell<HashMap<FontKey, (i32, i32, i32)>>,
     wide_buf: RefCell<Vec<u16>>,
-    measure_buckets: RefCell<[MeasureCacheBucket; 20]>,
+    measure_buckets: RefCell<[MeasureCacheBucket; 22]>,
     fade_brushes: RefCell<HashMap<(u32, u32, u32, u32, bool), ID2D1LinearGradientBrush>>,
     transform_stack: RefCell<Vec<windows::Foundation::Numerics::Matrix3x2>>,
     pub font_names: FontNames,
@@ -310,37 +313,45 @@ impl Renderer {
 
     fn init_fonts(&mut self) -> Result<(), windows::core::Error> {
         use FontKey::*;
+        #[derive(Clone, Copy)]
+        enum FamilyKind {
+            Ui,
+            Mono,
+            Icon,
+            Emoji,
+        }
         let specs = [
-            (Ui105Semi, false, false, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
-            (Ui11, false, false, 11.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Ui115, false, false, 11.5, DWRITE_FONT_WEIGHT_NORMAL),
-            (Ui12, false, false, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Ui12Medium, false, false, 12.0, DWRITE_FONT_WEIGHT_MEDIUM),
-            (Ui125, false, false, 12.5, DWRITE_FONT_WEIGHT_NORMAL),
-            (Ui125Semi, false, false, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
-            (Ui13, false, false, 13.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Ui14Semi, false, false, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
-            (Mono11, true, false, 11.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Mono115, true, false, 11.5, DWRITE_FONT_WEIGHT_NORMAL),
-            (Mono12, true, false, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Mono13, true, false, 13.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon10, false, true, 10.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon12, false, true, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon14, false, true, 14.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon16, false, true, 16.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon22, false, true, 22.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon32, false, true, 32.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon44, false, true, 44.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Ui105Semi, FamilyKind::Ui, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            (Ui11, FamilyKind::Ui, 11.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Ui115, FamilyKind::Ui, 11.5, DWRITE_FONT_WEIGHT_NORMAL),
+            (Ui12, FamilyKind::Ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Ui12Medium, FamilyKind::Ui, 12.0, DWRITE_FONT_WEIGHT_MEDIUM),
+            (Ui125, FamilyKind::Ui, 12.5, DWRITE_FONT_WEIGHT_NORMAL),
+            (Ui125Semi, FamilyKind::Ui, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            (Ui13, FamilyKind::Ui, 13.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Ui14Semi, FamilyKind::Ui, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            (Mono11, FamilyKind::Mono, 11.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Mono115, FamilyKind::Mono, 11.5, DWRITE_FONT_WEIGHT_NORMAL),
+            (Mono12, FamilyKind::Mono, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Mono13, FamilyKind::Mono, 13.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon10, FamilyKind::Icon, 10.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon12, FamilyKind::Icon, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon14, FamilyKind::Icon, 14.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon16, FamilyKind::Icon, 16.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon22, FamilyKind::Icon, 22.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon32, FamilyKind::Icon, 32.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Icon44, FamilyKind::Icon, 44.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Emoji16, FamilyKind::Emoji, 16.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (Emoji36, FamilyKind::Emoji, 36.0, DWRITE_FONT_WEIGHT_NORMAL),
         ];
 
         unsafe {
-            for (key, is_mono, is_icon, size, weight) in specs {
-                let family = if is_icon {
-                    self.font_names.icon.as_ptr()
-                } else if is_mono {
-                    self.font_names.mono.as_ptr()
-                } else {
-                    self.font_names.ui.as_ptr()
+            for (key, fam, size, weight) in specs {
+                let family = match fam {
+                    FamilyKind::Ui => self.font_names.ui.as_ptr(),
+                    FamilyKind::Mono => self.font_names.mono.as_ptr(),
+                    FamilyKind::Icon => self.font_names.icon.as_ptr(),
+                    FamilyKind::Emoji => self.font_names.emoji.as_ptr(),
                 };
                 let fmt = self.dwrite.CreateTextFormat(
                     PCWSTR(family),
@@ -1826,6 +1837,7 @@ fn detect_fonts(dwrite: &IDWriteFactory) -> FontNames {
                 "Consolas",
             ),
             icon: pick(&["Segoe Fluent Icons", "Segoe MDL2 Assets"], "Segoe MDL2 Assets"),
+            emoji: pick(&["Segoe UI Emoji", "Segoe UI"], "Segoe UI"),
             has_fluent_icons,
         }
     }

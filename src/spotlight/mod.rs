@@ -1,5 +1,7 @@
 pub mod apps;
+pub mod emoji;
 pub mod eval;
+pub mod timers;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -32,9 +34,14 @@ use apps::{
     extract_app_icon_payload, launch_in_windows_terminal, launch_installed_app,
     launch_velum_at, open_url_in_browser, run_shell_command_captured,
 };
+use emoji::search_emojis;
 use eval::{
     ColorSwatch, FxRates, SYSTEM_COMMANDS, ShellCommandSpec, SystemCmdKind,
     detect_shell_command, evaluate_instant_with_fx, looks_like_url, url_encode,
+};
+use timers::{
+    CreateTimedSpec, EntryState, SpotlightTimerStore, TimedEntry, TimedKind, format_chip_text,
+    format_entry_display, is_timer_related_query, now_epoch_ms, parse_timed_query,
 };
 
 const BASE_W: f32 = 600.0;
@@ -60,6 +67,8 @@ fn result_group_name(category: &'static str) -> &'static str {
         "Application" => "Applications",
         "Command" => "Commands",
         "File" | "Folder" => "Files",
+        "Emoji" => "Emojis",
+        "Timer" | "Alarm" | "Reminder" | "Stopwatch" => "Timers & Reminders",
         _ => category,
     }
 }
@@ -219,6 +228,11 @@ enum ResultAction {
     CopyPath(PathBuf),
     PasteText(String),
     CopyLastShellOutput,
+    CreateTimed(CreateTimedSpec),
+    ToggleTimerPause(u64),
+    RestartTimer(u64),
+    SnoozeOrAddSeconds { id: u64, secs: u64 },
+    DismissTimer(u64),
 }
 
 fn primary_action_label(res: &SpotlightResult) -> &'static str {
@@ -227,6 +241,7 @@ fn primary_action_label(res: &SpotlightResult) -> &'static str {
             "Color" => "Copy color",
             "Time" => "Copy time",
             "Password" => "Copy password",
+            "Emoji" => "Copy emoji",
             _ => "Copy result",
         },
         ResultAction::LaunchApp(_) => "Open app",
@@ -243,6 +258,22 @@ fn primary_action_label(res: &SpotlightResult) -> &'static str {
         ResultAction::CopyPath(_) => "Copy path",
         ResultAction::PasteText(_) => "Paste",
         ResultAction::CopyLastShellOutput => "Copy output",
+        ResultAction::CreateTimed(spec) => match spec {
+            CreateTimedSpec::Timer { .. } => "Start timer",
+            CreateTimedSpec::Alarm { .. } => "Set alarm",
+            CreateTimedSpec::Reminder { .. } => "Save reminder",
+            CreateTimedSpec::Stopwatch { .. } => "Start stopwatch",
+        },
+        ResultAction::ToggleTimerPause(_) => {
+            if res.title.contains("(Paused)") {
+                "Resume"
+            } else {
+                "Pause"
+            }
+        }
+        ResultAction::RestartTimer(_) => "Restart",
+        ResultAction::SnoozeOrAddSeconds { .. } => "Add time",
+        ResultAction::DismissTimer(_) => "Dismiss",
     }
 }
 
@@ -252,6 +283,7 @@ enum ResultVectorIcon {
     CurrencyExchange,
     GitHub,
     YouTube,
+    Emoji,
 }
 
 #[derive(Clone)]
@@ -281,6 +313,7 @@ struct PreviewData {
 #[derive(Clone, Copy)]
 enum HitKind {
     ClearQuery,
+    LiveTimerChip,
     Row(usize),
     TogglePreview,
     ToggleActions,
@@ -351,6 +384,7 @@ pub struct SpotlightApp {
     visible_size: (f32, f32),
     hovered_row: Option<usize>,
     hovered_clear: bool,
+    hovered_timer_chip: bool,
     hovered_preview_toggle: bool,
     hovered_actions_toggle: bool,
     hovered_primary_action: bool,
@@ -389,6 +423,9 @@ pub struct SpotlightApp {
     mouse_y: f32,
     last_blink_on: bool,
     fx_rates: FxRates,
+    timer_store: SpotlightTimerStore,
+    is_visible: bool,
+    last_timer_tick_decisec: u64,
 }
 
 impl SpotlightApp {
@@ -527,6 +564,7 @@ impl SpotlightApp {
             visible_size: (BASE_W + SHELL_PAD * 2.0, HEADER_H + SHELL_PAD * 2.0),
             hovered_row: None,
             hovered_clear: false,
+            hovered_timer_chip: false,
             hovered_preview_toggle: false,
             hovered_actions_toggle: false,
             hovered_primary_action: false,
@@ -566,9 +604,13 @@ impl SpotlightApp {
             mouse_y: -1.0,
             last_blink_on: true,
             fx_rates,
+            timer_store: SpotlightTimerStore::load_default(),
+            is_visible: win.is_visible(),
+            last_timer_tick_decisec: 0,
         };
         app.seed_core_icons();
         app.capture_clipboard();
+        app.process_timers(win);
         app
     }
 
@@ -729,13 +771,262 @@ impl SpotlightApp {
         }
     }
 
+    fn process_timers(&mut self, win: &Window) {
+        let now_ms = now_epoch_ms();
+        let fired = self.timer_store.tick_at(now_ms);
+        let any_new_fired = !fired.is_empty();
+        for (_, title, body) in fired {
+            platform::show_spotlight_notification(self.hwnd, &title, &body);
+        }
+        if !self.is_visible {
+            return;
+        }
+        let decisec = now_ms / 100;
+        let sec = now_ms / 1000;
+        let has_running_sw = self
+            .timer_store
+            .entries()
+            .iter()
+            .any(|e| matches!(e.kind, TimedKind::Stopwatch { running: true, .. }));
+        let should_tick = if has_running_sw {
+            decisec != self.last_timer_tick_decisec
+        } else {
+            (decisec / 10) != (self.last_timer_tick_decisec / 10)
+        };
+        if any_new_fired {
+            self.last_timer_tick_decisec = decisec;
+            if self.actions_menu.is_none() {
+                self.rebuild_results(win);
+            }
+            win.request_paint();
+        } else if should_tick && self.timer_store.has_any() {
+            let _ = sec;
+            self.last_timer_tick_decisec = decisec;
+            self.refresh_live_timer_rows(now_ms);
+            win.request_paint();
+        }
+    }
+
+    fn timed_entry_to_result(entry: &TimedEntry, now_ms: u64) -> SpotlightResult {
+        let (title, subtitle, category, fired) = format_entry_display(entry, now_ms);
+        let icon_glyph = match &entry.kind {
+            TimedKind::Timer { .. } => theme::icons::CLOCK,
+            TimedKind::Alarm { .. } => theme::icons::CLOCK,
+            TimedKind::Reminder { .. } => theme::icons::PIN,
+            TimedKind::Stopwatch { .. } => theme::icons::CLOCK,
+        };
+        let action = if fired {
+            ResultAction::DismissTimer(entry.id)
+        } else {
+            match &entry.kind {
+                TimedKind::Timer { .. } | TimedKind::Stopwatch { .. } => {
+                    ResultAction::ToggleTimerPause(entry.id)
+                }
+                TimedKind::Alarm { .. } | TimedKind::Reminder { .. } => {
+                    ResultAction::DismissTimer(entry.id)
+                }
+            }
+        };
+        SpotlightResult {
+            title,
+            subtitle,
+            category,
+            icon_glyph,
+            vector_icon: ResultVectorIcon::None,
+            icon_key: None,
+            color: None,
+            action,
+            preview_path: None,
+            preview_is_dir: false,
+            preview_size: 0,
+            preview_text: None,
+        }
+    }
+
+    fn create_spec_to_result(spec: CreateTimedSpec, now_ms: u64) -> SpotlightResult {
+        let now_secs = now_ms / 1000;
+        match &spec {
+            CreateTimedSpec::Timer { duration_secs, label } => SpotlightResult {
+                title: format!("Start {} Timer · {label}", timers::format_hms(*duration_secs)),
+                subtitle: "Persistent countdown on top of search · Survives restart".to_string(),
+                category: "Timer",
+                icon_glyph: theme::icons::CLOCK,
+                vector_icon: ResultVectorIcon::None,
+                icon_key: None,
+                color: None,
+                action: ResultAction::CreateTimed(spec),
+                preview_path: None,
+                preview_is_dir: false,
+                preview_size: 0,
+                preview_text: None,
+            },
+            CreateTimedSpec::Alarm {
+                target_epoch_secs,
+                hour,
+                minute,
+                label,
+            } => {
+                let (t12, _) = eval::format_clock_12_and_24((*hour * 60 + *minute) as i32);
+                let when = timers::format_local_datetime(*target_epoch_secs, now_secs);
+                let rem = timers::format_relative_short(target_epoch_secs.saturating_sub(now_secs));
+                SpotlightResult {
+                    title: format!("Set Alarm · {t12} ({label})"),
+                    subtitle: format!("Rings {when} (in {rem}) · Persists across restart"),
+                    category: "Alarm",
+                    icon_glyph: theme::icons::CLOCK,
+                    vector_icon: ResultVectorIcon::None,
+                    icon_key: None,
+                    color: None,
+                    action: ResultAction::CreateTimed(spec),
+                    preview_path: None,
+                    preview_is_dir: false,
+                    preview_size: 0,
+                    preview_text: None,
+                }
+            }
+            CreateTimedSpec::Reminder { due_epoch_secs, label } => {
+                let when = timers::format_local_datetime(*due_epoch_secs, now_secs);
+                let rem = timers::format_relative_short(due_epoch_secs.saturating_sub(now_secs));
+                SpotlightResult {
+                    title: format!("Remind · {label}"),
+                    subtitle: format!("{when} (in {rem}) · Persists across restart"),
+                    category: "Reminder",
+                    icon_glyph: theme::icons::PIN,
+                    vector_icon: ResultVectorIcon::None,
+                    icon_key: None,
+                    color: None,
+                    action: ResultAction::CreateTimed(spec),
+                    preview_path: None,
+                    preview_is_dir: false,
+                    preview_size: 0,
+                    preview_text: None,
+                }
+            }
+            CreateTimedSpec::Stopwatch { label } => SpotlightResult {
+                title: format!("Start {label}"),
+                subtitle: "Persistent elapsed timer · Counts even across restarts".to_string(),
+                category: "Stopwatch",
+                icon_glyph: theme::icons::CLOCK,
+                vector_icon: ResultVectorIcon::None,
+                icon_key: None,
+                color: None,
+                action: ResultAction::CreateTimed(spec),
+                preview_path: None,
+                preview_is_dir: false,
+                preview_size: 0,
+                preview_text: None,
+            },
+        }
+    }
+
+    fn append_timer_entries(&self, out: &mut Vec<SpotlightResult>, now_ms: u64) {
+        let mut entries: Vec<&TimedEntry> = self.timer_store.entries().iter().collect();
+        entries.sort_by_key(|e| {
+            let state_rank = match e.state {
+                EntryState::Fired => 0u8,
+                EntryState::Active => 1u8,
+                EntryState::Paused => 2u8,
+            };
+            let kind_rank = match &e.kind {
+                TimedKind::Timer { .. } => 0u8,
+                TimedKind::Stopwatch { .. } => 1u8,
+                TimedKind::Alarm { .. } => 2u8,
+                TimedKind::Reminder { .. } => 3u8,
+            };
+            (state_rank, kind_rank, std::cmp::Reverse(e.id))
+        });
+        for e in entries {
+            out.push(Self::timed_entry_to_result(e, now_ms));
+        }
+    }
+
+    fn refresh_live_timer_rows(&mut self, now_ms: u64) {
+        for r in &mut self.results {
+            let tid = match r.action {
+                ResultAction::ToggleTimerPause(id) | ResultAction::DismissTimer(id) => Some(id),
+                _ => None,
+            };
+            if let Some(id) = tid {
+                if let Some(entry) = self.timer_store.entries().iter().find(|e| e.id == id) {
+                    let (title, subtitle, _, _) = format_entry_display(entry, now_ms);
+                    r.title = title;
+                    r.subtitle = subtitle;
+                }
+            }
+        }
+    }
+
+    fn active_header_timer(&self) -> Option<&TimedEntry> {
+        let entries = self.timer_store.entries();
+        entries
+            .iter()
+            .find(|e| e.state == EntryState::Fired)
+            .or_else(|| {
+                entries.iter().find(|e| {
+                    e.state == EntryState::Active && matches!(e.kind, TimedKind::Timer { .. })
+                })
+            })
+            .or_else(|| {
+                entries.iter().find(|e| {
+                    e.state == EntryState::Active && matches!(e.kind, TimedKind::Stopwatch { running: true, .. })
+                })
+            })
+            .or_else(|| entries.iter().find(|e| e.state == EntryState::Active))
+    }
+
+    fn header_geometry(
+        &self,
+        gfx: Option<&Renderer>,
+        shell_r: Rect,
+    ) -> (Rect, Option<(Rect, String, bool)>, Rect) {
+        let ox = shell_r.x;
+        let oy = shell_r.y;
+        let w = shell_r.w;
+        let clear_r = Rect::new(ox + w - 34.0, oy + (HEADER_H - 20.0) * 0.5, 20.0, 20.0);
+        let right_edge = if self.input.text.is_empty() {
+            ox + w - 14.0
+        } else {
+            clear_r.x - 6.0
+        };
+
+        let chip = if !self.input.text.is_empty() {
+            self.active_header_timer().map(|entry| {
+                let text = format_chip_text(entry, now_epoch_ms());
+                let urgent = entry.state == EntryState::Fired;
+                let text_w = gfx
+                    .map(|g| g.measure_text(&text, FontKey::Ui11))
+                    .unwrap_or_else(|| (text.len() as f32) * 6.5);
+                let chip_w = (24.0 + text_w + 10.0).clamp(64.0, 172.0);
+                let chip_h = 24.0;
+                let chip_r = Rect::new(
+                    (right_edge - chip_w).max(ox + 150.0),
+                    oy + (HEADER_H - chip_h) * 0.5,
+                    chip_w,
+                    chip_h,
+                );
+                (chip_r, text, urgent)
+            })
+        } else {
+            None
+        };
+
+        let inp_end = chip
+            .as_ref()
+            .map(|(cr, _, _)| cr.x - 8.0)
+            .unwrap_or(right_edge);
+        let inp_r = Rect::new(ox + 44.0, oy, (inp_end - (ox + 44.0)).max(80.0), HEADER_H);
+        (inp_r, chip, clear_r)
+    }
+
     fn show_bar(&mut self, win: &Window) {
         let fg = foreground_hwnd();
         if fg != Some(self.hwnd) {
             self.prev_foreground_hwnd = fg;
         }
+        self.is_visible = true;
         self.refresh_theme(win);
         self.capture_clipboard();
+        self.process_timers(win);
         self.search_gen.fetch_add(1, Ordering::Relaxed);
         self.shell_gen.fetch_add(1, Ordering::Relaxed);
         self.dispatched_file_query.clear();
@@ -745,7 +1036,7 @@ impl SpotlightApp {
         self.input.set_text("", false);
         self.input.focus(false);
         self.results.clear();
-        self.sync_layout();
+        self.rebuild_results(win);
         self.selected_idx = 0;
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
@@ -765,6 +1056,7 @@ impl SpotlightApp {
     }
 
     fn hide_bar(&mut self, win: &Window) {
+        self.is_visible = false;
         self.search_gen.fetch_add(1, Ordering::Relaxed);
         self.shell_gen.fetch_add(1, Ordering::Relaxed);
         self.dispatched_file_query.clear();
@@ -790,12 +1082,14 @@ impl SpotlightApp {
     fn rebuild_results(&mut self, win: &Window) {
         self.actions_menu = None;
         let raw = self.input.text.trim();
-        let mut out = Vec::with_capacity(20);
+        let now_ms = now_epoch_ms();
+        let mut out = Vec::with_capacity(24);
         if raw.is_empty() {
             self.search_gen.fetch_add(1, Ordering::Relaxed);
             self.dispatched_file_query.clear();
             self.cached_file_query.clear();
             self.cached_file_hits.clear();
+            self.append_timer_entries(&mut out, now_ms);
             self.results = out;
             self.sync_layout();
             self.selected_idx = 0;
@@ -807,6 +1101,15 @@ impl SpotlightApp {
             self.preview_cache = None;
             win.request_paint();
             return;
+        }
+
+        let timed_spec = parse_timed_query(raw, now_ms);
+        let timed_related = is_timer_related_query(raw);
+        if let Some(spec) = timed_spec.clone() {
+            out.push(Self::create_spec_to_result(spec, now_ms));
+        }
+        if (timed_spec.is_some() || timed_related) && self.timer_store.has_any() {
+            self.append_timer_entries(&mut out, now_ms);
         }
 
         if let Some(shell_spec) = detect_shell_command(raw) {
@@ -1007,7 +1310,17 @@ impl SpotlightApp {
             && out.iter().all(|r| {
                 !matches!(
                     r.category,
-                    "Conversion" | "Speed & Pace" | "Throughput" | "Currency" | "Calculator" | "Time"
+                    "Conversion"
+                        | "Speed & Pace"
+                        | "Throughput"
+                        | "Currency"
+                        | "Calculator"
+                        | "Time"
+                        | "Date & Time"
+                        | "Timer"
+                        | "Alarm"
+                        | "Reminder"
+                        | "Stopwatch"
                 )
             });
         if want_files {
@@ -1080,6 +1393,55 @@ impl SpotlightApp {
             (url_encode(raw), false, false)
         };
 
+        let non_emoji_count = out.len();
+        let explicit_emoji = low == "emoji"
+            || low == "emojis"
+            || low.starts_with("emoji ")
+            || low.starts_with("emojis ")
+            || low.starts_with(':');
+        let skip_emoji = !explicit_emoji
+            && (force_yt
+                || force_gh
+                || out.iter().any(|r| {
+                    matches!(
+                        r.category,
+                        "Terminal"
+                            | "Conversion"
+                            | "Speed & Pace"
+                            | "Throughput"
+                            | "Currency"
+                            | "Calculator"
+                            | "Color"
+                            | "Time"
+                            | "Date & Time"
+                            | "Link"
+                            | "Timer"
+                            | "Alarm"
+                            | "Reminder"
+                            | "Stopwatch"
+                    )
+                }));
+        if !skip_emoji {
+            let max_emojis = if explicit_emoji { 12 } else { 6 };
+            for hit in search_emojis(raw, max_emojis) {
+                let kws: Vec<&str> = hit.entry.keywords.iter().copied().take(5).collect();
+                out.push(SpotlightResult {
+                    title: hit.entry.name.to_string(),
+                    subtitle: kws.join(" · "),
+                    category: "Emoji",
+                    icon_glyph: hit.entry.glyph,
+                    vector_icon: ResultVectorIcon::Emoji,
+                    icon_key: None,
+                    color: None,
+                    action: ResultAction::CopyText(hit.entry.glyph.to_string()),
+                    preview_path: None,
+                    preview_is_dir: false,
+                    preview_size: 0,
+                    preview_text: None,
+                });
+            }
+        }
+
         let make_web = |title: String, subtitle: &'static str, icon_glyph: &'static str, vector_icon: ResultVectorIcon, url: String| {
             SpotlightResult {
                 title,
@@ -1128,7 +1490,7 @@ impl SpotlightApp {
                 ResultVectorIcon::YouTube,
                 format!("https://www.youtube.com/results?search_query={web_q}"),
             ));
-            if out.len() <= 5 {
+            if non_emoji_count <= 5 {
                 out.push(make_web(
                     format!("Search GitHub for \"{raw}\""),
                     "github.com",
@@ -1288,6 +1650,40 @@ impl SpotlightApp {
                 }
                 self.hide_bar(win);
             }
+            ResultAction::CreateTimed(spec) => {
+                self.timer_store.create(spec, now_epoch_ms());
+                self.actions_menu = None;
+                self.input.set_text("", false);
+                self.input.focus(false);
+                self.rebuild_results(win);
+                win.request_paint();
+            }
+            ResultAction::ToggleTimerPause(id) => {
+                self.timer_store.toggle_pause_at(id, now_epoch_ms());
+                if self.actions_menu.is_some() {
+                    self.actions_menu = None;
+                }
+                self.rebuild_results(win);
+                win.request_paint();
+            }
+            ResultAction::RestartTimer(id) => {
+                self.timer_store.restart_at(id, now_epoch_ms());
+                self.actions_menu = None;
+                self.rebuild_results(win);
+                win.request_paint();
+            }
+            ResultAction::SnoozeOrAddSeconds { id, secs } => {
+                self.timer_store.add_seconds_at(id, secs, now_epoch_ms());
+                self.actions_menu = None;
+                self.rebuild_results(win);
+                win.request_paint();
+            }
+            ResultAction::DismissTimer(id) => {
+                self.timer_store.remove(id);
+                self.actions_menu = None;
+                self.rebuild_results(win);
+                win.request_paint();
+            }
         }
     }
 
@@ -1392,31 +1788,63 @@ impl SpotlightApp {
                 ));
             }
             ResultAction::CopyText(txt) => {
-                actions.push(mk(
-                    "Copy to Clipboard".into(),
-                    txt.clone(),
-                    theme::icons::COPY,
-                    ResultAction::CopyText(txt.clone()),
-                ));
-                actions.push(mk(
-                    "Paste into Active App".into(),
-                    "Send directly to previous window".into(),
-                    theme::icons::PASTE,
-                    ResultAction::PasteText(txt.clone()),
-                ));
-                if let Some(ref c) = target.color {
+                if target.category == "Emoji" {
                     actions.push(mk(
-                        format!("Copy RGB ({})", c.rgb_str),
-                        c.rgb_str.clone(),
-                        theme::icons::TAG,
-                        ResultAction::CopyText(c.rgb_str.clone()),
+                        format!("Copy {} ({})", txt, target.title),
+                        "Copy emoji to clipboard".into(),
+                        theme::icons::COPY,
+                        ResultAction::CopyText(txt.clone()),
                     ));
                     actions.push(mk(
-                        format!("Copy HSL ({})", c.hsl_str),
-                        c.hsl_str.clone(),
-                        theme::icons::TAG,
-                        ResultAction::CopyText(c.hsl_str.clone()),
+                        format!("Paste {} into Active App", txt),
+                        "Insert directly into previous window".into(),
+                        theme::icons::PASTE,
+                        ResultAction::PasteText(txt.clone()),
                     ));
+                    actions.push(mk(
+                        format!("Copy Name \"{}\"", target.title),
+                        target.title.clone(),
+                        theme::icons::TAG,
+                        ResultAction::CopyText(target.title.clone()),
+                    ));
+                    let codepoints: Vec<String> = txt
+                        .chars()
+                        .map(|ch| format!("U+{:04X}", ch as u32))
+                        .collect();
+                    let cp_str = codepoints.join(" ");
+                    actions.push(mk(
+                        format!("Copy Unicode ({cp_str})"),
+                        cp_str.clone(),
+                        theme::icons::CODE,
+                        ResultAction::CopyText(cp_str),
+                    ));
+                } else {
+                    actions.push(mk(
+                        "Copy to Clipboard".into(),
+                        txt.clone(),
+                        theme::icons::COPY,
+                        ResultAction::CopyText(txt.clone()),
+                    ));
+                    actions.push(mk(
+                        "Paste into Active App".into(),
+                        "Send directly to previous window".into(),
+                        theme::icons::PASTE,
+                        ResultAction::PasteText(txt.clone()),
+                    ));
+                    if let Some(ref c) = target.color {
+                        actions.push(mk(
+                            format!("Copy RGB ({})", c.rgb_str),
+                            c.rgb_str.clone(),
+                            theme::icons::TAG,
+                            ResultAction::CopyText(c.rgb_str.clone()),
+                        ));
+                        actions.push(mk(
+                            format!("Copy HSL ({})", c.hsl_str),
+                            c.hsl_str.clone(),
+                            theme::icons::TAG,
+                            ResultAction::CopyText(c.hsl_str.clone()),
+                        ));
+                    }
                 }
             }
             ResultAction::LaunchApp(app_idx) => {
@@ -1547,6 +1975,68 @@ impl SpotlightApp {
                     ResultAction::RunCommand(*cmd),
                 ));
             }
+            ResultAction::ToggleTimerPause(id) | ResultAction::DismissTimer(id) => {
+                let id = *id;
+                let entry_kind = self
+                    .timer_store
+                    .entries()
+                    .iter()
+                    .find(|e| e.id == id)
+                    .map(|e| (e.kind.clone(), e.state));
+                if let Some((kind, st)) = entry_kind {
+                    if matches!(kind, TimedKind::Timer { .. } | TimedKind::Stopwatch { .. })
+                        && st != EntryState::Fired
+                    {
+                        actions.push(mk(
+                            if st == EntryState::Paused {
+                                "Resume".into()
+                            } else {
+                                "Pause".into()
+                            },
+                            target.title.clone(),
+                            theme::icons::CLOCK,
+                            ResultAction::ToggleTimerPause(id),
+                        ));
+                    }
+                    if matches!(kind, TimedKind::Timer { .. } | TimedKind::Stopwatch { .. }) {
+                        actions.push(mk(
+                            if matches!(kind, TimedKind::Stopwatch { .. }) {
+                                "Reset Stopwatch".into()
+                            } else {
+                                "Restart Timer".into()
+                            },
+                            "Reset back to initial value".into(),
+                            theme::icons::CLOCK,
+                            ResultAction::RestartTimer(id),
+                        ));
+                    }
+                    if !matches!(kind, TimedKind::Stopwatch { .. }) {
+                        let add_lbl = if st == EntryState::Fired {
+                            "Snooze 5 min"
+                        } else {
+                            "Add 5 min"
+                        };
+                        actions.push(mk(
+                            add_lbl.into(),
+                            "Extend deadline by 5 minutes".into(),
+                            theme::icons::CLOCK,
+                            ResultAction::SnoozeOrAddSeconds { id, secs: 300 },
+                        ));
+                        actions.push(mk(
+                            if st == EntryState::Fired { "Snooze 1 min" } else { "Add 1 min" }.into(),
+                            "Extend deadline by 1 minute".into(),
+                            theme::icons::CLOCK,
+                            ResultAction::SnoozeOrAddSeconds { id, secs: 60 },
+                        ));
+                    }
+                }
+                actions.push(mk(
+                    "Delete / Dismiss".into(),
+                    "Remove this entry".into(),
+                    theme::icons::TRASH,
+                    ResultAction::DismissTimer(id),
+                ));
+            }
             _ => {}
         }
 
@@ -1614,6 +2104,13 @@ impl SpotlightApp {
                 if let Some(ref st) = self.shell_output {
                     platform::set_clipboard_text(&st.output);
                 }
+            }
+            ResultAction::CreateTimed(_)
+            | ResultAction::ToggleTimerPause(_)
+            | ResultAction::RestartTimer(_)
+            | ResultAction::SnoozeOrAddSeconds { .. }
+            | ResultAction::DismissTimer(_) => {
+                platform::set_clipboard_text(&item.title);
             }
         }
     }
@@ -1715,7 +2212,7 @@ impl SpotlightApp {
         let w = shell_r.w;
         let h = shell_r.h;
 
-        let clear_r = Rect::new(ox + w - 34.0, oy + (HEADER_H - 20.0) * 0.5, 20.0, 20.0);
+        let (inp_r, timer_chip, clear_r) = self.header_geometry(Some(&gfx), shell_r);
         gfx.draw_text(
             theme::icons::SEARCH,
             Rect::new(ox + 16.0, oy, 22.0, HEADER_H),
@@ -1723,13 +2220,38 @@ impl SpotlightApp {
             pal.text_secondary,
             TextAlign::Center,
         );
-        let inp_w = if self.input.text.is_empty() { w - 58.0 } else { w - 84.0 };
-        self.input.draw(
-            &gfx,
-            Rect::new(ox + 44.0, oy, inp_w.max(80.0), HEADER_H),
-            FontKey::Ui14Semi,
-            &pal,
-        );
+        self.input.draw(&gfx, inp_r, FontKey::Ui14Semi, &pal);
+        if let Some((chip_r, chip_text, urgent)) = timer_chip {
+            let chip_bg = if urgent {
+                pal.border_focus.with_alpha(if self.hovered_timer_chip { 0.30 } else { 0.18 })
+            } else if self.hovered_timer_chip {
+                pal.bg_hover
+            } else {
+                pal.bg_input
+            };
+            let chip_border = if urgent { pal.border_focus } else { pal.border_subtle };
+            gfx.fill_rounded_rect(chip_r, 6.0, chip_bg);
+            gfx.stroke_rounded_rect(chip_r, 6.0, chip_border, 1.0);
+            gfx.draw_text(
+                theme::icons::CLOCK,
+                Rect::new(chip_r.x + 6.0, chip_r.y, 14.0, chip_r.h),
+                FontKey::Icon10,
+                if urgent { pal.border_focus } else { pal.text_secondary },
+                TextAlign::Center,
+            );
+            gfx.draw_text(
+                &chip_text,
+                Rect::new(chip_r.x + 22.0, chip_r.y, (chip_r.w - 28.0).max(20.0), chip_r.h),
+                FontKey::Ui11,
+                if urgent { pal.text_primary } else { pal.text_body },
+                TextAlign::Left,
+            );
+            self.hits.push(HitBox {
+                rect: chip_r,
+                kind: HitKind::LiveTimerChip,
+                cursor: CursorKind::Pointer,
+            });
+        }
         if !self.input.text.is_empty() {
             let cx = clear_r.x + clear_r.w * 0.5;
             let cy = clear_r.y + clear_r.h * 0.5;
@@ -1826,7 +2348,18 @@ impl SpotlightApp {
                         }
 
                         let icon_box = Rect::new(rr.x + 10.0, rr.y + 10.0, 24.0, 24.0);
-                        let icon_col = if selected { pal.text_primary } else { pal.text_secondary };
+                        let is_urgent_timer = matches!(item.action, ResultAction::DismissTimer(_))
+                            && matches!(item.category, "Timer" | "Alarm" | "Reminder")
+                            && (item.title.starts_with("Done")
+                                || item.title.starts_with("Alarm ·")
+                                || item.title.starts_with("Due ·"));
+                        let icon_col = if is_urgent_timer {
+                            pal.border_focus
+                        } else if selected {
+                            pal.text_primary
+                        } else {
+                            pal.text_secondary
+                        };
                         if let Some(ref c) = item.color {
                             let sw = Color::rgb(c.r, c.g, c.b);
                             gfx.fill_rounded_rect(Rect::new(icon_box.x + 2.0, icon_box.y + 2.0, 20.0, 20.0), 5.0, sw);
@@ -1836,6 +2369,15 @@ impl SpotlightApp {
                                 ResultVectorIcon::CurrencyExchange => gfx.draw_currency_exchange_icon(icon_box, icon_col),
                                 ResultVectorIcon::GitHub => gfx.draw_github_icon(icon_box, icon_col),
                                 ResultVectorIcon::YouTube => gfx.draw_youtube_icon(icon_box, icon_col),
+                                ResultVectorIcon::Emoji => {
+                                    gfx.draw_text(
+                                        item.icon_glyph,
+                                        icon_box,
+                                        FontKey::Emoji16,
+                                        icon_col,
+                                        TextAlign::Center,
+                                    );
+                                }
                                 ResultVectorIcon::None => {}
                             }
                         } else if self.settings.icon_style == IconStyle::Windows {
@@ -2125,6 +2667,20 @@ impl SpotlightApp {
                             FontKey::Ui12,
                             fade(pal.text_secondary),
                         );
+                    } else if sel.category == "Emoji" {
+                        let tile_r = Rect::new(inner.x + (inner.w - 72.0) * 0.5, inner.y + 8.0, 72.0, 72.0);
+                        gfx.fill_rounded_rect(tile_r, 12.0, fade(pal.bg_input));
+                        gfx.stroke_rounded_rect(tile_r, 12.0, fade(pal.border_subtle), 1.0);
+                        gfx.draw_text(sel.icon_glyph, tile_r, FontKey::Emoji36, fade(pal.text_primary), TextAlign::Center);
+                        gfx.draw_text(&sel.title, Rect::new(inner.x, inner.y + 92.0, inner.w, 22.0), FontKey::Ui14Semi, fade(pal.text_primary), TextAlign::Center);
+                        gfx.draw_text_wrapped(&sel.subtitle, Rect::new(inner.x, inner.y + 118.0, inner.w, 40.0), FontKey::Ui115, fade(pal.text_secondary));
+                        let codepoints: String = sel
+                            .icon_glyph
+                            .chars()
+                            .map(|c| format!("U+{:04X}", c as u32))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        gfx.draw_text(&codepoints, Rect::new(inner.x, inner.y + 164.0, inner.w, 18.0), FontKey::Mono11, fade(pal.text_dim), TextAlign::Left);
                     } else {
                         gfx.draw_text(&sel.title, Rect::new(inner.x, inner.y + 8.0, inner.w, 26.0), FontKey::Ui14Semi, fade(pal.text_primary), TextAlign::Left);
                         gfx.draw_text_wrapped(&sel.subtitle, Rect::new(inner.x, inner.y + 40.0, inner.w, 48.0), FontKey::Ui12, fade(pal.text_secondary));
@@ -2346,21 +2902,16 @@ impl WindowHandler for SpotlightApp {
                         self.last_blink_on = blink_on;
                     }
                 }
+                self.process_timers(win);
             }
             PlatformEvent::MouseMove { x, y, .. } => {
                 let sr = self.current_shell_rect(self.visible_size.0, self.visible_size.1);
                 let mut input_drag_changed = false;
                 if self.input.is_dragging() {
+                    let (inp_r, _, _) = self.header_geometry(self.gfx.as_ref(), sr);
                     if let Some(ref gfx) = self.gfx {
-                        let w = sr.w;
-                        let inp_w = if self.input.text.is_empty() { w - 58.0 } else { w - 84.0 };
                         let old_cur = self.input.cursor;
-                        self.input.on_mouse_move(
-                            gfx,
-                            FontKey::Ui14Semi,
-                            Rect::new(sr.x + 44.0, sr.y, inp_w.max(80.0), HEADER_H),
-                            x,
-                        );
+                        self.input.on_mouse_move(gfx, FontKey::Ui14Semi, inp_r, x);
                         input_drag_changed = self.input.cursor != old_cur;
                     }
                 }
@@ -2382,6 +2933,7 @@ impl WindowHandler for SpotlightApp {
                 }
                 let mut next_row = None;
                 let mut next_clr = false;
+                let mut next_chip = false;
                 let mut next_tab = false;
                 let mut next_acts = false;
                 let mut next_act = false;
@@ -2389,6 +2941,7 @@ impl WindowHandler for SpotlightApp {
                     match kind {
                         HitKind::Row(idx) => next_row = Some(idx),
                         HitKind::ClearQuery => next_clr = true,
+                        HitKind::LiveTimerChip => next_chip = true,
                         HitKind::TogglePreview => next_tab = true,
                         HitKind::ToggleActions => next_acts = true,
                         HitKind::ActivatePrimary => next_act = true,
@@ -2396,6 +2949,7 @@ impl WindowHandler for SpotlightApp {
                 }
                 if next_row != self.hovered_row
                     || next_clr != self.hovered_clear
+                    || next_chip != self.hovered_timer_chip
                     || next_tab != self.hovered_preview_toggle
                     || next_acts != self.hovered_actions_toggle
                     || next_act != self.hovered_primary_action
@@ -2404,6 +2958,7 @@ impl WindowHandler for SpotlightApp {
                 {
                     self.hovered_row = next_row;
                     self.hovered_clear = next_clr;
+                    self.hovered_timer_chip = next_chip;
                     self.hovered_preview_toggle = next_tab;
                     self.hovered_actions_toggle = next_acts;
                     self.hovered_primary_action = next_act;
@@ -2421,6 +2976,7 @@ impl WindowHandler for SpotlightApp {
                 self.mouse_y = -1.0;
                 self.hovered_row = None;
                 self.hovered_clear = false;
+                self.hovered_timer_chip = false;
                 self.hovered_preview_toggle = false;
                 self.hovered_actions_toggle = false;
                 self.hovered_primary_action = false;
@@ -2437,7 +2993,7 @@ impl WindowHandler for SpotlightApp {
             }
             PlatformEvent::MouseDown { x, y, button: MouseButton::Left, mods } => {
                 match self.hit_at(x, y) {
-                    Some(HitKind::ClearQuery) => {
+                    Some(HitKind::ClearQuery) | Some(HitKind::LiveTimerChip) => {
                         self.actions_menu = None;
                         self.input.set_text("", false);
                         self.input.focus(false);
@@ -2467,20 +3023,9 @@ impl WindowHandler for SpotlightApp {
                         if !shell_r.contains(x, y) {
                             self.hide_bar(win);
                         } else if y <= shell_r.y + HEADER_H {
+                            let (inp_r, _, _) = self.header_geometry(self.gfx.as_ref(), shell_r);
                             if let Some(ref gfx) = self.gfx {
-                                let w = shell_r.w;
-                                let inp_w = if self.input.text.is_empty() {
-                                    w - 58.0
-                                } else {
-                                    w - 84.0
-                                };
-                                self.input.on_mouse_down(
-                                    gfx,
-                                    FontKey::Ui14Semi,
-                                    Rect::new(shell_r.x + 44.0, shell_r.y, inp_w.max(80.0), HEADER_H),
-                                    x,
-                                    mods,
-                                );
+                                self.input.on_mouse_down(gfx, FontKey::Ui14Semi, inp_r, x, mods);
                                 win.request_paint();
                             }
                         }
@@ -2617,6 +3162,7 @@ impl WindowHandler for SpotlightApp {
                 if matches!(
                     (&h.kind, &kind),
                     (HitKind::ClearQuery, HitKind::ClearQuery)
+                        | (HitKind::LiveTimerChip, HitKind::LiveTimerChip)
                         | (HitKind::TogglePreview, HitKind::TogglePreview)
                         | (HitKind::ToggleActions, HitKind::ToggleActions)
                         | (HitKind::ActivatePrimary, HitKind::ActivatePrimary)
@@ -2658,10 +3204,13 @@ impl WindowHandler for SpotlightApp {
                 consider(16);
             }
         }
-        if self.input.focused {
+        if self.input.focused && self.is_visible {
             let el_ms = self.input.last_blink.elapsed().as_millis() as u32;
             let rem_ms = 530 - (el_ms % 530);
             consider(rem_ms.max(16));
+        }
+        if let Some(ms) = self.timer_store.next_event_wakeup_ms(now_epoch_ms(), self.is_visible) {
+            consider(ms);
         }
         best
     }

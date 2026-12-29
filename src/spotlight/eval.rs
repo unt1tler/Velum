@@ -637,7 +637,7 @@ fn parse_quantity_with_unit(raw: &str) -> Option<(f64, &'static UnitDef)> {
     Some((val, unit))
 }
 
-fn parse_duration_seconds(raw: &str) -> Option<f64> {
+pub(crate) fn parse_duration_seconds(raw: &str) -> Option<f64> {
     let tokens: Vec<&str> = raw.split_whitespace().collect();
     if tokens.is_empty() {
         return None;
@@ -1338,8 +1338,15 @@ fn try_natural_date_on_date(raw: &str, (ly, lm, ld): (i32, u32, u32)) -> Option<
     }
 
     for (prefix, allow_past) in [
+        ("how many days left until ", false),
+        ("how many days left till ", false),
         ("how many days until ", false),
+        ("how many days till ", false),
+        ("how many days to ", false),
+        ("days left until ", false),
+        ("days left till ", false),
         ("days until ", false),
+        ("days till ", false),
         ("days to ", false),
         ("days since ", true),
     ] {
@@ -1349,12 +1356,13 @@ fn try_natural_date_on_date(raw: &str, (ly, lm, ld): (i32, u32, u32)) -> Option<
             let (ty, tm, td) = civil_from_days(target_days);
             let m_name = MONTHS[(tm as usize).saturating_sub(1).min(11)];
             let abs_d = diff.abs();
+            let unit_w = |n: i64| if n == 1 { "day" } else { "days" };
             let title = if diff == 0 {
                 "Today (0 days)".into()
             } else if allow_past {
-                format!("{abs_d} days")
+                format!("{abs_d} {}", unit_w(abs_d))
             } else {
-                format!("{diff} days")
+                format!("{diff} {}", unit_w(diff))
             };
             return Some(EvalMatch {
                 kind: EvalKind::DateTime,
@@ -1370,7 +1378,7 @@ fn try_natural_date_on_date(raw: &str, (ly, lm, ld): (i32, u32, u32)) -> Option<
     None
 }
 
-fn parse_named_date(expr: &str, cur_year: i32, today_days: i64, allow_past: bool) -> Option<i64> {
+pub(crate) fn parse_named_date(expr: &str, cur_year: i32, today_days: i64, allow_past: bool) -> Option<i64> {
     let low = expr.trim();
     if low.is_empty() {
         return None;
@@ -1379,6 +1387,8 @@ fn parse_named_date(expr: &str, cur_year: i32, today_days: i64, allow_past: bool
         let mut d = crate::fs::civil_days(cur_year, 12, 25);
         if !allow_past && d < today_days {
             d = crate::fs::civil_days(cur_year + 1, 12, 25);
+        } else if allow_past && d > today_days {
+            d = crate::fs::civil_days(cur_year - 1, 12, 25);
         }
         return Some(d);
     }
@@ -1397,7 +1407,11 @@ fn parse_named_date(expr: &str, cur_year: i32, today_days: i64, allow_past: bool
             iso_parts[2].parse::<u32>(),
         ) {
             if (1..=12).contains(&m) && (1..=31).contains(&d) {
-                return Some(crate::fs::civil_days(y, m, d));
+                let cd = crate::fs::civil_days(y, m, d);
+                let (_, vm, vd) = civil_from_days(cd);
+                if vm == m && vd == d {
+                    return Some(cd);
+                }
             }
         }
     }
@@ -1419,29 +1433,73 @@ fn parse_named_date(expr: &str, cur_year: i32, today_days: i64, allow_past: bool
             _ => None,
         }
     };
-    if toks.len() == 2 || toks.len() == 3 {
-        let m = parse_month(toks[0])?;
-        let day_clean = toks[1]
+    let parse_day_tok = |tok: &str| -> Option<u32> {
+        let day_clean = tok
             .trim_end_matches(',')
             .trim_end_matches("st")
             .trim_end_matches("nd")
             .trim_end_matches("rd")
             .trim_end_matches("th");
         let day: u32 = day_clean.parse().ok()?;
-        if !(1..=31).contains(&day) {
-            return None;
+        (1..=31).contains(&day).then_some(day)
+    };
+    let resolve_md = |m: u32, d: u32, year_opt: Option<i32>| -> Option<i64> {
+        if let Some(y) = year_opt {
+            let cd = crate::fs::civil_days(y, m, d);
+            let (_, vm, vd) = civil_from_days(cd);
+            return (vm == m && vd == d).then_some(cd);
         }
-        if toks.len() == 3 {
+        let try_y = |y: i32| -> Option<i64> {
+            let cd = crate::fs::civil_days(y, m, d);
+            let (_, vm, vd) = civil_from_days(cd);
+            (vm == m && vd == d).then_some(cd)
+        };
+        let mut cd = try_y(cur_year).or_else(|| try_y(cur_year + 1))?;
+        if !allow_past && cd < today_days {
+            cd = try_y(cur_year + 1).or_else(|| try_y(cur_year + 4))?;
+        } else if allow_past && cd > today_days {
+            cd = try_y(cur_year - 1).or_else(|| try_y(cur_year - 4))?;
+        }
+        Some(cd)
+    };
+
+    if toks.len() == 1 {
+        let m = parse_month(toks[0])?;
+        return resolve_md(m, 1, None);
+    }
+    if toks.len() == 2 {
+        if let Some(m) = parse_month(toks[0]) {
+            if let Ok(y) = toks[1].parse::<i32>() {
+                if y >= 1000 {
+                    return resolve_md(m, 1, Some(y));
+                }
+            }
+            let d = parse_day_tok(toks[1])?;
+            return resolve_md(m, d, None);
+        }
+        if let Some(m) = parse_month(toks[1]) {
+            let d = parse_day_tok(toks[0])?;
+            return resolve_md(m, d, None);
+        }
+        return None;
+    }
+    if toks.len() == 3 {
+        if let Some(m) = parse_month(toks[0]) {
+            let d = parse_day_tok(toks[1])?;
             let y: i32 = toks[2].parse().ok()?;
-            return Some(crate::fs::civil_days(y, m, day));
+            return resolve_md(m, d, Some(y));
         }
-        let mut d = crate::fs::civil_days(cur_year, m, day);
-        if !allow_past && d < today_days {
-            d = crate::fs::civil_days(cur_year + 1, m, day);
-        } else if allow_past && d > today_days {
-            d = crate::fs::civil_days(cur_year - 1, m, day);
+        if toks[1] == "of" {
+            if let Some(m) = parse_month(toks[2]) {
+                let d = parse_day_tok(toks[0])?;
+                return resolve_md(m, d, None);
+            }
         }
-        return Some(d);
+        if let Some(m) = parse_month(toks[1]) {
+            let d = parse_day_tok(toks[0])?;
+            let y: i32 = toks[2].parse().ok()?;
+            return resolve_md(m, d, Some(y));
+        }
     }
     None
 }
@@ -1590,7 +1648,7 @@ fn is_powershell_verb_noun(tok: &str) -> bool {
     false
 }
 
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -1604,7 +1662,7 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     (yr as i32, m as u32, d as u32)
 }
 
-fn weekday_from_days(days: i64) -> usize {
+pub(crate) fn weekday_from_days(days: i64) -> usize {
     (days + 4).rem_euclid(7) as usize
 }
 
@@ -1671,7 +1729,7 @@ fn is_au_dst(utc_secs: u64) -> bool {
     }
 }
 
-fn local_tz_offset_mins(utc_secs: u64) -> i32 {
+pub(crate) fn local_tz_offset_mins(utc_secs: u64) -> i32 {
     let (ly, lm, ld, lh, lmin, _) = crate::fs::format_local_date_parts(utc_secs);
     let local_total = crate::fs::civil_days(ly as i32, lm as u32, ld as u32) * 1440
         + lh as i64 * 60
@@ -1866,7 +1924,7 @@ fn parse_clock_time(s: &str) -> Option<(u32, u32)> {
     }
 }
 
-fn format_clock_12_and_24(total_mins_in_day: i32) -> (String, String) {
+pub(crate) fn format_clock_12_and_24(total_mins_in_day: i32) -> (String, String) {
     let m = total_mins_in_day.rem_euclid(1440);
     let h24 = m / 60;
     let min = m % 60;
@@ -1893,6 +1951,125 @@ fn format_offset_delta(delta_mins: i32, ref_label: &str) -> String {
     }
 }
 
+pub(crate) fn parse_clock_or_named(s: &str) -> Option<(u32, u32)> {
+    let low = s.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "midnight" => Some((0, 0)),
+        "noon" | "midday" => Some((12, 0)),
+        _ => parse_clock_time(s),
+    }
+}
+
+fn try_time_until_at(raw: &str, utc_secs: u64) -> Option<EvalMatch> {
+    let trimmed = strip_convert_prefix(raw).trim_end_matches('?').trim();
+    let low = trimmed.to_ascii_lowercase();
+    let rest = [
+        "how much time until ",
+        "how much time till ",
+        "how long until ",
+        "how long till ",
+        "time left until ",
+        "time left till ",
+        "time until ",
+        "time till ",
+        "time to ",
+        "countdown to ",
+    ]
+    .iter()
+    .find_map(|p| low.strip_prefix(p).map(|_| trimmed[p.len()..].trim()))?;
+
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (hh, mm, tz_tail) = if let Some(hm) = parse_clock_or_named(rest) {
+        (hm.0, hm.1, "")
+    } else if let Some((tok1, after1)) = rest.split_once(|c: char| c.is_whitespace()) {
+        let after1 = after1.trim_start();
+        if let Some((tok2, after2)) = after1.split_once(|c: char| c.is_whitespace()) {
+            let combined = format!("{tok1} {tok2}");
+            if let Some(hm) = parse_clock_or_named(&combined) {
+                (hm.0, hm.1, after2.trim_start())
+            } else if let Some(hm) = parse_clock_or_named(tok1) {
+                (hm.0, hm.1, after1)
+            } else {
+                return None;
+            }
+        } else if let Some(hm) = parse_clock_or_named(tok1) {
+            (hm.0, hm.1, after1)
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let tz_clean = {
+        let tl = tz_tail.to_ascii_lowercase();
+        if tl.starts_with("in ") || tl.starts_with("at ") {
+            tz_tail[3..].trim()
+        } else if tl.starts_with("@ ") {
+            tz_tail[2..].trim()
+        } else {
+            tz_tail.trim()
+        }
+    };
+
+    let local_off = local_tz_offset_mins(utc_secs);
+    let (zone_name, zone_abbr, off_mins, is_local) = if tz_clean.is_empty() {
+        ("Local".to_string(), "Local", local_off, true)
+    } else {
+        let (n, a, o) = resolve_timezone(tz_clean, utc_secs)?;
+        (n, a, o, false)
+    };
+
+    let zone_now_secs = (utc_secs as i64 + (off_mins as i64) * 60).max(0);
+    let cur_sec_day = zone_now_secs.rem_euclid(86_400);
+    let wanted_sec_day = (hh as i64) * 3600 + (mm as i64) * 60;
+    let mut diff_secs = wanted_sec_day - cur_sec_day;
+    let tomorrow = diff_secs < 0;
+    if diff_secs < 0 {
+        diff_secs += 86_400;
+    }
+
+    let (target_12, target_24) = format_clock_12_and_24((hh * 60 + mm) as i32);
+    let (cur_12, _) = format_clock_12_and_24((cur_sec_day / 60) as i32);
+    let dur = if diff_secs == 0 {
+        "Now (0 min)".to_string()
+    } else {
+        let total_mins = (diff_secs + 59) / 60;
+        let hrs = total_mins / 60;
+        let mins = total_mins % 60;
+        if diff_secs < 60 {
+            format!("{diff_secs} sec")
+        } else if hrs > 0 && mins > 0 {
+            format!("{hrs} hr {mins} min")
+        } else if hrs > 0 {
+            format!("{hrs} hr")
+        } else {
+            format!("{mins} min")
+        }
+    };
+
+    let day_note = if tomorrow { ", tomorrow" } else { "" };
+    let subtitle = if is_local {
+        format!("Until {target_12} Local ({target_24}{day_note}) · Currently {cur_12}")
+    } else {
+        let local_target_mins = ((hh as i32 * 60 + mm as i32) + (local_off - off_mins)).rem_euclid(1440);
+        let (loc_12, _) = format_clock_12_and_24(local_target_mins);
+        format!("Until {target_12} {zone_abbr} ({zone_name}{day_note}) · Currently {cur_12} {zone_abbr} · {loc_12} Local")
+    };
+
+    Some(EvalMatch {
+        kind: EvalKind::DateTime,
+        title: format!("= {dur}"),
+        subtitle,
+        category: "Time",
+        copy_value: dur,
+        color: None,
+    })
+}
+
 fn try_world_time(raw: &str) -> Option<EvalMatch> {
     let utc_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     try_world_time_at(raw, utc_secs)
@@ -1904,6 +2081,10 @@ fn try_world_time_at(raw: &str, utc_secs: u64) -> Option<EvalMatch> {
 
     let trimmed = strip_convert_prefix(raw).trim_end_matches('?').trim();
     let low = trimmed.to_ascii_lowercase();
+
+    if let Some(m) = try_time_until_at(trimmed, utc_secs) {
+        return Some(m);
+    }
 
     for prefix in [
         "what time is it in ",
@@ -2475,6 +2656,27 @@ mod tests {
         let t6 = try_world_time_at("9 pm new york in dubai", fixed_utc).expect("9 pm new york in dubai");
         assert_eq!(t6.title, "6:00 AM GST (next day)");
 
+        let c1 = try_world_time_at("time till 21:40 dubai", fixed_utc).expect("time till 21:40 dubai");
+        assert_eq!(c1.title, "= 5 hr 40 min");
+        assert!(c1.subtitle.contains("Dubai"));
+
+        let c2 = try_world_time_at("time till 9:40 dubai", fixed_utc).expect("time till 9:40 dubai");
+        assert_eq!(c2.title, "= 17 hr 40 min");
+        assert!(c2.subtitle.contains("tomorrow"));
+
+        let c3 = try_time_until_at("time till 9:40", fixed_utc).expect("time till 9:40 local");
+        assert!(c3.title.starts_with("= "));
+        assert!(c3.subtitle.contains("Local"));
+
+        let c4 = try_world_time_at("time till 9:40 pm in ist", fixed_utc).expect("time till 9:40 pm in ist");
+        assert_eq!(c4.title, "= 4 hr 10 min");
+
+        assert!(evaluate_instant("days until march").is_some());
+        assert!(evaluate_instant("days until march 7").is_some());
+
+        assert!(try_world_time_at("time till pizza", fixed_utc).is_none());
+        assert!(try_world_time_at("time to sleep", fixed_utc).is_none());
+        assert!(try_world_time_at("time till 9:40 nowhere", fixed_utc).is_none());
         assert!(try_world_time_at("time in my folder", fixed_utc).is_none());
         assert!(try_world_time_at("report in dubai", fixed_utc).is_none());
         assert!(try_world_time_at("9pm holiday in dubai", fixed_utc).is_none());
@@ -2538,6 +2740,21 @@ mod tests {
         assert_eq!(d.title, "4 days");
         assert_eq!(d.copy_value, "4");
 
+        let dm1 = try_natural_date_on_date("days until march", (2026, 12, 29)).expect("days until march");
+        assert_eq!(dm1.title, "62 days");
+        assert_eq!(dm1.subtitle, "March 1, 2027 · 2027-03-01");
+
+        let dm2 = try_natural_date_on_date("days until march 7", (2026, 12, 29)).expect("days until march 7");
+        assert_eq!(dm2.title, "68 days");
+        assert_eq!(dm2.subtitle, "March 7, 2027 · 2027-03-07");
+
+        let dm3 = try_natural_date_on_date("days till 7th march", (2026, 12, 29)).expect("days till 7th march");
+        assert_eq!(dm3.title, "68 days");
+
+        let dm4 = try_natural_date_on_date("days until dec 30", (2026, 12, 29)).expect("1 day");
+        assert_eq!(dm4.title, "1 day");
+
+        assert!(try_natural_date_on_date("days until invalidmonth", (2026, 12, 29)).is_none());
         assert!(try_natural_date_on_date("report in dubai", (2025, 12, 27)).is_none());
     }
 }

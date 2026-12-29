@@ -47,8 +47,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::{
-    DragFinish, DragQueryFileW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, SHELLEXECUTEINFOW, ShellExecuteExW, Shell_NotifyIconW,
+    DragFinish, DragQueryFileW, HDROP, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SHELLEXECUTEINFOW, ShellExecuteExW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, CS_DBLCLKS, DefWindowProcW, DestroyMenu,
@@ -999,10 +1000,11 @@ impl<H: WindowHandler + 'static> ole_dnd::OleDropCallback for WindowDropCallback
 fn sync_anim_timer_state<H: WindowHandler>(hwnd: HWND, state: &mut WindowState<H>) {
     let want = unsafe {
         let vis = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+        let allow_bg = vis || state.is_spotlight;
         state
             .handler
             .next_wakeup_ms()
-            .filter(|_| vis)
+            .filter(|_| allow_bg)
             .map(|ms| ms.max(16))
     };
     unsafe {
@@ -1266,8 +1268,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     if state.last_frame_at.elapsed().as_millis() >= 11 {
                         state.last_frame_at = std::time::Instant::now();
                         state.handler.on_event(&win, PlatformEvent::AnimTick);
-                        state.handler.on_event(&win, PlatformEvent::Paint);
-                        let _ = ValidateRect(Some(hwnd), None);
+                        if IsWindowVisible(hwnd).as_bool() {
+                            state.handler.on_event(&win, PlatformEvent::Paint);
+                            let _ = ValidateRect(Some(hwnd), None);
+                        }
                         sync_anim_timer(state);
                     }
                 }
@@ -1743,6 +1747,29 @@ unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON) {
 
 unsafe fn update_tray_tooltip(hwnd: HWND, hotkey: &str) {
     let nid = tray_icon_tip_data(hwnd, None, hotkey);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+pub fn show_spotlight_notification(hwnd: HWND, title: &str, body: &str) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    let t = to_wide_null(title);
+    let tlen = t.len().min(nid.szInfoTitle.len());
+    nid.szInfoTitle[..tlen].copy_from_slice(&t[..tlen]);
+    let b = to_wide_null(body);
+    let blen = b.len().min(nid.szInfo.len());
+    nid.szInfo[..blen].copy_from_slice(&b[..blen]);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
