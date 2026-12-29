@@ -1004,9 +1004,12 @@ impl SpotlightApp {
         }
 
         let want_files = raw.len() >= 2
-            && out
-                .iter()
-                .all(|r| !matches!(r.category, "Conversion" | "Currency" | "Calculator" | "Time"));
+            && out.iter().all(|r| {
+                !matches!(
+                    r.category,
+                    "Conversion" | "Speed & Pace" | "Throughput" | "Currency" | "Calculator" | "Time"
+                )
+            });
         if want_files {
             if self.cached_file_query == raw {
                 let cached = std::mem::take(&mut self.cached_file_hits);

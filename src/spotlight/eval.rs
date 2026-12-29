@@ -161,6 +161,7 @@ enum UnitGroup {
     Mass,
     Length,
     Data,
+    DataRate,
     Time,
     Temp,
     Speed,
@@ -220,9 +221,24 @@ const UNITS: &[UnitDef] = &[
     UnitDef { group: UnitGroup::Temp, canonical: "K", factor: 2.0, aliases: &["k", "kelvin"] },
 
     UnitDef { group: UnitGroup::Speed, canonical: "m/s", factor: 1.0, aliases: &["m/s", "mps"] },
-    UnitDef { group: UnitGroup::Speed, canonical: "km/h", factor: 1.0 / 3.6, aliases: &["km/h", "kmh", "kph"] },
-    UnitDef { group: UnitGroup::Speed, canonical: "mph", factor: 0.44704, aliases: &["mph", "mi/h"] },
+    UnitDef { group: UnitGroup::Speed, canonical: "km/h", factor: 1.0 / 3.6, aliases: &["km/h", "km/hr", "kmh", "kph"] },
+    UnitDef { group: UnitGroup::Speed, canonical: "km/min", factor: 1000.0 / 60.0, aliases: &["km/min"] },
+    UnitDef { group: UnitGroup::Speed, canonical: "m/min", factor: 1.0 / 60.0, aliases: &["m/min"] },
+    UnitDef { group: UnitGroup::Speed, canonical: "mph", factor: 0.44704, aliases: &["mph", "mi/h", "mi/hr"] },
+    UnitDef { group: UnitGroup::Speed, canonical: "ft/s", factor: 0.3048, aliases: &["ft/s", "fps"] },
     UnitDef { group: UnitGroup::Speed, canonical: "kn", factor: 0.514_444, aliases: &["kn", "kt", "kts", "knot", "knots"] },
+
+    UnitDef { group: UnitGroup::DataRate, canonical: "B/s", factor: 1.0, aliases: &["b/s", "byte/s", "bytes/s"] },
+    UnitDef { group: UnitGroup::DataRate, canonical: "KB/s", factor: 1_000.0, aliases: &["kb/s"] },
+    UnitDef { group: UnitGroup::DataRate, canonical: "MB/s", factor: 1_000_000.0, aliases: &["mb/s"] },
+    UnitDef { group: UnitGroup::DataRate, canonical: "GB/s", factor: 1_000_000_000.0, aliases: &["gb/s"] },
+    UnitDef { group: UnitGroup::DataRate, canonical: "KiB/s", factor: 1024.0, aliases: &["kib/s"] },
+    UnitDef { group: UnitGroup::DataRate, canonical: "MiB/s", factor: 1_048_576.0, aliases: &["mib/s"] },
+    UnitDef { group: UnitGroup::DataRate, canonical: "GiB/s", factor: 1_073_741_824.0, aliases: &["gib/s"] },
+    UnitDef { group: UnitGroup::DataRate, canonical: "bps", factor: 0.125, aliases: &["bps", "bit/s", "bits/s"] },
+    UnitDef { group: UnitGroup::DataRate, canonical: "kbps", factor: 125.0, aliases: &["kbps"] },
+    UnitDef { group: UnitGroup::DataRate, canonical: "Mbps", factor: 125_000.0, aliases: &["mbps"] },
+    UnitDef { group: UnitGroup::DataRate, canonical: "Gbps", factor: 125_000_000.0, aliases: &["gbps"] },
 
     UnitDef { group: UnitGroup::Volume, canonical: "L", factor: 1.0, aliases: &["l", "liter", "liters", "litre", "litres"] },
     UnitDef { group: UnitGroup::Volume, canonical: "mL", factor: 0.001, aliases: &["ml", "milliliter", "milliliters"] },
@@ -588,40 +604,482 @@ fn try_currency_conversion(raw: &str, fx: &FxRates) -> Option<EvalMatch> {
     })
 }
 
-fn try_unit_conversion(raw: &str) -> Option<EvalMatch> {
-    let (lhs, rhs) = split_conversion_sides(raw)?;
-    let to_u = lookup_unit(rhs)?;
-
-    let (val_expr, from_unit_str) = if let Some((num_p, unit_p)) = lhs.rsplit_once(|c: char| c.is_whitespace()) {
+fn parse_quantity_with_unit(raw: &str) -> Option<(f64, &'static UnitDef)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (val_expr, unit_str) = if let Some((num_p, unit_p)) = trimmed.rsplit_once(|c: char| c.is_whitespace()) {
         (num_p.trim(), unit_p.trim())
     } else {
-        let split_at = lhs.char_indices().find(|&(_, ch)| ch.is_ascii_alphabetic() || ch == '°')?.0;
-        let num_p = lhs[..split_at].trim();
-        let unit_p = lhs[split_at..].trim();
-        if let Some(u) = lookup_unit(unit_p) {
-            if u.group == to_u.group {
-                (num_p, unit_p)
-            } else {
-                return None;
-            }
+        let split_at = trimmed
+            .char_indices()
+            .find(|&(_, ch)| ch.is_ascii_alphabetic() || ch == '°')?
+            .0;
+        let num_p = trimmed[..split_at].trim();
+        let unit_p = trimmed[split_at..].trim();
+        if lookup_unit(unit_p).is_some() {
+            (num_p, unit_p)
         } else {
             let tail_ch = unit_p.chars().next()?;
             if matches!(tail_ch, 'k' | 'K' | 'm' | 'M' | 'b' | 'B') && unit_p.len() > 1 {
-                let after = unit_p[tail_ch.len_utf8()..].trim();
-                (&lhs[..split_at + tail_ch.len_utf8()], after)
+                (&trimmed[..split_at + tail_ch.len_utf8()], unit_p[tail_ch.len_utf8()..].trim())
             } else {
                 return None;
             }
         }
     };
-    if val_expr.is_empty() || from_unit_str.is_empty() {
+    if val_expr.is_empty() || unit_str.is_empty() {
         return None;
     }
-    let from_u = lookup_unit(from_unit_str)?;
+    let unit = lookup_unit(unit_str)?;
+    let val = eval_scaled_number(val_expr)?;
+    Some((val, unit))
+}
+
+fn parse_duration_seconds(raw: &str) -> Option<f64> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut total_secs = 0.0_f64;
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let split_at = tok.char_indices().find(|&(_, ch)| ch.is_ascii_alphabetic()).map(|(idx, _)| idx);
+        let (num_s, unit_s) = match split_at {
+            Some(0) => return None,
+            Some(idx) => (&tok[..idx], &tok[idx..]),
+            None => {
+                if i + 1 >= tokens.len() {
+                    return None;
+                }
+                i += 1;
+                (tok, tokens[i])
+            }
+        };
+        let n = eval_math_expr(num_s)?;
+        if n < 0.0 || !n.is_finite() {
+            return None;
+        }
+        let u_low = unit_s.to_ascii_lowercase();
+        let factor = if u_low == "m" {
+            60.0
+        } else {
+            let u = lookup_unit(unit_s)?;
+            if u.group != UnitGroup::Time {
+                return None;
+            }
+            u.factor
+        };
+        total_secs += n * factor;
+        count += 1;
+        i += 1;
+    }
+    (count > 0 && total_secs > 0.0 && total_secs.is_finite()).then_some(total_secs)
+}
+
+fn format_duration_human(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0 sec".into();
+    }
+    if secs < 1.0 {
+        return format!("{} ms", format_number_clean(secs * 1000.0));
+    }
+    if secs < 60.0 {
+        return format!("{} sec", format_number_clean(secs));
+    }
+    let whole = secs.round() as u64;
+    let frac = (secs - secs.floor()).abs();
+    if whole < 3600 && (secs < 300.0 && frac > 0.05 && (secs * 10.0).fract().abs() < 0.2) {
+        let mins = (secs / 60.0).floor() as u64;
+        let rem = secs - (mins as f64) * 60.0;
+        return format!("{mins} min {} sec", format_number_clean(rem));
+    }
+    let days = whole / 86_400;
+    let hrs = (whole % 86_400) / 3600;
+    let mins = (whole % 3600) / 60;
+    let s = whole % 60;
+    let mut parts = Vec::with_capacity(4);
+    if days > 0 {
+        parts.push(format!("{days} d"));
+    }
+    if hrs > 0 {
+        parts.push(format!("{hrs} hr"));
+    }
+    if mins > 0 {
+        parts.push(format!("{mins} min"));
+    }
+    if s > 0 && days == 0 && hrs == 0 {
+        parts.push(format!("{s} sec"));
+    }
+    if parts.is_empty() {
+        "0 sec".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn format_pace_mmss(secs_per_unit: f64, suffix: &str) -> String {
+    if !secs_per_unit.is_finite() || secs_per_unit <= 0.0 || secs_per_unit > 360_000.0 {
+        return String::new();
+    }
+    let rounded = secs_per_unit.round() as u64;
+    let h = rounded / 3600;
+    let m = (rounded % 3600) / 60;
+    let s = rounded % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02} {suffix}")
+    } else {
+        format!("{m}:{s:02} {suffix}")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PaceTarget {
+    MinPerKm,
+    MinPerMile,
+}
+
+fn lookup_pace_target(raw: &str) -> Option<PaceTarget> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pace" | "min/km" | "mins/km" => Some(PaceTarget::MinPerKm),
+        "min/mi" | "min/mile" | "mins/mi" | "mins/mile" => Some(PaceTarget::MinPerMile),
+        _ => None,
+    }
+}
+
+fn split_rate_pair(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = strip_convert_prefix(raw).trim_end_matches('=').trim();
+    let low = trimmed.to_ascii_lowercase();
+    for sep in [" in ", " per ", " every ", " / ", "/"] {
+        if let Some(pos) = low.find(sep) {
+            let lhs = trimmed[..pos].trim();
+            let rhs = trimmed[pos + sep.len()..].trim();
+            if !lhs.is_empty() && !rhs.is_empty() {
+                return Some((lhs, rhs));
+            }
+        }
+    }
+    None
+}
+
+fn pick_best_data_rate(bytes_per_sec: f64) -> (&'static str, f64) {
+    if bytes_per_sec >= 1_000_000_000.0 {
+        ("GB/s", bytes_per_sec / 1_000_000_000.0)
+    } else if bytes_per_sec >= 1_000_000.0 {
+        ("MB/s", bytes_per_sec / 1_000_000.0)
+    } else if bytes_per_sec >= 1_000.0 {
+        ("KB/s", bytes_per_sec / 1_000.0)
+    } else {
+        ("B/s", bytes_per_sec)
+    }
+}
+
+fn pick_best_distance(meters: f64, prefer_imperial: bool) -> (&'static str, f64) {
+    if prefer_imperial {
+        if meters >= 1609.344 * 0.25 {
+            ("mi", meters / 1609.344)
+        } else {
+            ("ft", meters / 0.3048)
+        }
+    } else if meters >= 1000.0 {
+        ("km", meters / 1000.0)
+    } else {
+        ("m", meters)
+    }
+}
+
+fn pick_best_data_size(bytes: f64) -> (&'static str, f64) {
+    if bytes >= 1_000_000_000_000.0 {
+        ("TB", bytes / 1_000_000_000_000.0)
+    } else if bytes >= 1_000_000_000.0 {
+        ("GB", bytes / 1_000_000_000.0)
+    } else if bytes >= 1_000_000.0 {
+        ("MB", bytes / 1_000_000.0)
+    } else if bytes >= 1_000.0 {
+        ("KB", bytes / 1_000.0)
+    } else {
+        ("B", bytes)
+    }
+}
+
+fn try_rate_calculation(raw: &str) -> Option<EvalMatch> {
+    let stripped = strip_convert_prefix(raw).trim_end_matches('=').trim();
+    if stripped.is_empty() {
+        return None;
+    }
+
+    let (base_expr, target_unit, target_pace) = if let Some((lhs, rhs)) = split_conversion_sides(stripped) {
+        if let Some(u) = lookup_unit(rhs) {
+            if matches!(u.group, UnitGroup::Speed | UnitGroup::DataRate | UnitGroup::Length | UnitGroup::Data | UnitGroup::Time) {
+                (lhs, Some(u), None)
+            } else {
+                (stripped, None, None)
+            }
+        } else if let Some(p) = lookup_pace_target(rhs) {
+            (lhs, None, Some(p))
+        } else {
+            (stripped, None, None)
+        }
+    } else {
+        (stripped, None, None)
+    };
+
+    if let Some((qty_raw, dur_raw)) = split_rate_pair(base_expr) {
+        if let (Some((qty_val, qty_u)), Some(dur_secs)) = (parse_quantity_with_unit(qty_raw), parse_duration_seconds(dur_raw)) {
+            if qty_val > 0.0 && dur_secs > 0.0 {
+                let dur_label = format_duration_human(dur_secs);
+                let qty_label = format!("{} {}", format_number_clean(qty_val), qty_u.canonical);
+                if qty_u.group == UnitGroup::Length {
+                    let mps = (qty_val * qty_u.factor) / dur_secs;
+                    if let Some(pace_t) = target_pace {
+                        let (secs_unit, suf) = match pace_t {
+                            PaceTarget::MinPerKm => (1000.0 / mps, "min/km"),
+                            PaceTarget::MinPerMile => (1609.344 / mps, "min/mi"),
+                        };
+                        let pace_str = format_pace_mmss(secs_unit, suf);
+                        return (!pace_str.is_empty()).then(|| EvalMatch {
+                            kind: EvalKind::Conversion,
+                            title: format!("= {pace_str}"),
+                            subtitle: format!("{qty_label} in {dur_label} · {} km/h · {} mph", format_number_clean(mps * 3.6), format_number_clean(mps / 0.44704)),
+                            category: "Speed & Pace",
+                            copy_value: pace_str,
+                            color: None,
+                        });
+                    }
+                    if let Some(tu) = target_unit {
+                        if tu.group == UnitGroup::Speed {
+                            let out_val = mps / tu.factor;
+                            let out_fmt = format_number_clean(out_val);
+                            return Some(EvalMatch {
+                                kind: EvalKind::Conversion,
+                                title: format!("= {out_fmt} {}", tu.canonical),
+                                subtitle: format!("{qty_label} in {dur_label} = {out_fmt} {}", tu.canonical),
+                                category: "Speed & Pace",
+                                copy_value: out_fmt,
+                                color: None,
+                            });
+                        }
+                    } else {
+                        let primary_unit = match qty_u.canonical {
+                            "km" => lookup_unit("km/h")?,
+                            "mi" | "yd" | "ft" | "in" => lookup_unit("mph")?,
+                            _ => lookup_unit("m/s")?,
+                        };
+                        let out_val = mps / primary_unit.factor;
+                        let out_fmt = format_number_clean(out_val);
+                        let mut alts = Vec::with_capacity(3);
+                        if primary_unit.canonical != "km/h" {
+                            alts.push(format!("{} km/h", format_number_clean(mps * 3.6)));
+                        }
+                        if primary_unit.canonical != "m/s" {
+                            alts.push(format!("{} m/s", format_number_clean(mps)));
+                        }
+                        if primary_unit.canonical != "mph" {
+                            alts.push(format!("{} mph", format_number_clean(mps / 0.44704)));
+                        }
+                        let pace_km = format_pace_mmss(1000.0 / mps, "/km");
+                        if !pace_km.is_empty() {
+                            alts.push(pace_km);
+                        }
+                        return Some(EvalMatch {
+                            kind: EvalKind::Conversion,
+                            title: format!("= {out_fmt} {}", primary_unit.canonical),
+                            subtitle: format!("{qty_label} in {dur_label} · {}", alts.join(" · ")),
+                            category: "Speed & Pace",
+                            copy_value: out_fmt,
+                            color: None,
+                        });
+                    }
+                } else if qty_u.group == UnitGroup::Data {
+                    let bytes_per_s = (qty_val * qty_u.factor) / dur_secs;
+                    if let Some(tu) = target_unit {
+                        if tu.group == UnitGroup::DataRate {
+                            let out_val = bytes_per_s / tu.factor;
+                            let out_fmt = format_number_clean(out_val);
+                            return Some(EvalMatch {
+                                kind: EvalKind::Conversion,
+                                title: format!("= {out_fmt} {}", tu.canonical),
+                                subtitle: format!("{qty_label} in {dur_label} = {out_fmt} {}", tu.canonical),
+                                category: "Throughput",
+                                copy_value: out_fmt,
+                                color: None,
+                            });
+                        }
+                    } else {
+                        let (unit_lbl, out_val) = pick_best_data_rate(bytes_per_s);
+                        let out_fmt = format_number_clean(out_val);
+                        let mbps = format_number_clean(bytes_per_s / 125_000.0);
+                        return Some(EvalMatch {
+                            kind: EvalKind::Conversion,
+                            title: format!("= {out_fmt} {unit_lbl}"),
+                            subtitle: format!("{qty_label} in {dur_label} · {mbps} Mbps"),
+                            category: "Throughput",
+                            copy_value: out_fmt,
+                            color: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let base_low = base_expr.to_ascii_lowercase();
+    let (lhs, rhs, swapped_for) = if let Some(pos) = base_low.find(" at ") {
+        (&base_expr[..pos], &base_expr[pos + 4..], false)
+    } else if let Some(pos) = base_low.find(" for ") {
+        (&base_expr[..pos], &base_expr[pos + 5..], true)
+    } else {
+        return None;
+    };
+
+    if swapped_for {
+        let (rate_val, rate_u) = parse_quantity_with_unit(lhs.trim())?;
+        let dur_secs = parse_duration_seconds(rhs.trim())?;
+        if rate_val <= 0.0 || dur_secs <= 0.0 {
+            return None;
+        }
+        let dur_label = format_duration_human(dur_secs);
+        if rate_u.group == UnitGroup::Speed {
+            let meters = (rate_val * rate_u.factor) * dur_secs;
+            let (unit_lbl, out_val) = if let Some(tu) = target_unit.filter(|u| u.group == UnitGroup::Length) {
+                (tu.canonical, meters / tu.factor)
+            } else {
+                pick_best_distance(meters, matches!(rate_u.canonical, "mph" | "ft/s"))
+            };
+            let out_fmt = format_number_clean(out_val);
+            return Some(EvalMatch {
+                kind: EvalKind::Conversion,
+                title: format!("= {out_fmt} {unit_lbl}"),
+                subtitle: format!("{} {} for {dur_label} = {out_fmt} {unit_lbl}", format_number_clean(rate_val), rate_u.canonical),
+                category: "Speed & Pace",
+                copy_value: out_fmt,
+                color: None,
+            });
+        } else if rate_u.group == UnitGroup::DataRate {
+            let bytes = (rate_val * rate_u.factor) * dur_secs;
+            let (unit_lbl, out_val) = if let Some(tu) = target_unit.filter(|u| u.group == UnitGroup::Data) {
+                (tu.canonical, bytes / tu.factor)
+            } else {
+                pick_best_data_size(bytes)
+            };
+            let out_fmt = format_number_clean(out_val);
+            return Some(EvalMatch {
+                kind: EvalKind::Conversion,
+                title: format!("= {out_fmt} {unit_lbl}"),
+                subtitle: format!("{} {} for {dur_label} = {out_fmt} {unit_lbl}", format_number_clean(rate_val), rate_u.canonical),
+                category: "Throughput",
+                copy_value: out_fmt,
+                color: None,
+            });
+        }
+        return None;
+    }
+
+    let (rate_val, rate_u) = parse_quantity_with_unit(rhs.trim())?;
+    if rate_val <= 0.0 || !matches!(rate_u.group, UnitGroup::Speed | UnitGroup::DataRate) {
+        return None;
+    }
+    if let Some((qty_val, qty_u)) = parse_quantity_with_unit(lhs.trim()) {
+        if qty_val <= 0.0 {
+            return None;
+        }
+        if qty_u.group == UnitGroup::Length && rate_u.group == UnitGroup::Speed {
+            let secs = (qty_val * qty_u.factor) / (rate_val * rate_u.factor);
+            if let Some(tu) = target_unit.filter(|u| u.group == UnitGroup::Time) {
+                let out_fmt = format_number_clean(secs / tu.factor);
+                return Some(EvalMatch {
+                    kind: EvalKind::Conversion,
+                    title: format!("= {out_fmt} {}", tu.canonical),
+                    subtitle: format!("{} {} at {} {}", format_number_clean(qty_val), qty_u.canonical, format_number_clean(rate_val), rate_u.canonical),
+                    category: "Speed & Pace",
+                    copy_value: out_fmt,
+                    color: None,
+                });
+            }
+            let dur = format_duration_human(secs);
+            return Some(EvalMatch {
+                kind: EvalKind::Conversion,
+                title: format!("= {dur}"),
+                subtitle: format!("{} {} at {} {} ({} hrs)", format_number_clean(qty_val), qty_u.canonical, format_number_clean(rate_val), rate_u.canonical, format_number_clean(secs / 3600.0)),
+                category: "Speed & Pace",
+                copy_value: dur,
+                color: None,
+            });
+        }
+        if qty_u.group == UnitGroup::Data && rate_u.group == UnitGroup::DataRate {
+            let secs = (qty_val * qty_u.factor) / (rate_val * rate_u.factor);
+            if let Some(tu) = target_unit.filter(|u| u.group == UnitGroup::Time) {
+                let out_fmt = format_number_clean(secs / tu.factor);
+                return Some(EvalMatch {
+                    kind: EvalKind::Conversion,
+                    title: format!("= {out_fmt} {}", tu.canonical),
+                    subtitle: format!("{} {} at {} {}", format_number_clean(qty_val), qty_u.canonical, format_number_clean(rate_val), rate_u.canonical),
+                    category: "Throughput",
+                    copy_value: out_fmt,
+                    color: None,
+                });
+            }
+            let dur = format_duration_human(secs);
+            return Some(EvalMatch {
+                kind: EvalKind::Conversion,
+                title: format!("= {dur}"),
+                subtitle: format!("{} {} at {} {}", format_number_clean(qty_val), qty_u.canonical, format_number_clean(rate_val), rate_u.canonical),
+                category: "Throughput",
+                copy_value: dur,
+                color: None,
+            });
+        }
+    }
+    if let Some(dur_secs) = parse_duration_seconds(lhs.trim()) {
+        let dur_label = format_duration_human(dur_secs);
+        if rate_u.group == UnitGroup::Speed {
+            let meters = (rate_val * rate_u.factor) * dur_secs;
+            let (unit_lbl, out_val) = if let Some(tu) = target_unit.filter(|u| u.group == UnitGroup::Length) {
+                (tu.canonical, meters / tu.factor)
+            } else {
+                pick_best_distance(meters, matches!(rate_u.canonical, "mph" | "ft/s"))
+            };
+            let out_fmt = format_number_clean(out_val);
+            return Some(EvalMatch {
+                kind: EvalKind::Conversion,
+                title: format!("= {out_fmt} {unit_lbl}"),
+                subtitle: format!("{dur_label} at {} {} = {out_fmt} {unit_lbl}", format_number_clean(rate_val), rate_u.canonical),
+                category: "Speed & Pace",
+                copy_value: out_fmt,
+                color: None,
+            });
+        }
+        if rate_u.group == UnitGroup::DataRate {
+            let bytes = (rate_val * rate_u.factor) * dur_secs;
+            let (unit_lbl, out_val) = if let Some(tu) = target_unit.filter(|u| u.group == UnitGroup::Data) {
+                (tu.canonical, bytes / tu.factor)
+            } else {
+                pick_best_data_size(bytes)
+            };
+            let out_fmt = format_number_clean(out_val);
+            return Some(EvalMatch {
+                kind: EvalKind::Conversion,
+                title: format!("= {out_fmt} {unit_lbl}"),
+                subtitle: format!("{dur_label} at {} {} = {out_fmt} {unit_lbl}", format_number_clean(rate_val), rate_u.canonical),
+                category: "Throughput",
+                copy_value: out_fmt,
+                color: None,
+            });
+        }
+    }
+    None
+}
+
+fn try_unit_conversion(raw: &str) -> Option<EvalMatch> {
+    let (lhs, rhs) = split_conversion_sides(raw)?;
+    let to_u = lookup_unit(rhs)?;
+    let (input_val, from_u) = parse_quantity_with_unit(lhs)?;
     if from_u.group != to_u.group {
         return None;
     }
-    let input_val = eval_scaled_number(val_expr)?;
     let out_val = if from_u.group == UnitGroup::Temp {
         convert_temp(input_val, from_u.factor, to_u.factor)
     } else {
@@ -1832,6 +2290,9 @@ pub fn evaluate_instant_with_fx(query: &str, fx: &FxRates) -> Option<EvalMatch> 
     if let Some(m) = try_unit_conversion(q) {
         return Some(m);
     }
+    if let Some(m) = try_rate_calculation(q) {
+        return Some(m);
+    }
     if let Some(m) = try_currency_conversion(q, fx) {
         return Some(m);
     }
@@ -1913,6 +2374,54 @@ mod tests {
 
         let d = evaluate_instant("2.5 gb in mb").expect("data conversion");
         assert_eq!(d.title, "= 2500 MB");
+
+        let dr = evaluate_instant("100 Mbps in MB/s").expect("datarate conversion");
+        assert_eq!(dr.title, "= 12.5 MB/s");
+    }
+
+    #[test]
+    fn converts_rates_speeds_and_travel_time_without_false_positives() {
+        let s1 = evaluate_instant("90km in 10 mins").expect("90km in 10 mins");
+        assert_eq!(s1.kind, EvalKind::Conversion);
+        assert_eq!(s1.category, "Speed & Pace");
+        assert_eq!(s1.title, "= 540 km/h");
+        assert!(s1.subtitle.contains("150 m/s"));
+        assert!(s1.subtitle.contains("mph"));
+
+        let s2 = evaluate_instant("90km in 10 mins in mph").expect("90km in 10 mins in mph");
+        assert_eq!(s2.title, "= 335.5404 mph");
+
+        let s3 = evaluate_instant("100m in 10s").expect("100m in 10s");
+        assert_eq!(s3.title, "= 10 m/s");
+        assert!(s3.subtitle.contains("36 km/h"));
+
+        let s4 = evaluate_instant("42.195 km in 2h 10m").expect("compound duration speed");
+        assert_eq!(s4.category, "Speed & Pace");
+        assert!(s4.title.ends_with(" km/h"));
+
+        let p1 = evaluate_instant("5km in 25 mins in min/km").expect("pace conversion");
+        assert_eq!(p1.title, "= 5:00 min/km");
+
+        let d1 = evaluate_instant("10 GB in 2 mins").expect("throughput");
+        assert_eq!(d1.category, "Throughput");
+        assert!(d1.title.contains("MB/s"));
+
+        let d2 = evaluate_instant("10 GB in 2 mins in Mbps").expect("throughput mbps");
+        assert_eq!(d2.title, "= 666.6667 Mbps");
+
+        let t1 = evaluate_instant("90km at 60km/h").expect("travel time");
+        assert_eq!(t1.title, "= 1 hr 30 min");
+
+        let dist = evaluate_instant("10 mins at 90km/h").expect("distance at speed");
+        assert_eq!(dist.title, "= 15 km");
+
+        let dl = evaluate_instant("10 GB at 100 Mbps").expect("download time");
+        assert_eq!(dl.title, "= 13 min 20 sec");
+
+        assert!(evaluate_instant("report in 10 mins").is_none());
+        assert!(evaluate_instant("90km in dubai").is_none());
+        assert!(evaluate_instant("90km in 0 mins").is_none());
+        assert!(evaluate_instant("meet at 10km").is_none());
     }
 
     #[test]
