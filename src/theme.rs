@@ -272,6 +272,53 @@ impl SelectionAccent {
     }
 }
 
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let d = max - min;
+    let h = if d <= 1e-6 {
+        0.0
+    } else if (max - rf).abs() <= 1e-6 {
+        60.0 * (((gf - bf) / d).rem_euclid(6.0))
+    } else if (max - gf).abs() <= 1e-6 {
+        60.0 * (((bf - rf) / d) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / d) + 4.0)
+    };
+    let s = if max <= 1e-6 { 0.0 } else { d / max };
+    (h.clamp(0.0, 360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let h = h.rem_euclid(360.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (rf, gf, bf) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    (
+        ((rf + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((gf + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((bf + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconStyle {
     Windows,
@@ -947,6 +994,14 @@ mod tests {
         let dark = Palette::dark_mica();
         let custom = dark.with_selection_accent(SelectionAccent::Custom(255, 255, 255));
         assert!(custom.bg_selected.r > 0.9 && custom.bg_selected.a > 0.05);
+
+        for sample in [(10, 132, 255), (168, 85, 247), (34, 197, 94), (245, 158, 11), (0, 0, 0), (255, 255, 255)] {
+            let (h, s, v) = rgb_to_hsv(sample.0, sample.1, sample.2);
+            let out = hsv_to_rgb(h, s, v);
+            assert!((out.0 as i16 - sample.0 as i16).abs() <= 1);
+            assert!((out.1 as i16 - sample.1 as i16).abs() <= 1);
+            assert!((out.2 as i16 - sample.2 as i16).abs() <= 1);
+        }
     }
 
     #[test]

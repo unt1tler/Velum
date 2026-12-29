@@ -6941,6 +6941,11 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             closing,
             seg_anim_x,
             seg_target_x,
+            color_picker_open,
+            picker_hsv,
+            picker_drag: _,
+            picker_sv_rect,
+            picker_hue_rect,
         } => {
             use crate::app::state::{SettingsCategory, SettingsKbdTarget};
             use crate::theme::{IconSizePreset, IconStyle, RowDensity, SelectionAccent};
@@ -7417,29 +7422,10 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     );
                 }
 
-                if matches_q("Selection highlight", "Accent color for selected items, active tabs, and focus borders", "accent hex color highlight") {
+                if matches_q("Selection highlight", "Accent color for selected items, active tabs, and focus borders", "accent hex color highlight picker") {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Selection Highlight", &mut cy);
-                    let stack_hex = pw < 420.0;
-                    let base_card_h = if stack_hex { 132.0 } else { 96.0 };
-                    let card_h = if hex_error.is_some() { base_card_h + 18.0 } else { base_card_h };
-                    let card_r = Rect::new(px, cy, pw, card_h);
-                    gfx.fill_rounded_rect(card_r, 8.0, row_card_bg);
-                    gfx.stroke_rounded_rect(card_r, 8.0, pal.border_subtle, 1.0);
-                    let prev_w = 116.0_f32.min((pw * 0.34).max(88.0));
-                    gfx.draw_text(
-                        "Accent color & custom hex",
-                        Rect::new(px + 14.0, cy + 10.0, (pw - 32.0 - prev_w).max(90.0), 18.0),
-                        FontKey::Ui125,
-                        pal.text_primary,
-                        TextAlign::Left,
-                    );
-                    let prev_r = Rect::new(px + pw - 14.0 - prev_w, cy + 9.0, prev_w, 24.0);
-                    gfx.fill_rounded_rect(prev_r, 6.0, pal.bg_selected);
-                    gfx.draw_text("Selected preview", prev_r, FontKey::Ui11, pal.text_primary, TextAlign::Center);
-
-                    let mut sx = px + 14.0;
-                    let sw_y = cy + 46.0;
+                    let stack_row = pw < 440.0;
                     let presets = SelectionAccent::PRESETS;
                     let active_sw = presets
                         .iter()
@@ -7447,73 +7433,246 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         .unwrap_or(0);
                     let next_sw = presets[(active_sw + 1) % presets.len()].1;
                     let prev_sw = presets[(active_sw + presets.len() - 1) % presets.len()].1;
-                    let sw_step = if pw < 300.0 { 29.0 } else { 33.0 };
-                    let sw_strip_w = presets.len() as f32 * sw_step - (sw_step - 24.0);
+                    let cur_rgb = app.settings.selection_accent.rgb();
+                    let cur_swatch = app.settings.selection_accent.swatch_color(pal.is_dark);
+                    let cur_hex = app.settings.selection_accent.to_hex();
+                    let custom_trig_w = 104.0_f32;
+                    let sw_step = 26.0_f32;
+                    let sw_strip_w = presets.len() as f32 * sw_step - 6.0;
+
+                    let top_h = if stack_row { 82.0 } else { 52.0 };
+                    let picker_h = if *color_picker_open {
+                        if hex_error.is_some() { 188.0 } else { 172.0 }
+                    } else {
+                        0.0
+                    };
+                    let card_h = top_h + picker_h;
+                    let card_r = Rect::new(px, cy, pw, card_h);
+                    gfx.fill_rounded_rect(card_r, 8.0, row_card_bg);
+                    gfx.stroke_rounded_rect(card_r, 8.0, pal.border_subtle, 1.0);
+
+                    let right_controls_w = sw_strip_w + 10.0 + custom_trig_w;
+                    let lbl_w = if stack_row {
+                        (pw - 28.0).max(120.0)
+                    } else {
+                        (pw - 28.0 - right_controls_w - 14.0).max(90.0)
+                    };
+                    gfx.draw_text(
+                        "Accent color",
+                        Rect::new(px + 14.0, cy + 8.0, lbl_w, 18.0),
+                        FontKey::Ui125,
+                        pal.text_primary,
+                        TextAlign::Left,
+                    );
+                    gfx.draw_text(
+                        "Highlight tint for selections and focus",
+                        Rect::new(px + 14.0, cy + 27.0, lbl_w, 16.0),
+                        FontKey::Ui115,
+                        pal.text_muted,
+                        TextAlign::Left,
+                    );
+
+                    let ctrl_x0 = if stack_row {
+                        px + 14.0
+                    } else {
+                        px + pw - 14.0 - right_controls_w
+                    };
+                    let ctrl_y = if stack_row { cy + 50.0 } else { cy + 16.0 };
+                    let mut sx = ctrl_x0;
                     for (label, accent) in presets {
-                        let sw_r = Rect::new(sx, sw_y, 24.0, 24.0);
+                        let sw_r = Rect::new(sx, ctrl_y, 20.0, 20.0);
                         let active = app.settings.selection_accent == accent;
                         let hov = modal_hovered(app, sw_r);
                         let col = accent.swatch_color(pal.is_dark);
-                        gfx.fill_rounded_rect(sw_r, 12.0, col);
+                        gfx.fill_rounded_rect(sw_r, 10.0, col);
                         if active {
-                            draw_ui_checkmark(gfx, sw_r.inset(6.0, 6.0), contrast_fg(col), 1.65);
-                            gfx.stroke_rounded_rect(sw_r.inset(-2.5, -2.5), 14.5, pal.text_primary, 1.6);
+                            draw_ui_checkmark(gfx, sw_r.inset(4.5, 4.5), contrast_fg(col), 1.55);
+                            gfx.stroke_rounded_rect(sw_r.inset(-2.0, -2.0), 12.0, pal.text_primary, 1.5);
                         } else if hov {
-                            gfx.stroke_rounded_rect(sw_r.inset(-1.5, -1.5), 13.5, pal.border_focus, 1.0);
+                            gfx.stroke_rounded_rect(sw_r.inset(-1.5, -1.5), 11.5, pal.border_focus, 1.0);
                         } else {
-                            gfx.stroke_rounded_rect(sw_r, 12.0, pal.border_subtle, 1.0);
+                            gfx.stroke_rounded_rect(sw_r, 10.0, pal.border_subtle, 1.0);
                         }
-                        push_clipped(app, sw_r, HitAction::SettingsSelectAccent(accent), CursorKind::Pointer, Some(label));
+                        push_clipped(
+                            app,
+                            Rect::new(sx - 2.0, ctrl_y - 2.0, 24.0, 24.0),
+                            HitAction::SettingsSelectAccent(accent),
+                            CursorKind::Pointer,
+                            Some(label),
+                        );
                         sx += sw_step;
                     }
                     reg_body_kbd(
                         app,
-                        Rect::new(px + 11.0, sw_y - 3.0, sw_strip_w + 6.0, 30.0),
-                        15.0,
+                        Rect::new(ctrl_x0 - 3.0, ctrl_y - 3.0, sw_strip_w + 6.0, 26.0),
+                        13.0,
                         HitAction::SettingsSelectAccent(next_sw),
                         Some(HitAction::SettingsSelectAccent(prev_sw)),
                         Some(HitAction::SettingsSelectAccent(next_sw)),
                         false,
                     );
 
-                    let hex_row_y = if stack_hex { cy + 84.0 } else { cy + 44.0 };
-                    let hex_x = if stack_hex { px + 14.0 } else { px + pw - 14.0 - 156.0 };
-                    let hex_box = Rect::new(hex_x, hex_row_y, 92.0, 28.0);
-                    let hex_focused = !*focus_search && custom_hex_input.focused;
-                    let hex_hov = modal_hovered(app, hex_box);
-                    gfx.fill_rounded_rect(hex_box, 6.0, if hex_focused { pal.bg_input_focus } else { inp_bg });
-                    gfx.stroke_rounded_rect(
-                        hex_box,
-                        6.0,
-                        if hex_error.is_some() {
-                            theme::ACCENT_RED
-                        } else if hex_focused || hex_hov {
-                            inp_focus
-                        } else {
-                            pal.border_subtle
-                        },
-                        if hex_error.is_some() { 1.5 } else { 1.0 },
-                    );
-                    custom_hex_input.draw(gfx, hex_box.inset(8.0, 0.0), FontKey::Mono115, pal);
-                    push_clipped(app, hex_box, HitAction::SettingsFocusHex, CursorKind::Text, None);
-                    reg_body_kbd(app, hex_box, 6.0, HitAction::SettingsFocusHex, None, None, true);
-
-                    let apply_r = Rect::new(hex_x + 98.0, hex_row_y, 58.0, 28.0);
-                    draw_ui_button(app, gfx, apply_r, "Apply", UiBtnVariant::Secondary, true, pal);
-                    gfx.stroke_rounded_rect(apply_r, 6.0, pal.border_subtle, 1.0);
-                    push_clipped(app, apply_r, HitAction::SettingsApplyCustomHex, CursorKind::Pointer, None);
-                    reg_body_kbd(app, apply_r, 6.0, HitAction::SettingsApplyCustomHex, None, None, false);
-
-                    if let Some(err_msg) = hex_error.as_deref() {
-                        gfx.draw_text(
-                            err_msg,
-                            Rect::new(hex_x, hex_row_y + 32.0, 156.0, 16.0),
-                            FontKey::Ui11,
-                            theme::ACCENT_RED,
-                            TextAlign::Left,
-                        );
+                    let trig_r = Rect::new(ctrl_x0 + sw_strip_w + 10.0, ctrl_y - 3.0, custom_trig_w, 26.0);
+                    let trig_hov = modal_hovered(app, trig_r);
+                    let trig_press = modal_pressed(app, trig_r);
+                    if *color_picker_open {
+                        gfx.fill_rounded_rect(trig_r, 6.0, pal.bg_selected);
+                    } else if trig_press {
+                        gfx.fill_rounded_rect(trig_r, 6.0, pal.bg_pressed);
+                    } else if trig_hov {
+                        gfx.fill_rounded_rect(trig_r, 6.0, pal.bg_hover);
+                    } else {
+                        gfx.fill_rounded_rect(trig_r, 6.0, inp_bg);
                     }
-                    cy += card_h + 16.0;
+                    gfx.stroke_rounded_rect(
+                        trig_r,
+                        6.0,
+                        if *color_picker_open || trig_hov { pal.border_focus } else { pal.border_subtle },
+                        1.0,
+                    );
+                    let dot_r = Rect::new(trig_r.x + 7.0, trig_r.y + 6.0, 14.0, 14.0);
+                    gfx.fill_rounded_rect(dot_r, 7.0, cur_swatch);
+                    gfx.stroke_rounded_rect(dot_r, 7.0, pal.border_subtle, 1.0);
+                    gfx.draw_text(
+                        &cur_hex,
+                        Rect::new(trig_r.x + 26.0, trig_r.y, trig_r.w - 44.0, trig_r.h),
+                        FontKey::Mono11,
+                        pal.text_primary,
+                        TextAlign::Left,
+                    );
+                    gfx.draw_text(
+                        if *color_picker_open { theme::icons::CHEVRON_UP } else { theme::icons::CHEVRON_DOWN },
+                        Rect::new(trig_r.x + trig_r.w - 20.0, trig_r.y, 14.0, trig_r.h),
+                        FontKey::Icon10,
+                        pal.text_muted,
+                        TextAlign::Center,
+                    );
+                    push_clipped(app, trig_r, HitAction::SettingsToggleColorPicker, CursorKind::Pointer, Some("Custom color picker"));
+                    reg_body_kbd(app, trig_r, 6.0, HitAction::SettingsToggleColorPicker, None, None, false);
+
+                    if *color_picker_open {
+                        let sep_y = cy + top_h;
+                        gfx.draw_line(px + 1.0, sep_y, px + pw - 1.0, sep_y, pal.border_subtle, 1.0);
+
+                        let inner_x = px + 14.0;
+                        let inner_w = (pw - 28.0).max(160.0);
+                        let sv_r = Rect::new(inner_x, sep_y + 12.0, inner_w, 96.0);
+                        *picker_sv_rect = sv_r;
+
+                        let h_key = (picker_hsv.0 * 2.0).round() as u16;
+                        if app.color_picker_sv.as_ref().map(|(k, _)| *k) != Some(h_key) {
+                            let bw: u32 = 160;
+                            let bh: u32 = 96;
+                            let mut buf = vec![0u8; (bw * bh * 4) as usize];
+                            for py_i in 0..bh {
+                                let v = 1.0 - (py_i as f32 / (bh - 1) as f32);
+                                for px_i in 0..bw {
+                                    let s = px_i as f32 / (bw - 1) as f32;
+                                    let (rr, gg, bb) = crate::theme::hsv_to_rgb(picker_hsv.0, s, v);
+                                    let off = ((py_i * bw + px_i) * 4) as usize;
+                                    buf[off] = bb;
+                                    buf[off + 1] = gg;
+                                    buf[off + 2] = rr;
+                                    buf[off + 3] = 255;
+                                }
+                            }
+                            if let Some(bmp) = gfx.create_bitmap_from_bgra(bw, bh, &buf) {
+                                app.color_picker_sv = Some((h_key, bmp));
+                            }
+                        }
+                        if let Some((_, ref sv_bmp)) = app.color_picker_sv {
+                            gfx.draw_bitmap(sv_bmp, sv_r, 1.0);
+                        }
+                        gfx.stroke_rect(sv_r, pal.border_subtle, 1.0);
+
+                        let knob_x = sv_r.x + picker_hsv.1.clamp(0.0, 1.0) * sv_r.w;
+                        let knob_y = sv_r.y + (1.0 - picker_hsv.2.clamp(0.0, 1.0)) * sv_r.h;
+                        let ret_r = Rect::new(knob_x - 6.0, knob_y - 6.0, 12.0, 12.0);
+                        gfx.fill_rounded_rect(ret_r, 6.0, Color::rgb(cur_rgb.0, cur_rgb.1, cur_rgb.2));
+                        gfx.stroke_rounded_rect(ret_r, 6.0, Color::rgb(255, 255, 255), 1.8);
+                        gfx.stroke_rounded_rect(ret_r.inset(-1.0, -1.0), 7.0, Color::rgba(0, 0, 0, 0.45), 1.0);
+                        push_clipped(app, sv_r, HitAction::SettingsColorPickerSvStart, CursorKind::Pointer, None);
+
+                        let hue_r = Rect::new(inner_x, sv_r.y + sv_r.h + 10.0, inner_w, 12.0);
+                        *picker_hue_rect = hue_r;
+                        if app.color_picker_hue.is_none() {
+                            let hw: u32 = 256;
+                            let mut hbuf = vec![0u8; (hw * 4) as usize];
+                            for i in 0..hw {
+                                let hh = (i as f32 / (hw - 1) as f32) * 359.5;
+                                let (rr, gg, bb) = crate::theme::hsv_to_rgb(hh, 1.0, 1.0);
+                                let off = (i * 4) as usize;
+                                hbuf[off] = bb;
+                                hbuf[off + 1] = gg;
+                                hbuf[off + 2] = rr;
+                                hbuf[off + 3] = 255;
+                            }
+                            app.color_picker_hue = gfx.create_bitmap_from_bgra(hw, 1, &hbuf);
+                        }
+                        if let Some(ref h_bmp) = app.color_picker_hue {
+                            gfx.draw_bitmap(h_bmp, hue_r, 1.0);
+                        }
+                        gfx.stroke_rect(hue_r, pal.border_subtle, 1.0);
+                        let hx = hue_r.x + (picker_hsv.0 / 360.0).clamp(0.0, 1.0) * hue_r.w;
+                        let (hr, hg, hb) = crate::theme::hsv_to_rgb(picker_hsv.0, 1.0, 1.0);
+                        let h_thumb = Rect::new(hx - 7.0, hue_r.y + (hue_r.h - 14.0) * 0.5, 14.0, 14.0);
+                        gfx.fill_rounded_rect(h_thumb, 7.0, Color::rgb(hr, hg, hb));
+                        gfx.stroke_rounded_rect(h_thumb, 7.0, Color::rgb(255, 255, 255), 1.8);
+                        gfx.stroke_rounded_rect(h_thumb.inset(-1.0, -1.0), 8.0, Color::rgba(0, 0, 0, 0.4), 1.0);
+                        push_clipped(
+                            app,
+                            Rect::new(hue_r.x, hue_r.y - 6.0, hue_r.w, hue_r.h + 12.0),
+                            HitAction::SettingsColorPickerHueStart,
+                            CursorKind::Pointer,
+                            None,
+                        );
+
+                        let foot_y = hue_r.y + hue_r.h + 10.0;
+                        let preview_dot = Rect::new(inner_x, foot_y + 2.0, 22.0, 22.0);
+                        gfx.fill_rounded_rect(preview_dot, 11.0, Color::rgb(cur_rgb.0, cur_rgb.1, cur_rgb.2));
+                        gfx.stroke_rounded_rect(preview_dot, 11.0, pal.border_subtle, 1.0);
+
+                        let hex_box = Rect::new(inner_x + 30.0, foot_y, 92.0, 26.0);
+                        let hex_focused = !*focus_search && custom_hex_input.focused;
+                        let hex_hov = modal_hovered(app, hex_box);
+                        gfx.fill_rounded_rect(hex_box, 6.0, if hex_focused { pal.bg_input_focus } else { inp_bg });
+                        gfx.stroke_rounded_rect(
+                            hex_box,
+                            6.0,
+                            if hex_error.is_some() {
+                                theme::ACCENT_RED
+                            } else if hex_focused || hex_hov {
+                                inp_focus
+                            } else {
+                                pal.border_subtle
+                            },
+                            if hex_error.is_some() { 1.5 } else { 1.0 },
+                        );
+                        custom_hex_input.draw(gfx, hex_box.inset(8.0, 0.0), FontKey::Mono115, pal);
+                        push_clipped(app, hex_box, HitAction::SettingsFocusHex, CursorKind::Text, None);
+                        reg_body_kbd(app, hex_box, 6.0, HitAction::SettingsFocusHex, None, None, true);
+
+                        let apply_r = Rect::new(hex_box.x + hex_box.w + 6.0, foot_y, 56.0, 26.0);
+                        draw_ui_button(app, gfx, apply_r, "Apply", UiBtnVariant::Secondary, true, pal);
+                        gfx.stroke_rounded_rect(apply_r, 6.0, pal.border_subtle, 1.0);
+                        push_clipped(app, apply_r, HitAction::SettingsApplyCustomHex, CursorKind::Pointer, None);
+                        reg_body_kbd(app, apply_r, 6.0, HitAction::SettingsApplyCustomHex, None, None, false);
+
+                        if let Some(err_msg) = hex_error.as_deref() {
+                            gfx.draw_text(
+                                err_msg,
+                                Rect::new(hex_box.x, foot_y + 29.0, 156.0, 15.0),
+                                FontKey::Ui11,
+                                theme::ACCENT_RED,
+                                TextAlign::Left,
+                            );
+                        }
+                    } else {
+                        *picker_sv_rect = Default::default();
+                        *picker_hue_rect = Default::default();
+                    }
+
+                    cy += card_h + 14.0;
                 }
 
                 let mut icon_rows = Vec::new();

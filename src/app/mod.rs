@@ -84,6 +84,8 @@ pub struct VelumApp {
     pub active_modal: Option<ActiveModal>,
     pub preview: PreviewCache,
     pub icon_cache: HashMap<String, ID2D1Bitmap1>,
+    pub color_picker_sv: Option<(u16, ID2D1Bitmap1)>,
+    pub color_picker_hue: Option<ID2D1Bitmap1>,
     pub git_avatars: HashMap<String, ID2D1Bitmap1>,
     pub(crate) requested_icons: HashSet<String>,
     pub(crate) icon_probe_buf: std::cell::RefCell<String>,
@@ -302,6 +304,8 @@ impl VelumApp {
                 sha256: HashMap::new(),
             },
             icon_cache: HashMap::new(),
+            color_picker_sv: None,
+            color_picker_hue: None,
             git_avatars: HashMap::new(),
             requested_icons: HashSet::new(),
             icon_probe_buf: std::cell::RefCell::new(String::with_capacity(128)),
@@ -781,6 +785,8 @@ impl VelumApp {
             self.last_anim = Instant::now();
             return;
         }
+        let (ar, ag, ab) = self.settings.selection_accent.rgb();
+        let hsv = theme::rgb_to_hsv(ar, ag, ab);
         let hex = self.settings.selection_accent.to_hex();
         let mut search_input = TextInput::new("Search Settings");
         search_input.focus(false);
@@ -802,9 +808,42 @@ impl VelumApp {
             closing: false,
             seg_anim_x: [None; 4],
             seg_target_x: [0.0; 4],
+            color_picker_open: false,
+            picker_hsv: hsv,
+            picker_drag: 0,
+            picker_sv_rect: Default::default(),
+            picker_hue_rect: Default::default(),
         });
         self.focus = FocusField::Modal;
         self.last_anim = Instant::now();
+    }
+
+    fn update_color_picker_from_point(&mut self, x: f32, y: f32, mode: u8) {
+        let next_rgb = if let Some(ActiveModal::Settings {
+            ref mut picker_hsv,
+            picker_sv_rect,
+            picker_hue_rect,
+            ref mut custom_hex_input,
+            ref mut hex_error,
+            ..
+        }) = self.active_modal
+        {
+            if mode == 1 && picker_sv_rect.w > 1.0 && picker_sv_rect.h > 1.0 {
+                picker_hsv.1 = ((x - picker_sv_rect.x) / picker_sv_rect.w).clamp(0.0, 1.0);
+                picker_hsv.2 = (1.0 - (y - picker_sv_rect.y) / picker_sv_rect.h).clamp(0.0, 1.0);
+            } else if mode == 2 && picker_hue_rect.w > 1.0 {
+                picker_hsv.0 = (((x - picker_hue_rect.x) / picker_hue_rect.w).clamp(0.0, 1.0)) * 359.5;
+            }
+            let (r, g, b) = theme::hsv_to_rgb(picker_hsv.0, picker_hsv.1, picker_hsv.2);
+            custom_hex_input.set_text(format!("#{r:02X}{g:02X}{b:02X}"), false);
+            *hex_error = None;
+            Some(theme::SelectionAccent::Custom(r, g, b))
+        } else {
+            None
+        };
+        if let Some(accent) = next_rgb {
+            self.apply_selection_accent(accent);
+        }
     }
 
     fn close_active_modal(&mut self, win: &Window) {
@@ -1806,6 +1845,8 @@ impl VelumApp {
             if gfx.device_generation != self.last_device_gen {
                 self.last_device_gen = gfx.device_generation;
                 self.icon_cache.clear();
+                self.color_picker_sv = None;
+                self.color_picker_hue = None;
                 self.requested_icons.clear();
                 self.thumb_order.clear();
                 while let Some((_, payload)) = self.pending_icon_uploads.pop_front() {
@@ -5654,9 +5695,16 @@ impl VelumApp {
                     ref mut kbd_focus,
                     ref mut recording_hotkey,
                     ref mut seg_anim_x,
+                    ref mut picker_hsv,
+                    ref mut color_picker_open,
+                    ref mut picker_drag,
                     ..
                 }) = self.active_modal
                 {
+                    let (ar, ag, ab) = self.settings.selection_accent.rgb();
+                    *picker_hsv = theme::rgb_to_hsv(ar, ag, ab);
+                    *color_picker_open = false;
+                    *picker_drag = 0;
                     search_input.set_text("", false);
                     custom_hex_input.set_text(self.settings.selection_accent.to_hex(), false);
                     *hex_error = None;
@@ -5669,10 +5717,46 @@ impl VelumApp {
             }
             HitAction::SettingsSelectAccent(accent) => {
                 self.apply_selection_accent(accent);
-                if let Some(ActiveModal::Settings { ref mut custom_hex_input, ref mut hex_error, .. }) = self.active_modal {
+                let (r, g, b) = accent.rgb();
+                if let Some(ActiveModal::Settings {
+                    ref mut custom_hex_input,
+                    ref mut hex_error,
+                    ref mut picker_hsv,
+                    ..
+                }) = self.active_modal
+                {
                     custom_hex_input.set_text(accent.to_hex(), false);
+                    *picker_hsv = theme::rgb_to_hsv(r, g, b);
                     *hex_error = None;
                 }
+            }
+            HitAction::SettingsToggleColorPicker => {
+                if let Some(ActiveModal::Settings {
+                    ref mut color_picker_open,
+                    ref mut picker_hsv,
+                    ..
+                }) = self.active_modal
+                {
+                    *color_picker_open = !*color_picker_open;
+                    if *color_picker_open {
+                        let (r, g, b) = self.settings.selection_accent.rgb();
+                        *picker_hsv = theme::rgb_to_hsv(r, g, b);
+                    }
+                }
+            }
+            HitAction::SettingsColorPickerSvStart => {
+                if let Some(ActiveModal::Settings { ref mut picker_drag, .. }) = self.active_modal {
+                    *picker_drag = 1;
+                }
+                win.set_capture();
+                self.update_color_picker_from_point(self.mouse_x, self.mouse_y, 1);
+            }
+            HitAction::SettingsColorPickerHueStart => {
+                if let Some(ActiveModal::Settings { ref mut picker_drag, .. }) = self.active_modal {
+                    *picker_drag = 2;
+                }
+                win.set_capture();
+                self.update_color_picker_from_point(self.mouse_x, self.mouse_y, 2);
             }
             HitAction::SettingsSetIconStyle(style) => {
                 self.settings.icon_style = style;
@@ -5896,9 +5980,12 @@ impl VelumApp {
                     if let Some(ActiveModal::Settings {
                         ref mut custom_hex_input,
                         ref mut hex_error,
+                        ref mut picker_hsv,
                         ..
                     }) = self.active_modal
                     {
+                        let (r, g, b) = accent.rgb();
+                        *picker_hsv = theme::rgb_to_hsv(r, g, b);
                         custom_hex_input.set_text(accent.to_hex(), false);
                         *hex_error = None;
                     }
@@ -8264,6 +8351,13 @@ impl WindowHandler for VelumApp {
                     win.request_paint();
                     return;
                 }
+                if let Some(ActiveModal::Settings { picker_drag, .. }) = self.active_modal {
+                    if picker_drag != 0 {
+                        self.update_color_picker_from_point(x, y, picker_drag);
+                        win.request_paint();
+                        return;
+                    }
+                }
                 if self.focus == FocusField::SearchInput {
                     let sr = crate::gfx::Rect::new(self.layout.search_box.x + 25.0, self.layout.search_box.y, self.layout.search_box.w - 32.0, self.layout.search_box.h);
                     if let Some(ref gfx) = self.gfx {
@@ -8551,6 +8645,9 @@ impl WindowHandler for VelumApp {
                 self.marquee = None;
                 self.diff_sel.dragging = false;
                 self.resizing_split = false;
+                if let Some(ActiveModal::Settings { ref mut picker_drag, .. }) = self.active_modal {
+                    *picker_drag = 0;
+                }
                 for p in &mut self.panes {
                     p.git_tree.drag_resize = None;
                 }
@@ -8570,6 +8667,9 @@ impl WindowHandler for VelumApp {
                 self.marquee = None;
                 self.diff_sel.dragging = false;
                 self.resizing_split = false;
+                if let Some(ActiveModal::Settings { ref mut picker_drag, .. }) = self.active_modal {
+                    *picker_drag = 0;
+                }
                 for p in &mut self.panes {
                     p.git_tree.drag_resize = None;
                 }
@@ -8833,6 +8933,9 @@ impl WindowHandler for VelumApp {
                             | HitAction::SettingsResetPins
                             | HitAction::SettingsResetDefaults
                             | HitAction::SettingsSelectAccent(_)
+                            | HitAction::SettingsToggleColorPicker
+                            | HitAction::SettingsColorPickerSvStart
+                            | HitAction::SettingsColorPickerHueStart
                             | HitAction::SettingsSetIconStyle(_)
                             | HitAction::SettingsSetIconSize(_)
                             | HitAction::SettingsSetRowDensity(_)
@@ -8885,6 +8988,9 @@ impl WindowHandler for VelumApp {
                 self.marquee = None;
                 self.diff_sel.dragging = false;
                 self.resizing_split = false;
+                if let Some(ActiveModal::Settings { ref mut picker_drag, .. }) = self.active_modal {
+                    *picker_drag = 0;
+                }
                 for p in &mut self.panes {
                     p.git_tree.drag_resize = None;
                 }

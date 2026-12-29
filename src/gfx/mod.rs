@@ -1432,6 +1432,32 @@ impl Renderer {
         }
     }
 
+    pub fn create_bitmap_from_bgra(&self, width: u32, height: u32, bgra: &[u8]) -> Option<ID2D1Bitmap1> {
+        let need = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if width == 0 || height == 0 || bgra.len() < need {
+            return None;
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        unsafe {
+            self.d2d_ctx
+                .CreateBitmap(
+                    D2D_SIZE_U { width, height },
+                    Some(bgra.as_ptr() as *const _),
+                    width * 4,
+                    &props,
+                )
+                .ok()
+        }
+    }
+
     unsafe fn decode_wic_to_d2d(&self, decoder: &IWICBitmapDecoder, max_dim: u32) -> Option<ID2D1Bitmap1> {
         unsafe {
             let frame = decoder.GetFrame(0).ok()?;
