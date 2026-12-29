@@ -4450,41 +4450,6 @@ fn draw_preview_info_block(
         *y += 21.0;
     }
 
-    if !e.is_dir {
-        let row_r = Rect::new(rect.x + pad, *y, inner_w, 22.0);
-        gfx.draw_text("SHA-256", Rect::new(row_r.x, row_r.y, 72.0, row_r.h), FontKey::Ui115, pal.text_dim, TextAlign::Left);
-        if let Some(hash) = app.preview.sha256.get(&e.path).cloned() {
-            let short = if hash.len() > 14 {
-                format!("{}...{}", &hash[..8], &hash[hash.len() - 4..])
-            } else {
-                hash.clone()
-            };
-            let tw = gfx.measure_text(&short, FontKey::Mono11);
-            let pill_w = (tw + 26.0).min((row_r.w - 76.0).max(64.0));
-            let pill = Rect::new(row_r.x + row_r.w - pill_w, row_r.y + 1.0, pill_w, 20.0);
-            let hov = ui_hovered(app, pill);
-            let press = ui_pressed(app, pill);
-            if let Some(bg) = interactive_bg(hov, press, false, false, pal) {
-                gfx.fill_rounded_rect(pill, 4.0, bg);
-            }
-            let col = if hov || press { pal.text_primary } else { pal.text_secondary };
-            gfx.draw_text(&short, Rect::new(pill.x + 6.0, pill.y, (pill.w - 22.0).max(20.0), pill.h), FontKey::Mono11, col, TextAlign::Left);
-            gfx.draw_text(theme::icons::COPY, Rect::new(pill.x + pill.w - 18.0, pill.y, 14.0, pill.h), FontKey::Icon10, pal.text_muted, TextAlign::Center);
-            push_hit(app, pill, HitAction::PreviewCopyHash(hash), CursorKind::Pointer, Some("Copy full SHA-256"));
-        } else {
-            let pill_w = 64.0;
-            let pill = Rect::new(row_r.x + row_r.w - pill_w, row_r.y + 1.0, pill_w, 20.0);
-            let hov = ui_hovered(app, pill);
-            let press = ui_pressed(app, pill);
-            let bg = interactive_bg(hov, press, false, false, pal).unwrap_or(pal.bg_grid_card);
-            gfx.fill_rounded_rect(pill, 4.0, bg);
-            gfx.stroke_rounded_rect(pill, 4.0, pal.border_subtle, 1.0);
-            gfx.draw_text("Compute", pill, FontKey::Ui11, if hov || press { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
-            push_hit(app, pill, HitAction::PreviewComputeHash(e.path.clone()), CursorKind::Pointer, Some("Compute SHA-256 checksum"));
-        }
-        *y += 23.0;
-    }
-
     if app.show_tags {
         *y += 6.0;
         let mut tx = rect.x + pad;
