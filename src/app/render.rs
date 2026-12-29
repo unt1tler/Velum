@@ -6954,6 +6954,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             let hits_base = app.hits.len();
             let focus_ring_col = pal.text_primary;
             let kbd_idx = *kbd_focus;
+            let mut color_trig_rect = Rect::default();
 
             let mw = (win.w - 48.0).clamp(360.0, 960.0).min((win.w - 20.0).max(280.0));
             let mh = (win.h - 48.0).clamp(280.0, 660.0).min((win.h - 20.0).max(220.0));
@@ -7527,6 +7528,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     );
                     push_clipped(app, trig_r, HitAction::SettingsToggleColorPicker, CursorKind::Pointer, Some("Custom color picker"));
                     reg_body_kbd(app, trig_r, 6.0, HitAction::SettingsToggleColorPicker, None, None, false);
+                    color_trig_rect = trig_r;
 
                     cy += top_h + 14.0;
                 }
@@ -7740,48 +7742,26 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             gfx.pop_opacity_scale(anim_guard);
             if *closing {
                 app.hits.truncate(hits_base);
-            } else if *color_picker_open {
-                let scrim = Color::rgba(0, 0, 0, if pal.is_dark { 0.42 } else { 0.18 });
-                gfx.fill_rect(win, scrim);
+            } else if *color_picker_open && color_trig_rect.w > 0.0 {
                 push_hit(app, win, HitAction::SettingsToggleColorPicker, CursorKind::Arrow, None);
 
-                let dw = 312.0f32.min(win.w - 32.0);
-                let dh = if hex_error.is_some() { 268.0 } else { 252.0 };
-                let dr = Rect::new(
-                    ((win.w - dw) * 0.5).round(),
-                    ((win.h - dh) * 0.5).round(),
-                    dw,
-                    dh,
-                );
-                gfx.fill_rounded_rect(dr, 8.0, card_bg);
+                let dw = 248.0f32.min(win.w - 24.0);
+                let dh = if hex_error.is_some() { 196.0 } else { 180.0 };
+                let dx = (color_trig_rect.x + color_trig_rect.w - dw).clamp(12.0, (win.w - dw - 12.0).max(12.0));
+                let below_y = color_trig_rect.y + color_trig_rect.h + 6.0;
+                let dy = if below_y + dh <= win.h - 12.0 {
+                    below_y
+                } else {
+                    (color_trig_rect.y - dh - 6.0).max(12.0)
+                };
+                let dr = Rect::new(dx.round(), dy.round(), dw, dh);
+                let pop_bg = pal.bg_menu;
+                gfx.fill_rounded_rect(dr, 8.0, pop_bg);
                 push_hit(app, dr, HitAction::Noop, CursorKind::Arrow, None);
 
-                gfx.draw_text(
-                    "Custom Color",
-                    Rect::new(dr.x + 16.0, dr.y + 11.0, dr.w - 56.0, 20.0),
-                    FontKey::Ui14Semi,
-                    pal.text_primary,
-                    TextAlign::Left,
-                );
-                let p_close = Rect::new(dr.x + dr.w - 36.0, dr.y + 9.0, 24.0, 24.0);
-                let pc_hov = modal_hovered(app, p_close);
-                let pc_press = modal_pressed(app, p_close);
-                if let Some(bg) = interactive_bg(pc_hov, pc_press, false, false, pal) {
-                    gfx.fill_rounded_rect(p_close, 5.0, bg);
-                }
-                gfx.draw_text(
-                    theme::icons::CLOSE,
-                    p_close,
-                    FontKey::Icon10,
-                    if pc_hov || pc_press { pal.text_primary } else { pal.text_muted },
-                    TextAlign::Center,
-                );
-                push_hit(app, p_close, HitAction::SettingsToggleColorPicker, CursorKind::Pointer, Some("Close"));
-                gfx.draw_line(dr.x + 1.0, dr.y + 42.0, dr.x + dr.w - 1.0, dr.y + 42.0, pal.border_subtle, 1.0);
-
-                let inner_x = dr.x + 16.0;
-                let inner_w = dr.w - 32.0;
-                let sv_r = Rect::new(inner_x, dr.y + 56.0, inner_w, 112.0);
+                let inner_x = dr.x + 12.0;
+                let inner_w = dr.w - 24.0;
+                let sv_r = Rect::new(inner_x, dr.y + 12.0, inner_w, 106.0);
                 *picker_sv_rect = sv_r;
 
                 let h_key = (picker_hsv.0 * 2.0).round() as u16;
@@ -7808,7 +7788,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if let Some((_, ref sv_bmp)) = app.color_picker_sv {
                     gfx.draw_bitmap(sv_bmp, sv_r, 1.0);
                 }
-                gfx.mask_rounded_corners(sv_r, 4.0, card_bg);
+                gfx.mask_rounded_corners(sv_r, 4.0, pop_bg);
                 gfx.stroke_rounded_rect(sv_r, 4.0, pal.border_subtle, 1.0);
 
                 let cur_rgb = app.settings.selection_accent.rgb();
@@ -7820,7 +7800,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 gfx.stroke_rounded_rect(ret_r.inset(-1.0, -1.0), 7.0, Color::rgba(0, 0, 0, 0.45), 1.0);
                 push_hit(app, sv_r, HitAction::SettingsColorPickerSvStart, CursorKind::Pointer, None);
 
-                let hue_r = Rect::new(inner_x, sv_r.y + sv_r.h + 12.0, inner_w, 10.0);
+                let hue_r = Rect::new(inner_x, sv_r.y + sv_r.h + 10.0, inner_w, 10.0);
                 *picker_hue_rect = hue_r;
                 if app.color_picker_hue.is_none() {
                     let hw: u32 = 256;
@@ -7839,7 +7819,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if let Some(ref h_bmp) = app.color_picker_hue {
                     gfx.draw_bitmap(h_bmp, hue_r, 1.0);
                 }
-                gfx.mask_rounded_corners(hue_r, 4.0, card_bg);
+                gfx.mask_rounded_corners(hue_r, 4.0, pop_bg);
                 gfx.stroke_rounded_rect(hue_r, 4.0, pal.border_subtle, 1.0);
                 let hx = hue_r.x + (picker_hsv.0 / 360.0).clamp(0.0, 1.0) * hue_r.w;
                 let (hr, hg, hb) = crate::theme::hsv_to_rgb(picker_hsv.0, 1.0, 1.0);
@@ -7855,12 +7835,14 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     None,
                 );
 
-                let foot_y = hue_r.y + hue_r.h + 16.0;
-                let preview_dot = Rect::new(inner_x, foot_y + 2.0, 22.0, 22.0);
-                gfx.fill_rounded_rect(preview_dot, 11.0, Color::rgb(cur_rgb.0, cur_rgb.1, cur_rgb.2));
-                gfx.stroke_rounded_rect(preview_dot, 11.0, pal.border_subtle, 1.0);
+                let foot_y = hue_r.y + hue_r.h + 12.0;
+                let preview_dot = Rect::new(inner_x, foot_y + 3.0, 20.0, 20.0);
+                gfx.fill_rounded_rect(preview_dot, 10.0, Color::rgb(cur_rgb.0, cur_rgb.1, cur_rgb.2));
+                gfx.stroke_rounded_rect(preview_dot, 10.0, pal.border_subtle, 1.0);
 
-                let hex_box = Rect::new(inner_x + 30.0, foot_y, 88.0, 26.0);
+                let apply_w = 54.0;
+                let hex_w = (inner_w - 28.0 - apply_w - 6.0).max(76.0);
+                let hex_box = Rect::new(inner_x + 28.0, foot_y, hex_w, 26.0);
                 let hex_focused = !*focus_search && custom_hex_input.focused;
                 let hex_hov = modal_hovered(app, hex_box);
                 gfx.fill_rounded_rect(hex_box, 5.0, if hex_focused { pal.bg_input_focus } else { inp_bg });
@@ -7879,19 +7861,15 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 custom_hex_input.draw(gfx, hex_box.inset(8.0, 0.0), FontKey::Mono115, pal);
                 push_hit(app, hex_box, HitAction::SettingsFocusHex, CursorKind::Text, None);
 
-                let apply_r = Rect::new(hex_box.x + hex_box.w + 6.0, foot_y, 54.0, 26.0);
+                let apply_r = Rect::new(hex_box.x + hex_box.w + 6.0, foot_y, apply_w, 26.0);
                 draw_ui_button(app, gfx, apply_r, "Apply", UiBtnVariant::Secondary, true, pal);
                 gfx.stroke_rounded_rect(apply_r, 5.0, pal.border_subtle, 1.0);
                 push_hit(app, apply_r, HitAction::SettingsApplyCustomHex, CursorKind::Pointer, None);
 
-                let done_r = Rect::new(dr.x + dr.w - 16.0 - 54.0, foot_y, 54.0, 26.0);
-                draw_ui_button(app, gfx, done_r, "Done", UiBtnVariant::Primary, true, pal);
-                push_hit(app, done_r, HitAction::SettingsToggleColorPicker, CursorKind::Pointer, None);
-
                 if let Some(err_msg) = hex_error.as_deref() {
                     gfx.draw_text(
                         err_msg,
-                        Rect::new(hex_box.x, foot_y + 30.0, 156.0, 15.0),
+                        Rect::new(hex_box.x, foot_y + 29.0, inner_w - 28.0, 15.0),
                         FontKey::Ui11,
                         theme::ACCENT_RED,
                         TextAlign::Left,
