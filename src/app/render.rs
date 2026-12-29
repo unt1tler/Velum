@@ -6939,8 +6939,6 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             recording_hotkey,
             open_progress,
             closing,
-            nav_anim_y,
-            nav_target_y,
             seg_anim_x,
             seg_target_x,
         } => {
@@ -7081,23 +7079,6 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             let mut ny = mr.y + 56.0;
             let query = search_input.text.trim().to_ascii_lowercase();
             let searching = !query.is_empty();
-            let mut active_cat_y = None;
-            let mut scan_y = ny;
-            for (_, items) in nav_groups {
-                scan_y += 20.0;
-                for &cat in *items {
-                    if !searching && *category == cat {
-                        active_cat_y = Some(scan_y);
-                    }
-                    scan_y += 31.0;
-                }
-                scan_y += 10.0;
-            }
-            if let Some(ty) = active_cat_y {
-                *nav_target_y = ty;
-                let ind_y = *nav_anim_y.get_or_insert(ty);
-                gfx.fill_rounded_rect(Rect::new(mr.x + 10.0, ind_y, side_w - 20.0, 29.0), 6.0, pal.bg_nav_active);
-            }
             for (grp_lbl, items) in nav_groups {
                 gfx.draw_text(
                     grp_lbl,
@@ -7112,12 +7093,12 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     let active = !searching && *category == cat;
                     let hov = modal_hovered(app, row_r);
                     let press = modal_pressed(app, row_r);
-                    if !active {
-                        if press {
-                            gfx.fill_rounded_rect(row_r, 6.0, pal.bg_pressed);
-                        } else if hov {
-                            gfx.fill_rounded_rect(row_r, 6.0, pal.bg_hover);
-                        }
+                    if active {
+                        gfx.fill_rounded_rect(row_r, 6.0, pal.bg_nav_active);
+                    } else if press {
+                        gfx.fill_rounded_rect(row_r, 6.0, pal.bg_pressed);
+                    } else if hov {
+                        gfx.fill_rounded_rect(row_r, 6.0, pal.bg_hover);
                     }
                     gfx.draw_text(
                         cat.label(),

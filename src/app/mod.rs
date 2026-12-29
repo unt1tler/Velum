@@ -800,8 +800,6 @@ impl VelumApp {
             recording_hotkey: false,
             open_progress: 0.0,
             closing: false,
-            nav_anim_y: None,
-            nav_target_y: 0.0,
             seg_anim_x: [None; 4],
             seg_target_x: [0.0; 4],
         });
@@ -5696,12 +5694,10 @@ impl VelumApp {
             }
             HitAction::SettingsToggleTheme => {
                 if let Some(ActiveModal::Settings {
-                    ref mut nav_anim_y,
                     ref mut seg_anim_x,
                     ..
                 }) = self.active_modal
                 {
-                    *nav_anim_y = None;
                     *seg_anim_x = [None; 4];
                 }
                 self.toggle_mica_theme(win);
@@ -7496,8 +7492,6 @@ impl VelumApp {
                 target_scroll_y,
                 ref mut open_progress,
                 closing,
-                ref mut nav_anim_y,
-                nav_target_y,
                 ref mut seg_anim_x,
                 seg_target_x,
                 ..
@@ -7509,20 +7503,13 @@ impl VelumApp {
                     *scroll_y = target_scroll_y;
                 }
                 if closing {
-                    *open_progress = (*open_progress - dt / 0.15).max(0.0);
+                    *open_progress = (*open_progress - dt / 0.14).max(0.0);
                     if *open_progress <= 0.001 {
                         close_settings_done = true;
                     }
                 } else if *open_progress < 1.0 {
-                    let dur = if reduce_motion { 0.15 } else { 0.36 };
+                    let dur = if reduce_motion { 0.12 } else { 0.18 };
                     *open_progress = (*open_progress + dt / dur).min(1.0);
-                }
-                if let Some(ny) = nav_anim_y {
-                    if reduce_motion || (*ny - nav_target_y).abs() <= 0.25 {
-                        *ny = nav_target_y;
-                    } else {
-                        *ny += (nav_target_y - *ny) * k_indicator;
-                    }
                 }
                 for slot in 0..4 {
                     if let Some(sx) = seg_anim_x[slot] {
@@ -8133,8 +8120,6 @@ impl WindowHandler for VelumApp {
                 target_scroll_y,
                 open_progress,
                 closing,
-                nav_anim_y,
-                nav_target_y,
                 seg_anim_x,
                 seg_target_x,
                 ..
@@ -8142,7 +8127,6 @@ impl WindowHandler for VelumApp {
                 (scroll_y - target_scroll_y).abs() > 0.25
                     || closing
                     || open_progress < 0.999
-                    || nav_anim_y.is_some_and(|ny| (ny - nav_target_y).abs() > 0.25)
                     || (0..4).any(|i| seg_anim_x[i].is_some_and(|sx| (sx - seg_target_x[i]).abs() > 0.25))
             }
             Some(ActiveModal::ExtractTo { scroll_y, target_scroll_y, .. }) => {
