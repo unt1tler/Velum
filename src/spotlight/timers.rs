@@ -604,6 +604,7 @@ impl SpotlightTimerStore {
 
         let mut has_visible_countdown = false;
         let mut has_running_stopwatch = false;
+        let bg_cap_ms: u64 = if is_visible { 30_000 } else { 3_600_000 };
 
         for e in &self.entries {
             if e.state != EntryState::Active {
@@ -617,12 +618,12 @@ impl SpotlightTimerStore {
                 } => {
                     has_visible_countdown = true;
                     let rem_ms = end_epoch_secs.saturating_mul(1000).saturating_sub(now_ms);
-                    consider((rem_ms.min(30_000)) as u32);
+                    consider((rem_ms.min(bg_cap_ms)) as u32);
                 }
                 TimedKind::Alarm { target_epoch_secs, .. } => {
                     has_visible_countdown = true;
                     let rem_ms = target_epoch_secs.saturating_mul(1000).saturating_sub(now_ms);
-                    consider((rem_ms.min(30_000)) as u32);
+                    consider((rem_ms.min(bg_cap_ms)) as u32);
                 }
                 TimedKind::Reminder { due_epoch_secs } => {
                     let rem_secs = due_epoch_secs.saturating_sub(now_secs);
@@ -630,7 +631,7 @@ impl SpotlightTimerStore {
                         has_visible_countdown = true;
                     }
                     let rem_ms = due_epoch_secs.saturating_mul(1000).saturating_sub(now_ms);
-                    consider((rem_ms.min(30_000)) as u32);
+                    consider((rem_ms.min(bg_cap_ms)) as u32);
                 }
                 TimedKind::Stopwatch { running: true, .. } => {
                     has_running_stopwatch = true;

@@ -78,18 +78,21 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-fn windows_root_lower() -> String {
-    std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(|s| {
-            let mut st = s.to_string_lossy().to_ascii_lowercase();
-            while st.ends_with('\\') || st.ends_with('/') {
-                st.pop();
-            }
-            st.push('\\');
-            st
-        })
-        .unwrap_or_else(|| "c:\\windows\\".to_string())
+fn windows_root_lower() -> &'static str {
+    static ROOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(|s| {
+                let mut st = s.to_string_lossy().to_ascii_lowercase();
+                while st.ends_with('\\') || st.ends_with('/') {
+                    st.pop();
+                }
+                st.push('\\');
+                st
+            })
+            .unwrap_or_else(|| "c:\\windows\\".to_string())
+    })
 }
 
 fn filter_and_rank_file_hits(mut hits: Vec<FileEntry>, raw_query: &str) -> Vec<FileEntry> {
@@ -336,6 +339,7 @@ struct ShellOutputState {
     elapsed_ms: u64,
     scroll_y: f32,
     max_scroll: f32,
+    cached_layout: Option<(usize, u32, windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, f32)>,
 }
 
 struct ActionMenuState {
@@ -399,7 +403,7 @@ pub struct SpotlightApp {
     cached_file_query: String,
     cached_file_hits: Vec<FileEntry>,
     dispatched_file_query: String,
-    clipboard_history: VecDeque<String>,
+    clipboard_history: VecDeque<(String, String)>,
     last_clip_seq: u32,
 
     icon_cache: HashMap<String, ID2D1Bitmap1>,
@@ -418,6 +422,7 @@ pub struct SpotlightApp {
     actions_menu: Option<ActionMenuState>,
     prev_foreground_hwnd: Option<HWND>,
     matcher: Matcher,
+    utf_buf: Vec<char>,
     last_device_gen: u64,
     scroll_active_at: Option<Instant>,
     mouse_x: f32,
@@ -427,6 +432,8 @@ pub struct SpotlightApp {
     timer_store: SpotlightTimerStore,
     is_visible: bool,
     last_timer_tick_decisec: u64,
+    runtime_started: bool,
+    last_theme_dark: bool,
 }
 
 impl SpotlightApp {
@@ -441,8 +448,12 @@ impl SpotlightApp {
         .with_selection_accent(settings.selection_accent);
         win.set_spotlight_theme_mode(palette.is_dark);
 
-        let (cw, ch) = win.client_size_px();
-        let gfx = Renderer::new(win.hwnd, cw, ch, win.dpi).ok();
+        let gfx = if start_hidden {
+            None
+        } else {
+            let (cw, ch) = win.client_size_px();
+            Renderer::new(win.hwnd, cw, ch, win.dpi).ok()
+        };
 
         let (bg_tx, bg_rx) = unbounded::<BgEvent>();
         let (icon_tx, icon_rx) = unbounded::<IconJob>();
@@ -479,40 +490,6 @@ impl SpotlightApp {
             });
         }
 
-        {
-            let tx = bg_tx.clone();
-            thread::spawn(move || {
-                if start_hidden {
-                    thread::sleep(Duration::from_millis(300));
-                }
-                let apps = discover_installed_apps();
-                let _ = tx.send(BgEvent::AppsReady(apps));
-                post_wake();
-            });
-        }
-
-        {
-            let idx_lock = pc_index.clone();
-            let tx = bg_tx.clone();
-            thread::spawn(move || {
-                if start_hidden {
-                    thread::sleep(Duration::from_millis(750));
-                }
-                let cancel = AtomicBool::new(false);
-                let roots: Vec<PathBuf> = enumerate_drives().into_iter().map(|d| d.path).collect();
-                if let Some(fast) = PcSearchIndex::build(&roots, false, &cancel) {
-                    *idx_lock.write() = Some(Arc::new(fast));
-                    let _ = tx.send(BgEvent::IndexReady { complete: false });
-                    post_wake();
-                }
-                if let Some(full) = PcSearchIndex::build(&roots, true, &cancel) {
-                    *idx_lock.write() = Some(Arc::new(full));
-                    let _ = tx.send(BgEvent::IndexReady { complete: true });
-                    post_wake();
-                }
-            });
-        }
-
         for _ in 0..2 {
             let rx = icon_rx.clone();
             let tx = bg_tx.clone();
@@ -544,15 +521,6 @@ impl SpotlightApp {
         }
 
         let fx_rates = FxRates::load_cached_only().unwrap_or_else(FxRates::baseline);
-        if !FxRates::cache_is_fresh() {
-            let tx = bg_tx.clone();
-            thread::spawn(move || {
-                if let Some(fresh) = FxRates::fetch_live_or_cached() {
-                    let _ = tx.send(BgEvent::FxReady(fresh));
-                    post_wake();
-                }
-            });
-        }
 
         let mut input = TextInput::new("Search apps, files, math, units, or commands...");
         input.focus(false);
@@ -611,6 +579,7 @@ impl SpotlightApp {
             actions_menu: None,
             prev_foreground_hwnd: None,
             matcher: Matcher::new(Config::DEFAULT),
+            utf_buf: Vec::with_capacity(64),
             last_device_gen: 0,
             scroll_active_at: None,
             mouse_x: -1.0,
@@ -620,11 +589,60 @@ impl SpotlightApp {
             timer_store: SpotlightTimerStore::load_default(),
             is_visible: win.is_visible(),
             last_timer_tick_decisec: 0,
+            runtime_started: false,
+            last_theme_dark: !is_light,
         };
-        app.seed_core_icons();
+        if !start_hidden {
+            app.ensure_runtime_started(win);
+        }
         app.capture_clipboard();
         app.process_timers(win);
         app
+    }
+
+    fn ensure_runtime_started(&mut self, win: &Window) {
+        if self.gfx.is_none() {
+            let (cw, ch) = win.client_size_px();
+            self.gfx = Renderer::new(win.hwnd, cw.max(1), ch.max(1), win.dpi).ok();
+        }
+        if self.runtime_started {
+            return;
+        }
+        self.runtime_started = true;
+        self.seed_core_icons();
+
+        {
+            let tx = self.bg_tx.clone();
+            thread::spawn(move || {
+                let apps = discover_installed_apps();
+                let _ = tx.send(BgEvent::AppsReady(apps));
+                post_wake();
+            });
+        }
+
+        {
+            let idx_lock = self.pc_index.clone();
+            let tx = self.bg_tx.clone();
+            thread::spawn(move || {
+                let cancel = AtomicBool::new(false);
+                let roots: Vec<PathBuf> = enumerate_drives().into_iter().map(|d| d.path).collect();
+                if let Some(full) = PcSearchIndex::build(&roots, true, &cancel) {
+                    *idx_lock.write() = Some(Arc::new(full));
+                    let _ = tx.send(BgEvent::IndexReady { complete: true });
+                    post_wake();
+                }
+            });
+        }
+
+        if !FxRates::cache_is_fresh() {
+            let tx = self.bg_tx.clone();
+            thread::spawn(move || {
+                if let Some(fresh) = FxRates::fetch_live_or_cached() {
+                    let _ = tx.send(BgEvent::FxReady(fresh));
+                    post_wake();
+                }
+            });
+        }
     }
 
     fn seed_core_icons(&mut self) {
@@ -687,11 +705,12 @@ impl SpotlightApp {
             return;
         }
         self.last_clip_seq = seq;
-        if let Some(txt) = platform::get_clipboard_text() {
+        if let Some(txt) = platform::get_clipboard_text_capped(16_384) {
             let trimmed = txt.trim().to_string();
             if !trimmed.is_empty() && trimmed.len() <= 8192 {
-                self.clipboard_history.retain(|x| x != &trimmed);
-                self.clipboard_history.push_front(trimmed);
+                let low = trimmed.to_ascii_lowercase();
+                self.clipboard_history.retain(|(x, _)| x != &trimmed);
+                self.clipboard_history.push_front((trimmed, low));
                 while self.clipboard_history.len() > 25 {
                     self.clipboard_history.pop_back();
                 }
@@ -708,8 +727,10 @@ impl SpotlightApp {
             Palette::dark_mica()
         }
         .with_selection_accent(self.settings.selection_accent);
-        win.set_spotlight_theme_mode(self.palette.is_dark);
-        win.set_spotlight_theme_mode(self.palette.is_dark);
+        if self.palette.is_dark != self.last_theme_dark {
+            self.last_theme_dark = self.palette.is_dark;
+            win.set_spotlight_theme_mode(self.palette.is_dark);
+        }
         win.request_paint();
     }
 
@@ -1033,6 +1054,7 @@ impl SpotlightApp {
         if fg != Some(self.hwnd) {
             self.prev_foreground_hwnd = fg;
         }
+        self.ensure_runtime_started(win);
         self.is_visible = true;
         self.refresh_theme(win);
         self.capture_clipboard();
@@ -1202,12 +1224,12 @@ impl SpotlightApp {
         }
 
         let pat = Pattern::parse(raw, CaseMatching::Ignore, Normalization::Smart);
-        let mut utf_buf = Vec::new();
+        self.utf_buf.clear();
 
         let mut app_scored: Vec<(u32, usize)> = Vec::new();
         for (idx, app_item) in self.apps.iter().enumerate() {
-            utf_buf.clear();
-            let hay = Utf32Str::new(&app_item.name, &mut utf_buf);
+            self.utf_buf.clear();
+            let hay = Utf32Str::new(&app_item.name, &mut self.utf_buf);
             if let Some(score) = pat.score(hay, &mut self.matcher) {
                 app_scored.push((score, idx));
             }
@@ -1247,14 +1269,14 @@ impl SpotlightApp {
             .unwrap_or("")
             .trim();
         let mut cb_added = 0usize;
-        for clip in &self.clipboard_history {
+        for (clip, clip_low) in &self.clipboard_history {
             if cb_added >= 4 {
                 break;
             }
             let matches = if cb_trigger {
-                cb_query.is_empty() || clip.to_ascii_lowercase().contains(cb_query)
+                cb_query.is_empty() || clip_low.contains(cb_query)
             } else {
-                raw.len() >= 2 && clip.to_ascii_lowercase().contains(&low)
+                raw.len() >= 2 && clip_low.contains(&low)
             };
             if matches {
                 cb_added += 1;
@@ -1285,12 +1307,12 @@ impl SpotlightApp {
         let mut cmd_scored: Vec<(u32, usize)> = Vec::new();
         for (i, cmd) in SYSTEM_COMMANDS.iter().enumerate() {
             let mut best = 0u32;
-            utf_buf.clear();
-            if let Some(s) = pat.score(Utf32Str::new(cmd.name, &mut utf_buf), &mut self.matcher) {
+            self.utf_buf.clear();
+            if let Some(s) = pat.score(Utf32Str::new(cmd.name, &mut self.utf_buf), &mut self.matcher) {
                 best = best.max(s + 20);
             }
-            utf_buf.clear();
-            if let Some(s) = pat.score(Utf32Str::new(cmd.keywords, &mut utf_buf), &mut self.matcher) {
+            self.utf_buf.clear();
+            if let Some(s) = pat.score(Utf32Str::new(cmd.keywords, &mut self.utf_buf), &mut self.matcher) {
                 best = best.max(s);
             }
             if best > 0 {
@@ -1708,6 +1730,7 @@ impl SpotlightApp {
             elapsed_ms: 0,
             scroll_y: 0.0,
             max_scroll: 0.0,
+            cached_layout: None,
         });
         if self.actions_menu.is_some() {
             self.close_actions_menu(win);
@@ -2174,6 +2197,7 @@ impl SpotlightApp {
                             elapsed_ms: result.elapsed_ms,
                             scroll_y: 0.0,
                             max_scroll: 0.0,
+                            cached_layout: None,
                         });
                         need_paint = true;
                     }
@@ -2593,27 +2617,27 @@ impl SpotlightApp {
                         gfx.fill_rounded_rect(out_box, 6.0, fade(pal.bg_input));
                         gfx.stroke_rounded_rect(out_box, 6.0, fade(pal.border_subtle), 0.8);
                         let out_clip = out_box.inset(8.0, 6.0);
-                        let max_scroll = if let Some(lay) = gfx.create_wrapped_layout(&st.output, FontKey::Mono11, out_clip.w, 8192.0) {
-                            let (_, ch) = Renderer::layout_size(&lay);
-                            (ch - out_clip.h).max(0.0)
-                        } else {
-                            0.0
-                        };
+                        let clip_w_bits = out_clip.w.to_bits();
+                        let out_len = st.output.len();
+                        let need_rebuild = st
+                            .cached_layout
+                            .as_ref()
+                            .is_none_or(|(l, wb, _, _)| *l != out_len || *wb != clip_w_bits);
+                        if need_rebuild {
+                            if let Some(lay) = gfx.create_wrapped_layout(&st.output, FontKey::Mono11, out_clip.w, 8192.0) {
+                                let (_, ch) = Renderer::layout_size(&lay);
+                                st.cached_layout = Some((out_len, clip_w_bits, lay, (ch - out_clip.h).max(0.0)));
+                            } else {
+                                st.cached_layout = None;
+                            }
+                        }
+                        let max_scroll = st.cached_layout.as_ref().map(|c| c.3).unwrap_or(0.0);
                         st.max_scroll = max_scroll;
                         st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
                         gfx.push_clip(out_clip);
-                        let scrolled_rect = Rect::new(
-                            out_clip.x,
-                            out_clip.y - st.scroll_y,
-                            out_clip.w,
-                            (out_clip.h + st.scroll_y + 1600.0).max(out_clip.h),
-                        );
-                        gfx.draw_text_wrapped(
-                            &st.output,
-                            scrolled_rect,
-                            FontKey::Mono11,
-                            fade(pal.text_body),
-                        );
+                        if let Some((_, _, ref lay, _)) = st.cached_layout {
+                            gfx.draw_text_layout(lay, out_clip.x, out_clip.y - st.scroll_y, fade(pal.text_body));
+                        }
                         gfx.pop_clip();
                     }
                 } else if let Some(sel) = self.results.get(self.selected_idx) {
@@ -3167,24 +3191,8 @@ impl WindowHandler for SpotlightApp {
     }
 
     fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
-        if let Some(kind) = self.hit_at(x, y) {
-            for h in self.hits.iter().rev() {
-                if matches!(
-                    (&h.kind, &kind),
-                    (HitKind::ClearQuery, HitKind::ClearQuery)
-                        | (HitKind::LiveTimerChip, HitKind::LiveTimerChip)
-                        | (HitKind::TogglePreview, HitKind::TogglePreview)
-                        | (HitKind::ToggleActions, HitKind::ToggleActions)
-                        | (HitKind::ActivatePrimary, HitKind::ActivatePrimary)
-                ) {
-                    return h.cursor;
-                }
-                if let (HitKind::Row(a), HitKind::Row(b)) = (&h.kind, &kind) {
-                    if a == b {
-                        return h.cursor;
-                    }
-                }
-            }
+        if let Some(h) = self.hits.iter().rev().find(|h| h.rect.contains(x, y)) {
+            return h.cursor;
         }
         if y >= SHELL_PAD && y <= SHELL_PAD + HEADER_H && x >= SHELL_PAD && x <= self.visible_size.0 - SHELL_PAD {
             CursorKind::Text

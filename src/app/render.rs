@@ -7298,6 +7298,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         let bg = if press { pal.bg_pressed } else { pal.bg_hover };
                         gfx.fill_rounded_rect(rr.inset(2.0, 2.0), 6.0, bg);
                     }
+                    let row_visible = ry + row_h >= body_r.y && ry <= body_r.y + body_r.h;
                     let ctrl_reserve = match &ctrl {
                         RowControl::Segmented(_, opts) => (opts.len() as f32 * 80.0).min((pw * 0.52).max(120.0)),
                         RowControl::Cycle(..) => 172.0_f32.min((pw * 0.44).max(100.0)),
@@ -7307,20 +7308,22 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         RowControl::Switch(..) => 44.0,
                     };
                     let text_w = (pw - 30.0 - ctrl_reserve - 10.0).max(24.0);
-                    gfx.draw_text(
-                        title,
-                        Rect::new(px + 14.0, ry + 7.0, text_w, 18.0),
-                        FontKey::Ui125,
-                        pal.text_primary,
-                        TextAlign::Left,
-                    );
-                    gfx.draw_text(
-                        desc,
-                        Rect::new(px + 14.0, ry + 26.0, text_w, 16.0),
-                        FontKey::Ui115,
-                        pal.text_muted,
-                        TextAlign::Left,
-                    );
+                    if row_visible {
+                        gfx.draw_text(
+                            title,
+                            Rect::new(px + 14.0, ry + 7.0, text_w, 18.0),
+                            FontKey::Ui125,
+                            pal.text_primary,
+                            TextAlign::Left,
+                        );
+                        gfx.draw_text(
+                            desc,
+                            Rect::new(px + 14.0, ry + 26.0, text_w, 16.0),
+                            FontKey::Ui115,
+                            pal.text_muted,
+                            TextAlign::Left,
+                        );
+                    }
 
                     match ctrl {
                         RowControl::Switch(on, act) => {
@@ -8358,16 +8361,13 @@ fn draw_batch_rename_hud(app: &mut VelumApp, gfx: &Renderer, area: Rect, pal: &P
         return;
     };
 
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(br.targets.len());
     let mut has_conflict = false;
     let mut changed_count = 0usize;
-    for (i, t) in br.targets.iter().enumerate() {
-        let p = compute_batch_preview(t, i, &br);
+    for p in app.batch_previews.values() {
         if p.changed {
             changed_count += 1;
         }
-        let key = p.full_name.to_ascii_lowercase();
-        if p.full_name.trim().is_empty() || !seen.insert(key) {
+        if p.has_conflict {
             has_conflict = true;
         }
     }
@@ -9094,20 +9094,24 @@ fn special_folder_bitmap<'a>(
     if let Some((qa_key, nav_key)) = pair {
         return app.icon_cache.get(qa_key).or_else(|| app.icon_cache.get(nav_key));
     }
-    if let Some(d) = places.drives.iter().find(|d| same_dir_ci(path, &d.path)) {
-        let drv_key = format!("drive:{}", d.id);
-        let nav_key = format!("nav:drv-{}", d.id);
-        return app.icon_cache.get(&drv_key).or_else(|| app.icon_cache.get(&nav_key));
+    let p_str = path.to_string_lossy();
+    let p_trim = p_str.trim_end_matches(['\\', '/']);
+    for (root_low, drv_key, nav_key) in &app.drive_key_cache {
+        if p_trim.len() == root_low.len() && p_trim.eq_ignore_ascii_case(root_low) {
+            return app.icon_cache.get(drv_key.as_str()).or_else(|| app.icon_cache.get(nav_key.as_str()));
+        }
     }
     if let Some((idx, info)) = app.cloud_drive_for_path(path) {
-        if same_dir_ci(path, &info.path) {
-            if info.provider == crate::fs::CloudProvider::OneDrive {
-                return app
-                    .icon_cache
-                    .get(&format!("nav:cloud-{idx}"))
-                    .or_else(|| app.icon_cache.get("stock:onedrive"));
+        if let Some((root_low, nav_key)) = app.cloud_key_cache.get(idx) {
+            if !root_low.is_empty() && p_trim.len() == root_low.len() && p_trim.eq_ignore_ascii_case(root_low) {
+                if info.provider == crate::fs::CloudProvider::OneDrive {
+                    return app
+                        .icon_cache
+                        .get(nav_key.as_str())
+                        .or_else(|| app.icon_cache.get("stock:onedrive"));
+                }
+                return app.icon_cache.get(nav_key.as_str());
             }
-            return app.icon_cache.get(&format!("nav:cloud-{idx}"));
         }
     }
     None

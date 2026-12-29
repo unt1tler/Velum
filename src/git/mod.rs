@@ -1376,6 +1376,31 @@ fn read_stash_count(root: &Path) -> usize {
     0
 }
 
+fn run_git_diff_capped(root: &Path, args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = git_cmd()
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags_no_window()
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    const MAX_DIFF_BYTES: u64 = 2 * 1024 * 1024;
+    let mut buf = Vec::new();
+    let _ = (&mut stdout).take(MAX_DIFF_BYTES).read_to_end(&mut buf);
+    drop(stdout);
+    let _ = child.kill();
+    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    if !ok && buf.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn load_working_tree_diffs(
     root: &Path,
     entries: &[(PathBuf, GitFileState, bool, bool)],
@@ -1384,37 +1409,25 @@ fn load_working_tree_diffs(
     let mut staged_map: HashMap<String, GitCommitFileDiff> = HashMap::new();
 
     if entries.iter().any(|(_, st, _, is_un)| *is_un && *st != GitFileState::Untracked) {
-        if let Ok(out) = git_cmd()
-            .arg("-C")
-            .arg(root)
-            .args(["-c", "core.quotepath=false", "diff", "--no-color", "-U3"])
-            .creation_flags_no_window()
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let (files, _, _) = parse_commit_patch_files(&text);
-                for f in files {
-                    unstaged_map.insert(f.path.replace('\\', "/"), f);
-                }
+        if let Some(text) = run_git_diff_capped(
+            root,
+            &["-c", "core.quotepath=false", "diff", "--no-color", "-U3"],
+        ) {
+            let (files, _, _) = parse_commit_patch_files(&text);
+            for f in files {
+                unstaged_map.insert(f.path.replace('\\', "/"), f);
             }
         }
     }
 
     if entries.iter().any(|(_, _, is_st, _)| *is_st) {
-        if let Ok(out) = git_cmd()
-            .arg("-C")
-            .arg(root)
-            .args(["-c", "core.quotepath=false", "diff", "--staged", "--no-color", "-U3"])
-            .creation_flags_no_window()
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let (files, _, _) = parse_commit_patch_files(&text);
-                for f in files {
-                    staged_map.insert(f.path.replace('\\', "/"), f);
-                }
+        if let Some(text) = run_git_diff_capped(
+            root,
+            &["-c", "core.quotepath=false", "diff", "--staged", "--no-color", "-U3"],
+        ) {
+            let (files, _, _) = parse_commit_patch_files(&text);
+            for f in files {
+                staged_map.insert(f.path.replace('\\', "/"), f);
             }
         }
     }

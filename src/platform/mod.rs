@@ -118,14 +118,19 @@ unsafe fn enable_dpi_awareness() {
 }
 
 unsafe fn window_dpi_safe(hwnd: HWND) -> f32 {
+    static GET_DPI_FOR_WINDOW: OnceLock<Option<unsafe extern "system" fn(HWND) -> u32>> =
+        OnceLock::new();
+    let func_opt = *GET_DPI_FOR_WINDOW.get_or_init(|| unsafe {
+        GetModuleHandleW(w!("user32.dll"))
+            .ok()
+            .and_then(|u32_mod| GetProcAddress(u32_mod, windows::core::s!("GetDpiForWindow")))
+            .map(|pfn| std::mem::transmute(pfn))
+    });
     unsafe {
-        if let Ok(u32_mod) = GetModuleHandleW(w!("user32.dll")) {
-            if let Some(pfn) = GetProcAddress(u32_mod, windows::core::s!("GetDpiForWindow")) {
-                let func: extern "system" fn(HWND) -> u32 = std::mem::transmute(pfn);
-                let d = func(hwnd);
-                if d >= 96 {
-                    return d as f32;
-                }
+        if let Some(func) = func_opt {
+            let d = func(hwnd);
+            if d >= 96 {
+                return d as f32;
             }
         }
         let hdc = GetDC(Some(hwnd));
@@ -838,17 +843,19 @@ fn run_window<H: WindowHandler + 'static>(
 
         let mut msg = MSG::default();
         'msg_loop: loop {
+            let mut painted_in_loop = false;
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
                     break 'msg_loop;
                 }
-                if msg.message == WM_MOUSEMOVE {
+                if msg.message == WM_MOUSEMOVE && msg.hwnd == hwnd {
                     let mut peek = MSG::default();
-                    if PeekMessageW(&mut peek, Some(hwnd), 0, 0, PM_NOREMOVE).as_bool()
-                        && peek.message == WM_MOUSEMOVE
-                    {
+                    if PeekMessageW(&mut peek, Some(hwnd), WM_MOUSEMOVE, WM_MOUSEMOVE, PM_NOREMOVE).as_bool() {
                         continue;
                     }
+                }
+                if msg.message == WM_PAINT && msg.hwnd == hwnd {
+                    painted_in_loop = true;
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -856,12 +863,13 @@ fn run_window<H: WindowHandler + 'static>(
 
             let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                 as *mut WindowState<H>;
-            let want_vsync = if !ptr.is_null() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-                let state = &*ptr;
-                state.handler.next_wakeup_ms().is_some_and(|ms| ms <= 16)
-            } else {
-                false
-            };
+            let want_vsync = !painted_in_loop
+                && if !ptr.is_null() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                    let state = &*ptr;
+                    state.handler.next_wakeup_ms().is_some_and(|ms| ms <= 16)
+                } else {
+                    false
+                };
 
             if want_vsync {
                 (&*ptr).handler.before_vsync_frame();
@@ -1597,7 +1605,7 @@ pub fn set_clipboard_text(text: &str) {
     }
 }
 
-pub fn get_clipboard_text() -> Option<String> {
+pub fn get_clipboard_text_capped(max_bytes: usize) -> Option<String> {
     unsafe {
         if OpenClipboard(clipboard_owner()).is_err() {
             return None;
@@ -1609,23 +1617,30 @@ pub fn get_clipboard_text() -> Option<String> {
         let mut out = None;
         if let Ok(handle) = GetClipboardData(CF_UNICODETEXT_U32) {
             let hmem = HGLOBAL(handle.0);
-            let max_u16 = GlobalSize(hmem) / 2;
-            let ptr = GlobalLock(hmem) as *const u16;
-            if !ptr.is_null() && max_u16 > 0 {
-                let mut len = 0usize;
-                while len < max_u16 && *ptr.add(len) != 0 {
-                    len += 1;
+            let byte_sz = GlobalSize(hmem);
+            if byte_sz <= max_bytes {
+                let max_u16 = byte_sz / 2;
+                let ptr = GlobalLock(hmem) as *const u16;
+                if !ptr.is_null() && max_u16 > 0 {
+                    let mut len = 0usize;
+                    while len < max_u16 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    out = Some(String::from_utf16_lossy(slice));
+                    let _ = GlobalUnlock(hmem);
+                } else if !ptr.is_null() {
+                    let _ = GlobalUnlock(hmem);
                 }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                out = Some(String::from_utf16_lossy(slice));
-                let _ = GlobalUnlock(hmem);
-            } else if !ptr.is_null() {
-                let _ = GlobalUnlock(hmem);
             }
         }
         let _ = CloseClipboard();
         out
     }
+}
+
+pub fn get_clipboard_text() -> Option<String> {
+    get_clipboard_text_capped(usize::MAX)
 }
 
 pub fn set_clipboard_files(paths: &[PathBuf], is_cut: bool) {

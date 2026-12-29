@@ -700,8 +700,12 @@ impl TagStore {
     }
 
     pub fn get(&self, path: &Path) -> Option<FileTag> {
+        let guard = self.map.read();
+        if guard.is_empty() {
+            return None;
+        }
         let key = path.to_string_lossy().to_ascii_lowercase();
-        self.map.read().get(&key).copied()
+        guard.get(&key).copied()
     }
 
     pub fn set(&self, path: &Path, tag: Option<FileTag>) {
@@ -1166,13 +1170,30 @@ pub struct FsEngine {
     pub preview_gen: Arc<AtomicU64>,
     pub folder_size_gen: Arc<AtomicU64>,
     watch_tx: Sender<PathBuf>,
+    watch_wake: isize,
     fast_icon_tx: Sender<IconRequest>,
     icon_tx: Sender<IconRequest>,
+    probe_tx: Sender<IconRequest>,
     folder_size_tx: Sender<(u64, Vec<PathBuf>)>,
     pdf_tx: Sender<PdfCommand>,
     search_tx: Sender<SearchRequest>,
     index_dirty: Arc<AtomicBool>,
+    index_cancel: Arc<AtomicBool>,
     index_wake_tx: Sender<()>,
+}
+
+impl Drop for FsEngine {
+    fn drop(&mut self) {
+        self.index_cancel.store(true, Ordering::Relaxed);
+        self.search_gen.fetch_add(1, Ordering::Relaxed);
+        if self.watch_wake != 0 {
+            unsafe {
+                let h = windows::Win32::Foundation::HANDLE(self.watch_wake as *mut _);
+                let _ = SetEvent(h);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
 }
 
 impl FsEngine {
@@ -1182,7 +1203,13 @@ impl FsEngine {
         let (watch_tx, watch_rx) = unbounded::<PathBuf>();
         let (fast_icon_tx, fast_icon_rx) = unbounded::<IconRequest>();
         let (icon_tx, icon_rx) = unbounded::<IconRequest>();
+        let (probe_tx, probe_rx) = unbounded::<IconRequest>();
         let (fsize_tx, fsize_rx) = unbounded::<(u64, Vec<PathBuf>)>();
+        let watch_wake = unsafe {
+            CreateEventW(None, true, false, None)
+                .map(|h| h.0 as isize)
+                .unwrap_or(0)
+        };
         let (pdf_tx, pdf_rx) = unbounded::<PdfCommand>();
         let (search_tx, search_rx) = unbounded::<SearchRequest>();
         let (index_wake_tx, index_wake_rx) = bounded::<()>(1);
@@ -1211,13 +1238,13 @@ impl FsEngine {
             let index_cancel = index_cancel.clone();
             thread::spawn(move || {
                 thread::sleep(std::time::Duration::from_millis(350));
+                if index_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let drive_roots = || -> Vec<PathBuf> {
                     enumerate_drives().into_iter().map(|d| d.path).collect()
                 };
                 let roots = drive_roots();
-                if let Some(fast) = search::PcSearchIndex::build(&roots, false, &index_cancel) {
-                    *pc_index.write() = Some(Arc::new(fast));
-                }
                 if let Some(full) = search::PcSearchIndex::build(&roots, true, &index_cancel) {
                     *pc_index.write() = Some(Arc::new(full));
                 }
@@ -1264,7 +1291,9 @@ impl FsEngine {
                     let multi_root = search_roots.len() > 1;
                     let max_results = if is_pc_scope { 400 } else { 200 };
                     let idx_snap = pc_index.read().clone();
+                    let idx_is_complete = idx_snap.as_ref().is_some_and(|i| i.complete);
                     let mut seeded_hits: Vec<FileEntry> = Vec::new();
+                    let tags_empty = tags.map.read().is_empty();
 
                     if parsed.contains.is_none() && parsed.tag_filter.is_none() {
                         if let Some(ref idx) = idx_snap {
@@ -1280,8 +1309,10 @@ impl FsEngine {
                                 continue;
                             }
                             if !idx_hits.is_empty() {
-                                for e in &mut idx_hits {
-                                    e.tag = tags.get(&e.path);
+                                if !tags_empty {
+                                    for e in &mut idx_hits {
+                                        e.tag = tags.get(&e.path);
+                                    }
                                 }
                                 seeded_hits = idx_hits;
                                 let _ = evt_tx.send(FsEvent::SearchResults {
@@ -1289,9 +1320,12 @@ impl FsEngine {
                                     gen_id: req.gen_id,
                                     query: req.raw_query.clone(),
                                     entries: seeded_hits.clone(),
-                                    done: false,
+                                    done: is_pc_scope && idx_is_complete,
                                 });
                                 post_wake();
+                                if is_pc_scope && idx_is_complete {
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -1307,13 +1341,15 @@ impl FsEngine {
                         req.gen_id,
                         &search_gen,
                         max_results,
-                        |batch| {
+                        |delta| {
                             if search_gen.load(Ordering::Relaxed) == req.gen_id {
-                                let mut tagged = batch.to_vec();
-                                for e in &mut tagged {
-                                    e.tag = tags.get(&e.path);
+                                let mut tagged = delta.to_vec();
+                                if !tags_empty {
+                                    for e in &mut tagged {
+                                        e.tag = tags.get(&e.path);
+                                    }
                                 }
-                                let merged = search::merge_search_results(
+                                seeded_hits = search::merge_search_results(
                                     &seeded_hits,
                                     &tagged,
                                     max_results,
@@ -1322,18 +1358,20 @@ impl FsEngine {
                                     pane_id: req.pane_id,
                                     gen_id: req.gen_id,
                                     query: req.raw_query.clone(),
-                                    entries: merged,
+                                    entries: seeded_hits.clone(),
                                     done: false,
                                 });
                                 post_wake();
                             }
                         },
                     );
-                    for e in &mut entries {
-                        e.tag = tags.get(&e.path);
+                    if !tags_empty {
+                        for e in &mut entries {
+                            e.tag = tags.get(&e.path);
+                        }
                     }
                     if search_gen.load(Ordering::Relaxed) == req.gen_id {
-                        if !seeded_hits.is_empty() {
+                        if !seeded_hits.is_empty() && !is_pc_scope {
                             seeded_hits.retain(|e| e.path.exists());
                         }
                         let merged =
@@ -1814,7 +1852,16 @@ impl FsEngine {
 
         {
             let evt_tx = evt_tx.clone();
-            thread::spawn(move || run_watcher_loop(watch_rx, evt_tx));
+            thread::spawn(move || {
+                while let Ok(req) = probe_rx.recv() {
+                    process_icon_request(req, &evt_tx);
+                }
+            });
+        }
+
+        {
+            let evt_tx = evt_tx.clone();
+            thread::spawn(move || run_watcher_loop(watch_rx, watch_wake, evt_tx));
         }
 
         {
@@ -1970,12 +2017,15 @@ impl FsEngine {
             preview_gen,
             folder_size_gen,
             watch_tx,
+            watch_wake,
             fast_icon_tx,
             icon_tx,
+            probe_tx,
             folder_size_tx: fsize_tx,
             pdf_tx,
             search_tx,
             index_dirty,
+            index_cancel,
             index_wake_tx,
         }
     }
@@ -1988,6 +2038,11 @@ impl FsEngine {
     pub fn request_dir(&self, pane_id: usize, dir: PathBuf, show_hidden: bool) -> u64 {
         let gen_id = self.scan_gen[pane_id.min(1)].fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.watch_tx.send(dir.clone());
+        if self.watch_wake != 0 {
+            unsafe {
+                let _ = SetEvent(windows::Win32::Foundation::HANDLE(self.watch_wake as *mut _));
+            }
+        }
         let _ = self.tx.send(FsCommand::LoadDir {
             pane_id,
             gen_id,
@@ -2067,6 +2122,9 @@ impl FsEngine {
             | IconRequest::IconResource { .. }
             | IconRequest::PreloadCore => {
                 let _ = self.fast_icon_tx.send(req);
+            }
+            IconRequest::DirProbeBatch { .. } => {
+                let _ = self.probe_tx.send(req);
             }
             _ => {
                 let _ = self.icon_tx.send(req);
@@ -4433,8 +4491,13 @@ pub fn preload_core_icons_sync() -> Vec<(String, IconPayload)> {
     out
 }
 
-fn run_watcher_loop(watch_rx: Receiver<PathBuf>, evt_tx: Sender<FsEvent>) {
+fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender<FsEvent>) {
     let mut current_dir: Option<PathBuf> = None;
+    let wake_handle = if wake_raw != 0 {
+        Some(windows::Win32::Foundation::HANDLE(wake_raw as *mut _))
+    } else {
+        None
+    };
     loop {
         let dir = match current_dir.take() {
             Some(d) => d,
@@ -4446,6 +4509,11 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, evt_tx: Sender<FsEvent>) {
         let mut latest = dir;
         while let Ok(newer) = watch_rx.try_recv() {
             latest = newer;
+        }
+        if let Some(wh) = wake_handle {
+            unsafe {
+                let _ = ResetEvent(wh);
+            }
         }
 
         let wide = to_wide_null(&latest.to_string_lossy());
@@ -4475,10 +4543,32 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, evt_tx: Sender<FsEvent>) {
                 ..Default::default()
             };
 
+            let mut disconnected = false;
             'watch: loop {
-                if let Ok(newer) = watch_rx.try_recv() {
-                    current_dir = Some(newer);
-                    break 'watch;
+                match watch_rx.try_recv() {
+                    Ok(newer) => {
+                        current_dir = Some(newer);
+                        break 'watch;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break 'watch;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => {}
+                }
+                if let Some(wh) = wake_handle {
+                    let _ = ResetEvent(wh);
+                }
+                match watch_rx.try_recv() {
+                    Ok(newer) => {
+                        current_dir = Some(newer);
+                        break 'watch;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break 'watch;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => {}
                 }
                 let _ = ResetEvent(io_event);
                 let ok = ReadDirectoryChangesW(
@@ -4499,12 +4589,24 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, evt_tx: Sender<FsEvent>) {
                 }
 
                 loop {
-                    if let Ok(newer) = watch_rx.try_recv() {
-                        current_dir = Some(newer);
-                        break 'watch;
+                    match watch_rx.try_recv() {
+                        Ok(newer) => {
+                            current_dir = Some(newer);
+                            break 'watch;
+                        }
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break 'watch;
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => {}
                     }
-                    let handles = [io_event];
-                    let wait = WaitForMultipleObjects(&handles, false, 180);
+                    let wait = if let Some(wh) = wake_handle {
+                        let handles = [io_event, wh];
+                        WaitForMultipleObjects(&handles, false, windows::Win32::System::Threading::INFINITE)
+                    } else {
+                        let handles = [io_event];
+                        WaitForMultipleObjects(&handles, false, 180)
+                    };
                     if wait == WAIT_OBJECT_0 {
                         let mut bytes = 0u32;
                         if GetOverlappedResult(dir_handle, &overlapped, &mut bytes, false).is_ok() {
@@ -4570,6 +4672,9 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, evt_tx: Sender<FsEvent>) {
             let _ = SetEvent(io_event);
             let _ = CloseHandle(io_event);
             let _ = CloseHandle(dir_handle);
+            if disconnected {
+                return;
+            }
         }
     }
 }

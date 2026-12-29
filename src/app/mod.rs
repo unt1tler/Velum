@@ -46,6 +46,8 @@ pub struct VelumApp {
     pub git: GitEngine,
     pub ftp: FtpEngine,
     pub places: KnownPlaces,
+    pub cloud_key_cache: Vec<(String, String)>,
+    pub drive_key_cache: Vec<(String, String, String)>,
     pub sidebar_groups: Vec<(&'static str, Vec<SidebarItem>)>,
     pub active_nav: String,
     pub sidebar_collapsed: bool,
@@ -241,6 +243,9 @@ impl VelumApp {
             theme::Palette::dark_mica()
         };
 
+        let cloud_key_cache = Self::build_cloud_key_cache(&places);
+        let drive_key_cache = Self::build_drive_key_cache(&places);
+
         let mut app = Self {
             hwnd: win.hwnd,
             gfx: Some(gfx),
@@ -253,6 +258,8 @@ impl VelumApp {
             git,
             ftp,
             places,
+            cloud_key_cache,
+            drive_key_cache,
             sidebar_groups,
             active_nav: "downloads".into(),
             sidebar_collapsed: false,
@@ -648,24 +655,22 @@ impl VelumApp {
                 });
             }
 
-            let path_str = entry.path.to_string_lossy();
-            let already_probed = {
-                let mut buf = self.icon_probe_buf.borrow_mut();
-                buf.clear();
-                let _ = write!(&mut buf, "dirchk:{size_px}:{path_str}");
-                self.requested_icons.contains(buf.as_str())
-            };
-            if !already_probed {
-                let probe_key = self.icon_probe_buf.borrow().clone();
-                self.requested_icons.insert(probe_key);
-                let is_known_special = entry.path == self.places.desktop
-                    || entry.path == self.places.downloads
-                    || entry.path == self.places.documents
-                    || entry.path == self.places.pictures
-                    || entry.path == self.places.music
-                    || entry.path == self.places.videos;
-                if is_known_special {
-                    let tkey = format!("thumb:256:{path_str}");
+            let is_known_special = entry.path == self.places.desktop
+                || entry.path == self.places.downloads
+                || entry.path == self.places.documents
+                || entry.path == self.places.pictures
+                || entry.path == self.places.music
+                || entry.path == self.places.videos;
+            if is_known_special {
+                let path_str = entry.path.to_string_lossy();
+                let already_probed = {
+                    let mut buf = self.icon_probe_buf.borrow_mut();
+                    buf.clear();
+                    let _ = write!(&mut buf, "thumb:256:{path_str}");
+                    self.requested_icons.contains(buf.as_str())
+                };
+                if !already_probed {
+                    let tkey = self.icon_probe_buf.borrow().clone();
                     self.request_icon_key(
                         &tkey,
                         IconRequest::Path {
@@ -774,15 +779,25 @@ impl VelumApp {
         });
     }
 
-    pub(crate) fn apply_selection_accent(&mut self, accent: theme::SelectionAccent) {
+    pub(crate) fn apply_selection_accent_mode(
+        &mut self,
+        accent: theme::SelectionAccent,
+        persist: bool,
+    ) {
         self.settings.selection_accent = accent;
-        self.settings.save();
+        if persist {
+            self.settings.save();
+        }
         let base = if self.palette.is_dark {
             theme::Palette::dark_mica()
         } else {
             theme::Palette::light_mica()
         };
         self.palette = base.with_selection_accent(accent);
+    }
+
+    pub(crate) fn apply_selection_accent(&mut self, accent: theme::SelectionAccent) {
+        self.apply_selection_accent_mode(accent, true);
     }
 
     pub(crate) fn open_settings_modal(&mut self) {
@@ -866,7 +881,7 @@ impl VelumApp {
             None
         };
         if let Some(accent) = next_rgb {
-            self.apply_selection_accent(accent);
+            self.apply_selection_accent_mode(accent, false);
         }
     }
 
@@ -1618,22 +1633,63 @@ impl VelumApp {
         }
     }
 
+    fn build_cloud_key_cache(places: &KnownPlaces) -> Vec<(String, String)> {
+        places
+            .cloud_drives
+            .iter()
+            .enumerate()
+            .map(|(idx, info)| {
+                let s = info
+                    .path
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase();
+                (s.trim_end_matches('\\').to_string(), format!("nav:cloud-{idx}"))
+            })
+            .collect()
+    }
+
+    fn build_drive_key_cache(places: &KnownPlaces) -> Vec<(String, String, String)> {
+        places
+            .drives
+            .iter()
+            .map(|d| {
+                let s = d.path.to_string_lossy().to_ascii_lowercase();
+                (
+                    s.trim_end_matches(['\\', '/']).to_string(),
+                    format!("drive:{}", d.id),
+                    format!("nav:drv-{}", d.id),
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn cloud_drive_for_path(&self, path: &Path) -> Option<(usize, &crate::fs::CloudDriveInfo)> {
-        let p_str = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-        let p_trim = p_str.trim_end_matches('\\');
-        self.places.cloud_drives.iter().enumerate().find(|(_, info)| {
-            if info.path.as_os_str().is_empty() {
-                return false;
+        let p_str = path.to_string_lossy();
+        let p_trim = p_str.trim_end_matches(['\\', '/']);
+        for (idx, (root_low, _)) in self.cloud_key_cache.iter().enumerate() {
+            if root_low.is_empty() {
+                continue;
             }
-            let r_str = info.path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-            let r_trim = r_str.trim_end_matches('\\');
-            p_trim == r_trim || p_trim.starts_with(&format!("{r_trim}\\"))
-        })
+            if p_trim.len() == root_low.len() && p_trim.eq_ignore_ascii_case(root_low) {
+                return self.places.cloud_drives.get(idx).map(|info| (idx, info));
+            }
+            if p_trim.len() > root_low.len() {
+                let bytes = p_trim.as_bytes();
+                let sep = bytes[root_low.len()];
+                if (sep == b'\\' || sep == b'/') && p_trim[..root_low.len()].eq_ignore_ascii_case(root_low) {
+                    return self.places.cloud_drives.get(idx).map(|info| (idx, info));
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn refresh_cloud_drives(&mut self) {
         self.places.drives = crate::fs::enumerate_drives();
         self.places.cloud_drives = crate::fs::discover_cloud_drives(&self.places.home, &self.places.drives);
+        self.cloud_key_cache = Self::build_cloud_key_cache(&self.places);
+        self.drive_key_cache = Self::build_drive_key_cache(&self.places);
         self.sidebar_groups = build_sidebar_groups(&self.places, &self.settings);
         for pane in &mut self.panes {
             if pane.is_home_view {
@@ -2544,23 +2600,24 @@ impl VelumApp {
             }
         }
 
-        let (icon_px, is_archive_pane, skip_bg_probes, entries_to_queue): (i32, bool, bool, Vec<FileEntry>) = {
+        let (icon_px, is_archive_pane, skip_bg_probes): (i32, bool, bool) = {
             let pane = &self.panes[pane_idx];
             (
                 pane.view_mode.icon_px(),
                 pane.archive.is_some(),
                 pane.is_search_mode && pane.loading,
-                pane.visible_entries.iter().take(120).cloned().collect(),
             )
         };
         if !skip_bg_probes {
+            let entries = std::mem::take(&mut self.panes[pane_idx].visible_entries);
             let mut to_probe = Vec::new();
-            for e in &entries_to_queue {
+            for e in entries.iter().take(120) {
                 if e.is_dir && !is_archive_pane && self.probed_dirs.insert(e.path.clone()) {
                     to_probe.push(e.path.clone());
                 }
                 self.queue_entry_icon(e, icon_px);
             }
+            self.panes[pane_idx].visible_entries = entries;
             if !to_probe.is_empty() {
                 self.fs.request_icon_req(IconRequest::DirProbeBatch { paths: to_probe });
             }
@@ -7557,7 +7614,7 @@ impl VelumApp {
     }
 
     fn upload_icon_payload(&mut self, key: String, payload: IconPayload) {
-        const MAX_THUMBS: usize = 220;
+        const MAX_THUMBS: usize = 480;
         let is_thumb = key.starts_with("thumb:");
         let inserted = match payload {
             IconPayload::Bitmap(raw) => {
@@ -8314,7 +8371,7 @@ impl WindowHandler for VelumApp {
         let pending_icons = !self.pending_icon_uploads.is_empty();
         let searching = self.panes.iter().any(|p| p.is_search_mode && p.loading);
         let diff_anim = self.panes.iter().any(|p| !p.git_tree.collapse_anim.is_empty());
-        if sb || pv || st || sc || pending_icons || searching || diff_anim {
+        if sb || pv || st || sc || pending_icons || diff_anim {
             return Some(16);
         }
 
@@ -8322,6 +8379,10 @@ impl WindowHandler for VelumApp {
         let mut consider = |ms: u32| {
             best = Some(best.map_or(ms, |cur| cur.min(ms)));
         };
+
+        if searching {
+            consider(33);
+        }
 
         for t in &self.toasts {
             let now = Instant::now();
@@ -8772,7 +8833,6 @@ impl WindowHandler for VelumApp {
                     || self.diff_sel.dragging
                     || self.active_pane().git_tree.drag_resize.is_some()
                     || menu_sub_changed
-                    || self.active_modal.is_some()
                     || scroll_just_activated
                     || toast_hov_changed
                     || (self.mouse_down && matches!(self.focus, FocusField::PathInput | FocusField::SearchInput | FocusField::InlineRename | FocusField::BatchRename | FocusField::Modal))
@@ -9182,8 +9242,15 @@ impl WindowHandler for VelumApp {
                 let marquee_was_active = self.marquee.take().is_some_and(|m| m.active);
                 self.diff_sel.dragging = false;
                 self.resizing_split = false;
+                let mut picker_was_dragging = false;
                 if let Some(ActiveModal::Settings { ref mut picker_drag, .. }) = self.active_modal {
-                    *picker_drag = 0;
+                    if *picker_drag != 0 {
+                        picker_was_dragging = true;
+                        *picker_drag = 0;
+                    }
+                }
+                if picker_was_dragging {
+                    self.settings.save();
                 }
                 for p in &mut self.panes {
                     p.git_tree.drag_resize = None;

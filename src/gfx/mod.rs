@@ -190,11 +190,12 @@ pub struct Renderer {
     corner_spandrel: ID2D1PathGeometry,
     velum_logo_body: ID2D1PathGeometry,
     github_mark: ID2D1PathGeometry,
+    youtube_play: ID2D1PathGeometry,
     fonts: HashMap<FontKey, IDWriteTextFormat>,
     font_states: RefCell<HashMap<FontKey, (i32, i32, i32)>>,
     wide_buf: RefCell<Vec<u16>>,
     measure_buckets: RefCell<[MeasureCacheBucket; 22]>,
-    fade_brushes: RefCell<HashMap<(u32, u32, u32, u32, bool), ID2D1LinearGradientBrush>>,
+    fade_brushes: RefCell<HashMap<(u32, u32, u32, bool), ID2D1LinearGradientBrush>>,
     transform_stack: RefCell<Vec<windows::Foundation::Numerics::Matrix3x2>>,
     pub font_names: FontNames,
     pub device_generation: u64,
@@ -273,6 +274,7 @@ impl Renderer {
             let corner_spandrel = build_unit_corner_spandrel(&d2d_factory)?;
             let velum_logo_body = build_velum_logo_body(&d2d_factory)?;
             let github_mark = build_github_mark(&d2d_factory)?;
+            let youtube_play = build_unit_youtube_play(&d2d_factory)?;
 
             let mut renderer = Self {
                 hwnd,
@@ -294,6 +296,7 @@ impl Renderer {
                 corner_spandrel,
                 velum_logo_body,
                 github_mark,
+                youtube_play,
                 fonts: HashMap::new(),
                 font_states: RefCell::new(HashMap::new()),
                 wide_buf: RefCell::new(Vec::with_capacity(128)),
@@ -686,25 +689,26 @@ impl Renderer {
             color.r.to_bits(),
             color.g.to_bits(),
             color.b.to_bits(),
-            color.a.to_bits(),
             opaque_at_top,
         );
+        let base_col = color.with_alpha(1.0);
         unsafe {
             let mut cache = self.fade_brushes.borrow_mut();
             let brush = if let Some(b) = cache.get(&key) {
                 b.SetStartPoint(D2D_POINT_2F { x: rect.x, y: rect.y });
                 b.SetEndPoint(D2D_POINT_2F { x: rect.x, y: rect.y + rect.h });
+                b.SetOpacity(color.a.clamp(0.0, 1.0));
                 b.clone()
             } else {
                 let stops = if opaque_at_top {
                     [
-                        D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color) },
+                        D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(base_col) },
                         D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color.with_alpha(0.0)) },
                     ]
                 } else {
                     [
                         D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(color.with_alpha(0.0)) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(color) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(base_col) },
                     ]
                 };
                 let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
@@ -722,7 +726,8 @@ impl Renderer {
                 let Ok(b) = self.d2d_ctx.CreateLinearGradientBrush(&props, None, &coll) else {
                     return;
                 };
-                if cache.len() >= 24 {
+                b.SetOpacity(color.a.clamp(0.0, 1.0));
+                if cache.len() >= 16 {
                     cache.clear();
                 }
                 cache.insert(key, b.clone());
@@ -951,14 +956,22 @@ impl Renderer {
         let cx = x + w * 0.52;
         let cy = y + h * 0.5;
         let ps = h * 0.24;
-        self.fill_polygon(
-            &[
-                (cx - ps * 0.7, cy - ps),
-                (cx + ps * 1.15, cy),
-                (cx - ps * 0.7, cy + ps),
-            ],
-            color,
-        );
+        unsafe {
+            let mut prev = windows::Foundation::Numerics::Matrix3x2::default();
+            self.d2d_ctx.GetTransform(&mut prev);
+            let m = windows::Foundation::Numerics::Matrix3x2 {
+                M11: ps,
+                M12: 0.0,
+                M21: 0.0,
+                M22: ps,
+                M31: cx,
+                M32: cy,
+            };
+            self.d2d_ctx.SetTransform(&mul_matrix3x2(m, prev));
+            self.set_color(color);
+            self.d2d_ctx.FillGeometry(&self.youtube_play, &self.brush, None);
+            self.d2d_ctx.SetTransform(&prev);
+        }
     }
 
     pub fn draw_currency_exchange_icon(&self, rect: Rect, color: Color) {
@@ -1224,7 +1237,7 @@ impl Renderer {
             return 0.0;
         }
         let bucket_idx = font as usize;
-        let cacheable = text.len() <= 160 && bucket_idx < 20;
+        let cacheable = text.len() <= 160 && bucket_idx < 22;
         if cacheable {
             let buckets = self.measure_buckets.borrow();
             if let Some(w) = buckets[bucket_idx].get(text) {
@@ -1473,25 +1486,31 @@ impl Renderer {
 
             let center = (size_px as f32 - 1.0) * 0.5;
             let radius = size_px as f32 * 0.5 - 0.5;
+            let r_inner = (radius - 0.5).max(0.0);
+            let r_outer = radius + 0.5;
+            let r_inner_sq = r_inner * r_inner;
+            let r_outer_sq = r_outer * r_outer;
             for py in 0..size_px {
+                let dy = py as f32 - center;
+                let dy_sq = dy * dy;
                 for px in 0..size_px {
                     let dx = px as f32 - center;
-                    let dy = py as f32 - center;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
-                    if cov < 1.0 {
-                        let off = ((py * size_px + px) * 4) as usize;
-                        if cov <= 0.0 {
-                            pixels[off] = 0;
-                            pixels[off + 1] = 0;
-                            pixels[off + 2] = 0;
-                            pixels[off + 3] = 0;
-                        } else {
-                            pixels[off] = ((pixels[off] as f32) * cov).round() as u8;
-                            pixels[off + 1] = ((pixels[off + 1] as f32) * cov).round() as u8;
-                            pixels[off + 2] = ((pixels[off + 2] as f32) * cov).round() as u8;
-                            pixels[off + 3] = ((pixels[off + 3] as f32) * cov).round() as u8;
-                        }
+                    let dist_sq = dx * dx + dy_sq;
+                    if dist_sq <= r_inner_sq {
+                        continue;
+                    }
+                    let off = ((py * size_px + px) * 4) as usize;
+                    if dist_sq >= r_outer_sq {
+                        pixels[off] = 0;
+                        pixels[off + 1] = 0;
+                        pixels[off + 2] = 0;
+                        pixels[off + 3] = 0;
+                    } else {
+                        let cov = (r_outer - dist_sq.sqrt()).clamp(0.0, 1.0);
+                        pixels[off] = ((pixels[off] as f32) * cov).round() as u8;
+                        pixels[off + 1] = ((pixels[off + 1] as f32) * cov).round() as u8;
+                        pixels[off + 2] = ((pixels[off + 2] as f32) * cov).round() as u8;
+                        pixels[off + 3] = ((pixels[off + 3] as f32) * cov).round() as u8;
                     }
                 }
             }
@@ -1633,23 +1652,35 @@ impl Renderer {
                 return None;
             }
 
-            let any_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+            let mut any_alpha = false;
+            for px in pixels.chunks_exact_mut(4) {
+                let a = px[3];
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else {
+                    any_alpha = true;
+                    if a < 255 {
+                        let a16 = a as u32;
+                        px[0] = (((px[0] as u32 * a16 + 128) * 257) >> 16) as u8;
+                        px[1] = (((px[1] as u32 * a16 + 128) * 257) >> 16) as u8;
+                        px[2] = (((px[2] as u32 * a16 + 128) * 257) >> 16) as u8;
+                    }
+                }
+            }
             if !any_alpha {
+                let _ = GetDIBits(
+                    CreateCompatibleDC(None),
+                    hbmp,
+                    0,
+                    h as u32,
+                    Some(pixels.as_mut_ptr() as *mut _),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
                 for px in pixels.chunks_exact_mut(4) {
                     px[3] = 255;
-                }
-            } else {
-                for px in pixels.chunks_exact_mut(4) {
-                    let a = px[3] as u16;
-                    if a == 0 {
-                        px[0] = 0;
-                        px[1] = 0;
-                        px[2] = 0;
-                    } else if a < 255 {
-                        px[0] = ((px[0] as u16 * a) / 255) as u8;
-                        px[1] = ((px[1] as u16 * a) / 255) as u8;
-                        px[2] = ((px[2] as u16 * a) / 255) as u8;
-                    }
                 }
             }
 
@@ -1980,6 +2011,21 @@ fn build_github_mark(
         sink.AddBezier(&bez(14.97, 23.43, 15.19, 23.81, 15.8, 23.69));
         sink.AddBezier(&bez(20.57, 22.1, 24.0, 17.6, 24.0, 12.3));
         sink.AddBezier(&bez(24.0, 5.67, 18.63, 0.3, 12.0, 0.3));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(geom.into())
+    }
+}
+
+fn build_unit_youtube_play(factory: &ID2D1Factory1) -> Result<ID2D1PathGeometry, windows::core::Error> {
+    unsafe {
+        let geom = factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(D2D_POINT_2F { x: -0.7, y: -1.0 }, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(&[
+            D2D_POINT_2F { x: 1.15, y: 0.0 },
+            D2D_POINT_2F { x: -0.7, y: 1.0 },
+        ]);
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
         Ok(geom.into())

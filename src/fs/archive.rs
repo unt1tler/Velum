@@ -136,19 +136,13 @@ pub fn lower_ext(path: &Path) -> String {
 }
 
 pub fn is_extractable_archive(path: &Path) -> bool {
-    if path.is_dir() {
-        return false;
-    }
     let ext = lower_ext(path);
-    EXTRACTABLE_EXTS.contains(&ext.as_str())
+    EXTRACTABLE_EXTS.contains(&ext.as_str()) && !path.is_dir()
 }
 
 pub fn is_browsable_archive(path: &Path) -> bool {
-    if path.is_dir() {
-        return false;
-    }
     let ext = lower_ext(path);
-    BROWSABLE_EXTS.contains(&ext.as_str())
+    BROWSABLE_EXTS.contains(&ext.as_str()) && !path.is_dir()
 }
 
 fn is_tar_stream(path: &Path) -> bool {
@@ -586,13 +580,15 @@ pub fn list_archive_tree(archive: &Path) -> Result<Vec<ArchiveEntry>, String> {
     }
 
     if is_tar_stream(archive) {
-        if let Ok(entries) = run_tar_list(archive) {
-            return Ok(entries);
+        match run_tar_list(archive) {
+            Ok(entries) => return Ok(entries),
+            Err(tar_err) => {
+                if let Some(exe) = find_7z_exe() {
+                    return run_7z_list(exe, archive);
+                }
+                return Err(tar_err);
+            }
         }
-        if let Some(exe) = find_7z_exe() {
-            return run_7z_list(exe, archive);
-        }
-        return run_tar_list(archive);
     }
 
     if ext == "rar" {

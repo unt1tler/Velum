@@ -914,7 +914,7 @@ impl PcSearchIndex {
             .unwrap_or(4)
             .clamp(1, 10);
 
-        let shards = std::thread::scope(|scope| {
+        let mut shards = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 handles.push(scope.spawn(|| {
@@ -1095,25 +1095,28 @@ impl PcSearchIndex {
         let mut lower_names = Vec::with_capacity(total_bytes);
         let mut items = Vec::with_capacity(total_items);
 
-        for s in shards {
+        for mut s in shards.drain(..) {
             let Ok(dir_base) = u32::try_from(dirs.len()) else {
                 return None;
             };
             let Ok(name_base) = u32::try_from(names.len()) else {
                 return None;
             };
-            for d in s.dirs {
+            for d in s.dirs.drain(..) {
                 dirs_lower.push(d.to_ascii_lowercase());
                 dirs.push(d);
             }
             names.extend_from_slice(&s.names);
+            s.names = Vec::new();
             lower_names.extend_from_slice(&s.lower_names);
-            for mut it in s.items {
+            s.lower_names = Vec::new();
+            for mut it in s.items.drain(..) {
                 it.dir_idx = it.dir_idx.checked_add(dir_base)?;
                 it.name_off = it.name_off.checked_add(name_base)?;
                 items.push(it);
             }
         }
+        drop(shards);
 
         Some(Self {
             dirs,
@@ -1733,7 +1736,7 @@ pub fn recursive_search_roots_scoped(
             results.push(entry);
             let new_count = results.len() - last_emit_len;
             if new_count >= 25 || last_emit.elapsed() >= Duration::from_millis(120) {
-                on_batch(&results);
+                on_batch(&results[last_emit_len..]);
                 last_emit = Instant::now();
                 last_emit_len = results.len();
             }

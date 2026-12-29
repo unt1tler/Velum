@@ -345,17 +345,19 @@ pub fn search_emojis(raw: &str, max_results: usize) -> Vec<EmojiHit> {
     let mut hits: Vec<(usize, EmojiHit)> = Vec::new();
 
     for (idx, entry) in EMOJIS.iter().enumerate() {
-        let name_low = entry.name.to_ascii_lowercase();
         let mut total_score: u32 = 0;
         let mut matched_all = true;
 
         for &tok in &tokens {
             let mut best_tok = 0u32;
 
-            for nw in name_low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
-                if nw == tok {
+            for nw in entry.name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
+                if nw.eq_ignore_ascii_case(tok) {
                     best_tok = best_tok.max(100);
-                } else if tok.len() >= 3 && nw.starts_with(tok) {
+                } else if tok.len() >= 3
+                    && nw.len() >= tok.len()
+                    && nw.as_bytes()[..tok.len()].eq_ignore_ascii_case(tok.as_bytes())
+                {
                     best_tok = best_tok.max(70);
                 }
             }
@@ -381,7 +383,7 @@ pub fn search_emojis(raw: &str, max_results: usize) -> Vec<EmojiHit> {
         }
 
         if matched_all {
-            if name_low == query_body {
+            if entry.name.eq_ignore_ascii_case(query_body) {
                 total_score += 50;
             }
             hits.push((idx, EmojiHit { entry, score: total_score }));
