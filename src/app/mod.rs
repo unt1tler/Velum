@@ -489,40 +489,18 @@ impl VelumApp {
     }
 
     fn preload_shell_icons(&mut self) {
+        for key in [
+            "__folder_sm__",
+            "__folder_jumbo__",
+            "__folder_full_sm__",
+            "__folder_full_jumbo__",
+            "stock:network",
+            "stock:onedrive",
+            "stock:drive",
+        ] {
+            self.requested_icons.insert(key.into());
+        }
         self.fs.request_icon_req(IconRequest::PreloadCore);
-
-        self.request_icon_key("__folder_sm__", IconRequest::Folder { key: "__folder_sm__".into(), size_px: 48, stuffed: false });
-        self.request_icon_key("__folder_jumbo__", IconRequest::Folder { key: "__folder_jumbo__".into(), size_px: 256, stuffed: false });
-        self.request_icon_key("__folder_full_sm__", IconRequest::Folder { key: "__folder_full_sm__".into(), size_px: 48, stuffed: true });
-        self.request_icon_key("__folder_full_jumbo__", IconRequest::Folder { key: "__folder_full_jumbo__".into(), size_px: 256, stuffed: true });
-        self.request_icon_key("stock:network", IconRequest::Stock { key: "stock:network".into(), kind: StockKind::Network });
-        self.request_icon_key("stock:onedrive", IconRequest::Stock { key: "stock:onedrive".into(), kind: StockKind::OneDrive });
-        self.request_icon_key("stock:drive", IconRequest::Stock { key: "stock:drive".into(), kind: StockKind::Drive });
-
-        for ext in ["txt", "ps1", "md", "zip"] {
-            let key = format!("ext_lg:{ext}");
-            self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext: ext.into(), size_px: 256 });
-        }
-        let win_root = std::env::var_os("SystemRoot")
-            .or_else(|| std::env::var_os("WINDIR"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let lnk_spec = format!(r"{}\System32\shell32.dll,-16769", win_root.to_string_lossy());
-        self.request_icon_key(
-            "ext_lg:lnk",
-            IconRequest::IconResource {
-                key: "ext_lg:lnk".into(),
-                spec: lnk_spec,
-            },
-        );
-        let explorer_exe = win_root.join("explorer.exe");
-        if explorer_exe.is_file() {
-            self.request_icon_key("app:explorer", IconRequest::PathIconOnly { key: "app:explorer".into(), path: explorer_exe, size_px: 64 });
-        }
-        let ps_exe = win_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        if ps_exe.is_file() {
-            self.request_icon_key("app:powershell", IconRequest::PathIconOnly { key: "app:powershell".into(), path: ps_exe, size_px: 64 });
-        }
 
         let items: Vec<(String, SidebarTarget)> = self
             .sidebar_groups
@@ -578,6 +556,19 @@ impl VelumApp {
             }
         }
 
+        let qa_dirs = [
+            ("qa:desktop", self.places.desktop.clone()),
+            ("qa:downloads", self.places.downloads.clone()),
+            ("qa:documents", self.places.documents.clone()),
+            ("qa:pictures", self.places.pictures.clone()),
+            ("qa:music", self.places.music.clone()),
+            ("qa:videos", self.places.videos.clone()),
+        ];
+        for (key, path) in qa_dirs {
+            if path.is_dir() {
+                self.request_icon_key(key, IconRequest::PathIconOnly { key: key.into(), path, size_px: 64 });
+            }
+        }
         if let Some(ref repos) = self.places.repos.clone() {
             if repos.is_dir() {
                 self.request_icon_key("qa:repos", IconRequest::PathIconOnly { key: "qa:repos".into(), path: repos.clone(), size_px: 64 });
@@ -591,6 +582,31 @@ impl VelumApp {
             .collect();
         for (key, path) in drive_paths {
             self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path, size_px: 64 });
+        }
+
+        for ext in ["txt", "ps1", "md", "zip"] {
+            let key = format!("ext_lg:{ext}");
+            self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext: ext.into(), size_px: 256 });
+        }
+        let win_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let lnk_spec = format!(r"{}\System32\shell32.dll,-16769", win_root.to_string_lossy());
+        self.request_icon_key(
+            "ext_lg:lnk",
+            IconRequest::IconResource {
+                key: "ext_lg:lnk".into(),
+                spec: lnk_spec,
+            },
+        );
+        let explorer_exe = win_root.join("explorer.exe");
+        if explorer_exe.is_file() {
+            self.request_icon_key("app:explorer", IconRequest::PathIconOnly { key: "app:explorer".into(), path: explorer_exe, size_px: 64 });
+        }
+        let ps_exe = win_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if ps_exe.is_file() {
+            self.request_icon_key("app:powershell", IconRequest::PathIconOnly { key: "app:powershell".into(), path: ps_exe, size_px: 64 });
         }
     }
 

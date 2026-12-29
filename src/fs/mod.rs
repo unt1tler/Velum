@@ -4369,50 +4369,67 @@ fn process_icon_request(req: IconRequest, evt_tx: &Sender<FsEvent>) {
             }
         }
         IconRequest::PreloadCore => {
-            for (key, payload) in preload_core_icons_sync() {
+            preload_core_icons_stream(|key, payload| {
                 let _ = evt_tx.send(FsEvent::IconReady { key, payload });
+                post_wake();
+            });
+        }
+    }
+}
+
+pub fn preload_core_icons_stream(mut emit: impl FnMut(String, IconPayload)) {
+    {
+        let _guard = SHELL_IMGLIST_LOCK.lock();
+        unsafe {
+            let xl = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok();
+            for (key, stuffed) in [("__folder_sm__", false), ("__folder_full_sm__", true)] {
+                if let Some(h) = query_folder_hicon_locked(48, stuffed, None, xl.as_ref()) {
+                    emit(key.to_string(), IconPayload::Icon(h.0 as isize));
+                }
             }
-            post_wake();
+            if let Some(h) = query_stock_hicon_locked(SIID_DRIVEFIXED, 48, None, xl.as_ref()) {
+                emit("stock:drive".to_string(), IconPayload::Icon(h.0 as isize));
+            }
+            for ext in ["", "txt", "png", "jpg", "pdf", "zip", "exe", "lnk", "mp4"] {
+                if let Some(h) = query_ext_hicon_locked(ext, 48, None, xl.as_ref()) {
+                    emit(format!("ext_sm:{ext}"), IconPayload::Icon(h.0 as isize));
+                }
+            }
+        }
+    }
+
+    if let Some(p) = extract_stock_payload(StockKind::Network) {
+        emit("stock:network".to_string(), p);
+    }
+    if let Some(p) = extract_stock_payload(StockKind::OneDrive) {
+        emit("stock:onedrive".to_string(), p);
+    }
+
+    {
+        let _guard = SHELL_IMGLIST_LOCK.lock();
+        unsafe {
+            let xl = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok();
+            for ext in [
+                "md", "json", "rar", "7z", "iso", "jpeg", "webp", "mp3", "wav", "msi", "ps1",
+                "rs", "toml",
+            ] {
+                if let Some(h) = query_ext_hicon_locked(ext, 48, None, xl.as_ref()) {
+                    emit(format!("ext_sm:{ext}"), IconPayload::Icon(h.0 as isize));
+                }
+            }
+            let jumbo = SHGetImageList::<IImageList>(SHIL_JUMBO as i32).ok();
+            for (key, stuffed) in [("__folder_jumbo__", false), ("__folder_full_jumbo__", true)] {
+                if let Some(h) = query_folder_hicon_locked(256, stuffed, jumbo.as_ref(), xl.as_ref()) {
+                    emit(key.to_string(), IconPayload::Icon(h.0 as isize));
+                }
+            }
         }
     }
 }
 
 pub fn preload_core_icons_sync() -> Vec<(String, IconPayload)> {
     let mut out = Vec::with_capacity(32);
-    {
-        let _guard = SHELL_IMGLIST_LOCK.lock();
-        unsafe {
-            let jumbo = SHGetImageList::<IImageList>(SHIL_JUMBO as i32).ok();
-            let xl = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok();
-            for (key, size_px, stuffed) in [
-                ("__folder_sm__", 48, false),
-                ("__folder_jumbo__", 256, false),
-                ("__folder_full_sm__", 48, true),
-                ("__folder_full_jumbo__", 256, true),
-            ] {
-                if let Some(h) = query_folder_hicon_locked(size_px, stuffed, jumbo.as_ref(), xl.as_ref()) {
-                    out.push((key.to_string(), IconPayload::Icon(h.0 as isize)));
-                }
-            }
-            if let Some(h) = query_stock_hicon_locked(SIID_DRIVEFIXED, 64, jumbo.as_ref(), xl.as_ref()) {
-                out.push(("stock:drive".to_string(), IconPayload::Icon(h.0 as isize)));
-            }
-            for ext in [
-                "", "txt", "md", "json", "zip", "rar", "7z", "iso", "pdf", "png", "jpg", "jpeg",
-                "webp", "mp4", "mp3", "wav", "exe", "lnk", "msi", "ps1", "rs", "toml",
-            ] {
-                if let Some(h) = query_ext_hicon_locked(ext, 48, jumbo.as_ref(), xl.as_ref()) {
-                    out.push((format!("ext_sm:{ext}"), IconPayload::Icon(h.0 as isize)));
-                }
-            }
-        }
-    }
-    if let Some(p) = extract_stock_payload(StockKind::Network) {
-        out.push(("stock:network".to_string(), p));
-    }
-    if let Some(p) = extract_stock_payload(StockKind::OneDrive) {
-        out.push(("stock:onedrive".to_string(), p));
-    }
+    preload_core_icons_stream(|k, p| out.push((k, p)));
     out
 }
 

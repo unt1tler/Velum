@@ -521,10 +521,10 @@ impl SpotlightApp {
                 while let Ok(job) = rx.recv() {
                     match job {
                         IconJob::SeedCore => {
-                            for (key, payload) in crate::fs::preload_core_icons_sync() {
+                            crate::fs::preload_core_icons_stream(|key, payload| {
                                 let _ = tx.send(BgEvent::IconReady { key, payload });
-                            }
-                            post_wake();
+                                post_wake();
+                            });
                         }
                         IconJob::App { key, app } => {
                             if let Some(payload) = extract_app_icon_payload(&app, 48) {
