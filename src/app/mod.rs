@@ -5734,13 +5734,20 @@ impl VelumApp {
                 if let Some(ActiveModal::Settings {
                     ref mut color_picker_open,
                     ref mut picker_hsv,
+                    ref mut picker_drag,
+                    ref mut custom_hex_input,
+                    ref mut hex_error,
                     ..
                 }) = self.active_modal
                 {
                     *color_picker_open = !*color_picker_open;
+                    *picker_drag = 0;
+                    *hex_error = None;
                     if *color_picker_open {
                         let (r, g, b) = self.settings.selection_accent.rgb();
                         *picker_hsv = theme::rgb_to_hsv(r, g, b);
+                    } else {
+                        custom_hex_input.blur();
                     }
                 }
             }
@@ -9364,6 +9371,17 @@ impl VelumApp {
                         if *recording_hotkey =>
                     {
                         *recording_hotkey = false;
+                        return;
+                    }
+                    Some(ActiveModal::Settings {
+                        ref mut color_picker_open,
+                        ref mut picker_drag,
+                        ref mut custom_hex_input,
+                        ..
+                    }) if *color_picker_open => {
+                        *color_picker_open = false;
+                        *picker_drag = 0;
+                        custom_hex_input.blur();
                         return;
                     }
                     _ => {}
