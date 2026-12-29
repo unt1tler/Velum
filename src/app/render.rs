@@ -6938,8 +6938,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             let focus_ring_col = pal.text_primary;
             let kbd_idx = *kbd_focus;
 
-            let mw = 880.0f32.min(win.w - 32.0);
-            let mh = 600.0f32.min(win.h - 32.0);
+            let mw = (win.w - 48.0).clamp(360.0, 960.0).min((win.w - 20.0).max(280.0));
+            let mh = (win.h - 48.0).clamp(280.0, 660.0).min((win.h - 20.0).max(220.0));
             let mr = Rect::new(
                 ((win.w - mw) * 0.5).round(),
                 ((win.h - mh) * 0.5).round(),
@@ -6972,10 +6972,12 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             gfx.fill_rounded_rect(mr, 12.0, card_bg);
             push_hit(app, mr, HitAction::Noop, CursorKind::Arrow, None);
 
-            let side_w = if mw < 620.0 {
-                (mw * 0.30).clamp(140.0, 176.0)
+            let side_w = if mw < 560.0 {
+                (mw * 0.28).clamp(124.0, 154.0)
+            } else if mw < 720.0 {
+                (mw * 0.25).clamp(158.0, 184.0)
             } else {
-                (mw * 0.24).clamp(186.0, 214.0)
+                (mw * 0.22).clamp(184.0, 214.0)
             };
             let side_r = Rect::new(mr.x, mr.y, side_w, mh);
             gfx.push_clip(side_r);
@@ -7107,29 +7109,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
 
             let content_x = mr.x + side_w;
             let content_w = mw - side_w;
-            let hdr_r = Rect::new(content_x, mr.y, content_w, 56.0);
-            let hdr_title = if searching { "Search Results" } else { category.label() };
-            let hdr_sub = if searching {
-                "Matching settings across all categories"
-            } else {
-                category.subtitle()
-            };
-            gfx.draw_text(
-                hdr_title,
-                Rect::new(hdr_r.x + 24.0, hdr_r.y + 11.0, hdr_r.w - 64.0, 20.0),
-                FontKey::Ui14Semi,
-                pal.text_primary,
-                TextAlign::Left,
-            );
-            gfx.draw_text(
-                hdr_sub,
-                Rect::new(hdr_r.x + 24.0, hdr_r.y + 32.0, hdr_r.w - 64.0, 16.0),
-                FontKey::Ui115,
-                pal.text_muted,
-                TextAlign::Left,
-            );
-
-            let close_r = Rect::new(mr.x + mr.w - 38.0, mr.y + 16.0, 24.0, 24.0);
+            let close_r = Rect::new(mr.x + mr.w - 36.0, mr.y + 12.0, 24.0, 24.0);
             let cl_hov = modal_hovered(app, close_r);
             let cl_press = modal_pressed(app, close_r);
             if let Some(bg) = interactive_bg(cl_hov, cl_press, false, false, pal) {
@@ -7144,13 +7124,13 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             );
             push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, Some("Close"));
             reg_chrome_kbd(app, close_r, 6.0, HitAction::ModalClose, false);
-            gfx.draw_line(content_x + 1.0, mr.y + 56.0, mr.x + mr.w - 1.0, mr.y + 56.0, pal.border_subtle, 1.0);
 
-            let body_r = Rect::new(content_x + 1.0, mr.y + 57.0, content_w - 2.0, (mh - 58.0).max(80.0));
+            let body_r = Rect::new(content_x + 1.0, mr.y + 38.0, content_w - 2.0, (mh - 48.0).max(80.0));
             let sy_off = *scroll_y;
-            let px = body_r.x + if body_r.w < 400.0 { 14.0 } else { 24.0 };
-            let pw = (body_r.w - if body_r.w < 400.0 { 28.0 } else { 48.0 }).max(220.0);
-            let content_top_y = body_r.y + 16.0 - sy_off;
+            let h_pad = if body_r.w < 380.0 { 14.0 } else if body_r.w < 540.0 { 18.0 } else { 24.0 };
+            let px = body_r.x + h_pad;
+            let pw = (body_r.w - h_pad * 2.0).max(200.0);
+            let content_top_y = body_r.y + 4.0 - sy_off;
             let mut cy = content_top_y;
 
             let matches_q = |title: &str, desc: &str, kw: &str| -> bool {
@@ -7223,7 +7203,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     let ry = *y + i as f32 * row_h;
                     let rr = Rect::new(px, ry, pw, row_h);
                     if i > 0 {
-                        gfx.draw_line(px + 14.0, ry, px + pw - 14.0, ry, pal.border_subtle, 1.0);
+                        gfx.draw_line(px + 1.0, ry, px + pw - 1.0, ry, pal.border_subtle, 1.0);
                     }
                     let clickable_row = matches!(ctrl, RowControl::Switch(..) | RowControl::Cycle(..));
                     let hov = modal_hovered(app, rr);
@@ -7330,32 +7310,30 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                             );
                         }
                         RowControl::Segmented(opts) => {
-                            let seg_total = (opts.len() as f32 * 80.0).min((pw * 0.52).max(148.0));
-                            let seg_bg = Rect::new(px + pw - 14.0 - seg_total, ry + (row_h - 28.0) * 0.5, seg_total, 28.0);
-                            gfx.fill_rounded_rect(seg_bg, 6.0, inp_bg);
-                            gfx.stroke_rounded_rect(seg_bg, 6.0, pal.border_subtle, 1.0);
-                            let sw = seg_total / opts.len() as f32;
-                            let active_pos = opts.iter().position(|(_, a, _)| *a).unwrap_or(0);
+                            let gap = 4.0_f32;
+                            let seg_total = (opts.len() as f32 * 78.0).min((pw * 0.54).max(148.0));
+                            let seg_bg = Rect::new(px + pw - 14.0 - seg_total, ry + (row_h - 26.0) * 0.5, seg_total, 26.0);
                             let n_opts = opts.len().max(1);
+                            let sw = (seg_total - gap * (n_opts - 1) as f32) / n_opts as f32;
+                            let active_pos = opts.iter().position(|(_, a, _)| *a).unwrap_or(0);
                             let next_act = opts[(active_pos + 1) % n_opts].2.clone();
                             let prev_act = opts[(active_pos + n_opts - 1) % n_opts].2.clone();
                             for (si, (olbl, active, act)) in opts.into_iter().enumerate() {
-                                let sr = Rect::new(seg_bg.x + si as f32 * sw + 2.0, seg_bg.y + 2.0, sw - 4.0, 24.0);
+                                let sr = Rect::new(seg_bg.x + si as f32 * (sw + gap), seg_bg.y, sw, 26.0);
                                 let s_hov = modal_hovered(app, sr);
                                 let s_press = modal_pressed(app, sr);
                                 if active {
-                                    gfx.fill_rounded_rect(sr, 4.0, pal.bg_selected);
-                                    gfx.stroke_rounded_rect(sr, 4.0, pal.border_selected, 1.0);
+                                    gfx.fill_rounded_rect(sr, 6.0, pal.bg_selected);
                                 } else if s_press {
-                                    gfx.fill_rounded_rect(sr, 4.0, pal.bg_pressed);
+                                    gfx.fill_rounded_rect(sr, 6.0, pal.bg_pressed);
                                 } else if s_hov {
-                                    gfx.fill_rounded_rect(sr, 4.0, pal.bg_hover);
+                                    gfx.fill_rounded_rect(sr, 6.0, pal.bg_hover);
                                 }
                                 gfx.draw_text(
                                     olbl,
                                     sr,
                                     FontKey::Ui115,
-                                    if active || s_press { pal.text_primary } else { pal.text_muted },
+                                    if active || s_hov || s_press { pal.text_primary } else { pal.text_muted },
                                     TextAlign::Center,
                                 );
                                 push_clipped(app, sr, act, CursorKind::Pointer, None);
@@ -7397,24 +7375,26 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if matches_q("Selection highlight", "Accent color for selected items, active tabs, and focus borders", "accent hex color highlight") {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Selection Highlight", &mut cy);
-                    let card_h = if hex_error.is_some() { 114.0 } else { 98.0 };
+                    let stack_hex = pw < 420.0;
+                    let base_card_h = if stack_hex { 132.0 } else { 96.0 };
+                    let card_h = if hex_error.is_some() { base_card_h + 18.0 } else { base_card_h };
                     let card_r = Rect::new(px, cy, pw, card_h);
                     gfx.fill_rounded_rect(card_r, 8.0, row_card_bg);
                     gfx.stroke_rounded_rect(card_r, 8.0, pal.border_subtle, 1.0);
+                    let prev_w = 116.0_f32.min((pw * 0.34).max(88.0));
                     gfx.draw_text(
                         "Accent color & custom hex",
-                        Rect::new(px + 16.0, cy + 10.0, (pw - 160.0).max(100.0), 18.0),
+                        Rect::new(px + 14.0, cy + 10.0, (pw - 32.0 - prev_w).max(90.0), 18.0),
                         FontKey::Ui125,
                         pal.text_primary,
                         TextAlign::Left,
                     );
-                    let prev_r = Rect::new(px + pw - 16.0 - 124.0, cy + 10.0, 124.0, 24.0);
+                    let prev_r = Rect::new(px + pw - 14.0 - prev_w, cy + 9.0, prev_w, 24.0);
                     gfx.fill_rounded_rect(prev_r, 6.0, pal.bg_selected);
-                    gfx.stroke_rounded_rect(prev_r, 6.0, pal.border_selected, 1.0);
                     gfx.draw_text("Selected preview", prev_r, FontKey::Ui11, pal.text_primary, TextAlign::Center);
 
-                    let mut sx = px + 16.0;
-                    let sw_y = cy + 48.0;
+                    let mut sx = px + 14.0;
+                    let sw_y = cy + 46.0;
                     let presets = SelectionAccent::PRESETS;
                     let active_sw = presets
                         .iter()
@@ -7422,7 +7402,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         .unwrap_or(0);
                     let next_sw = presets[(active_sw + 1) % presets.len()].1;
                     let prev_sw = presets[(active_sw + presets.len() - 1) % presets.len()].1;
-                    let sw_strip_w = presets.len() as f32 * 34.0 - 10.0;
+                    let sw_step = if pw < 300.0 { 29.0 } else { 33.0 };
+                    let sw_strip_w = presets.len() as f32 * sw_step - (sw_step - 24.0);
                     for (label, accent) in presets {
                         let sw_r = Rect::new(sx, sw_y, 24.0, 24.0);
                         let active = app.settings.selection_accent == accent;
@@ -7438,11 +7419,11 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                             gfx.stroke_rounded_rect(sw_r, 12.0, pal.border_subtle, 1.0);
                         }
                         push_clipped(app, sw_r, HitAction::SettingsSelectAccent(accent), CursorKind::Pointer, Some(label));
-                        sx += 34.0;
+                        sx += sw_step;
                     }
                     reg_body_kbd(
                         app,
-                        Rect::new(px + 13.0, sw_y - 3.0, sw_strip_w + 6.0, 30.0),
+                        Rect::new(px + 11.0, sw_y - 3.0, sw_strip_w + 6.0, 30.0),
                         15.0,
                         HitAction::SettingsSelectAccent(next_sw),
                         Some(HitAction::SettingsSelectAccent(prev_sw)),
@@ -7450,7 +7431,9 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         false,
                     );
 
-                    let hex_box = Rect::new(px + pw - 16.0 - 156.0, cy + 46.0, 92.0, 28.0);
+                    let hex_row_y = if stack_hex { cy + 84.0 } else { cy + 44.0 };
+                    let hex_x = if stack_hex { px + 14.0 } else { px + pw - 14.0 - 156.0 };
+                    let hex_box = Rect::new(hex_x, hex_row_y, 92.0, 28.0);
                     let hex_focused = !*focus_search && custom_hex_input.focused;
                     let hex_hov = modal_hovered(app, hex_box);
                     gfx.fill_rounded_rect(hex_box, 6.0, if hex_focused { pal.bg_input_focus } else { inp_bg });
@@ -7470,7 +7453,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     push_clipped(app, hex_box, HitAction::SettingsFocusHex, CursorKind::Text, None);
                     reg_body_kbd(app, hex_box, 6.0, HitAction::SettingsFocusHex, None, None, true);
 
-                    let apply_r = Rect::new(px + pw - 16.0 - 58.0, cy + 46.0, 58.0, 28.0);
+                    let apply_r = Rect::new(hex_x + 98.0, hex_row_y, 58.0, 28.0);
                     draw_ui_button(app, gfx, apply_r, "Apply", UiBtnVariant::Secondary, true, pal);
                     gfx.stroke_rounded_rect(apply_r, 6.0, pal.border_subtle, 1.0);
                     push_clipped(app, apply_r, HitAction::SettingsApplyCustomHex, CursorKind::Pointer, None);
@@ -7479,7 +7462,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     if let Some(err_msg) = hex_error.as_deref() {
                         gfx.draw_text(
                             err_msg,
-                            Rect::new(px + pw - 16.0 - 156.0, cy + 80.0, 156.0, 16.0),
+                            Rect::new(hex_x, hex_row_y + 32.0, 156.0, 16.0),
                             FontKey::Ui11,
                             theme::ACCENT_RED,
                             TextAlign::Left,
@@ -7674,7 +7657,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 );
             }
 
-            let content_h = (cy + sy_off - (body_r.y + 16.0) + 12.0).max(0.0);
+            let content_h = (cy - content_top_y + 8.0).max(0.0);
             let sc_max = (content_h - body_r.h).max(0.0);
             *max_scroll = sc_max;
             *scroll_y = (*scroll_y).clamp(0.0, sc_max);

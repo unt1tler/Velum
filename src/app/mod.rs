@@ -8884,6 +8884,7 @@ impl WindowHandler for VelumApp {
                             *target_scroll_y = (*target_scroll_y - delta_y * 92.0 * wheel_mul)
                                 .clamp(0.0, (*max_scroll).max(0.0));
                             self.scroll_active_at = Some(Instant::now());
+                            win.request_paint();
                         }
                         ActiveModal::CommandPalette {
                             input,
