@@ -758,12 +758,34 @@ impl VelumApp {
     }
 
     pub(crate) fn open_settings_modal(&mut self) {
+        self.active_menu = None;
+        if let Some(ActiveModal::Settings {
+            ref mut closing,
+            ref mut focus_search,
+            ref mut search_input,
+            ref mut custom_hex_input,
+            ref mut hex_error,
+            ref mut kbd_focus,
+            ref mut recording_hotkey,
+            ..
+        }) = self.active_modal
+        {
+            *closing = false;
+            *focus_search = true;
+            *hex_error = None;
+            *kbd_focus = Some(0);
+            *recording_hotkey = false;
+            custom_hex_input.blur();
+            search_input.focus(false);
+            self.focus = FocusField::Modal;
+            self.last_anim = Instant::now();
+            return;
+        }
         let hex = self.settings.selection_accent.to_hex();
         let mut search_input = TextInput::new("Search Settings");
         search_input.focus(false);
         let mut custom_hex_input = TextInput::new("#FFFFFF");
         custom_hex_input.set_text(hex, false);
-        self.active_menu = None;
         self.settings_kbd_hits.clear();
         self.active_modal = Some(ActiveModal::Settings {
             category: SettingsCategory::Appearance,
@@ -776,8 +798,47 @@ impl VelumApp {
             target_scroll_y: 0.0,
             max_scroll: 0.0,
             recording_hotkey: false,
+            open_progress: 0.0,
+            closing: false,
+            nav_anim_y: None,
+            nav_target_y: 0.0,
+            seg_anim_x: [None; 4],
+            seg_target_x: [0.0; 4],
         });
         self.focus = FocusField::Modal;
+        self.last_anim = Instant::now();
+    }
+
+    fn close_active_modal(&mut self, win: &Window) {
+        if matches!(self.active_modal, Some(ActiveModal::InitialSetup { .. })) {
+            self.settings.setup_prompted = true;
+            self.settings.save();
+        }
+        if let Some(ActiveModal::Settings {
+            ref mut closing,
+            ref mut recording_hotkey,
+            ref mut kbd_focus,
+            ref mut search_input,
+            ref mut custom_hex_input,
+            ref mut focus_search,
+            ..
+        }) = self.active_modal
+        {
+            *recording_hotkey = false;
+            *kbd_focus = None;
+            *focus_search = false;
+            search_input.blur();
+            custom_hex_input.blur();
+            if !*closing {
+                *closing = true;
+                self.focus = FocusField::Pane(self.active_pane_idx);
+                self.last_anim = Instant::now();
+                win.request_paint();
+            }
+            return;
+        }
+        self.active_modal = None;
+        self.focus = FocusField::Pane(self.active_pane_idx);
     }
 
     pub(crate) fn toggle_dual_pane(&mut self, win: &Window) {
@@ -5476,6 +5537,7 @@ impl VelumApp {
                     ref mut scroll_y,
                     ref mut target_scroll_y,
                     ref mut recording_hotkey,
+                    ref mut seg_anim_x,
                     ..
                 }) = self.active_modal
                 {
@@ -5483,6 +5545,7 @@ impl VelumApp {
                     search_input.set_text("", false);
                     *focus_search = false;
                     *hex_error = None;
+                    *seg_anim_x = [None; 4];
                     search_input.blur();
                     custom_hex_input.blur();
                     *scroll_y = 0.0;
@@ -5592,6 +5655,7 @@ impl VelumApp {
                     ref mut hex_error,
                     ref mut kbd_focus,
                     ref mut recording_hotkey,
+                    ref mut seg_anim_x,
                     ..
                 }) = self.active_modal
                 {
@@ -5600,6 +5664,7 @@ impl VelumApp {
                     *hex_error = None;
                     *kbd_focus = None;
                     *recording_hotkey = false;
+                    *seg_anim_x = [None; 4];
                 }
                 self.refresh_active_pane();
                 self.show_toast("Settings reset to defaults");
@@ -5630,6 +5695,15 @@ impl VelumApp {
                 self.apply_filter_and_sort(self.active_pane_idx);
             }
             HitAction::SettingsToggleTheme => {
+                if let Some(ActiveModal::Settings {
+                    ref mut nav_anim_y,
+                    ref mut seg_anim_x,
+                    ..
+                }) = self.active_modal
+                {
+                    *nav_anim_y = None;
+                    *seg_anim_x = [None; 4];
+                }
                 self.toggle_mica_theme(win);
             }
             HitAction::SettingsToggleHidden => {
@@ -6258,12 +6332,7 @@ impl VelumApp {
                 }
             }
             HitAction::ModalClose => {
-                if matches!(self.active_modal, Some(ActiveModal::InitialSetup { .. })) {
-                    self.settings.setup_prompted = true;
-                    self.settings.save();
-                }
-                self.active_modal = None;
-                self.focus = FocusField::Pane(self.active_pane_idx);
+                self.close_active_modal(win);
             }
             HitAction::MenuDismiss => {
                 self.active_menu = None;
@@ -7418,9 +7487,55 @@ impl VelumApp {
             self.preview.pdf_scroll_y = self.preview.pdf_target_scroll_y;
         }
 
+        let mut close_settings_done = false;
+        let k_indicator = 1.0 - (-26.0 * dt).exp();
+        let reduce_motion = !platform::animations_enabled();
         match self.active_modal {
-            Some(ActiveModal::Settings { ref mut scroll_y, target_scroll_y, .. })
-            | Some(ActiveModal::ExtractTo { ref mut scroll_y, target_scroll_y, .. }) => {
+            Some(ActiveModal::Settings {
+                ref mut scroll_y,
+                target_scroll_y,
+                ref mut open_progress,
+                closing,
+                ref mut nav_anim_y,
+                nav_target_y,
+                ref mut seg_anim_x,
+                seg_target_x,
+                ..
+            }) => {
+                if (*scroll_y - target_scroll_y).abs() > 0.25 {
+                    *scroll_y += (target_scroll_y - *scroll_y) * k_scroll;
+                    self.scroll_active_at = Some(now);
+                } else {
+                    *scroll_y = target_scroll_y;
+                }
+                if closing {
+                    *open_progress = (*open_progress - dt / 0.15).max(0.0);
+                    if *open_progress <= 0.001 {
+                        close_settings_done = true;
+                    }
+                } else if *open_progress < 1.0 {
+                    let dur = if reduce_motion { 0.15 } else { 0.36 };
+                    *open_progress = (*open_progress + dt / dur).min(1.0);
+                }
+                if let Some(ny) = nav_anim_y {
+                    if reduce_motion || (*ny - nav_target_y).abs() <= 0.25 {
+                        *ny = nav_target_y;
+                    } else {
+                        *ny += (nav_target_y - *ny) * k_indicator;
+                    }
+                }
+                for slot in 0..4 {
+                    if let Some(sx) = seg_anim_x[slot] {
+                        let tx = seg_target_x[slot];
+                        if reduce_motion || (sx - tx).abs() <= 0.25 {
+                            seg_anim_x[slot] = Some(tx);
+                        } else {
+                            seg_anim_x[slot] = Some(sx + (tx - sx) * k_indicator);
+                        }
+                    }
+                }
+            }
+            Some(ActiveModal::ExtractTo { ref mut scroll_y, target_scroll_y, .. }) => {
                 if (*scroll_y - target_scroll_y).abs() > 0.25 {
                     *scroll_y += (target_scroll_y - *scroll_y) * k_scroll;
                     self.scroll_active_at = Some(now);
@@ -7429,6 +7544,9 @@ impl VelumApp {
                 }
             }
             _ => {}
+        }
+        if close_settings_done {
+            self.active_modal = None;
         }
 
         for p in &mut self.panes {
@@ -8009,12 +8127,29 @@ impl WindowHandler for VelumApp {
             || (self.sidebar_scroll_y - self.sidebar_target_scroll_y).abs() > 0.25;
         let pv = (self.preview.diff_scroll_y - self.preview.diff_target_scroll_y).abs() > 0.25
             || (self.preview.pdf_scroll_y - self.preview.pdf_target_scroll_y).abs() > 0.25;
-        let st = matches!(
-            self.active_modal,
-            Some(ActiveModal::Settings { scroll_y, target_scroll_y, .. })
-            | Some(ActiveModal::ExtractTo { scroll_y, target_scroll_y, .. })
-                if (scroll_y - target_scroll_y).abs() > 0.25
-        );
+        let st = match self.active_modal {
+            Some(ActiveModal::Settings {
+                scroll_y,
+                target_scroll_y,
+                open_progress,
+                closing,
+                nav_anim_y,
+                nav_target_y,
+                seg_anim_x,
+                seg_target_x,
+                ..
+            }) => {
+                (scroll_y - target_scroll_y).abs() > 0.25
+                    || closing
+                    || open_progress < 0.999
+                    || nav_anim_y.is_some_and(|ny| (ny - nav_target_y).abs() > 0.25)
+                    || (0..4).any(|i| seg_anim_x[i].is_some_and(|sx| (sx - seg_target_x[i]).abs() > 0.25))
+            }
+            Some(ActiveModal::ExtractTo { scroll_y, target_scroll_y, .. }) => {
+                (scroll_y - target_scroll_y).abs() > 0.25
+            }
+            _ => false,
+        };
         let sc = self.panes.iter().any(|p| {
             (p.scroll_y - p.target_scroll_y).abs() > 0.25
                 || (p.miller_scroll_x - p.miller_target_scroll_x).abs() > 0.25
@@ -9150,12 +9285,7 @@ impl VelumApp {
                         return;
                     }
                 }
-                if matches!(self.active_modal, Some(ActiveModal::InitialSetup { .. })) {
-                    self.settings.setup_prompted = true;
-                    self.settings.save();
-                }
-                self.active_modal = None;
-                self.focus = FocusField::Pane(self.active_pane_idx);
+                self.close_active_modal(win);
                 return;
             }
             match self.active_modal {

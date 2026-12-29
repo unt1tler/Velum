@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_1_0, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_1_0, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
     ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry,
@@ -934,6 +935,55 @@ impl Renderer {
     pub fn pop_clip(&self) {
         unsafe {
             self.d2d_ctx.PopAxisAlignedClip();
+        }
+    }
+
+    pub fn push_opacity_scale(&self, cx: f32, cy: f32, scale: f32, opacity: f32) -> (bool, bool) {
+        let has_scale = (scale - 1.0).abs() > 0.0001;
+        let has_layer = opacity < 0.9999;
+        if !has_scale && !has_layer {
+            return (false, false);
+        }
+        unsafe {
+            if has_scale {
+                let mut mat = windows::Foundation::Numerics::Matrix3x2::identity();
+                mat.M11 = scale;
+                mat.M22 = scale;
+                mat.M31 = cx * (1.0 - scale);
+                mat.M32 = cy * (1.0 - scale);
+                self.d2d_ctx.SetTransform(&mat);
+            }
+            if has_layer {
+                let params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: D2D_RECT_F {
+                        left: f32::NEG_INFINITY,
+                        top: f32::NEG_INFINITY,
+                        right: f32::INFINITY,
+                        bottom: f32::INFINITY,
+                    },
+                    geometricMask: std::mem::ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+                    opacity: opacity.clamp(0.0, 1.0),
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                self.d2d_ctx.PushLayer(&params, None);
+            }
+        }
+        (has_scale, has_layer)
+    }
+
+    pub fn pop_opacity_scale(&self, state: (bool, bool)) {
+        let (has_scale, has_layer) = state;
+        unsafe {
+            if has_layer {
+                self.d2d_ctx.PopLayer();
+            }
+            if has_scale {
+                self.d2d_ctx
+                    .SetTransform(&windows::Foundation::Numerics::Matrix3x2::identity());
+            }
         }
     }
 

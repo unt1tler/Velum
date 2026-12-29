@@ -57,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, IsWindowVisible, IsZoomed, LR_SHARED, LoadCursorW, LoadImageW, MF_SEPARATOR,
     MF_STRING, NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
     KillTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
     SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
@@ -497,6 +497,25 @@ pub fn is_windows_light_theme() -> bool {
 }
 
 static WHEEL_LINES_DIRTY: AtomicBool = AtomicBool::new(true);
+static ANIM_ENABLED_DIRTY: AtomicBool = AtomicBool::new(true);
+
+pub fn animations_enabled() -> bool {
+    static CACHED: OnceLock<AtomicBool> = OnceLock::new();
+    let cell = CACHED.get_or_init(|| AtomicBool::new(true));
+    if ANIM_ENABLED_DIRTY.swap(false, Ordering::Relaxed) {
+        let mut val: u32 = 1;
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some(&mut val as *mut u32 as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+        cell.store(val != 0, Ordering::Relaxed);
+    }
+    cell.load(Ordering::Relaxed)
+}
 
 pub fn wheel_scroll_lines() -> f32 {
     static CACHED: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
@@ -1208,6 +1227,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             }
             WM_SETTINGCHANGE => {
                 WHEEL_LINES_DIRTY.store(true, Ordering::Relaxed);
+                ANIM_ENABLED_DIRTY.store(true, Ordering::Relaxed);
                 let is_light = is_windows_light_theme();
                 win.set_mica_dark_mode(!is_light);
                 state.handler.on_event(&win, PlatformEvent::SystemThemeChanged { is_light });

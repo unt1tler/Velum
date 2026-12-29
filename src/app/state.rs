@@ -626,6 +626,12 @@ pub enum ActiveModal {
         target_scroll_y: f32,
         max_scroll: f32,
         recording_hotkey: bool,
+        open_progress: f32,
+        closing: bool,
+        nav_anim_y: Option<f32>,
+        nav_target_y: f32,
+        seg_anim_x: [Option<f32>; 4],
+        seg_target_x: [f32; 4],
     },
     Confirm {
         title: String,

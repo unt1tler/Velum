@@ -6334,7 +6334,14 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
         return;
     };
 
-    gfx.fill_rect(win, pal.bg_modal_backdrop);
+    let backdrop_mul = match &modal {
+        ActiveModal::Settings { open_progress, closing, .. } => {
+            let p = open_progress.clamp(0.0, 1.0);
+            if *closing { p } else { 1.0 - (1.0 - p).powi(3) }
+        }
+        _ => 1.0,
+    };
+    gfx.fill_rect(win, pal.bg_modal_backdrop.with_alpha(pal.bg_modal_backdrop.a * backdrop_mul));
     push_hit(app, win, HitAction::ModalClose, CursorKind::Arrow, None);
 
     match &mut modal {
@@ -6930,11 +6937,18 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             target_scroll_y,
             max_scroll,
             recording_hotkey,
+            open_progress,
+            closing,
+            nav_anim_y,
+            nav_target_y,
+            seg_anim_x,
+            seg_target_x,
         } => {
             use crate::app::state::{SettingsCategory, SettingsKbdTarget};
             use crate::theme::{IconSizePreset, IconStyle, RowDensity, SelectionAccent};
 
             app.settings_kbd_hits.clear();
+            let hits_base = app.hits.len();
             let focus_ring_col = pal.text_primary;
             let kbd_idx = *kbd_focus;
 
@@ -6946,6 +6960,17 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 mw,
                 mh,
             );
+
+            let p = (*open_progress).clamp(0.0, 1.0);
+            let eased = if *closing { p } else { 1.0 - (1.0 - p).powi(3) };
+            let anim_scale = if !crate::platform::animations_enabled() {
+                1.0
+            } else if *closing {
+                0.99 + 0.01 * eased
+            } else {
+                0.98 + 0.02 * eased
+            };
+            let anim_guard = gfx.push_opacity_scale(mr.x + mr.w * 0.5, mr.y + mr.h * 0.5, anim_scale, eased);
 
             let card_bg = pal.bg_main;
             let card_border = pal.border_menu;
@@ -7056,6 +7081,23 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             let mut ny = mr.y + 56.0;
             let query = search_input.text.trim().to_ascii_lowercase();
             let searching = !query.is_empty();
+            let mut active_cat_y = None;
+            let mut scan_y = ny;
+            for (_, items) in nav_groups {
+                scan_y += 20.0;
+                for &cat in *items {
+                    if !searching && *category == cat {
+                        active_cat_y = Some(scan_y);
+                    }
+                    scan_y += 31.0;
+                }
+                scan_y += 10.0;
+            }
+            if let Some(ty) = active_cat_y {
+                *nav_target_y = ty;
+                let ind_y = *nav_anim_y.get_or_insert(ty);
+                gfx.fill_rounded_rect(Rect::new(mr.x + 10.0, ind_y, side_w - 20.0, 29.0), 6.0, pal.bg_nav_active);
+            }
             for (grp_lbl, items) in nav_groups {
                 gfx.draw_text(
                     grp_lbl,
@@ -7070,12 +7112,12 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     let active = !searching && *category == cat;
                     let hov = modal_hovered(app, row_r);
                     let press = modal_pressed(app, row_r);
-                    if active {
-                        gfx.fill_rounded_rect(row_r, 6.0, pal.bg_nav_active);
-                    } else if press {
-                        gfx.fill_rounded_rect(row_r, 6.0, pal.bg_pressed);
-                    } else if hov {
-                        gfx.fill_rounded_rect(row_r, 6.0, pal.bg_hover);
+                    if !active {
+                        if press {
+                            gfx.fill_rounded_rect(row_r, 6.0, pal.bg_pressed);
+                        } else if hov {
+                            gfx.fill_rounded_rect(row_r, 6.0, pal.bg_hover);
+                        }
                     }
                     gfx.draw_text(
                         cat.label(),
@@ -7188,10 +7230,14 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 Hotkey,
                 Shortcut(&'a str),
                 TextValue(&'a str),
-                Segmented(Vec<(&'a str, bool, HitAction)>),
+                Segmented(usize, Vec<(&'a str, bool, HitAction)>),
             }
 
-            let draw_card_rows = |app: &mut VelumApp, y: &mut f32, rows: Vec<(&str, &str, RowControl<'_>)>| {
+            let draw_card_rows = |app: &mut VelumApp,
+                                  y: &mut f32,
+                                  seg_anim_x: &mut [Option<f32>; 4],
+                                  seg_target_x: &mut [f32; 4],
+                                  rows: Vec<(&str, &str, RowControl<'_>)>| {
                 if rows.is_empty() {
                     return;
                 }
@@ -7213,7 +7259,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         gfx.fill_rounded_rect(rr.inset(2.0, 2.0), 6.0, bg);
                     }
                     let ctrl_reserve = match &ctrl {
-                        RowControl::Segmented(opts) => (opts.len() as f32 * 80.0).min((pw * 0.52).max(148.0)),
+                        RowControl::Segmented(_, opts) => (opts.len() as f32 * 80.0).min((pw * 0.52).max(148.0)),
                         RowControl::Cycle(..) => 172.0_f32.min(pw * 0.44),
                         RowControl::Hotkey => 140.0,
                         RowControl::Shortcut(_) | RowControl::TextValue(_) => 150.0_f32.min(pw * 0.42),
@@ -7309,7 +7355,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                                 TextAlign::Right,
                             );
                         }
-                        RowControl::Segmented(opts) => {
+                        RowControl::Segmented(slot, opts) => {
                             let gap = 4.0_f32;
                             let seg_total = (opts.len() as f32 * 78.0).min((pw * 0.54).max(148.0));
                             let seg_bg = Rect::new(px + pw - 14.0 - seg_total, ry + (row_h - 26.0) * 0.5, seg_total, 26.0);
@@ -7318,17 +7364,30 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                             let active_pos = opts.iter().position(|(_, a, _)| *a).unwrap_or(0);
                             let next_act = opts[(active_pos + 1) % n_opts].2.clone();
                             let prev_act = opts[(active_pos + n_opts - 1) % n_opts].2.clone();
+                            let tx = seg_bg.x + active_pos as f32 * (sw + gap);
+                            let pill_x = if slot < 4 {
+                                seg_target_x[slot] = tx;
+                                *seg_anim_x[slot].get_or_insert(tx)
+                            } else {
+                                tx
+                            };
+                            for (si, &(_, active, _)) in opts.iter().enumerate() {
+                                let sr = Rect::new(seg_bg.x + si as f32 * (sw + gap), seg_bg.y, sw, 26.0);
+                                let s_hov = modal_hovered(app, sr);
+                                let s_press = modal_pressed(app, sr);
+                                if !active {
+                                    if s_press {
+                                        gfx.fill_rounded_rect(sr, 6.0, pal.bg_pressed);
+                                    } else if s_hov {
+                                        gfx.fill_rounded_rect(sr, 6.0, pal.bg_hover);
+                                    }
+                                }
+                            }
+                            gfx.fill_rounded_rect(Rect::new(pill_x, seg_bg.y, sw, 26.0), 6.0, pal.bg_selected);
                             for (si, (olbl, active, act)) in opts.into_iter().enumerate() {
                                 let sr = Rect::new(seg_bg.x + si as f32 * (sw + gap), seg_bg.y, sw, 26.0);
                                 let s_hov = modal_hovered(app, sr);
                                 let s_press = modal_pressed(app, sr);
-                                if active {
-                                    gfx.fill_rounded_rect(sr, 6.0, pal.bg_selected);
-                                } else if s_press {
-                                    gfx.fill_rounded_rect(sr, 6.0, pal.bg_pressed);
-                                } else if s_hov {
-                                    gfx.fill_rounded_rect(sr, 6.0, pal.bg_hover);
-                                }
                                 gfx.draw_text(
                                     olbl,
                                     sr,
@@ -7361,13 +7420,18 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     draw_card_rows(
                         app,
                         &mut cy,
+                        seg_anim_x,
+                        seg_target_x,
                         vec![(
                             "Window theme",
                             "Switch between dark and light Windows Mica surfaces",
-                            RowControl::Segmented(vec![
-                                ("Dark Mica", pal.is_dark, HitAction::SettingsToggleTheme),
-                                ("Light Mica", !pal.is_dark, HitAction::SettingsToggleTheme),
-                            ]),
+                            RowControl::Segmented(
+                                0,
+                                vec![
+                                    ("Dark Mica", pal.is_dark, HitAction::SettingsToggleTheme),
+                                    ("Light Mica", !pal.is_dark, HitAction::SettingsToggleTheme),
+                                ],
+                            ),
                         )],
                     );
                 }
@@ -7476,38 +7540,47 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     icon_rows.push((
                         "Icon style",
                         "Use rich Windows shell icons or minimal vector glyphs",
-                        RowControl::Segmented(vec![
-                            ("Windows 11", app.settings.icon_style == IconStyle::Windows, HitAction::SettingsSetIconStyle(IconStyle::Windows)),
-                            ("Minimal", app.settings.icon_style == IconStyle::Minimal, HitAction::SettingsSetIconStyle(IconStyle::Minimal)),
-                        ]),
+                        RowControl::Segmented(
+                            1,
+                            vec![
+                                ("Windows 11", app.settings.icon_style == IconStyle::Windows, HitAction::SettingsSetIconStyle(IconStyle::Windows)),
+                                ("Minimal", app.settings.icon_style == IconStyle::Minimal, HitAction::SettingsSetIconStyle(IconStyle::Minimal)),
+                            ],
+                        ),
                     ));
                 }
                 if matches_q("Icon size", "Adjust file and folder icon scale in list and grid views", "icon size compact large") {
                     icon_rows.push((
                         "Icon size",
                         "Scale file and folder icon dimensions across views",
-                        RowControl::Segmented(vec![
-                            ("Compact", app.settings.icon_size == IconSizePreset::Compact, HitAction::SettingsSetIconSize(IconSizePreset::Compact)),
-                            ("Default", app.settings.icon_size == IconSizePreset::Default, HitAction::SettingsSetIconSize(IconSizePreset::Default)),
-                            ("Large", app.settings.icon_size == IconSizePreset::Large, HitAction::SettingsSetIconSize(IconSizePreset::Large)),
-                        ]),
+                        RowControl::Segmented(
+                            2,
+                            vec![
+                                ("Compact", app.settings.icon_size == IconSizePreset::Compact, HitAction::SettingsSetIconSize(IconSizePreset::Compact)),
+                                ("Default", app.settings.icon_size == IconSizePreset::Default, HitAction::SettingsSetIconSize(IconSizePreset::Default)),
+                                ("Large", app.settings.icon_size == IconSizePreset::Large, HitAction::SettingsSetIconSize(IconSizePreset::Large)),
+                            ],
+                        ),
                     ));
                 }
                 if matches_q("Row density", "Control vertical spacing between rows in list and details view", "row density spacing compact relaxed") {
                     icon_rows.push((
                         "Row density",
                         "Adjust vertical padding between rows in file lists",
-                        RowControl::Segmented(vec![
-                            ("Compact", app.settings.row_density == RowDensity::Compact, HitAction::SettingsSetRowDensity(RowDensity::Compact)),
-                            ("Default", app.settings.row_density == RowDensity::Default, HitAction::SettingsSetRowDensity(RowDensity::Default)),
-                            ("Relaxed", app.settings.row_density == RowDensity::Relaxed, HitAction::SettingsSetRowDensity(RowDensity::Relaxed)),
-                        ]),
+                        RowControl::Segmented(
+                            3,
+                            vec![
+                                ("Compact", app.settings.row_density == RowDensity::Compact, HitAction::SettingsSetRowDensity(RowDensity::Compact)),
+                                ("Default", app.settings.row_density == RowDensity::Default, HitAction::SettingsSetRowDensity(RowDensity::Default)),
+                                ("Relaxed", app.settings.row_density == RowDensity::Relaxed, HitAction::SettingsSetRowDensity(RowDensity::Relaxed)),
+                            ],
+                        ),
                     ));
                 }
                 if !icon_rows.is_empty() {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Iconography & Density", &mut cy);
-                    draw_card_rows(app, &mut cy, icon_rows);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, icon_rows);
                 }
             }
 
@@ -7534,7 +7607,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if !vis_rows.is_empty() {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Visibility & Metadata", &mut cy);
-                    draw_card_rows(app, &mut cy, vis_rows);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, vis_rows);
                 }
 
                 let mut beh_rows = Vec::new();
@@ -7547,7 +7620,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if !beh_rows.is_empty() {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Interaction & Safety", &mut cy);
-                    draw_card_rows(app, &mut cy, beh_rows);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, beh_rows);
                 }
             }
 
@@ -7571,7 +7644,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if !lay_rows.is_empty() {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Startup & Workspace", &mut cy);
-                    draw_card_rows(app, &mut cy, lay_rows);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, lay_rows);
                 }
             }
 
@@ -7589,7 +7662,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if !sp_rows.is_empty() {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Global Spotlight", &mut cy);
-                    draw_card_rows(app, &mut cy, sp_rows);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, sp_rows);
                 }
 
                 let mut win_rows = Vec::new();
@@ -7605,7 +7678,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if !win_rows.is_empty() {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Windows Integration & Data", &mut cy);
-                    draw_card_rows(app, &mut cy, win_rows);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, win_rows);
                 }
             }
 
@@ -7629,7 +7702,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if !sc_rows.is_empty() {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Keyboard Shortcuts", &mut cy);
-                    draw_card_rows(app, &mut cy, sc_rows);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, sc_rows);
                 }
 
                 if matches_q("Velum File Manager", "Native Rust + Direct2D file manager", "about version build") {
@@ -7638,6 +7711,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     draw_card_rows(
                         app,
                         &mut cy,
+                        seg_anim_x,
+                        seg_target_x,
                         vec![(
                             "Velum File Manager",
                             "Native Rust + Direct2D Windows explorer & launcher",
@@ -7666,6 +7741,10 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             gfx.pop_clip();
             draw_scrollbar_interactive(app, gfx, body_r, content_h, *scroll_y, Some(ScrollTarget::SettingsModal), pal);
             gfx.stroke_rounded_rect(mr, 12.0, card_border, 1.0);
+            gfx.pop_opacity_scale(anim_guard);
+            if *closing {
+                app.hits.truncate(hits_base);
+            }
         }
         ActiveModal::Confirm { title, message, confirm_label, danger, .. } => {
             let mw = 440.0f32.min(win.w - 32.0);
