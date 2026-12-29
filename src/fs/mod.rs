@@ -925,6 +925,7 @@ pub enum IconRequest {
     RecycleBin { key: String },
     Stock { key: String, kind: StockKind },
     IconResource { key: String, spec: String },
+    PreloadCore,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -975,6 +976,9 @@ pub enum FsEvent {
     IconReady {
         key: String,
         payload: IconPayload,
+    },
+    ShellNewReady {
+        items: Vec<shell_new::ShellNewItem>,
     },
     DirOccupancy {
         states: Vec<(PathBuf, bool)>,
@@ -1184,6 +1188,14 @@ impl FsEngine {
         let (index_wake_tx, index_wake_rx) = bounded::<()>(1);
 
         let tags = TagStore::load();
+        {
+            let evt_tx = evt_tx.clone();
+            thread::spawn(move || {
+                let items = shell_new::discover_shell_new_items();
+                let _ = evt_tx.send(FsEvent::ShellNewReady { items });
+                post_wake();
+            });
+        }
         let scan_gen = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
         let extract_gen = Arc::new(AtomicU64::new(0));
         let search_gen = Arc::new(AtomicU64::new(0));
@@ -2052,7 +2064,8 @@ impl FsEngine {
             IconRequest::Folder { .. }
             | IconRequest::Ext { .. }
             | IconRequest::Stock { .. }
-            | IconRequest::IconResource { .. } => {
+            | IconRequest::IconResource { .. }
+            | IconRequest::PreloadCore => {
                 let _ = self.fast_icon_tx.send(req);
             }
             _ => {
@@ -4354,6 +4367,12 @@ fn process_icon_request(req: IconRequest, evt_tx: &Sender<FsEvent>) {
                 });
                 post_wake();
             }
+        }
+        IconRequest::PreloadCore => {
+            for (key, payload) in preload_core_icons_sync() {
+                let _ = evt_tx.send(FsEvent::IconReady { key, payload });
+            }
+            post_wake();
         }
     }
 }

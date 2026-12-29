@@ -42,6 +42,7 @@ pub struct VelumApp {
     pub fs: FsEngine,
     pub shell_verbs: ShellVerbEngine,
     pub shell_new_items: Vec<crate::fs::shell_new::ShellNewItem>,
+    pub pending_spotlight_spawn: bool,
     pub git: GitEngine,
     pub ftp: FtpEngine,
     pub places: KnownPlaces,
@@ -175,7 +176,7 @@ impl VelumApp {
         let sidebar_groups = build_sidebar_groups(&places, &settings);
         let fs = FsEngine::start();
         let shell_verbs = ShellVerbEngine::new();
-        let shell_new_items = crate::fs::shell_new::discover_shell_new_items();
+        let shell_new_items = Vec::new();
         let git = GitEngine::start();
         let ftp = FtpEngine::start();
 
@@ -248,6 +249,7 @@ impl VelumApp {
             fs,
             shell_verbs,
             shell_new_items,
+            pending_spotlight_spawn: false,
             git,
             ftp,
             places,
@@ -442,16 +444,52 @@ impl VelumApp {
             app.focus = FocusField::Modal;
         }
         if !show_initial_setup && app.settings.spotlight_enabled {
-            platform::spawn_spotlight_daemon(false);
+            app.pending_spotlight_spawn = true;
         }
         app
     }
 
-    fn preload_shell_icons(&mut self) {
-        for (key, payload) in crate::fs::preload_core_icons_sync() {
-            self.requested_icons.insert(key.clone());
-            self.upload_icon_payload(key, payload);
+    fn ensure_cloud_logos_loaded(&mut self) {
+        if self.icon_cache.contains_key("cloud_logo:onedrive") {
+            return;
         }
+        let Some(ref gfx) = self.gfx else {
+            return;
+        };
+        const CLOUD_LOGOS: &[(&str, &[u8])] = &[
+            ("cloud_logo:onedrive", include_bytes!("../../assets/cloud/onedrive.png")),
+            ("cloud_logo:gdrive", include_bytes!("../../assets/cloud/gdrive.png")),
+            ("cloud_logo:icloud", include_bytes!("../../assets/cloud/icloud.png")),
+            ("cloud_logo:dropbox", include_bytes!("../../assets/cloud/dropbox.png")),
+            ("cloud_logo:proton", include_bytes!("../../assets/cloud/proton.png")),
+            ("cloud_logo:box", include_bytes!("../../assets/cloud/box.png")),
+            ("cloud_logo:mega", include_bytes!("../../assets/cloud/mega.png")),
+            ("cloud_logo:nextcloud", include_bytes!("../../assets/cloud/nextcloud.png")),
+            ("cloud_logo:pcloud", include_bytes!("../../assets/cloud/pcloud.png")),
+            ("cloud_logo:owncloud_light", include_bytes!("../../assets/cloud/owncloud_light.png")),
+            ("cloud_logo:owncloud_dark", include_bytes!("../../assets/cloud/owncloud_dark.png")),
+            ("cloud_logo:synology", include_bytes!("../../assets/cloud/synology.png")),
+            ("cloud_logo:kdrive", include_bytes!("../../assets/cloud/kdrive.png")),
+            ("cloud_logo:lucidlink", include_bytes!("../../assets/cloud/lucidlink.png")),
+            ("cloud_logo:jottacloud", include_bytes!("../../assets/cloud/jottacloud.png")),
+            ("cloud_logo:sync", include_bytes!("../../assets/cloud/sync.png")),
+            ("cloud_logo:magentacloud", include_bytes!("../../assets/cloud/magentacloud.png")),
+            ("cloud_logo:yandex", include_bytes!("../../assets/cloud/yandex.png")),
+            ("cloud_logo:seadrive", include_bytes!("../../assets/cloud/seadrive.png")),
+            ("cloud_logo:nutstore", include_bytes!("../../assets/cloud/nutstore.png")),
+            ("cloud_logo:oxdrive", include_bytes!("../../assets/cloud/oxdrive.png")),
+        ];
+        for &(key, bytes) in CLOUD_LOGOS {
+            if !self.icon_cache.contains_key(key) {
+                if let Some(bmp) = gfx.load_bitmap_from_bytes(bytes, 96) {
+                    self.icon_cache.insert(key.into(), bmp);
+                }
+            }
+        }
+    }
+
+    fn preload_shell_icons(&mut self) {
+        self.fs.request_icon_req(IconRequest::PreloadCore);
 
         self.request_icon_key("__folder_sm__", IconRequest::Folder { key: "__folder_sm__".into(), size_px: 48, stuffed: false });
         self.request_icon_key("__folder_jumbo__", IconRequest::Folder { key: "__folder_jumbo__".into(), size_px: 256, stuffed: false });
@@ -477,16 +515,6 @@ impl VelumApp {
                 spec: lnk_spec,
             },
         );
-        let sn_exts: Vec<String> = self
-            .shell_new_items
-            .iter()
-            .filter(|i| i.ext != "lnk")
-            .map(|i| i.ext.clone())
-            .collect();
-        for ext in sn_exts {
-            let key = format!("ext_sm:{ext}");
-            self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext, size_px: 48 });
-        }
         let explorer_exe = win_root.join("explorer.exe");
         if explorer_exe.is_file() {
             self.request_icon_key("app:explorer", IconRequest::PathIconOnly { key: "app:explorer".into(), path: explorer_exe, size_px: 64 });
@@ -550,52 +578,6 @@ impl VelumApp {
             }
         }
 
-        if let Some(ref gfx) = self.gfx {
-            const CLOUD_LOGOS: &[(&str, &[u8])] = &[
-                ("cloud_logo:onedrive", include_bytes!("../../assets/cloud/onedrive.png")),
-                ("cloud_logo:gdrive", include_bytes!("../../assets/cloud/gdrive.png")),
-                ("cloud_logo:icloud", include_bytes!("../../assets/cloud/icloud.png")),
-                ("cloud_logo:dropbox", include_bytes!("../../assets/cloud/dropbox.png")),
-                ("cloud_logo:proton", include_bytes!("../../assets/cloud/proton.png")),
-                ("cloud_logo:box", include_bytes!("../../assets/cloud/box.png")),
-                ("cloud_logo:mega", include_bytes!("../../assets/cloud/mega.png")),
-                ("cloud_logo:nextcloud", include_bytes!("../../assets/cloud/nextcloud.png")),
-                ("cloud_logo:pcloud", include_bytes!("../../assets/cloud/pcloud.png")),
-                ("cloud_logo:owncloud_light", include_bytes!("../../assets/cloud/owncloud_light.png")),
-                ("cloud_logo:owncloud_dark", include_bytes!("../../assets/cloud/owncloud_dark.png")),
-                ("cloud_logo:synology", include_bytes!("../../assets/cloud/synology.png")),
-                ("cloud_logo:kdrive", include_bytes!("../../assets/cloud/kdrive.png")),
-                ("cloud_logo:lucidlink", include_bytes!("../../assets/cloud/lucidlink.png")),
-                ("cloud_logo:jottacloud", include_bytes!("../../assets/cloud/jottacloud.png")),
-                ("cloud_logo:sync", include_bytes!("../../assets/cloud/sync.png")),
-                ("cloud_logo:magentacloud", include_bytes!("../../assets/cloud/magentacloud.png")),
-                ("cloud_logo:yandex", include_bytes!("../../assets/cloud/yandex.png")),
-                ("cloud_logo:seadrive", include_bytes!("../../assets/cloud/seadrive.png")),
-                ("cloud_logo:nutstore", include_bytes!("../../assets/cloud/nutstore.png")),
-                ("cloud_logo:oxdrive", include_bytes!("../../assets/cloud/oxdrive.png")),
-            ];
-            for &(key, bytes) in CLOUD_LOGOS {
-                if !self.icon_cache.contains_key(key) {
-                    if let Some(bmp) = gfx.load_bitmap_from_bytes(bytes, 96) {
-                        self.icon_cache.insert(key.into(), bmp);
-                    }
-                }
-            }
-        }
-
-        let qa_dirs = [
-            ("qa:desktop", self.places.desktop.clone()),
-            ("qa:downloads", self.places.downloads.clone()),
-            ("qa:documents", self.places.documents.clone()),
-            ("qa:pictures", self.places.pictures.clone()),
-            ("qa:music", self.places.music.clone()),
-            ("qa:videos", self.places.videos.clone()),
-        ];
-        for (key, path) in qa_dirs {
-            if path.is_dir() {
-                self.request_icon_key(key, IconRequest::PathIconOnly { key: key.into(), path, size_px: 64 });
-            }
-        }
         if let Some(ref repos) = self.places.repos.clone() {
             if repos.is_dir() {
                 self.request_icon_key("qa:repos", IconRequest::PathIconOnly { key: "qa:repos".into(), path: repos.clone(), size_px: 64 });
@@ -1765,6 +1747,7 @@ impl VelumApp {
     }
 
     pub(crate) fn load_cloud_view(&mut self, pane_idx: usize, push_history: bool) {
+        self.ensure_cloud_logos_loaded();
         let was_cloud = self.panes[pane_idx].is_cloud_view;
         let old_dir = self.pane_history_token(pane_idx);
         if push_history && !was_cloud {
@@ -1906,12 +1889,19 @@ impl VelumApp {
                 self.preview.pdf_requested.clear();
                 self.gfx = Some(gfx);
                 self.preload_shell_icons();
+                if self.panes.iter().any(|p| p.is_cloud_view) {
+                    self.ensure_cloud_logos_loaded();
+                }
                 let Some(taken) = self.gfx.take() else { return; };
                 gfx = taken;
             }
             let layout = self.layout;
             render::render_app(self, &mut gfx, &layout);
             self.gfx = Some(gfx);
+            if self.pending_spotlight_spawn {
+                self.pending_spotlight_spawn = false;
+                platform::spawn_spotlight_daemon(false);
+            }
         }
     }
 
@@ -7139,6 +7129,19 @@ impl VelumApp {
                 }
                 FsEvent::IconReady { key, payload } => {
                     self.pending_icon_uploads.push_back((key, payload));
+                }
+                FsEvent::ShellNewReady { items } => {
+                    self.shell_new_items = items;
+                    let exts: Vec<String> = self
+                        .shell_new_items
+                        .iter()
+                        .filter(|i| i.ext != "lnk")
+                        .map(|i| i.ext.clone())
+                        .collect();
+                    for ext in exts {
+                        let key = format!("ext_sm:{ext}");
+                        self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext, size_px: 48 });
+                    }
                 }
                 FsEvent::OpToast { message, toast_key, ok, refresh_dir, select_path, open_dir } => {
                     let nav_dir = if ok == Some(true) { open_dir } else { None };

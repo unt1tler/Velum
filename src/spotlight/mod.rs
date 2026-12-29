@@ -355,6 +355,7 @@ enum BgEvent {
 }
 
 enum IconJob {
+    SeedCore,
     App { key: String, app: InstalledApp },
     Path { key: String, path: PathBuf, is_dir: bool, ext: String },
 }
@@ -364,7 +365,7 @@ pub fn run_spotlight_app(start_hidden: bool) {
         start_hidden,
         (BASE_W + SHELL_PAD * 2.0) as i32,
         (HEADER_H + SHELL_PAD * 2.0) as i32,
-        SpotlightApp::new,
+        move |win| SpotlightApp::new(win, start_hidden),
     );
 }
 
@@ -429,7 +430,7 @@ pub struct SpotlightApp {
 }
 
 impl SpotlightApp {
-    fn new(win: &Window) -> Self {
+    fn new(win: &Window, start_hidden: bool) -> Self {
         let mut settings = AppSettings::load();
         let is_light = platform::is_windows_light_theme();
         let palette = if is_light {
@@ -481,6 +482,9 @@ impl SpotlightApp {
         {
             let tx = bg_tx.clone();
             thread::spawn(move || {
+                if start_hidden {
+                    thread::sleep(Duration::from_millis(300));
+                }
                 let apps = discover_installed_apps();
                 let _ = tx.send(BgEvent::AppsReady(apps));
                 post_wake();
@@ -491,6 +495,9 @@ impl SpotlightApp {
             let idx_lock = pc_index.clone();
             let tx = bg_tx.clone();
             thread::spawn(move || {
+                if start_hidden {
+                    thread::sleep(Duration::from_millis(750));
+                }
                 let cancel = AtomicBool::new(false);
                 let roots: Vec<PathBuf> = enumerate_drives().into_iter().map(|d| d.path).collect();
                 if let Some(fast) = PcSearchIndex::build(&roots, false, &cancel) {
@@ -513,6 +520,12 @@ impl SpotlightApp {
                 let _com = crate::fs::init_sta();
                 while let Ok(job) = rx.recv() {
                     match job {
+                        IconJob::SeedCore => {
+                            for (key, payload) in crate::fs::preload_core_icons_sync() {
+                                let _ = tx.send(BgEvent::IconReady { key, payload });
+                            }
+                            post_wake();
+                        }
                         IconJob::App { key, app } => {
                             if let Some(payload) = extract_app_icon_payload(&app, 48) {
                                 let _ = tx.send(BgEvent::IconReady { key, payload });
@@ -615,10 +628,7 @@ impl SpotlightApp {
     }
 
     fn seed_core_icons(&mut self) {
-        for (k, payload) in crate::fs::preload_core_icons_sync() {
-            self.requested_icons.insert(k.clone());
-            self.upload_icon(k, payload);
-        }
+        let _ = self.icon_tx.send(IconJob::SeedCore);
     }
 
     fn upload_icon(&mut self, key: String, payload: IconPayload) {
