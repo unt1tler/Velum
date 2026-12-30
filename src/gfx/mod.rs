@@ -183,8 +183,9 @@ pub struct Renderer {
     waitable_enabled: bool,
     dcomp_device: Option<IDCompositionDevice>,
     _dcomp_target: Option<IDCompositionTarget>,
-    _dcomp_visual: Option<IDCompositionVisual>,
+    dcomp_visual: Option<IDCompositionVisual>,
     dcomp_needs_commit: bool,
+    stale_swapchain: Option<IDXGISwapChain1>,
     d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
     d2d_ctx: ID2D1DeviceContext,
@@ -211,6 +212,10 @@ pub struct Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        unsafe {
+            let _ = self.d2d_ctx.SetTarget(None);
+        }
+        self.stale_swapchain = None;
         if let Some(h) = self.frame_waitable.take() {
             unsafe {
                 let _ = CloseHandle(h);
@@ -334,6 +339,9 @@ impl Renderer {
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
 
+            let dcomp_pair = create_persistent_dcomp(hwnd);
+            let has_dcomp = dcomp_pair.is_some();
+
             let res = if let Some(SendableD3DDevice(d3d_dev, d3d_ctx)) = d3d_pre {
                 create_device_resources_from_d3d(
                     hwnd,
@@ -343,6 +351,7 @@ impl Renderer {
                     width_px.max(1),
                     height_px.max(1),
                     dpi,
+                    has_dcomp,
                 )?
             } else {
                 create_device_resources(
@@ -352,6 +361,7 @@ impl Renderer {
                     height_px.max(1),
                     dpi,
                     prefer_warp,
+                    has_dcomp,
                 )?
             };
             let (
@@ -360,12 +370,18 @@ impl Renderer {
                 swapchain,
                 frame_waitable,
                 waitable_enabled,
-                dcomp_device,
-                dcomp_target,
-                dcomp_visual,
+                is_composition,
                 d2d_device,
                 d2d_ctx,
             ) = res;
+            let (dcomp_device, dcomp_target, dcomp_visual) = if is_composition {
+                match dcomp_pair {
+                    Some((dev, tgt, vis)) => (Some(dev), Some(tgt), Some(vis)),
+                    None => (None, None, None),
+                }
+            } else {
+                (None, None, None)
+            };
 
             let rt: ID2D1RenderTarget = d2d_ctx.cast()?;
             let brush = rt.CreateSolidColorBrush(
@@ -400,8 +416,9 @@ impl Renderer {
                 waitable_enabled,
                 dcomp_device,
                 _dcomp_target: dcomp_target,
-                _dcomp_visual: dcomp_visual,
+                dcomp_visual,
                 dcomp_needs_commit,
+                stale_swapchain: None,
                 d2d_factory,
                 _d2d_device: d2d_device,
                 d2d_ctx,
@@ -552,18 +569,7 @@ impl Renderer {
         self.frame_waitable.is_some()
     }
 
-    fn release_dcomp_for_swap(&mut self) {
-        unsafe {
-            self.d2d_ctx.SetTarget(None);
-        }
-        self._dcomp_target = None;
-        self._dcomp_visual = None;
-        self.dcomp_device = None;
-        self.dcomp_needs_commit = false;
-    }
-
     pub fn recreate(&mut self) {
-        self.release_dcomp_for_swap();
         if let Ok(res) = create_device_resources(
             self.hwnd,
             &self.d2d_factory,
@@ -571,6 +577,7 @@ impl Renderer {
             self.height_px,
             self.dpi,
             false,
+            self.dcomp_device.is_some(),
         ) {
             if !self.apply_device_resources(res) {
                 let _ = bind_swapchain_target(&self.swapchain, &self.d2d_ctx, self.dpi);
@@ -579,7 +586,6 @@ impl Renderer {
     }
 
     pub fn install_hardware_device(&mut self, hw: SendableD3DDevice) -> bool {
-        self.release_dcomp_for_swap();
         if let Ok(res) = create_device_resources_from_d3d(
             self.hwnd,
             &self.d2d_factory,
@@ -588,12 +594,13 @@ impl Renderer {
             self.width_px,
             self.height_px,
             self.dpi,
+            self.dcomp_device.is_some(),
         ) {
             if self.apply_device_resources(res) {
                 return true;
             }
         }
-        self.recreate();
+        let _ = bind_swapchain_target(&self.swapchain, &self.d2d_ctx, self.dpi);
         false
     }
 
@@ -604,9 +611,7 @@ impl Renderer {
             swapchain,
             frame_waitable,
             waitable_enabled,
-            dcomp_device,
-            dcomp_target,
-            dcomp_visual,
+            is_composition,
             d2d_device,
             d2d_ctx,
         ) = res;
@@ -633,20 +638,31 @@ impl Renderer {
             };
             self.brush = b;
         }
+        unsafe {
+            self.d2d_ctx.SetTarget(None);
+        }
         if let Some(old) = self.frame_waitable.take() {
             unsafe {
                 let _ = CloseHandle(old);
             }
         }
+        if !is_composition {
+            self._dcomp_target = None;
+            self.dcomp_visual = None;
+            self.dcomp_device = None;
+            self.dcomp_needs_commit = false;
+            self.stale_swapchain = None;
+        } else {
+            self.dcomp_needs_commit = self.dcomp_device.is_some();
+        }
+        let prev_sc = std::mem::replace(&mut self.swapchain, swapchain);
+        if is_composition && self.dcomp_device.is_some() {
+            self.stale_swapchain = Some(prev_sc);
+        }
         self.d3d_device = d3d_device;
         self._d3d_ctx = d3d_ctx;
-        self.swapchain = swapchain;
         self.frame_waitable = frame_waitable;
         self.waitable_enabled = waitable_enabled;
-        self.dcomp_needs_commit = dcomp_device.is_some();
-        self.dcomp_device = dcomp_device;
-        self._dcomp_target = dcomp_target;
-        self._dcomp_visual = dcomp_visual;
         self._d2d_device = d2d_device;
         self.d2d_ctx = d2d_ctx;
         self.fade_brushes.borrow_mut().clear();
@@ -690,9 +706,11 @@ impl Renderer {
             }
             if self.dcomp_needs_commit {
                 self.dcomp_needs_commit = false;
-                if let Some(ref dc) = self.dcomp_device {
+                if let (Some(dc), Some(vis)) = (&self.dcomp_device, &self.dcomp_visual) {
+                    let _ = vis.SetContent(&self.swapchain);
                     let _ = dc.Commit();
                 }
+                self.stale_swapchain = None;
             }
         }
     }
@@ -2246,12 +2264,23 @@ type DeviceResourceBundle = (
     IDXGISwapChain1,
     Option<HANDLE>,
     bool,
-    Option<IDCompositionDevice>,
-    Option<IDCompositionTarget>,
-    Option<IDCompositionVisual>,
+    bool,
     ID2D1Device,
     ID2D1DeviceContext,
 );
+
+fn create_persistent_dcomp(
+    hwnd: HWND,
+) -> Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)> {
+    unsafe {
+        let dcomp_device: IDCompositionDevice =
+            DCompositionCreateDevice(None::<&IDXGIDevice>).ok()?;
+        let dcomp_target = dcomp_device.CreateTargetForHwnd(hwnd, true).ok()?;
+        let dcomp_visual = dcomp_device.CreateVisual().ok()?;
+        dcomp_target.SetRoot(&dcomp_visual).ok()?;
+        Some((dcomp_device, dcomp_target, dcomp_visual))
+    }
+}
 
 fn create_d3d_device_for_driver(
     driver: D3D_DRIVER_TYPE,
@@ -2312,9 +2341,19 @@ fn create_device_resources(
     height_px: u32,
     dpi: f32,
     prefer_warp: bool,
+    allow_composition: bool,
 ) -> Result<DeviceResourceBundle, windows::core::Error> {
     let (d3d_device, d3d_ctx) = create_d3d_device(prefer_warp)?;
-    create_device_resources_from_d3d(hwnd, d2d_factory, d3d_device, d3d_ctx, width_px, height_px, dpi)
+    create_device_resources_from_d3d(
+        hwnd,
+        d2d_factory,
+        d3d_device,
+        d3d_ctx,
+        width_px,
+        height_px,
+        dpi,
+        allow_composition,
+    )
 }
 
 fn create_device_resources_from_d3d(
@@ -2325,6 +2364,7 @@ fn create_device_resources_from_d3d(
     width_px: u32,
     height_px: u32,
     dpi: f32,
+    allow_composition: bool,
 ) -> Result<DeviceResourceBundle, windows::core::Error> {
     unsafe {
 
@@ -2352,37 +2392,21 @@ fn create_device_resources_from_d3d(
         };
 
         let mut waitable_enabled = true;
-        let mut comp_setup: Option<(
-            IDXGISwapChain1,
-            IDCompositionDevice,
-            IDCompositionTarget,
-            IDCompositionVisual,
-        )> = None;
+        let comp_sc = if allow_composition {
+            factory
+                .CreateSwapChainForComposition(&d3d_device, &desc, None)
+                .or_else(|_| {
+                    waitable_enabled = false;
+                    desc.Flags = 0;
+                    factory.CreateSwapChainForComposition(&d3d_device, &desc, None)
+                })
+                .ok()
+        } else {
+            None
+        };
 
-        if let Ok(sc) = factory
-            .CreateSwapChainForComposition(&d3d_device, &desc, None)
-            .or_else(|_| {
-                waitable_enabled = false;
-                desc.Flags = 0;
-                factory.CreateSwapChainForComposition(&d3d_device, &desc, None)
-            })
-        {
-            if let Ok(dcomp_device) = DCompositionCreateDevice::<_, IDCompositionDevice>(&dxgi_device) {
-                if let (Ok(dcomp_target), Ok(dcomp_visual)) = (
-                    dcomp_device.CreateTargetForHwnd(hwnd, true),
-                    dcomp_device.CreateVisual(),
-                ) {
-                    if dcomp_visual.SetContent(&sc).is_ok()
-                        && dcomp_target.SetRoot(&dcomp_visual).is_ok()
-                    {
-                        comp_setup = Some((sc, dcomp_device, dcomp_target, dcomp_visual));
-                    }
-                }
-            }
-        }
-
-        let (swapchain, dcomp_device, dcomp_target, dcomp_visual) = if let Some((sc, dev, tgt, vis)) = comp_setup {
-            (sc, Some(dev), Some(tgt), Some(vis))
+        let (swapchain, is_composition) = if let Some(sc) = comp_sc {
+            (sc, true)
         } else {
             desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
             desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
@@ -2395,7 +2419,7 @@ fn create_device_resources_from_d3d(
                     factory.CreateSwapChainForHwnd(&d3d_device, hwnd, &desc, None, None)?
                 }
             };
-            (sc, None, None, None)
+            (sc, false)
         };
 
         let frame_waitable = if waitable_enabled {
@@ -2444,9 +2468,7 @@ fn create_device_resources_from_d3d(
             swapchain,
             frame_waitable,
             waitable_enabled,
-            dcomp_device,
-            dcomp_target,
-            dcomp_visual,
+            is_composition,
             d2d_device,
             d2d_ctx,
         ))

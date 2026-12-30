@@ -2046,9 +2046,6 @@ impl VelumApp {
                         let mut failed_keys: Vec<String> = Vec::new();
                         let mut preserved: Vec<(String, (u32, u32, Vec<u8>))> = Vec::new();
                         for (k, bmp) in &self.icon_cache {
-                            if k.starts_with("thumb:") {
-                                continue;
-                            }
                             if let Some(px) = gfx.read_bitmap_bgra(bmp) {
                                 preserved.push((k.clone(), px));
                             } else {
