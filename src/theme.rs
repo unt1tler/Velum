@@ -514,18 +514,222 @@ impl DefaultViewPreset {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" => Self::Dark,
+            "light" => Self::Light,
+            _ => Self::System,
+        }
+    }
+
+    pub fn resolve_is_dark(self, windows_is_light: bool) -> bool {
+        match self {
+            Self::System => !windows_is_light,
+            Self::Dark => true,
+            Self::Light => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateFormat {
+    Relative,
+    Exact24,
+    Exact12,
+}
+
+impl DateFormat {
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::Relative => "relative",
+            Self::Exact24 => "exact24",
+            Self::Exact12 => "exact12",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "exact24" | "24h" => Self::Exact24,
+            "exact12" | "12h" => Self::Exact12,
+            _ => Self::Relative,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultSortField {
+    Name,
+    Modified,
+    Size,
+    Type,
+}
+
+impl DefaultSortField {
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Modified => "modified",
+            Self::Size => "size",
+            Self::Type => "type",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Modified => "Date modified",
+            Self::Size => "Size",
+            Self::Type => "Type",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Name => Self::Modified,
+            Self::Modified => Self::Size,
+            Self::Size => Self::Type,
+            Self::Type => Self::Name,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "modified" | "date" => Self::Modified,
+            "size" => Self::Size,
+            "type" | "kind" => Self::Type,
+            _ => Self::Name,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalApp {
+    Auto,
+    WindowsTerminal,
+    PowerShell,
+    Cmd,
+}
+
+impl TerminalApp {
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::WindowsTerminal => "wt",
+            Self::PowerShell => "powershell",
+            Self::Cmd => "cmd",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (WT / PowerShell)",
+            Self::WindowsTerminal => "Windows Terminal",
+            Self::PowerShell => "PowerShell",
+            Self::Cmd => "Command Prompt",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::WindowsTerminal,
+            Self::WindowsTerminal => Self::PowerShell,
+            Self::PowerShell => Self::Cmd,
+            Self::Cmd => Self::Auto,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wt" | "windowsterminal" => Self::WindowsTerminal,
+            "powershell" | "ps" | "pwsh" => Self::PowerShell,
+            "cmd" => Self::Cmd,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEditorApp {
+    SystemDefault,
+    VsCode,
+    NotepadPlusPlus,
+    Notepad,
+}
+
+impl TextEditorApp {
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::SystemDefault => "system",
+            Self::VsCode => "vscode",
+            Self::NotepadPlusPlus => "notepadpp",
+            Self::Notepad => "notepad",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SystemDefault => "System default",
+            Self::VsCode => "VS Code",
+            Self::NotepadPlusPlus => "Notepad++",
+            Self::Notepad => "Notepad",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::SystemDefault => Self::VsCode,
+            Self::VsCode => Self::NotepadPlusPlus,
+            Self::NotepadPlusPlus => Self::Notepad,
+            Self::Notepad => Self::SystemDefault,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "vscode" | "code" => Self::VsCode,
+            "notepadpp" | "npp" => Self::NotepadPlusPlus,
+            "notepad" => Self::Notepad,
+            _ => Self::SystemDefault,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppSettings {
+    pub theme_mode: ThemeMode,
     pub selection_accent: SelectionAccent,
     pub icon_style: IconStyle,
     pub icon_size: IconSizePreset,
     pub row_density: RowDensity,
     pub show_thumbnails: bool,
     pub show_hidden: bool,
+    pub show_system_files: bool,
     pub show_extensions: bool,
+    pub date_format: DateFormat,
     pub show_file_sizes: bool,
     pub show_folder_sizes: bool,
     pub show_tags: bool,
+    pub default_sort_by: DefaultSortField,
+    pub default_sort_asc: bool,
+    pub folders_first: bool,
+    pub natural_sort: bool,
+    pub show_status_bar: bool,
     pub show_sidebar_drive_storage: bool,
     pub open_tabs_in_dual_pane: bool,
     pub ctx_open_in_new_pane: bool,
@@ -537,9 +741,23 @@ pub struct AppSettings {
     pub spotlight_animations_enabled: bool,
     pub setup_prompted: bool,
     pub startup_page: StartupPage,
+    pub restore_tabs_on_startup: bool,
+    pub remember_window_bounds: bool,
+    pub confirm_close_multiple_tabs: bool,
     pub default_view_mode: DefaultViewPreset,
     pub single_click_open: bool,
+    pub double_click_up: bool,
+    pub confirm_trash: bool,
     pub confirm_permanent_delete: bool,
+    pub confirm_extension_change: bool,
+    pub terminal_app: TerminalApp,
+    pub text_editor: TextEditorApp,
+    pub saved_tabs: Vec<String>,
+    pub win_x: Option<i32>,
+    pub win_y: Option<i32>,
+    pub win_w: i32,
+    pub win_h: i32,
+    pub win_maximized: bool,
     pub hidden_qa_paths: Vec<std::path::PathBuf>,
     pub pinned_qa_paths: Vec<std::path::PathBuf>,
     pub hidden_recent_paths: Vec<std::path::PathBuf>,
@@ -552,16 +770,24 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            theme_mode: ThemeMode::System,
             selection_accent: SelectionAccent::White,
             icon_style: IconStyle::Windows,
             icon_size: IconSizePreset::Default,
             row_density: RowDensity::Default,
             show_thumbnails: true,
             show_hidden: false,
+            show_system_files: false,
             show_extensions: true,
+            date_format: DateFormat::Relative,
             show_file_sizes: true,
             show_folder_sizes: true,
             show_tags: false,
+            default_sort_by: DefaultSortField::Name,
+            default_sort_asc: true,
+            folders_first: true,
+            natural_sort: true,
+            show_status_bar: true,
             show_sidebar_drive_storage: false,
             open_tabs_in_dual_pane: false,
             ctx_open_in_new_pane: true,
@@ -573,9 +799,23 @@ impl Default for AppSettings {
             spotlight_animations_enabled: true,
             setup_prompted: false,
             startup_page: StartupPage::LastLocation,
+            restore_tabs_on_startup: false,
+            remember_window_bounds: true,
+            confirm_close_multiple_tabs: false,
             default_view_mode: DefaultViewPreset::List,
             single_click_open: false,
+            double_click_up: true,
+            confirm_trash: false,
             confirm_permanent_delete: true,
+            confirm_extension_change: true,
+            terminal_app: TerminalApp::Auto,
+            text_editor: TextEditorApp::SystemDefault,
+            saved_tabs: Vec::new(),
+            win_x: None,
+            win_y: None,
+            win_w: 1220,
+            win_h: 760,
+            win_maximized: false,
             hidden_qa_paths: Vec::new(),
             pinned_qa_paths: Vec::new(),
             hidden_recent_paths: Vec::new(),
@@ -587,20 +827,43 @@ impl Default for AppSettings {
     }
 }
 
+fn parse_ini_bool(val: &str, default: bool) -> bool {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
 impl AppSettings {
-    fn path() -> std::path::PathBuf {
+    pub fn file_path() -> std::path::PathBuf {
         std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE").map(|p| {
+                let mut pb = std::path::PathBuf::from(p);
+                pb.push("AppData");
+                pb.push("Local");
+                pb.into_os_string()
+            }))
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .unwrap_or_else(std::env::temp_dir)
             .join("Velum")
             .join("settings.ini")
     }
 
     pub fn load() -> Self {
-        let mut s = Self::default();
-        let Ok(content) = std::fs::read_to_string(Self::path()) else {
-            return s;
+        Self::load_from_path(&Self::file_path())
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> Self {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return Self::default();
         };
+        Self::load_from_str(&content)
+    }
+
+    pub fn load_from_str(content: &str) -> Self {
+        let mut s = Self::default();
+        let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         let push_unique_path = |list: &mut Vec<std::path::PathBuf>, raw: &str| {
             let trimmed_cr = raw.trim_end_matches('\r');
             if trimmed_cr.is_empty() {
@@ -618,45 +881,87 @@ impl AppSettings {
             }
         };
         for line in content.lines() {
+            let trimmed_line = line.trim_start();
+            if trimmed_line.is_empty() || trimmed_line.starts_with('#') || trimmed_line.starts_with(';') {
+                continue;
+            }
             if let Some((k, v)) = line.split_once('=') {
                 let raw_val = v.trim_end_matches('\r');
                 let val = raw_val.trim();
                 match k.trim() {
+                    "theme_mode" => s.theme_mode = ThemeMode::parse(val),
                     "selection_accent" => s.selection_accent = SelectionAccent::parse(val),
                     "icon_style" => s.icon_style = IconStyle::parse(val),
                     "icon_size" => s.icon_size = IconSizePreset::parse(val),
                     "row_density" => s.row_density = RowDensity::parse(val),
-                    "show_thumbnails" => s.show_thumbnails = val != "0",
-                    "show_hidden" => s.show_hidden = val == "1",
-                    "show_extensions" => s.show_extensions = val != "0",
-                    "show_file_sizes" => s.show_file_sizes = val != "0",
-                    "show_folder_sizes" => s.show_folder_sizes = val != "0",
-                    "show_tags" => s.show_tags = val == "1",
-                    "show_sidebar_drive_storage" => s.show_sidebar_drive_storage = val == "1",
-                    "open_tabs_in_dual_pane" => s.open_tabs_in_dual_pane = val == "1",
-                    "ctx_open_in_new_pane" => s.ctx_open_in_new_pane = val != "0",
-                    "replace_win_e" => s.replace_win_e = val == "1",
-                    "spotlight_enabled" => s.spotlight_enabled = val != "0",
-                    "spotlight_autostart" => s.spotlight_autostart = val == "1",
+                    "show_thumbnails" => s.show_thumbnails = parse_ini_bool(val, s.show_thumbnails),
+                    "show_hidden" => s.show_hidden = parse_ini_bool(val, s.show_hidden),
+                    "show_system_files" => s.show_system_files = parse_ini_bool(val, s.show_system_files),
+                    "show_extensions" => s.show_extensions = parse_ini_bool(val, s.show_extensions),
+                    "date_format" => s.date_format = DateFormat::parse(val),
+                    "show_file_sizes" => s.show_file_sizes = parse_ini_bool(val, s.show_file_sizes),
+                    "show_folder_sizes" => s.show_folder_sizes = parse_ini_bool(val, s.show_folder_sizes),
+                    "show_tags" => s.show_tags = parse_ini_bool(val, s.show_tags),
+                    "default_sort_by" => s.default_sort_by = DefaultSortField::parse(val),
+                    "default_sort_asc" => s.default_sort_asc = parse_ini_bool(val, s.default_sort_asc),
+                    "folders_first" => s.folders_first = parse_ini_bool(val, s.folders_first),
+                    "natural_sort" => s.natural_sort = parse_ini_bool(val, s.natural_sort),
+                    "show_status_bar" => s.show_status_bar = parse_ini_bool(val, s.show_status_bar),
+                    "show_sidebar_drive_storage" => s.show_sidebar_drive_storage = parse_ini_bool(val, s.show_sidebar_drive_storage),
+                    "open_tabs_in_dual_pane" => s.open_tabs_in_dual_pane = parse_ini_bool(val, s.open_tabs_in_dual_pane),
+                    "ctx_open_in_new_pane" => s.ctx_open_in_new_pane = parse_ini_bool(val, s.ctx_open_in_new_pane),
+                    "replace_win_e" => s.replace_win_e = parse_ini_bool(val, s.replace_win_e),
+                    "spotlight_enabled" => s.spotlight_enabled = parse_ini_bool(val, s.spotlight_enabled),
+                    "spotlight_autostart" => s.spotlight_autostart = parse_ini_bool(val, s.spotlight_autostart),
                     "spotlight_hotkey" => {
                         if let Some((_, _, canonical)) = parse_spotlight_hotkey(val) {
                             s.spotlight_hotkey = canonical;
                         }
                     }
-                    "animations_enabled" => s.animations_enabled = val != "0",
-                    "spotlight_animations_enabled" => s.spotlight_animations_enabled = val != "0",
-                    "setup_prompted" => s.setup_prompted = val == "1",
+                    "animations_enabled" => s.animations_enabled = parse_ini_bool(val, s.animations_enabled),
+                    "spotlight_animations_enabled" => s.spotlight_animations_enabled = parse_ini_bool(val, s.spotlight_animations_enabled),
+                    "setup_prompted" => s.setup_prompted = parse_ini_bool(val, s.setup_prompted),
                     "startup_page" => s.startup_page = StartupPage::parse(val),
+                    "restore_tabs_on_startup" => s.restore_tabs_on_startup = parse_ini_bool(val, s.restore_tabs_on_startup),
+                    "remember_window_bounds" => s.remember_window_bounds = parse_ini_bool(val, s.remember_window_bounds),
+                    "confirm_close_multiple_tabs" => s.confirm_close_multiple_tabs = parse_ini_bool(val, s.confirm_close_multiple_tabs),
                     "default_view_mode" => s.default_view_mode = DefaultViewPreset::parse(val),
-                    "single_click_open" => s.single_click_open = val == "1",
-                    "confirm_permanent_delete" => s.confirm_permanent_delete = val != "0",
+                    "single_click_open" => s.single_click_open = parse_ini_bool(val, s.single_click_open),
+                    "double_click_up" => s.double_click_up = parse_ini_bool(val, s.double_click_up),
+                    "confirm_trash" => s.confirm_trash = parse_ini_bool(val, s.confirm_trash),
+                    "confirm_permanent_delete" => s.confirm_permanent_delete = parse_ini_bool(val, s.confirm_permanent_delete),
+                    "confirm_extension_change" => s.confirm_extension_change = parse_ini_bool(val, s.confirm_extension_change),
+                    "terminal_app" => s.terminal_app = TerminalApp::parse(val),
+                    "text_editor" => s.text_editor = TextEditorApp::parse(val),
+                    "saved_tab" => push_unique_str(&mut s.saved_tabs, val),
+                    "win_x" => {
+                        if let Ok(x) = val.parse::<i32>() {
+                            s.win_x = Some(x);
+                        }
+                    }
+                    "win_y" => {
+                        if let Ok(y) = val.parse::<i32>() {
+                            s.win_y = Some(y);
+                        }
+                    }
+                    "win_w" => {
+                        if let Ok(w) = val.parse::<i32>() {
+                            s.win_w = w.clamp(480, 7680);
+                        }
+                    }
+                    "win_h" => {
+                        if let Ok(h) = val.parse::<i32>() {
+                            s.win_h = h.clamp(360, 4320);
+                        }
+                    }
+                    "win_maximized" => s.win_maximized = parse_ini_bool(val, s.win_maximized),
                     "hidden_qa_path" => push_unique_path(&mut s.hidden_qa_paths, raw_val),
                     "pinned_qa_path" => push_unique_path(&mut s.pinned_qa_paths, raw_val),
                     "hidden_recent_path" => push_unique_path(&mut s.hidden_recent_paths, raw_val),
                     "hidden_sidebar_id" => push_unique_str(&mut s.hidden_sidebar_ids, val),
                     "pinned_sidebar_path" => push_unique_path(&mut s.pinned_sidebar_paths, raw_val),
                     "saved_network" => push_unique_str(&mut s.saved_network_locations, val),
-                    "last_location" if !raw_val.is_empty() => s.last_location = raw_val.to_string(),
+                    "last_location" if !val.is_empty() => s.last_location = val.to_string(),
                     _ => {}
                 }
             }
@@ -665,36 +970,24 @@ impl AppSettings {
     }
 
     pub fn save(&self) {
-        use std::fmt::Write;
-        let p = Self::path();
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let _ = self.save_to_path(&Self::file_path());
+    }
+
+    pub fn save_checked(&self) -> Result<(), String> {
+        self.save_to_path(&Self::file_path())
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Settings dir failed: {e}"))?;
         }
-        let mut body = String::with_capacity(1024);
-        let _ = writeln!(body, "selection_accent={}", self.selection_accent.serialize());
-        let _ = writeln!(body, "icon_style={}", self.icon_style.serialize());
-        let _ = writeln!(body, "icon_size={}", self.icon_size.serialize());
-        let _ = writeln!(body, "row_density={}", self.row_density.serialize());
-        let _ = writeln!(body, "show_thumbnails={}", u8::from(self.show_thumbnails));
-        let _ = writeln!(body, "show_hidden={}", u8::from(self.show_hidden));
-        let _ = writeln!(body, "show_extensions={}", u8::from(self.show_extensions));
-        let _ = writeln!(body, "show_file_sizes={}", u8::from(self.show_file_sizes));
-        let _ = writeln!(body, "show_folder_sizes={}", u8::from(self.show_folder_sizes));
-        let _ = writeln!(body, "show_tags={}", u8::from(self.show_tags));
-        let _ = writeln!(body, "show_sidebar_drive_storage={}", u8::from(self.show_sidebar_drive_storage));
-        let _ = writeln!(body, "open_tabs_in_dual_pane={}", u8::from(self.open_tabs_in_dual_pane));
-        let _ = writeln!(body, "ctx_open_in_new_pane={}", u8::from(self.ctx_open_in_new_pane));
-        let _ = writeln!(body, "replace_win_e={}", u8::from(self.replace_win_e));
-        let _ = writeln!(body, "spotlight_enabled={}", u8::from(self.spotlight_enabled));
-        let _ = writeln!(body, "spotlight_autostart={}", u8::from(self.spotlight_autostart));
-        let _ = writeln!(body, "spotlight_hotkey={}", self.spotlight_hotkey);
-        let _ = writeln!(body, "animations_enabled={}", u8::from(self.animations_enabled));
-        let _ = writeln!(body, "spotlight_animations_enabled={}", u8::from(self.spotlight_animations_enabled));
-        let _ = writeln!(body, "setup_prompted={}", u8::from(self.setup_prompted));
-        let _ = writeln!(body, "startup_page={}", self.startup_page.serialize());
-        let _ = writeln!(body, "default_view_mode={}", self.default_view_mode.serialize());
-        let _ = writeln!(body, "single_click_open={}", u8::from(self.single_click_open));
-        let _ = writeln!(body, "confirm_permanent_delete={}", u8::from(self.confirm_permanent_delete));
+        let mut body = String::with_capacity(1536);
         let write_sanitized = |out: &mut String, key: &str, val: &str| {
             let _ = write!(out, "{key}=");
             for ch in val.chars() {
@@ -704,6 +997,57 @@ impl AppSettings {
             }
             out.push('\n');
         };
+
+        let _ = writeln!(body, "theme_mode={}", self.theme_mode.serialize());
+        let _ = writeln!(body, "selection_accent={}", self.selection_accent.serialize());
+        let _ = writeln!(body, "icon_style={}", self.icon_style.serialize());
+        let _ = writeln!(body, "icon_size={}", self.icon_size.serialize());
+        let _ = writeln!(body, "row_density={}", self.row_density.serialize());
+        let _ = writeln!(body, "show_thumbnails={}", u8::from(self.show_thumbnails));
+        let _ = writeln!(body, "show_hidden={}", u8::from(self.show_hidden));
+        let _ = writeln!(body, "show_system_files={}", u8::from(self.show_system_files));
+        let _ = writeln!(body, "show_extensions={}", u8::from(self.show_extensions));
+        let _ = writeln!(body, "date_format={}", self.date_format.serialize());
+        let _ = writeln!(body, "show_file_sizes={}", u8::from(self.show_file_sizes));
+        let _ = writeln!(body, "show_folder_sizes={}", u8::from(self.show_folder_sizes));
+        let _ = writeln!(body, "show_tags={}", u8::from(self.show_tags));
+        let _ = writeln!(body, "default_sort_by={}", self.default_sort_by.serialize());
+        let _ = writeln!(body, "default_sort_asc={}", u8::from(self.default_sort_asc));
+        let _ = writeln!(body, "folders_first={}", u8::from(self.folders_first));
+        let _ = writeln!(body, "natural_sort={}", u8::from(self.natural_sort));
+        let _ = writeln!(body, "show_status_bar={}", u8::from(self.show_status_bar));
+        let _ = writeln!(body, "show_sidebar_drive_storage={}", u8::from(self.show_sidebar_drive_storage));
+        let _ = writeln!(body, "open_tabs_in_dual_pane={}", u8::from(self.open_tabs_in_dual_pane));
+        let _ = writeln!(body, "ctx_open_in_new_pane={}", u8::from(self.ctx_open_in_new_pane));
+        let _ = writeln!(body, "replace_win_e={}", u8::from(self.replace_win_e));
+        let _ = writeln!(body, "spotlight_enabled={}", u8::from(self.spotlight_enabled));
+        let _ = writeln!(body, "spotlight_autostart={}", u8::from(self.spotlight_autostart));
+        write_sanitized(&mut body, "spotlight_hotkey", &self.spotlight_hotkey);
+        let _ = writeln!(body, "animations_enabled={}", u8::from(self.animations_enabled));
+        let _ = writeln!(body, "spotlight_animations_enabled={}", u8::from(self.spotlight_animations_enabled));
+        let _ = writeln!(body, "setup_prompted={}", u8::from(self.setup_prompted));
+        let _ = writeln!(body, "startup_page={}", self.startup_page.serialize());
+        let _ = writeln!(body, "restore_tabs_on_startup={}", u8::from(self.restore_tabs_on_startup));
+        let _ = writeln!(body, "remember_window_bounds={}", u8::from(self.remember_window_bounds));
+        let _ = writeln!(body, "confirm_close_multiple_tabs={}", u8::from(self.confirm_close_multiple_tabs));
+        let _ = writeln!(body, "default_view_mode={}", self.default_view_mode.serialize());
+        let _ = writeln!(body, "single_click_open={}", u8::from(self.single_click_open));
+        let _ = writeln!(body, "double_click_up={}", u8::from(self.double_click_up));
+        let _ = writeln!(body, "confirm_trash={}", u8::from(self.confirm_trash));
+        let _ = writeln!(body, "confirm_permanent_delete={}", u8::from(self.confirm_permanent_delete));
+        let _ = writeln!(body, "confirm_extension_change={}", u8::from(self.confirm_extension_change));
+        let _ = writeln!(body, "terminal_app={}", self.terminal_app.serialize());
+        let _ = writeln!(body, "text_editor={}", self.text_editor.serialize());
+        if let (Some(wx), Some(wy)) = (self.win_x, self.win_y) {
+            let _ = writeln!(body, "win_x={wx}");
+            let _ = writeln!(body, "win_y={wy}");
+        }
+        let _ = writeln!(body, "win_w={}", self.win_w.clamp(480, 7680));
+        let _ = writeln!(body, "win_h={}", self.win_h.clamp(360, 4320));
+        let _ = writeln!(body, "win_maximized={}", u8::from(self.win_maximized));
+        for tab in &self.saved_tabs {
+            write_sanitized(&mut body, "saved_tab", tab);
+        }
         for item in &self.hidden_qa_paths {
             write_sanitized(&mut body, "hidden_qa_path", &item.to_string_lossy());
         }
@@ -725,13 +1069,24 @@ impl AppSettings {
         if !self.last_location.is_empty() {
             write_sanitized(&mut body, "last_location", &self.last_location);
         }
-        let tmp = p.with_extension("ini.tmp");
-        if std::fs::write(&tmp, &body).is_ok() {
-            if std::fs::rename(&tmp, &p).is_err() {
-                let _ = std::fs::write(&p, &body);
-                let _ = std::fs::remove_file(&tmp);
-            }
+
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_name = format!("settings.{pid}.{seq}.tmp");
+        let tmp = path.with_file_name(tmp_name);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Failed to save settings: {e}"));
         }
+        Ok(())
     }
 }
 
@@ -1026,5 +1381,45 @@ mod tests {
             Some("Ctrl+Shift+K".into())
         );
         assert_eq!(record_key_event_as_hotkey(0x11, true, false, false, false), None);
+    }
+
+    #[test]
+    fn settings_parses_bom_comments_bools_and_atomic_roundtrip() {
+        let raw = "\u{FEFF}# Velum settings\r\n; comment\r\ntheme_mode=dark\r\nshow_hidden=true\r\nshow_system_files=on\r\nfolders_first=false\r\nnatural_sort=no\r\nshow_status_bar=0\r\ndate_format=exact24\r\ndefault_sort_by=size\r\ndefault_sort_asc=false\r\nterminal_app=wt\r\ntext_editor=vscode\r\nconfirm_trash=yes\r\nconfirm_extension_change=off\r\nrestore_tabs_on_startup=1\r\nsaved_tab=C:\\Users\\Test\\Downloads\r\nsaved_tab=C:\\Users\\Test\\Desktop\r\nwin_x=100\r\nwin_y=120\r\nwin_w=1400\r\nwin_h=900\r\nwin_maximized=true\r\n";
+        let parsed = AppSettings::load_from_str(raw);
+        assert_eq!(parsed.theme_mode, ThemeMode::Dark);
+        assert!(parsed.show_hidden);
+        assert!(parsed.show_system_files);
+        assert!(!parsed.folders_first);
+        assert!(!parsed.natural_sort);
+        assert!(!parsed.show_status_bar);
+        assert_eq!(parsed.date_format, DateFormat::Exact24);
+        assert_eq!(parsed.default_sort_by, DefaultSortField::Size);
+        assert!(!parsed.default_sort_asc);
+        assert_eq!(parsed.terminal_app, TerminalApp::WindowsTerminal);
+        assert_eq!(parsed.text_editor, TextEditorApp::VsCode);
+        assert!(parsed.confirm_trash);
+        assert!(!parsed.confirm_extension_change);
+        assert!(parsed.restore_tabs_on_startup);
+        assert_eq!(parsed.saved_tabs.len(), 2);
+        assert_eq!(parsed.win_x, Some(100));
+        assert_eq!(parsed.win_y, Some(120));
+        assert_eq!(parsed.win_w, 1400);
+        assert_eq!(parsed.win_h, 900);
+        assert!(parsed.win_maximized);
+
+        let dir = std::env::temp_dir().join(format!("velum_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("settings.ini");
+        parsed.save_to_path(&cfg_path).expect("atomic save");
+        let reloaded = AppSettings::load_from_path(&cfg_path);
+        assert_eq!(reloaded.theme_mode, parsed.theme_mode);
+        assert_eq!(reloaded.date_format, parsed.date_format);
+        assert_eq!(reloaded.terminal_app, parsed.terminal_app);
+        assert_eq!(reloaded.text_editor, parsed.text_editor);
+        assert_eq!(reloaded.saved_tabs, parsed.saved_tabs);
+        assert_eq!(reloaded.win_w, 1400);
+        assert!(reloaded.win_maximized);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

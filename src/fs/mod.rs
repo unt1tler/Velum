@@ -667,6 +667,27 @@ pub fn format_relative_time(unix_secs: u64, now_secs: u64) -> String {
     format_relative_time_with_day(unix_secs, now_secs, now_day)
 }
 
+pub fn format_exact_date(unix_secs: u64, twenty_four_hour: bool) -> String {
+    if unix_secs == 0 {
+        return String::new();
+    }
+    let (yy, mm, dd, hh, min, _) = format_local_date_parts(unix_secs);
+    if twenty_four_hour {
+        format!("{yy:04}-{mm:02}-{dd:02} {hh:02}:{min:02}")
+    } else {
+        let (h12, ap) = if hh == 0 {
+            (12, "AM")
+        } else if hh < 12 {
+            (hh, "AM")
+        } else if hh == 12 {
+            (12, "PM")
+        } else {
+            (hh - 12, "PM")
+        };
+        format!("{mm:02}/{dd:02}/{yy:04} {h12}:{min:02} {ap}")
+    }
+}
+
 pub struct TagStore {
     map: RwLock<HashMap<String, FileTag>>,
     save_lock: parking_lot::Mutex<()>,
@@ -769,6 +790,10 @@ impl TagStore {
 }
 
 pub fn scan_directory_raw(dir: &Path, show_hidden: bool) -> Vec<FileEntry> {
+    scan_directory_raw_opts(dir, show_hidden, false)
+}
+
+pub fn scan_directory_raw_opts(dir: &Path, show_hidden: bool, show_system_files: bool) -> Vec<FileEntry> {
     let mut entries = Vec::with_capacity(64);
     let mut pattern = dir.to_string_lossy().to_string();
     if !pattern.ends_with('\\') && !pattern.ends_with('/') {
@@ -804,8 +829,11 @@ pub fn scan_directory_raw(dir: &Path, show_hidden: bool) -> Vec<FileEntry> {
                 || (name_u16.len() == 2 && name_u16[0] == b'.' as u16 && name_u16[1] == b'.' as u16);
             if !is_dot {
                 let attrs = data.dwFileAttributes;
-                let is_hidden = (attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0;
-                if show_hidden || !is_hidden {
+                let has_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+                let has_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
+                let is_hidden = has_hidden || has_system;
+                let visible = (!has_system || show_system_files) && (!has_hidden || show_hidden);
+                if visible {
                     let name = String::from_utf16_lossy(name_u16);
                     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
                     let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
@@ -857,8 +885,8 @@ pub fn scan_directory_raw(dir: &Path, show_hidden: bool) -> Vec<FileEntry> {
     entries
 }
 
-pub fn scan_directory_with_tags(dir: &Path, show_hidden: bool, tags: &TagStore) -> Vec<FileEntry> {
-    let mut entries = scan_directory_raw(dir, show_hidden);
+pub fn scan_directory_with_tags(dir: &Path, show_hidden: bool, show_system_files: bool, tags: &TagStore) -> Vec<FileEntry> {
+    let mut entries = scan_directory_raw_opts(dir, show_hidden, show_system_files);
     let guard = tags.map.read();
     if !guard.is_empty() {
         for e in &mut entries {
@@ -1072,6 +1100,7 @@ pub enum FsCommand {
         gen_id: u64,
         dir: PathBuf,
         show_hidden: bool,
+        show_system_files: bool,
     },
     LoadExtractDir {
         gen_id: u64,
@@ -1736,11 +1765,12 @@ impl FsEngine {
                             gen_id,
                             dir,
                             show_hidden,
+                            show_system_files,
                         } => {
                             if scan_gen[pane_id.min(1)].load(Ordering::Relaxed) != gen_id {
                                 continue;
                             }
-                            let entries = scan_directory_with_tags(&dir, show_hidden, &tags);
+                            let entries = scan_directory_with_tags(&dir, show_hidden, show_system_files, &tags);
                             let _ = evt_tx.send(FsEvent::DirLoaded {
                                 pane_id,
                                 gen_id,
@@ -2035,7 +2065,7 @@ impl FsEngine {
         let _ = self.index_wake_tx.try_send(());
     }
 
-    pub fn request_dir(&self, pane_id: usize, dir: PathBuf, show_hidden: bool) -> u64 {
+    pub fn request_dir(&self, pane_id: usize, dir: PathBuf, show_hidden: bool, show_system_files: bool) -> u64 {
         let gen_id = self.scan_gen[pane_id.min(1)].fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.watch_tx.send(dir.clone());
         if self.watch_wake != 0 {
@@ -2048,6 +2078,7 @@ impl FsEngine {
             gen_id,
             dir,
             show_hidden,
+            show_system_files,
         });
         gen_id
     }
@@ -3555,7 +3586,7 @@ fn scan_recent_files(places: &KnownPlaces, tags: &TagStore) -> Vec<FileEntry> {
             if !dir.is_dir() {
                 continue;
             }
-            for mut e in scan_directory_with_tags(dir, false, tags) {
+            for mut e in scan_directory_with_tags(dir, false, false, tags) {
                 if !e.is_dir && !e.name.eq_ignore_ascii_case("desktop.ini") {
                     let key = e.path.to_string_lossy().to_ascii_lowercase();
                     if seen.insert(key) {

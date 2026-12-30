@@ -308,6 +308,63 @@ pub fn open_item(path: &Path) -> Result<(), String> {
     }
 }
 
+pub fn open_in_editor(path: &Path, editor: crate::theme::TextEditorApp) -> Result<(), String> {
+    use crate::theme::TextEditorApp;
+    match editor {
+        TextEditorApp::SystemDefault => open_item(path),
+        TextEditorApp::Notepad => Command::new("notepad.exe")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch Notepad: {e}")),
+        TextEditorApp::VsCode => {
+            if Command::new("code.cmd").arg(path).spawn().is_ok()
+                || Command::new("code").arg(path).spawn().is_ok()
+            {
+                return Ok(());
+            }
+            let candidates = [
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|p| PathBuf::from(p).join(r"Programs\Microsoft VS Code\Code.exe")),
+                std::env::var_os("ProgramFiles")
+                    .map(|p| PathBuf::from(p).join(r"Microsoft VS Code\Code.exe")),
+            ];
+            for c in candidates.into_iter().flatten() {
+                if c.is_file() {
+                    return Command::new(c)
+                        .arg(path)
+                        .spawn()
+                        .map(|_| ())
+                        .map_err(|e| format!("Failed to launch VS Code: {e}"));
+                }
+            }
+            Err("VS Code was not found on this PC".into())
+        }
+        TextEditorApp::NotepadPlusPlus => {
+            let candidates = [
+                std::env::var_os("ProgramFiles")
+                    .map(|p| PathBuf::from(p).join(r"Notepad++\notepad++.exe")),
+                std::env::var_os("ProgramFiles(x86)")
+                    .map(|p| PathBuf::from(p).join(r"Notepad++\notepad++.exe")),
+            ];
+            for c in candidates.into_iter().flatten() {
+                if c.is_file() {
+                    return Command::new(c)
+                        .arg(path)
+                        .spawn()
+                        .map(|_| ())
+                        .map_err(|e| format!("Failed to launch Notepad++: {e}"));
+                }
+            }
+            Command::new("notepad++.exe")
+                .arg(path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|_| "Notepad++ was not found on this PC".into())
+        }
+    }
+}
+
 pub fn open_with_dialog(path: &Path) {
     let _ = Command::new("rundll32.exe")
         .arg("shell32.dll,OpenAs_RunDLL")
@@ -422,21 +479,67 @@ pub fn delete_recycle_items(_hwnd: HWND, disk_paths: &[PathBuf]) -> Result<usize
 }
 
 pub fn open_terminal_at(dir: &Path) {
+    let _ = open_terminal_at_with(dir, crate::theme::TerminalApp::Auto);
+}
+
+pub fn open_terminal_at_with(dir: &Path, terminal: crate::theme::TerminalApp) -> Result<(), String> {
+    use crate::theme::TerminalApp;
     let target = if dir.is_file() {
         dir.parent().unwrap_or(dir)
-    } else {
+    } else if dir.is_dir() {
         dir
+    } else {
+        Path::new("C:\\")
     };
-    let wt = Command::new("wt.exe").arg("-d").arg(target).spawn();
-    if wt.is_err() {
-        let _ = Command::new("powershell.exe")
-            .arg("-NoExit")
-            .arg("-Command")
-            .arg(format!(
-                "Set-Location -LiteralPath '{}'",
-                target.to_string_lossy().replace('\'', "''")
-            ))
-            .spawn();
+    let ps_cmd = format!(
+        "Set-Location -LiteralPath '{}'",
+        target.to_string_lossy().replace('\'', "''")
+    );
+    match terminal {
+        TerminalApp::Auto => {
+            if Command::new("wt.exe").arg("-d").arg(target).spawn().is_ok() {
+                return Ok(());
+            }
+            Command::new("powershell.exe")
+                .arg("-NoExit")
+                .arg("-Command")
+                .arg(ps_cmd)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Failed to open terminal: {e}"))
+        }
+        TerminalApp::WindowsTerminal => Command::new("wt.exe")
+            .arg("-d")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "Windows Terminal (wt.exe) was not found".into()),
+        TerminalApp::PowerShell => {
+            if Command::new("pwsh.exe")
+                .arg("-NoExit")
+                .arg("-Command")
+                .arg(&ps_cmd)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+            Command::new("powershell.exe")
+                .arg("-NoExit")
+                .arg("-Command")
+                .arg(ps_cmd)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Failed to launch PowerShell: {e}"))
+        }
+        TerminalApp::Cmd => Command::new("cmd.exe")
+            .arg("/K")
+            .arg("cd")
+            .arg("/d")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch Command Prompt: {e}")),
     }
 }
 
@@ -1031,10 +1134,14 @@ pub fn is_win_e_explorer_replaced() -> bool {
         return false;
     }
     let len = (cb as usize / 2).min(buf.len());
-    let val = String::from_utf16_lossy(&buf[..len])
-        .trim_end_matches('\0')
-        .to_ascii_lowercase();
-    val.contains("velum")
+    let raw = String::from_utf16_lossy(&buf[..len]);
+    let trimmed = raw.trim_end_matches('\0').trim();
+    let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    exe_part.to_ascii_lowercase().contains("velum") && Path::new(exe_part).is_file()
 }
 
 unsafe fn set_reg_sz_value(hkey: HKEY, name: PCWSTR, value: &str) -> Result<(), String> {

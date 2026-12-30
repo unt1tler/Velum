@@ -44,7 +44,7 @@ pub struct ShellLayoutEngine {
     pane_secondary: NodeId,
     preview: NodeId,
     status: NodeId,
-    last_key: Option<(u32, u32, u32, bool, bool, u32, bool)>,
+    last_key: Option<(u32, u32, u32, bool, bool, u32, bool, bool)>,
     last_layout: ShellLayout,
 }
 
@@ -215,6 +215,7 @@ impl ShellLayoutEngine {
         split_vertical: bool,
         split_ratio: f32,
         preview_open: bool,
+        show_status_bar: bool,
     ) -> ShellLayout {
         let key = (
             win_w.to_bits(),
@@ -224,6 +225,7 @@ impl ShellLayoutEngine {
             split_vertical,
             split_ratio.to_bits(),
             preview_open,
+            show_status_bar,
         );
         if self.last_key == Some(key) {
             return self.last_layout;
@@ -236,6 +238,7 @@ impl ShellLayoutEngine {
             split_vertical,
             split_ratio,
             preview_open,
+            show_status_bar,
         ) else {
             return self.last_layout;
         };
@@ -253,6 +256,7 @@ impl ShellLayoutEngine {
         split_vertical: bool,
         split_ratio: f32,
         preview_open: bool,
+        show_status_bar: bool,
     ) -> Option<ShellLayout> {
         let effective_sidebar_w = if win_w < 500.0_f32 {
             0.0_f32
@@ -385,6 +389,21 @@ impl ShellLayoutEngine {
                     size: Size {
                         width: length(theme::PREVIEW_PANE_WIDTH),
                         height: percent(1.0_f32),
+                    },
+                    flex_shrink: 0.0_f32,
+                    ..Default::default()
+                },
+            )
+            .ok()?;
+
+        self.tree
+            .set_style(
+                self.status,
+                Style {
+                    display: if show_status_bar { Display::Flex } else { Display::None },
+                    size: Size {
+                        width: percent(1.0_f32),
+                        height: length(if show_status_bar { theme::STATUS_BAR_HEIGHT } else { 0.0_f32 }),
                     },
                     flex_shrink: 0.0_f32,
                     ..Default::default()

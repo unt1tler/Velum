@@ -69,7 +69,9 @@ pub fn render_app(app: &mut VelumApp, gfx: &mut Renderer, layout: &ShellLayout) 
     if let Some(prev_rect) = layout.preview_pane {
         draw_preview_pane(app, gfx, prev_rect, &pal);
     }
-    draw_status_bar(app, gfx, layout.status_bar, &pal);
+    if app.settings.show_status_bar {
+        draw_status_bar(app, gfx, layout.status_bar, &pal);
+    }
 
     draw_toasts(app, gfx, layout.workspace, layout.window, &pal);
     draw_drag_overlays(app, gfx, layout, &pal);
@@ -2439,7 +2441,8 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         }
 
         if w_mod > 0.0 {
-            gfx.draw_text(&entry.modified_label, Rect::new(cx, row_r.y, w_mod - 8.0, row_r.h), FontKey::Ui12, pal.text_muted, TextAlign::Left);
+            let mod_lbl = display_modified_label(entry, app.settings.date_format);
+            gfx.draw_text(&mod_lbl, Rect::new(cx, row_r.y, w_mod - 8.0, row_r.h), FontKey::Ui12, pal.text_muted, TextAlign::Left);
             cx += w_mod;
         }
 
@@ -3029,7 +3032,8 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
 
         let right_x = row_r.x + row_r.w - right_w - 12.0;
         if right_w > 0.0 {
-            gfx.draw_text(&entry.modified_label, Rect::new(right_x, row_r.y + 6.0, right_w, 18.0), FontKey::Ui115, pal.text_muted, TextAlign::Right);
+            let mod_lbl = display_modified_label(entry, app.settings.date_format);
+            gfx.draw_text(&mod_lbl, Rect::new(right_x, row_r.y + 6.0, right_w, 18.0), FontKey::Ui115, pal.text_muted, TextAlign::Right);
         }
         let sz_txt = if !app.show_file_sizes {
             String::new()
@@ -3816,8 +3820,9 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                     pal.text_muted,
                     TextAlign::Left,
                 );
+                let mod_lbl = display_modified_label(entry, app.settings.date_format);
                 gfx.draw_text(
-                    &entry.modified_label,
+                    &mod_lbl,
                     Rect::new(hx + w_name + w_loc, row_r.y, (w_mod - 8.0).max(30.0), row_r.h),
                     FontKey::Ui12,
                     pal.text_muted,
@@ -4541,7 +4546,7 @@ fn draw_preview_info_block(
     if let Some(QuickPreviewData::Folder { folder_count, file_count, .. }) = app.preview.data.as_ref() {
         rows.push(("Contains", format!("{folder_count} folders, {file_count} files")));
     }
-    rows.push(("Modified", e.modified_label.clone()));
+    rows.push(("Modified", display_modified_label(e, app.settings.date_format).into_owned()));
     if e.cloud_state != crate::fs::CloudSyncState::None {
         rows.push(("Status", e.cloud_state.label().to_string()));
     }
@@ -5177,6 +5182,10 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::IMAGE), None, "Set as desktop background", "", HitAction::CtxSetWallpaper(p.clone()))));
                         }
                         items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::OPEN_WITH), None, "Open with...", "", HitAction::CtxOpenWith)));
+                        if app.settings.text_editor != theme::TextEditorApp::SystemDefault {
+                            let ed_lbl = format!("Edit with {}", app.settings.text_editor.label());
+                            items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::CODE), None, ed_lbl, "", HitAction::CtxOpenInEditor)));
+                        }
                     }
                     if !is_ftp && (is_search || ext == "lnk") {
                         items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), None, "Open file location", "", HitAction::CtxOpenFileLocation(p.clone()))));
@@ -7068,6 +7077,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             closing,
             seg_anim_x,
             seg_target_x,
+            body_view_h,
             color_picker_open,
             picker_hsv,
             picker_drag: _,
@@ -7075,7 +7085,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             picker_hue_rect,
         } => {
             use crate::app::state::{SettingsCategory, SettingsKbdTarget};
-            use crate::theme::{IconSizePreset, IconStyle, RowDensity, SelectionAccent};
+            use crate::theme::{DateFormat, IconSizePreset, IconStyle, RowDensity, SelectionAccent, ThemeMode};
 
             app.settings_kbd_hits.clear();
             let hits_base = app.hits.len();
@@ -7201,17 +7211,21 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 ("System", &[SettingsCategory::SpotlightSystem]),
                 ("Reference", &[SettingsCategory::ShortcutsAbout]),
             ];
+            let nav_clip = Rect::new(mr.x, mr.y + 52.0, side_w - 2.0, (mh - 98.0).max(20.0));
+            gfx.push_clip(nav_clip);
             let mut ny = mr.y + 56.0;
             let query = search_input.text.trim().to_ascii_lowercase();
             let searching = !query.is_empty();
             for (grp_lbl, items) in nav_groups {
-                gfx.draw_text(
-                    grp_lbl,
-                    Rect::new(mr.x + 16.0, ny, side_w - 32.0, 16.0),
-                    FontKey::Ui11,
-                    pal.text_muted,
-                    TextAlign::Left,
-                );
+                if ny + 14.0 <= nav_clip.y + nav_clip.h {
+                    gfx.draw_text(
+                        grp_lbl,
+                        Rect::new(mr.x + 16.0, ny, side_w - 32.0, 16.0),
+                        FontKey::Ui11,
+                        pal.text_muted,
+                        TextAlign::Left,
+                    );
+                }
                 ny += 20.0;
                 for &cat in *items {
                     let row_r = Rect::new(mr.x + 10.0, ny, side_w - 20.0, 29.0);
@@ -7232,12 +7246,23 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         if active || hov { pal.text_primary } else { pal.text_body },
                         TextAlign::Left,
                     );
-                    push_hit(app, row_r, HitAction::SettingsSelectCategory(cat), CursorKind::Pointer, None);
+                    let cy0 = row_r.y.max(nav_clip.y);
+                    let cy1 = (row_r.y + row_r.h).min(nav_clip.y + nav_clip.h);
+                    if cy1 > cy0 {
+                        push_hit(
+                            app,
+                            Rect::new(row_r.x, cy0, row_r.w, cy1 - cy0),
+                            HitAction::SettingsSelectCategory(cat),
+                            CursorKind::Pointer,
+                            None,
+                        );
+                    }
                     reg_chrome_kbd(app, row_r, 6.0, HitAction::SettingsSelectCategory(cat), false);
                     ny += 31.0;
                 }
                 ny += 10.0;
             }
+            gfx.pop_clip();
 
             let reset_r = Rect::new(mr.x + 10.0, mr.y + mh - 40.0, side_w - 20.0, 29.0);
             let rs_hov = modal_hovered(app, reset_r);
@@ -7274,6 +7299,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             reg_chrome_kbd(app, close_r, 6.0, HitAction::ModalClose, false);
 
             let body_r = Rect::new(content_x + 1.0, mr.y + 38.0, content_w - 2.0, (mh - 48.0).max(80.0));
+            *body_view_h = body_r.h;
             let sy_off = *scroll_y;
             let h_pad = if body_r.w < 380.0 { 14.0 } else if body_r.w < 540.0 { 18.0 } else { 24.0 };
             let px = body_r.x + h_pad;
@@ -7348,8 +7374,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
 
             let draw_card_rows = |app: &mut VelumApp,
                                   y: &mut f32,
-                                  seg_anim_x: &mut [Option<f32>; 4],
-                                  seg_target_x: &mut [f32; 4],
+                                  seg_anim_x: &mut [Option<f32>; 8],
+                                  seg_target_x: &mut [f32; 8],
                                   rows: Vec<(&str, &str, RowControl<'_>)>| {
                 if rows.is_empty() {
                     return;
@@ -7463,9 +7489,10 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                             gfx.draw_text(keys, kr, FontKey::Mono11, pal.text_primary, TextAlign::Center);
                         }
                         RowControl::TextValue(val) => {
+                            let val_w = 140.0_f32.min((pw * 0.40).max(76.0));
                             gfx.draw_text(
                                 val,
-                                Rect::new(px + pw - 14.0 - 140.0, ry, 140.0, row_h),
+                                Rect::new(px + pw - 14.0 - val_w, ry, val_w, row_h),
                                 FontKey::Ui12,
                                 pal.text_secondary,
                                 TextAlign::Right,
@@ -7481,7 +7508,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                             let next_act = opts[(active_pos + 1) % n_opts].2.clone();
                             let prev_act = opts[(active_pos + n_opts - 1) % n_opts].2.clone();
                             let tx = seg_bg.x + active_pos as f32 * (sw + gap);
-                            let pill_x = if slot < 4 {
+                            let pill_x = if slot < 8 {
                                 seg_target_x[slot] = tx;
                                 *seg_anim_x[slot].get_or_insert(tx)
                             } else {
@@ -7530,7 +7557,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             let mut rendered_any = false;
 
             if show_app {
-                if matches_q("Color theme", "Switch between dark and light Windows Mica appearance", "dark light mica theme") {
+                if matches_q("Theme mode", "Follow Windows dark/light setting or force Dark or Light Mica", "dark light system mica theme") {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Theme", &mut cy);
                     draw_card_rows(
@@ -7539,13 +7566,14 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         seg_anim_x,
                         seg_target_x,
                         vec![(
-                            "Window theme",
-                            "Switch between dark and light Windows Mica surfaces",
+                            "Theme mode",
+                            "Match Windows appearance or pick Dark / Light Mica",
                             RowControl::Segmented(
                                 0,
                                 vec![
-                                    ("Dark Mica", pal.is_dark, HitAction::SettingsToggleTheme),
-                                    ("Light Mica", !pal.is_dark, HitAction::SettingsToggleTheme),
+                                    ("System", app.settings.theme_mode == ThemeMode::System, HitAction::SettingsSetThemeMode(ThemeMode::System)),
+                                    ("Dark", app.settings.theme_mode == ThemeMode::Dark, HitAction::SettingsSetThemeMode(ThemeMode::Dark)),
+                                    ("Light", app.settings.theme_mode == ThemeMode::Light, HitAction::SettingsSetThemeMode(ThemeMode::Light)),
                                 ],
                             ),
                         )],
@@ -7755,11 +7783,28 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if matches_q("Image & video thumbnails", "Render live thumbnails for images, videos, and PDFs", "thumbnails preview") {
                     vis_rows.push(("Image & video thumbnails", "Render live previews for images, videos, and PDFs", RowControl::Switch(app.settings.show_thumbnails, HitAction::SettingsToggleThumbnails)));
                 }
-                if matches_q("Show hidden items", "Display hidden and system files in folder listings", "hidden dotfiles") {
+                if matches_q("Show hidden items", "Display hidden files and folders in directory views", "hidden dotfiles") {
                     vis_rows.push(("Show hidden items", "Include hidden files and folders in directory views", RowControl::Switch(app.show_hidden, HitAction::SettingsToggleHidden)));
+                }
+                if matches_q("Show protected OS files", "Display system-protected files such as desktop.ini and Thumbs.db", "system protected os desktop.ini hidden") {
+                    vis_rows.push(("Show protected OS files", "Include operating system files like desktop.ini in listings", RowControl::Switch(app.settings.show_system_files, HitAction::SettingsToggleSystemFiles)));
                 }
                 if matches_q("File name extensions", "Show file extensions such as .txt, .rs, or .zip", "extensions suffix") {
                     vis_rows.push(("File name extensions", "Always display file extensions alongside item names", RowControl::Switch(app.show_extensions, HitAction::MenuToggleExtensions)));
+                }
+                if matches_q("Date & time format", "Choose relative times or exact 24-hour / 12-hour timestamps", "date time relative exact 24h 12h format modified") {
+                    vis_rows.push((
+                        "Date & time format",
+                        "Format timestamps in file lists and the preview pane",
+                        RowControl::Segmented(
+                            4,
+                            vec![
+                                ("Relative", app.settings.date_format == DateFormat::Relative, HitAction::SettingsSetDateFormat(DateFormat::Relative)),
+                                ("24-hour", app.settings.date_format == DateFormat::Exact24, HitAction::SettingsSetDateFormat(DateFormat::Exact24)),
+                                ("12-hour", app.settings.date_format == DateFormat::Exact12, HitAction::SettingsSetDateFormat(DateFormat::Exact12)),
+                            ],
+                        ),
+                    ));
                 }
                 if matches_q("Show file sizes", "Display file size values in list, tiles, and content views", "file sizes bytes") {
                     vis_rows.push(("Show file sizes", "Display item size columns and metadata labels", RowControl::Switch(app.show_file_sizes, HitAction::SettingsToggleFileSizes)));
@@ -7772,16 +7817,54 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 }
                 if !vis_rows.is_empty() {
                     rendered_any = true;
-                    draw_section_hdr(gfx, "Visibility & Metadata", &mut cy);
+                    draw_section_hdr(gfx, "Visibility & Format", &mut cy);
                     draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, vis_rows);
+                }
+
+                let mut sort_rows = Vec::new();
+                if matches_q("Default sort field", "Default column used to order folders when navigating", "default sort name date size type") {
+                    sort_rows.push(("Default sort field", "Initial sort column when opening folders", RowControl::Cycle(app.settings.default_sort_by.label(), HitAction::SettingsCycleDefaultSortBy)));
+                }
+                if matches_q("Default sort direction", "Sort items ascending or descending by default", "sort order ascending descending") {
+                    sort_rows.push((
+                        "Default sort direction",
+                        "Order items ascending or descending in folders",
+                        RowControl::Segmented(
+                            5,
+                            vec![
+                                ("Ascending", app.settings.default_sort_asc, HitAction::SettingsSetDefaultSortAsc(true)),
+                                ("Descending", !app.settings.default_sort_asc, HitAction::SettingsSetDefaultSortAsc(false)),
+                            ],
+                        ),
+                    ));
+                }
+                if matches_q("Folders before files", "Keep folders grouped at the top regardless of sort order", "folders first directories sort") {
+                    sort_rows.push(("Folders before files", "Always place directories above files when sorting", RowControl::Switch(app.settings.folders_first, HitAction::SettingsToggleFoldersFirst)));
+                }
+                if matches_q("Natural filename sorting", "Order numbers naturally so file2 comes before file10", "natural numerical sort order") {
+                    sort_rows.push(("Natural filename sorting", "Sort numbered files naturally (file2 before file10)", RowControl::Switch(app.settings.natural_sort, HitAction::SettingsToggleNaturalSort)));
+                }
+                if !sort_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Sorting", &mut cy);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, sort_rows);
                 }
 
                 let mut beh_rows = Vec::new();
                 if matches_q("Single-click to open items", "Open files and folders with a single click instead of double-click", "single click open") {
                     beh_rows.push(("Single-click to open items", "Open files and folders with one click (Ctrl/Shift still selects)", RowControl::Switch(app.settings.single_click_open, HitAction::SettingsToggleSingleClickOpen)));
                 }
+                if matches_q("Double-click blank area to go up", "Navigate to the parent folder by double-clicking empty space", "double click blank space parent up") {
+                    beh_rows.push(("Double-click blank area to go up", "Go to parent directory when double-clicking empty space", RowControl::Switch(app.settings.double_click_up, HitAction::SettingsToggleDoubleClickUp)));
+                }
+                if matches_q("Confirm Recycle Bin delete", "Ask before moving files to the Windows Recycle Bin", "confirm trash recycle bin delete") {
+                    beh_rows.push(("Confirm Recycle Bin delete", "Prompt for confirmation when pressing Delete", RowControl::Switch(app.settings.confirm_trash, HitAction::SettingsToggleConfirmTrash)));
+                }
                 if matches_q("Confirm permanent delete", "Show a confirmation dialog before permanently deleting items", "confirm delete shift permanent") {
-                    beh_rows.push(("Confirm permanent delete", "Ask before permanently deleting items with Shift+Del", RowControl::Switch(app.settings.confirm_permanent_delete, HitAction::SettingsToggleConfirmPermDelete)));
+                    beh_rows.push(("Confirm permanent delete", "Ask before permanently deleting items with Shift+Del or FTP", RowControl::Switch(app.settings.confirm_permanent_delete, HitAction::SettingsToggleConfirmPermDelete)));
+                }
+                if matches_q("Confirm changing file extension", "Warn before renaming a file to a different extension", "confirm extension rename warning") {
+                    beh_rows.push(("Confirm changing file extension", "Warn before renaming a file's extension during inline rename", RowControl::Switch(app.settings.confirm_extension_change, HitAction::SettingsToggleConfirmExtChange)));
                 }
                 if !beh_rows.is_empty() {
                     rendered_any = true;
@@ -7791,15 +7874,34 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             }
 
             if show_layout {
-                let mut lay_rows = Vec::new();
+                let mut start_rows = Vec::new();
                 if matches_q("Startup destination", "Choose which folder or view Velum opens on launch", "startup home last downloads desktop documents") {
-                    lay_rows.push(("Startup destination", "Folder or view opened when launching Velum", RowControl::Cycle(app.settings.startup_page.label(), HitAction::SettingsCycleStartupPage)));
+                    start_rows.push(("Startup destination", "Folder or view opened when launching Velum", RowControl::Cycle(app.settings.startup_page.label(), HitAction::SettingsCycleStartupPage)));
                 }
+                if matches_q("Restore open tabs on startup", "Reopen tabs from your previous session when launching Velum", "restore tabs session startup") {
+                    start_rows.push(("Restore open tabs on startup", "Reopen tabs from your last session automatically", RowControl::Switch(app.settings.restore_tabs_on_startup, HitAction::SettingsToggleRestoreTabs)));
+                }
+                if matches_q("Remember window size & position", "Restore Velum's window size, position, and maximized state", "window bounds size position maximized") {
+                    start_rows.push(("Remember window size & position", "Restore window geometry and maximized state on launch", RowControl::Switch(app.settings.remember_window_bounds, HitAction::SettingsToggleRememberBounds)));
+                }
+                if matches_q("Confirm closing multiple tabs", "Ask before closing the window when multiple tabs are open", "confirm close tabs window exit") {
+                    start_rows.push(("Confirm closing multiple tabs", "Prompt before exiting when 2 or more tabs are open", RowControl::Switch(app.settings.confirm_close_multiple_tabs, HitAction::SettingsToggleConfirmCloseTabs)));
+                }
+                if !start_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Startup & Window", &mut cy);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, start_rows);
+                }
+
+                let mut lay_rows = Vec::new();
                 if matches_q("Default view layout", "Default layout mode for new tabs and windows", "default view list details grid tiles columns") {
                     lay_rows.push(("Default view layout", "Initial view style applied to new tabs and panes", RowControl::Cycle(app.settings.default_view_mode.label(), HitAction::SettingsCycleDefaultView)));
                 }
                 if matches_q("Open new tabs in dual pane", "Automatically split new tabs into a side-by-side dual pane", "dual pane split tabs") {
                     lay_rows.push(("Open new tabs in dual pane", "Start new tabs with dual-pane split view enabled", RowControl::Switch(app.settings.open_tabs_in_dual_pane, HitAction::SettingsToggleOpenTabsDualPane)));
+                }
+                if matches_q("Show status bar", "Display item count, selection size, terminal, and Git branch bar", "status bar footer bottom") {
+                    lay_rows.push(("Show status bar", "Show the bottom status bar with selection summary and shortcuts", RowControl::Switch(app.settings.show_status_bar, HitAction::SettingsToggleStatusBar)));
                 }
                 if matches_q("Drive storage in sidebar", "Display free/used disk space bars under drives in the sidebar", "sidebar drive storage bar") {
                     lay_rows.push(("Drive storage in sidebar", "Show capacity bars beneath drives in the left sidebar", RowControl::Switch(app.settings.show_sidebar_drive_storage, HitAction::SettingsToggleSidebarDriveStorage)));
@@ -7809,7 +7911,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 }
                 if !lay_rows.is_empty() {
                     rendered_any = true;
-                    draw_section_hdr(gfx, "Startup & Workspace", &mut cy);
+                    draw_section_hdr(gfx, "Layout & Interface Bars", &mut cy);
                     draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, lay_rows);
                 }
             }
@@ -7825,13 +7927,23 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if matches_q("Spotlight shortcut", "Global keyboard shortcut used to summon Spotlight anywhere", "hotkey keybind shortcut alt+space") {
                     sp_rows.push(("Spotlight shortcut", "Click the keybind pill and press your desired shortcut", RowControl::Hotkey));
                 }
-                if matches_q("Spotlight animations", "Animate Spotlight preview panel, selection highlight, and height changes", "spotlight animations motion reduced") {
-                    sp_rows.push(("Spotlight animations", "Enable subtle transitions inside the Spotlight launcher", RowControl::Switch(app.settings.spotlight_animations_enabled, HitAction::SettingsToggleSpotlightAnimations)));
-                }
                 if !sp_rows.is_empty() {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Global Spotlight", &mut cy);
                     draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, sp_rows);
+                }
+
+                let mut app_rows = Vec::new();
+                if matches_q("Terminal application", "Choose which shell opens when launching Terminal here", "terminal powershell wt cmd shell console") {
+                    app_rows.push(("Terminal application", "Preferred shell for 'Open Terminal here' and Ctrl+`", RowControl::Cycle(app.settings.terminal_app.label(), HitAction::SettingsCycleTerminalApp)));
+                }
+                if matches_q("Text & code editor", "Preferred editor for configuration files and 'Edit with' menu", "editor vscode notepad++ notepad code") {
+                    app_rows.push(("Text & code editor", "Application used to edit files and settings.ini", RowControl::Cycle(app.settings.text_editor.label(), HitAction::SettingsCycleTextEditor)));
+                }
+                if !app_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Preferred Applications", &mut cy);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, app_rows);
                 }
 
                 let mut win_rows = Vec::new();
@@ -8034,11 +8146,33 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 );
                 custom_hex_input.draw(gfx, hex_box.inset(8.0, 0.0), FontKey::Mono115, pal);
                 push_hit(app, hex_box, HitAction::SettingsFocusHex, CursorKind::Text, None);
+                let hex_kbd_idx = app.settings_kbd_hits.len();
+                app.settings_kbd_hits.push(SettingsKbdTarget {
+                    action: HitAction::SettingsFocusHex,
+                    left_action: None,
+                    right_action: None,
+                    scroll_range: None,
+                    is_text_input: true,
+                });
+                if kbd_idx == Some(hex_kbd_idx) {
+                    gfx.stroke_rounded_rect(hex_box, 5.0, focus_ring_col, 2.0);
+                }
 
                 let apply_r = Rect::new(hex_box.x + hex_box.w + 6.0, foot_y, apply_w, 26.0);
                 draw_ui_button(app, gfx, apply_r, "Apply", UiBtnVariant::Secondary, true, pal);
                 gfx.stroke_rounded_rect(apply_r, 5.0, pal.border_subtle, 1.0);
                 push_hit(app, apply_r, HitAction::SettingsApplyCustomHex, CursorKind::Pointer, None);
+                let apply_kbd_idx = app.settings_kbd_hits.len();
+                app.settings_kbd_hits.push(SettingsKbdTarget {
+                    action: HitAction::SettingsApplyCustomHex,
+                    left_action: None,
+                    right_action: None,
+                    scroll_range: None,
+                    is_text_input: false,
+                });
+                if kbd_idx == Some(apply_kbd_idx) {
+                    gfx.stroke_rounded_rect(apply_r, 5.0, focus_ring_col, 2.0);
+                }
 
                 if let Some(err_msg) = hex_error.as_deref() {
                     gfx.draw_text(
@@ -9341,6 +9475,26 @@ fn display_entry_name<'a>(entry: &'a FileEntry, show_extensions: bool, is_search
         }
     }
     &entry.name
+}
+
+fn display_modified_label<'a>(entry: &'a FileEntry, fmt: crate::theme::DateFormat) -> std::borrow::Cow<'a, str> {
+    match fmt {
+        crate::theme::DateFormat::Relative => std::borrow::Cow::Borrowed(&entry.modified_label),
+        crate::theme::DateFormat::Exact24 => {
+            if entry.modified_unix == 0 {
+                std::borrow::Cow::Borrowed(&entry.modified_label)
+            } else {
+                std::borrow::Cow::Owned(crate::fs::format_exact_date(entry.modified_unix, true))
+            }
+        }
+        crate::theme::DateFormat::Exact12 => {
+            if entry.modified_unix == 0 {
+                std::borrow::Cow::Borrowed(&entry.modified_label)
+            } else {
+                std::borrow::Cow::Owned(crate::fs::format_exact_date(entry.modified_unix, false))
+            }
+        }
+    }
 }
 
 fn git_state_for_entry(pane: &PaneState, entry: &FileEntry) -> Option<GitFileState> {

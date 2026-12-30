@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow, ReleaseDC, ScreenToClient, ValidateRect,
+    MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ReleaseDC, ScreenToClient, ValidateRect,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
@@ -32,8 +32,9 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW,
+    RegSetValueExW,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::MARGINS;
@@ -53,20 +54,21 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, CS_DBLCLKS, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HCURSOR, HICON, IMAGE_ICON, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, LR_SHARED, LoadCursorW, LoadImageW, MF_SEPARATOR,
-    MF_STRING, NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
-    KillTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    TranslateMessage, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE,
-    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, HCURSOR, HICON, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    LR_SHARED, LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, NCCALCSIZE_PARAMS, PM_NOREMOVE,
+    PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer, KillTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    TranslateMessage, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
     WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
     WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -224,6 +226,8 @@ pub enum PlatformEvent {
     SpotlightToggle,
     SpotlightShow,
     WindowDeactivated,
+    WindowClickActivated,
+    CloseRequested,
     ClipboardChanged,
 }
 
@@ -232,6 +236,9 @@ pub trait WindowHandler {
     fn is_caption_area(&self, x: f32, y: f32) -> bool;
     fn cursor_at(&self, x: f32, y: f32) -> CursorKind;
     fn next_wakeup_ms(&self) -> Option<u32>;
+    fn initial_show_maximized(&self) -> bool {
+        false
+    }
     fn before_vsync_frame(&self) {}
     fn ole_drag_hover(&mut self, _win: &Window, _x: f32, _y: f32, _paths: &[PathBuf], _mods: Modifiers) -> u32 {
         0
@@ -289,6 +296,68 @@ impl Window {
     pub fn close(&self) {
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    pub fn destroy(&self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    pub fn save_window_placement(&self) -> Option<(i32, i32, i32, i32, bool)> {
+        unsafe {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(self.hwnd, &mut wp).is_err() {
+                return None;
+            }
+            let rc = wp.rcNormalPosition;
+            let w = (rc.right - rc.left).clamp(480, 7680);
+            let h = (rc.bottom - rc.top).clamp(360, 4320);
+            let maximized = IsZoomed(self.hwnd).as_bool() || wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+            Some((rc.left, rc.top, w, h, maximized))
+        }
+    }
+
+    pub fn restore_window_bounds(&mut self, x: Option<i32>, y: Option<i32>, w: i32, h: i32) {
+        let mut bw = w.clamp(480, 7680);
+        let mut bh = h.clamp(360, 4320);
+        let mut bx = x.unwrap_or(120);
+        let mut by = y.unwrap_or(80);
+        unsafe {
+            let probe = RECT {
+                left: bx,
+                top: by,
+                right: bx + bw,
+                bottom: by + bh,
+            };
+            let mon = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let work = mi.rcWork;
+                let max_w = (work.right - work.left).max(480);
+                let max_h = (work.bottom - work.top).max(360);
+                bw = bw.min(max_w);
+                bh = bh.min(max_h);
+                bx = bx.clamp(work.left, (work.right - bw).max(work.left));
+                by = by.clamp(work.top, (work.bottom - bh).max(work.top));
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                bx,
+                by,
+                bw,
+                bh,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            self.dpi = window_dpi_safe(self.hwnd);
         }
     }
 
@@ -828,16 +897,18 @@ fn run_window<H: WindowHandler + 'static>(
 
         match mode {
             WindowMode::Normal => {
+                let mut start_max = false;
                 let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                     as *mut WindowState<H>;
                 if !ptr.is_null() {
                     let st = &mut *ptr;
+                    start_max = st.handler.initial_show_maximized();
                     let paint_win = Window { hwnd, dpi: st.dpi };
                     st.handler.on_event(&paint_win, PlatformEvent::Paint);
                     sync_anim_timer_state(hwnd, st);
                     let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
                 }
-                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, if start_max { SW_SHOWMAXIMIZED } else { SW_SHOW });
             }
             WindowMode::Spotlight { start_hidden } => {
                 if !start_hidden {
@@ -1268,11 +1339,6 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 WHEEL_LINES_DIRTY.store(true, Ordering::Relaxed);
                 ANIM_ENABLED_DIRTY.store(true, Ordering::Relaxed);
                 let is_light = is_windows_light_theme();
-                if state.is_spotlight {
-                    win.set_spotlight_theme_mode(!is_light);
-                } else {
-                    win.set_mica_dark_mode(!is_light);
-                }
                 state.handler.on_event(&win, PlatformEvent::SystemThemeChanged { is_light });
                 return LRESULT(0);
             }
@@ -1317,8 +1383,15 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             WM_VELUM_SPOTLIGHT_RELOAD_HOTKEY => {
                 if state.is_spotlight {
                     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SPOTLIGHT_ID);
-                    let lbl = register_configured_spotlight_hotkey(hwnd);
+                    let (lbl, ok) = register_configured_spotlight_hotkey(hwnd);
                     update_tray_tooltip(hwnd, &lbl);
+                    if !ok {
+                        show_spotlight_notification(
+                            hwnd,
+                            "Velum Spotlight",
+                            &format!("Shortcut {lbl} is in use by another app"),
+                        );
+                    }
                 }
                 return LRESULT(0);
             }
@@ -1330,9 +1403,12 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 return LRESULT(0);
             }
             WM_ACTIVATE => {
-                if state.is_spotlight && (wparam.0 & 0xFFFF) == 0 {
+                let active_kind = wparam.0 & 0xFFFF;
+                if state.is_spotlight && active_kind == 0 {
                     state.handler.on_event(&win, PlatformEvent::WindowDeactivated);
                     sync_anim_timer(state);
+                } else if !state.is_spotlight && active_kind == 2 {
+                    state.handler.on_event(&win, PlatformEvent::WindowClickActivated);
                 }
                 return LRESULT(0);
             }
@@ -1568,7 +1644,12 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 return LRESULT(1);
             }
             WM_CLOSE => {
-                windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd).ok();
+                if state.is_spotlight {
+                    windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd).ok();
+                } else {
+                    state.handler.on_event(&win, PlatformEvent::CloseRequested);
+                    sync_anim_timer(state);
+                }
                 return LRESULT(0);
             }
             WM_DESTROY => {
@@ -1809,19 +1890,20 @@ pub fn show_spotlight_notification(hwnd: HWND, title: &str, body: &str) {
     }
 }
 
-unsafe fn register_configured_spotlight_hotkey(hwnd: HWND) -> String {
+unsafe fn register_configured_spotlight_hotkey(hwnd: HWND) -> (String, bool) {
     let settings = crate::theme::AppSettings::load();
     let (mods_bits, vk, label) = crate::theme::parse_spotlight_hotkey(&settings.spotlight_hotkey)
         .unwrap_or((0x0001, 0x20, "Alt+Space".into()));
-    unsafe {
-        let _ = RegisterHotKey(
+    let ok = unsafe {
+        RegisterHotKey(
             Some(hwnd),
             HOTKEY_SPOTLIGHT_ID,
             HOT_KEY_MODIFIERS(mods_bits) | MOD_NOREPEAT,
             vk,
-        );
-    }
-    label
+        )
+        .is_ok()
+    };
+    (label, ok)
 }
 
 pub fn reload_spotlight_hotkey() {
@@ -1882,35 +1964,79 @@ pub fn stop_spotlight_daemon() {
     }
 }
 
-pub fn set_spotlight_autostart(enabled: bool) {
+pub fn is_spotlight_autostart_enabled() -> bool {
+    let mut buf = [0u16; 512];
+    let mut cb = (buf.len() * 2) as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            w!("VelumSpotlight"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut cb),
+        )
+    };
+    if err.is_err() {
+        return false;
+    }
+    let len = (cb as usize / 2).min(buf.len());
+    let val = String::from_utf16_lossy(&buf[..len]);
+    let trimmed = val.trim_end_matches('\0').trim();
+    if let Some(exe_path) = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()
+    } else {
+        trimmed.split_whitespace().next()
+    } {
+        exe_path.to_ascii_lowercase().contains("velum") && std::path::Path::new(exe_path).is_file()
+    } else {
+        false
+    }
+}
+
+pub fn set_spotlight_autostart(enabled: bool) -> Result<(), String> {
     unsafe {
         let mut key = HKEY::default();
-        if RegCreateKeyExW(
+        let open_res = RegCreateKeyExW(
             HKEY_CURRENT_USER,
             w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
             Some(0),
             None,
             REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
+            KEY_WRITE | KEY_READ,
             None,
             &mut key,
             None,
-        )
-        .is_err()
-        {
-            return;
+        );
+        if open_res.is_err() {
+            return Err(format!("Registry access denied ({})", open_res.0));
         }
-        if enabled {
-            if let Ok(exe) = std::env::current_exe() {
-                let val = format!("\"{}\" --spotlight --hidden", exe.to_string_lossy());
-                let wide = to_wide_null(&val);
-                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-                let _ = RegSetValueExW(key, w!("VelumSpotlight"), Some(0), REG_SZ, Some(bytes));
+        let result = if enabled {
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    let val = format!("\"{}\" --spotlight --hidden", exe.to_string_lossy());
+                    let wide = to_wide_null(&val);
+                    let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                    let res = RegSetValueExW(key, w!("VelumSpotlight"), Some(0), REG_SZ, Some(bytes));
+                    if res.is_ok() {
+                        Ok(())
+                    } else {
+                        Err(format!("Failed to enable startup ({})", res.0))
+                    }
+                }
+                Err(e) => Err(format!("Could not locate Velum executable: {e}")),
             }
         } else {
-            let _ = RegDeleteValueW(key, w!("VelumSpotlight"));
-        }
+            let res = RegDeleteValueW(key, w!("VelumSpotlight"));
+            if res.is_ok() || res.0 == 2 {
+                Ok(())
+            } else {
+                Err(format!("Failed to remove startup entry ({})", res.0))
+            }
+        };
         let _ = RegCloseKey(key);
+        result
     }
 }
 

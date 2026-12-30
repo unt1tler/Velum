@@ -488,11 +488,11 @@ pub struct SpotlightApp {
 impl SpotlightApp {
     fn new(win: &Window, start_hidden: bool) -> Self {
         let mut settings = AppSettings::load();
-        let is_light = platform::is_windows_light_theme();
-        let palette = if is_light {
-            Palette::light_mica()
-        } else {
+        let is_dark = settings.theme_mode.resolve_is_dark(platform::is_windows_light_theme());
+        let palette = if is_dark {
             Palette::dark_mica()
+        } else {
+            Palette::light_mica()
         }
         .with_selection_accent(settings.selection_accent);
         win.set_spotlight_theme_mode(palette.is_dark);
@@ -648,7 +648,7 @@ impl SpotlightApp {
             is_visible: win.is_visible(),
             last_timer_tick_decisec: 0,
             runtime_started: false,
-            last_theme_dark: !is_light,
+            last_theme_dark: is_dark,
         };
         if !start_hidden {
             app.ensure_runtime_started(win);
@@ -808,11 +808,11 @@ impl SpotlightApp {
         if !anims_on {
             self.snap_all_animations();
         }
-        let is_light = platform::is_windows_light_theme();
-        self.palette = if is_light {
-            Palette::light_mica()
-        } else {
+        let is_dark = self.settings.theme_mode.resolve_is_dark(platform::is_windows_light_theme());
+        self.palette = if is_dark {
             Palette::dark_mica()
+        } else {
+            Palette::light_mica()
         }
         .with_selection_accent(self.settings.selection_accent);
         if self.palette.is_dark != self.last_theme_dark {
