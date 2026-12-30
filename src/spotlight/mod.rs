@@ -20,7 +20,10 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
 use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 
 use crate::app::text_input::TextInput;
-use crate::fs::search::{PcSearchIndex, parse_query, recv_debounced};
+use crate::fs::search::{
+    PcSearchIndex, matches_filters, matches_name_tokens, now_unix_secs, parse_query,
+    recv_debounced, tokenize_text,
+};
 use crate::fs::{FileEntry, IconPayload, enumerate_drives, format_size};
 use crate::gfx::{FontKey, Rect, Renderer, SendableD3DDevice, TextAlign, spawn_hardware_device_warmup};
 use crate::platform::{
@@ -391,7 +394,7 @@ enum BgEvent {
     AppsReady(Vec<InstalledApp>),
     IndexReady { complete: bool },
     FxReady(FxRates),
-    FileResults { gen_id: u64, query: String, hits: Vec<FileEntry> },
+    FileResults { gen_id: u64, query: String, hits: Vec<FileEntry>, raw_hits: Vec<FileEntry> },
     IconReady { key: String, payload: IconPayload },
     ShellOutputReady { gen_id: u64, result: ShellRunOutput },
     HwDeviceReady(SendableD3DDevice),
@@ -442,7 +445,9 @@ pub struct SpotlightApp {
     file_search_tx: Sender<(u64, String)>,
     cached_file_query: String,
     cached_file_hits: Vec<FileEntry>,
+    cached_raw_file_hits: Vec<FileEntry>,
     dispatched_file_query: String,
+    pending_rebuild_on_menu_close: bool,
     clipboard_history: VecDeque<(String, String)>,
     last_clip_seq: u32,
 
@@ -508,7 +513,7 @@ impl SpotlightApp {
             let sgen = search_gen.clone();
             thread::spawn(move || {
                 while let Some((gen_id, raw_query)) =
-                    recv_debounced(&file_search_rx, Duration::from_millis(45))
+                    recv_debounced(&file_search_rx, Duration::from_millis(12))
                 {
                     if sgen.load(Ordering::Relaxed) != gen_id {
                         continue;
@@ -517,13 +522,14 @@ impl SpotlightApp {
                         continue;
                     };
                     let parsed = parse_query(raw_query.trim());
-                    let hits = idx.query(&[], true, &parsed, 48, gen_id, &sgen);
+                    let raw_hits = idx.query(&[], true, &parsed, 96, gen_id, &sgen);
                     if sgen.load(Ordering::Relaxed) == gen_id {
-                        let ranked = filter_and_rank_file_hits(hits, &raw_query);
+                        let ranked = filter_and_rank_file_hits(raw_hits.clone(), &raw_query);
                         let _ = tx.send(BgEvent::FileResults {
                             gen_id,
                             query: raw_query,
                             hits: ranked,
+                            raw_hits,
                         });
                         post_wake();
                     }
@@ -600,7 +606,9 @@ impl SpotlightApp {
             file_search_tx,
             cached_file_query: String::new(),
             cached_file_hits: Vec::new(),
+            cached_raw_file_hits: Vec::new(),
             dispatched_file_query: String::new(),
+            pending_rebuild_on_menu_close: false,
             clipboard_history: VecDeque::with_capacity(25),
             last_clip_seq: u32::MAX,
             icon_cache: HashMap::new(),
@@ -826,15 +834,17 @@ impl SpotlightApp {
         let next = if let Some((e_start, e_len)) = self.cached_layout.emoji_range {
             if self.selected_idx >= e_start && self.selected_idx < e_start + e_len {
                 let rel = self.selected_idx - e_start;
+                let row = rel / EMOJI_GRID_COLS;
+                let last_row = (e_len - 1) / EMOJI_GRID_COLS;
                 if down {
-                    if rel + EMOJI_GRID_COLS < e_len {
-                        e_start + rel + EMOJI_GRID_COLS
+                    if row < last_row {
+                        e_start + (rel + EMOJI_GRID_COLS).min(e_len - 1)
                     } else if e_start + e_len < len {
                         e_start + e_len
                     } else {
                         self.selected_idx
                     }
-                } else if rel >= EMOJI_GRID_COLS {
+                } else if row > 0 {
                     e_start + rel - EMOJI_GRID_COLS
                 } else if e_start > 0 {
                     e_start - 1
@@ -873,8 +883,16 @@ impl SpotlightApp {
             return false;
         }
         let rel = self.selected_idx - e_start;
+        if !right && self.emoji_grid_focused && rel == 0 && self.input.focused {
+            self.emoji_grid_focused = false;
+            return false;
+        }
         let next_rel = if right {
-            (rel + 1) % e_len
+            if !self.emoji_grid_focused {
+                rel
+            } else {
+                (rel + 1) % e_len
+            }
         } else {
             (rel + e_len - 1) % e_len
         };
@@ -1179,14 +1197,26 @@ impl SpotlightApp {
         (inp_r, chip, clear_r)
     }
 
+    fn clear_hover_state(&mut self) {
+        self.hovered_row = None;
+        self.hovered_clear = false;
+        self.hovered_timer_chip = false;
+        self.hovered_preview_toggle = false;
+        self.hovered_actions_toggle = false;
+        self.hovered_primary_action = false;
+    }
+
     fn show_bar(&mut self, win: &Window) {
         let fg = foreground_hwnd();
         if fg != Some(self.hwnd) {
             self.prev_foreground_hwnd = fg;
         }
-        self.ensure_runtime_started(win);
         self.is_visible = true;
         self.refresh_theme(win);
+        let (w, h) = self.target_window_size();
+        self.visible_size = (w, h);
+        win.position_spotlight_hidden(w, h);
+        self.ensure_runtime_started(win);
         self.capture_clipboard();
         self.process_timers(win);
         self.search_gen.fetch_add(1, Ordering::Relaxed);
@@ -1194,6 +1224,9 @@ impl SpotlightApp {
         self.dispatched_file_query.clear();
         self.cached_file_query.clear();
         self.cached_file_hits.clear();
+        self.cached_raw_file_hits.clear();
+        self.pending_rebuild_on_menu_close = false;
+        self.clear_hover_state();
         self.input.blur();
         self.input.set_text("", false);
         self.input.focus(false);
@@ -1210,9 +1243,6 @@ impl SpotlightApp {
         self.preview_cache = None;
         self.shell_output = None;
         self.actions_menu = None;
-        let (w, h) = self.target_window_size();
-        self.visible_size = (w, h);
-        win.position_spotlight_hidden(w, h);
         self.render(win);
         win.reveal_spotlight();
     }
@@ -1224,11 +1254,15 @@ impl SpotlightApp {
         self.dispatched_file_query.clear();
         self.cached_file_query.clear();
         self.cached_file_hits.clear();
+        self.cached_raw_file_hits.clear();
+        self.pending_rebuild_on_menu_close = false;
+        self.clear_hover_state();
         self.input.blur();
         self.input.set_text("", false);
         self.results.clear();
         self.sync_layout();
         self.selected_idx = 0;
+        self.emoji_grid_focused = false;
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
         self.scroll_active_at = None;
@@ -1242,7 +1276,23 @@ impl SpotlightApp {
     }
 
     fn rebuild_results(&mut self, win: &Window) {
+        self.rebuild_results_inner(win, false);
+    }
+
+    fn rebuild_results_inner(&mut self, win: &Window, preserve_selection: bool) {
+        let prev_selected_key = if preserve_selection {
+            self.results
+                .get(self.selected_idx)
+                .map(|r| (r.category, r.title.clone()))
+        } else {
+            None
+        };
+        let prev_moved = preserve_selection
+            && (self.selected_idx > 0 || self.scroll_y > 0.5 || self.emoji_grid_focused);
+        let prev_scroll = self.scroll_y;
+
         self.actions_menu = None;
+        self.hovered_row = None;
         let raw = self.input.text.trim();
         let now_ms = now_epoch_ms();
         let mut out = Vec::with_capacity(24);
@@ -1251,10 +1301,12 @@ impl SpotlightApp {
             self.dispatched_file_query.clear();
             self.cached_file_query.clear();
             self.cached_file_hits.clear();
+            self.cached_raw_file_hits.clear();
             self.append_timer_entries(&mut out, now_ms);
             self.results = out;
             self.sync_layout();
             self.selected_idx = 0;
+            self.emoji_grid_focused = false;
             self.scroll_y = 0.0;
             self.target_scroll_y = 0.0;
             self.show_preview = false;
@@ -1449,7 +1501,7 @@ impl SpotlightApp {
                 cmd_scored.push((best, i));
             }
         }
-        cmd_scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        cmd_scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         for (_, idx) in cmd_scored.into_iter().take(4) {
             let c = &SYSTEM_COMMANDS[idx];
             out.push(SpotlightResult {
@@ -1486,63 +1538,101 @@ impl SpotlightApp {
                 )
             });
         if want_files {
-            if self.cached_file_query == raw {
-                let cached = std::mem::take(&mut self.cached_file_hits);
-                for entry in &cached {
-                    let icon_key = if entry.is_dir {
-                        Some("__folder_sm__".to_string())
-                    } else {
-                        let k = format!("ext_sm:{}", entry.ext);
-                        if !self.icon_cache.contains_key(&k) && self.requested_icons.insert(k.clone()) {
-                            let _ = self.icon_tx.send(IconJob::Path {
-                                key: k.clone(),
-                                path: entry.path.clone(),
-                                is_dir: false,
-                                ext: entry.ext.clone(),
-                            });
-                        }
-                        Some(k)
-                    };
-                    let parent_str = entry
-                        .path
-                        .parent()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|| entry.path.to_string_lossy().to_string());
-                    let p = entry.path.clone();
-                    out.push(SpotlightResult {
-                        title: entry.name.clone(),
-                        subtitle: parent_str,
-                        category: if entry.is_dir { "Folder" } else { "File" },
-                        icon_glyph: if entry.is_dir {
-                            theme::icons::FOLDER
-                        } else {
-                            theme::icons::FILE
-                        },
-                        vector_icon: ResultVectorIcon::None,
-                        icon_key,
-                        color: None,
-                        action: if entry.is_dir {
-                            ResultAction::OpenFolderInVelum(p.clone())
-                        } else {
-                            ResultAction::OpenFile(p.clone())
-                        },
-                        preview_path: Some(p),
-                        preview_is_dir: entry.is_dir,
-                        preview_size: entry.size,
-                        preview_text: None,
-                    });
-                }
-                self.cached_file_hits = cached;
-            } else if self.dispatched_file_query != raw {
+            if self.cached_file_query != raw && self.dispatched_file_query != raw {
                 let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
                 self.dispatched_file_query = raw.to_string();
                 let _ = self.file_search_tx.send((gen_id, raw.to_string()));
+            }
+            let file_hits: Vec<FileEntry> = if self.cached_file_query == raw {
+                self.cached_file_hits.clone()
+            } else if !self.cached_raw_file_hits.is_empty() {
+                let parsed = parse_query(raw);
+                let tokens = tokenize_text(&parsed.text);
+                let now_s = now_unix_secs();
+                let mut narrowed = Vec::new();
+                for entry in &self.cached_raw_file_hits {
+                    let name_low = entry.name.to_ascii_lowercase();
+                    if matches_name_tokens(&name_low, &tokens)
+                        && matches_filters(
+                            &entry.name,
+                            &entry.ext,
+                            entry.is_dir,
+                            entry.size,
+                            entry.modified_unix,
+                            entry.tag,
+                            &parsed,
+                            now_s,
+                        )
+                    {
+                        narrowed.push(entry.clone());
+                    }
+                }
+                if !narrowed.is_empty() {
+                    filter_and_rank_file_hits(narrowed, raw)
+                } else {
+                    let cq_low = self.cached_file_query.to_ascii_lowercase();
+                    if !self.cached_file_hits.is_empty()
+                        && cq_low.len() >= 2
+                        && (low.starts_with(&cq_low) || cq_low.starts_with(&low))
+                    {
+                        self.cached_file_hits.clone()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            for entry in &file_hits {
+                let icon_key = if entry.is_dir {
+                    Some("__folder_sm__".to_string())
+                } else {
+                    let k = format!("ext_sm:{}", entry.ext);
+                    if !self.icon_cache.contains_key(&k) && self.requested_icons.insert(k.clone()) {
+                        let _ = self.icon_tx.send(IconJob::Path {
+                            key: k.clone(),
+                            path: entry.path.clone(),
+                            is_dir: false,
+                            ext: entry.ext.clone(),
+                        });
+                    }
+                    Some(k)
+                };
+                let parent_str = entry
+                    .path
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| entry.path.to_string_lossy().to_string());
+                let p = entry.path.clone();
+                out.push(SpotlightResult {
+                    title: entry.name.clone(),
+                    subtitle: parent_str,
+                    category: if entry.is_dir { "Folder" } else { "File" },
+                    icon_glyph: if entry.is_dir {
+                        theme::icons::FOLDER
+                    } else {
+                        theme::icons::FILE
+                    },
+                    vector_icon: ResultVectorIcon::None,
+                    icon_key,
+                    color: None,
+                    action: if entry.is_dir {
+                        ResultAction::OpenFolderInVelum(p.clone())
+                    } else {
+                        ResultAction::OpenFile(p.clone())
+                    },
+                    preview_path: Some(p),
+                    preview_is_dir: entry.is_dir,
+                    preview_size: entry.size,
+                    preview_text: None,
+                });
             }
         } else if !self.dispatched_file_query.is_empty() || !self.cached_file_query.is_empty() {
             self.search_gen.fetch_add(1, Ordering::Relaxed);
             self.dispatched_file_query.clear();
             self.cached_file_query.clear();
             self.cached_file_hits.clear();
+            self.cached_raw_file_hits.clear();
         }
 
         let (web_q, force_yt, force_gh) = if let Some(rest) = low.strip_prefix("yt ").or_else(|| low.strip_prefix("youtube ")) {
@@ -1665,10 +1755,30 @@ impl SpotlightApp {
 
         self.results = out;
         self.sync_layout();
-        self.selected_idx = 0;
-        self.emoji_grid_focused = false;
-        self.scroll_y = 0.0;
-        self.target_scroll_y = 0.0;
+        if prev_moved {
+            let restored = prev_selected_key.as_ref().and_then(|(cat, title)| {
+                self.results
+                    .iter()
+                    .position(|r| r.category == *cat && r.title == *title)
+            });
+            if let Some(idx) = restored {
+                self.selected_idx = idx;
+                self.emoji_grid_focused = self.is_in_emoji_grid(idx);
+            } else {
+                self.selected_idx = self.selected_idx.min(self.results.len().saturating_sub(1));
+                self.emoji_grid_focused = self.is_in_emoji_grid(self.selected_idx);
+            }
+            let view_h = self.cached_layout.total_h.min(MAX_BODY_H - 8.0).max(self.body_view_height());
+            let max_scroll = (self.cached_layout.total_h - view_h).max(0.0);
+            self.scroll_y = prev_scroll.clamp(0.0, max_scroll);
+            self.target_scroll_y = self.scroll_y;
+            self.ensure_selected_visible();
+        } else {
+            self.selected_idx = 0;
+            self.emoji_grid_focused = false;
+            self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
+        }
         self.refresh_preview_cache();
         win.request_paint();
     }
@@ -2227,9 +2337,15 @@ impl SpotlightApp {
             self.results = menu.saved_results;
             self.sync_layout();
             self.selected_idx = menu.saved_selected.min(self.results.len().saturating_sub(1));
+            self.emoji_grid_focused = self.is_in_emoji_grid(self.selected_idx);
             self.scroll_y = menu.saved_scroll;
             self.target_scroll_y = menu.saved_scroll;
             self.hovered_row = None;
+            if self.pending_rebuild_on_menu_close {
+                self.pending_rebuild_on_menu_close = false;
+                self.rebuild_results_inner(win, true);
+                return;
+            }
             self.ensure_selected_visible();
             self.refresh_preview_cache();
             win.request_paint();
@@ -2292,23 +2408,29 @@ impl SpotlightApp {
                 }
                 BgEvent::IndexReady { complete } => {
                     self.index_complete = complete;
-                    if self.input.text.trim().len() >= 2 {
-                        self.dispatched_file_query.clear();
-                        self.cached_file_query.clear();
-                        need_rebuild = true;
+                    let q = self.input.text.trim();
+                    if q.len() >= 2 {
+                        let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.dispatched_file_query = q.to_string();
+                        let _ = self.file_search_tx.send((gen_id, q.to_string()));
+                    } else if win.is_visible() {
+                        need_paint = true;
                     }
                 }
                 BgEvent::FxReady(fresh) => {
                     self.fx_rates = fresh;
-                    if !self.input.text.trim().is_empty() {
+                    if !self.input.text.trim().is_empty()
+                        && self.results.iter().any(|r| r.category == "Currency")
+                    {
                         need_rebuild = true;
                     }
                 }
-                BgEvent::FileResults { gen_id, query, hits } => {
+                BgEvent::FileResults { gen_id, query, hits, raw_hits } => {
                     if self.search_gen.load(Ordering::Relaxed) == gen_id
                         && self.input.text.trim() == query.as_str()
                     {
                         self.cached_file_hits = hits;
+                        self.cached_raw_file_hits = raw_hits;
                         self.cached_file_query = query;
                         need_rebuild = true;
                     }
@@ -2339,9 +2461,13 @@ impl SpotlightApp {
                 }
             }
         }
-        if need_rebuild && self.actions_menu.is_none() {
-            self.rebuild_results(win);
-            need_paint = true;
+        if need_rebuild {
+            if self.actions_menu.is_none() {
+                self.rebuild_results_inner(win, true);
+                need_paint = true;
+            } else {
+                self.pending_rebuild_on_menu_close = true;
+            }
         }
         if need_paint && win.is_visible() {
             win.request_paint();
@@ -2412,7 +2538,7 @@ impl SpotlightApp {
         gfx.begin_draw(theme::TRANSPARENT);
         let shell_r = self.current_shell_rect(cw, ch);
         gfx.fill_rounded_rect(shell_r, SHELL_RADIUS, card_bg);
-        gfx.stroke_rounded_rect(shell_r.inset(0.5, 0.5), SHELL_RADIUS, border_col, 1.0);
+        gfx.stroke_rounded_rect(shell_r, SHELL_RADIUS, border_col, 1.0);
 
         let ox = shell_r.x;
         let oy = shell_r.y;
@@ -2536,6 +2662,17 @@ impl SpotlightApp {
                             TextAlign::Left,
                         );
                         if label == "Emojis" {
+                            let hint = "Click to copy";
+                            let hint_w = (gfx.measure_text(hint, FontKey::Ui11) + 2.0).ceil();
+                            let right_x = list_x + list_w - row_right_pad - 10.0;
+                            let hint_x = (right_x - hint_w).max(list_x + 80.0);
+                            gfx.draw_text(
+                                hint,
+                                Rect::new(hint_x, sy + 2.0, right_x - hint_x, GROUP_HDR_H - 2.0),
+                                FontKey::Ui11,
+                                pal.text_dim,
+                                TextAlign::Right,
+                            );
                             let active_emoji = self
                                 .hovered_row
                                 .filter(|&idx| self.results.get(idx).is_some_and(|r| r.category == "Emoji"))
@@ -2547,13 +2684,18 @@ impl SpotlightApp {
                                 });
                             if let Some(e_idx) = active_emoji {
                                 if let Some(item) = self.results.get(e_idx) {
-                                    gfx.draw_text(
-                                        &item.title,
-                                        Rect::new(list_x + 86.0, sy + 2.0, list_w - 96.0 - row_right_pad, GROUP_HDR_H - 2.0),
-                                        FontKey::Ui11,
-                                        pal.text_muted,
-                                        TextAlign::Right,
-                                    );
+                                    let name_x = list_x + 66.0;
+                                    let max_name_w = (hint_x - 8.0 - name_x).max(0.0);
+                                    if max_name_w > 24.0 {
+                                        let lbl = format!("·  {}", item.title);
+                                        gfx.draw_text(
+                                            &lbl,
+                                            Rect::new(name_x, sy + 2.0, max_name_w, GROUP_HDR_H - 2.0),
+                                            FontKey::Ui11,
+                                            pal.text_muted,
+                                            TextAlign::Left,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2945,14 +3087,14 @@ impl SpotlightApp {
                         gfx.stroke_rounded_rect(tile_r, 12.0, fade(pal.border_subtle), 1.0);
                         gfx.draw_text(sel.icon_glyph, tile_r, FontKey::Emoji36, fade(pal.text_primary), TextAlign::Center);
                         gfx.draw_text(&sel.title, Rect::new(inner.x, inner.y + 92.0, inner.w, 22.0), FontKey::Ui14Semi, fade(pal.text_primary), TextAlign::Center);
-                        gfx.draw_text_wrapped(&sel.subtitle, Rect::new(inner.x, inner.y + 118.0, inner.w, 40.0), FontKey::Ui115, fade(pal.text_secondary));
+                        gfx.draw_text_wrapped(&sel.subtitle, Rect::new(inner.x, inner.y + 118.0, inner.w, 48.0), FontKey::Ui115, fade(pal.text_secondary));
                         let codepoints: String = sel
                             .icon_glyph
                             .chars()
                             .map(|c| format!("U+{:04X}", c as u32))
                             .collect::<Vec<_>>()
                             .join(" ");
-                        gfx.draw_text(&codepoints, Rect::new(inner.x, inner.y + 164.0, inner.w, 18.0), FontKey::Mono11, fade(pal.text_dim), TextAlign::Left);
+                        gfx.draw_text(&codepoints, Rect::new(inner.x, inner.y + 172.0, inner.w, 18.0), FontKey::Mono11, fade(pal.text_dim), TextAlign::Center);
                     } else {
                         gfx.draw_text(&sel.title, Rect::new(inner.x, inner.y + 8.0, inner.w, 26.0), FontKey::Ui14Semi, fade(pal.text_primary), TextAlign::Left);
                         gfx.draw_text_wrapped(&sel.subtitle, Rect::new(inner.x, inner.y + 40.0, inner.w, 48.0), FontKey::Ui12, fade(pal.text_secondary));
@@ -3154,11 +3296,11 @@ impl WindowHandler for SpotlightApp {
                     self.scroll_y = self.target_scroll_y;
                 }
                 let pdiff = self.preview_target - self.preview_anim;
-                if pdiff.abs() > 0.004 {
+                if pdiff.abs() > 0.002 {
                     let rate = if self.preview_target > self.preview_anim { 30.0 } else { 34.0 };
                     let k = 1.0 - (-rate * dt).exp();
                     self.preview_anim += pdiff * k;
-                    if (self.preview_target - self.preview_anim).abs() <= 0.004 {
+                    if (self.preview_target - self.preview_anim).abs() <= 0.002 {
                         self.preview_anim = self.preview_target;
                     }
                 } else if (self.preview_anim - self.preview_target).abs() > 0.0001 {
@@ -3198,11 +3340,12 @@ impl WindowHandler for SpotlightApp {
                     mx >= sb_right - 16.0 && mx <= sb_right && my >= list_top && my <= list_bottom
                 };
                 let can_scroll = self.cached_layout.total_h > (list_bottom - list_top) + 0.5;
-                let sb_changed = can_scroll
-                    && (near_sb(self.mouse_x, self.mouse_y) != near_sb(x, y));
+                let prev_near = near_sb(self.mouse_x, self.mouse_y);
+                let now_near = near_sb(x, y);
+                let sb_changed = can_scroll && (prev_near != now_near);
                 self.mouse_x = x;
                 self.mouse_y = y;
-                if near_sb(x, y) && can_scroll {
+                if prev_near && !now_near && can_scroll {
                     self.scroll_active_at = Some(Instant::now());
                 }
                 let mut next_row = None;
@@ -3328,6 +3471,7 @@ impl WindowHandler for SpotlightApp {
                         self.target_scroll_y = (self.target_scroll_y - delta_y * 88.0 * wheel_mul)
                             .clamp(0.0, max_scroll);
                         self.scroll_y = self.target_scroll_y;
+                        self.hovered_row = None;
                         self.scroll_active_at = Some(Instant::now());
                         win.request_paint();
                     }
@@ -3355,7 +3499,7 @@ impl WindowHandler for SpotlightApp {
                     }
                     return;
                 }
-                if vk == VK_TAB {
+                if vk == VK_TAB && !mods.ctrl && !mods.alt {
                     if !self.results.is_empty() {
                         self.set_preview_open(win, !self.show_preview);
                         win.request_paint();
@@ -3372,11 +3516,21 @@ impl WindowHandler for SpotlightApp {
                     win.request_paint();
                     return;
                 }
-                if vk == VK_LEFT && self.step_selection_horizontal(false) {
+                if !mods.ctrl
+                    && !mods.shift
+                    && !mods.alt
+                    && vk == VK_LEFT
+                    && self.step_selection_horizontal(false)
+                {
                     win.request_paint();
                     return;
                 }
-                if vk == VK_RIGHT && self.step_selection_horizontal(true) {
+                if !mods.ctrl
+                    && !mods.shift
+                    && !mods.alt
+                    && vk == VK_RIGHT
+                    && self.step_selection_horizontal(true)
+                {
                     win.request_paint();
                     return;
                 }
@@ -3439,7 +3593,8 @@ impl WindowHandler for SpotlightApp {
         if let Some(h) = self.hits.iter().rev().find(|h| h.rect.contains(x, y)) {
             return h.cursor;
         }
-        if y >= SHELL_PAD && y <= SHELL_PAD + HEADER_H && x >= SHELL_PAD && x <= self.visible_size.0 - SHELL_PAD {
+        let sr = self.current_shell_rect(self.visible_size.0, self.visible_size.1);
+        if sr.contains(x, y) && y <= sr.y + HEADER_H {
             CursorKind::Text
         } else {
             CursorKind::Arrow
@@ -3448,7 +3603,7 @@ impl WindowHandler for SpotlightApp {
 
     fn next_wakeup_ms(&self) -> Option<u32> {
         if (self.target_scroll_y - self.scroll_y).abs() > 0.25
-            || (self.preview_target - self.preview_anim).abs() > 0.005
+            || (self.preview_target - self.preview_anim).abs() > 0.002
         {
             return Some(16);
         }

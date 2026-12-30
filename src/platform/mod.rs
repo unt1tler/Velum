@@ -258,7 +258,7 @@ impl Window {
 
     pub fn client_size_dip(&self) -> (f32, f32) {
         let (w, h) = self.client_size_px();
-        let scale = self.dpi / 96.0;
+        let scale = unsafe { window_dpi_safe(self.hwnd) } / 96.0;
         (w as f32 / scale, h as f32 / scale)
     }
 
@@ -464,6 +464,8 @@ impl Window {
 
     pub fn reveal_spotlight(&self) {
         unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(self.hwnd), None);
+            let _ = DwmFlush();
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(Some(self.hwnd));

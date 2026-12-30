@@ -370,9 +370,6 @@ pub fn search_emojis(raw: &str, max_results: usize) -> Vec<EmojiHit> {
                         best_tok = best_tok.max(62);
                     }
                 }
-                if kw == query_body {
-                    best_tok = best_tok.max(115);
-                }
             }
 
             if best_tok == 0 {
@@ -383,6 +380,9 @@ pub fn search_emojis(raw: &str, max_results: usize) -> Vec<EmojiHit> {
         }
 
         if matched_all {
+            if entry.keywords.iter().any(|&kw| kw == query_body) {
+                total_score += 25;
+            }
             if entry.name.eq_ignore_ascii_case(query_body) {
                 total_score += 50;
             }
