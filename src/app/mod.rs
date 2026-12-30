@@ -114,6 +114,8 @@ pub struct VelumApp {
     pub saved_win_rect: Option<RECT>,
     pub settings: theme::AppSettings,
     pub git_branch_tab_remotes: bool,
+    pub git_branch_scroll: usize,
+    pending_commit_draft: Option<(PathBuf, String, String, bool)>,
     pub palette: theme::Palette,
     pub focus: FocusField,
     pub path_input: TextInput,
@@ -366,6 +368,8 @@ impl VelumApp {
             palette: base_palette.with_selection_accent(settings.selection_accent),
             settings,
             git_branch_tab_remotes: false,
+            git_branch_scroll: 0,
+            pending_commit_draft: None,
             focus: FocusField::Pane(0),
             path_input: TextInput::new("Enter path..."),
             search_input: TextInput::new("Search files"),
@@ -4901,27 +4905,7 @@ impl VelumApp {
             PaletteCmd::GitStageAll => {
                 self.run_git_on_active(|root| GitCommand::Stage { repo_root: root, paths: vec![PathBuf::from(".")] }, "Staging changes...");
             }
-            PaletteCmd::GitCommit => {
-                self.active_menu = None;
-                if let Some(g) = self.active_pane().git.clone() {
-                    let mut input = TextInput::new("Summary (required)");
-                    input.focus(false);
-                    let mut desc_input = TextInput::new("Description (optional)");
-                    desc_input.multiline = true;
-                    let unstaged_count = g.modified_count + g.untracked_count;
-                    let stage_all = g.staged_count == 0 && unstaged_count > 0;
-                    self.active_modal = Some(ActiveModal::GitCommit {
-                        repo_root: g.root,
-                        input,
-                        desc_input,
-                        active_field: 0,
-                        stage_all,
-                        staged_count: g.staged_count,
-                        unstaged_count,
-                    });
-                    self.focus = FocusField::Modal;
-                }
-            }
+            PaletteCmd::GitCommit => self.open_git_commit_modal(),
             PaletteCmd::GitClone => {
                 let mut url_input = TextInput::new("https://github.com/user/repo.git");
                 url_input.focus(false);
@@ -4942,13 +4926,51 @@ impl VelumApp {
         }
     }
 
+    fn git_toast_key(root: &Path) -> String {
+        format!("git:{}", root.to_string_lossy().to_ascii_lowercase())
+    }
+
+    fn open_git_commit_modal(&mut self) {
+        self.active_menu = None;
+        let Some(g) = self.active_pane().git.clone() else {
+            self.show_toast("Not inside a Git repository");
+            return;
+        };
+        let mut input = TextInput::new("Summary (required)");
+        input.focus(false);
+        let mut desc_input = TextInput::new("Description (optional)");
+        desc_input.multiline = true;
+        let mut amend = false;
+        if let Some((ref d_root, ref d_sum, ref d_desc, d_amend)) = self.pending_commit_draft {
+            if *d_root == g.root {
+                input.set_text(d_sum, false);
+                desc_input.set_text(d_desc, false);
+                amend = d_amend;
+            }
+        }
+        let unstaged_count = g.modified_count + g.untracked_count;
+        let stage_all = g.staged_count == 0 && unstaged_count > 0;
+        self.active_modal = Some(ActiveModal::GitCommit {
+            repo_root: g.root,
+            input,
+            desc_input,
+            active_field: 0,
+            stage_all,
+            amend,
+            staged_count: g.staged_count,
+            unstaged_count,
+        });
+        self.focus = FocusField::Modal;
+    }
+
     fn run_git_on_active(&mut self, build: impl FnOnce(PathBuf) -> GitCommand, toast_msg: &str) {
         let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) else {
             self.show_toast("Not inside a Git repository");
             return;
         };
+        let tkey = Self::git_toast_key(&root);
         let _ = self.git.tx.send(build(root));
-        self.show_toast(toast_msg);
+        self.show_toast_keyed(tkey, ToastKind::Loading, toast_msg);
     }
 
     fn set_view_mode(&mut self, mode: ViewMode) {
@@ -5701,6 +5723,7 @@ impl VelumApp {
             HitAction::StatusGitToggleMode => {
                 if button == MouseButton::Right {
                     if let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) {
+                        self.git_branch_scroll = 0;
                         let _ = self.git.tx.send(GitCommand::LoadBranches { repo_root: root });
                         self.active_menu = Some(ActiveMenu::GitBranch { anchor: self.anchor_git_branch });
                     }
@@ -5756,6 +5779,7 @@ impl VelumApp {
             }
             HitAction::StatusGitBranchMenu => {
                 if let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) {
+                    self.git_branch_scroll = 0;
                     let _ = self.git.tx.send(GitCommand::LoadBranches { repo_root: root });
                     self.active_menu = Some(ActiveMenu::GitBranch { anchor: self.anchor_git_branch });
                 }
@@ -5766,27 +5790,7 @@ impl VelumApp {
             HitAction::StatusGitStageAll => {
                 self.run_git_on_active(|r| GitCommand::Stage { repo_root: r, paths: vec![PathBuf::from(".")] }, "Staging changes...");
             }
-            HitAction::StatusGitCommitModal => {
-                self.active_menu = None;
-                if let Some(g) = self.active_pane().git.clone() {
-                    let mut input = TextInput::new("Summary (required)");
-                    input.focus(false);
-                    let mut desc_input = TextInput::new("Description (optional)");
-                    desc_input.multiline = true;
-                    let unstaged_count = g.modified_count + g.untracked_count;
-                    let stage_all = g.staged_count == 0 && unstaged_count > 0;
-                    self.active_modal = Some(ActiveModal::GitCommit {
-                        repo_root: g.root,
-                        input,
-                        desc_input,
-                        active_field: 0,
-                        stage_all,
-                        staged_count: g.staged_count,
-                        unstaged_count,
-                    });
-                    self.focus = FocusField::Modal;
-                }
-            }
+            HitAction::StatusGitCommitModal => self.open_git_commit_modal(),
             HitAction::StatusGitChangesFilter(only) => {
                 self.active_menu = None;
                 let idx = self.active_pane_idx;
@@ -5851,10 +5855,18 @@ impl VelumApp {
                     if let Some(ref base) = g.remote_web_url {
                         let url = if g.branch.is_empty() || g.branch == "HEAD" || g.branch.starts_with("HEAD@") {
                             base.clone()
-                        } else if base.contains("gitlab.") {
-                            format!("{base}/-/tree/{}", g.branch)
                         } else {
-                            format!("{base}/tree/{}", g.branch)
+                            let enc_branch = g
+                                .branch
+                                .replace('%', "%25")
+                                .replace(' ', "%20")
+                                .replace('#', "%23")
+                                .replace('?', "%3F");
+                            if base.contains("gitlab.") {
+                                format!("{base}/-/tree/{enc_branch}")
+                            } else {
+                                format!("{base}/tree/{enc_branch}")
+                            }
                         };
                         ops::open_url(&url);
                     }
@@ -6322,28 +6334,31 @@ impl VelumApp {
                 }
                 pane.primary_selected = pane.selected.iter().next().cloned();
             }
-            HitAction::MenuSwitchBranch(branch) => {
+            HitAction::MenuSwitchBranch(branch, is_remote) => {
                 self.active_menu = None;
                 self.run_git_on_active(
                     move |r| GitCommand::Checkout {
                         repo_root: r,
                         branch,
                         create: false,
+                        is_remote,
                     },
                     "Switching branch...",
                 );
             }
             HitAction::MenuGitTab(is_remote) => {
                 self.git_branch_tab_remotes = is_remote;
+                self.git_branch_scroll = 0;
             }
             HitAction::MenuDeleteBranch(branch) => {
                 if let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) {
+                    let tkey = Self::git_toast_key(&root);
                     let _ = self.git.tx.send(GitCommand::DeleteBranch {
                         repo_root: root.clone(),
                         branch,
                     });
                     let _ = self.git.tx.send(GitCommand::LoadBranches { repo_root: root });
-                    self.show_toast("Deleting branch...");
+                    self.show_toast_keyed(tkey, ToastKind::Loading, "Deleting branch...");
                 }
             }
             HitAction::MenuCreateBranch => {
@@ -7493,51 +7508,72 @@ impl VelumApp {
                     *stage_all = !*stage_all;
                 }
             }
+            HitAction::GitCommitToggleAmend => {
+                if let Some(ActiveModal::GitCommit { ref mut amend, .. }) = self.active_modal {
+                    *amend = !*amend;
+                }
+            }
             HitAction::GitCommitSubmit => {
-                if let Some(ActiveModal::GitCommit { repo_root, input, desc_input, active_field, stage_all, staged_count, unstaged_count }) = self.active_modal.take() {
-                    self.focus = FocusField::Pane(self.active_pane_idx);
+                if let Some(ActiveModal::GitCommit { repo_root, mut input, mut desc_input, mut active_field, stage_all, amend, staged_count, unstaged_count }) = self.active_modal.take() {
                     let summary = input.text.trim().to_string();
                     let desc = desc_input.text.trim().to_string();
-                    if summary.is_empty() {
-                        let mut inp = input;
-                        let mut dinp = desc_input;
-                        inp.focused = true;
-                        dinp.focused = false;
-                        let _ = active_field;
+                    let has_commit_work = amend || staged_count > 0 || (stage_all && unstaged_count > 0);
+                    if summary.is_empty() || !has_commit_work {
+                        if summary.is_empty() {
+                            active_field = 0;
+                            input.focused = true;
+                            desc_input.focused = false;
+                            self.show_toast_kind(ToastKind::Warning, "Enter a commit summary");
+                        } else {
+                            self.show_toast_kind(ToastKind::Warning, "Stage changes or enable 'Stage all' first");
+                        }
                         self.active_modal = Some(ActiveModal::GitCommit {
                             repo_root,
-                            input: inp,
-                            desc_input: dinp,
-                            active_field: 0,
+                            input,
+                            desc_input,
+                            active_field,
                             stage_all,
+                            amend,
                             staged_count,
                             unstaged_count,
                         });
                         self.focus = FocusField::Modal;
-                        self.show_toast("Enter a commit summary");
                     } else {
+                        self.focus = FocusField::Pane(self.active_pane_idx);
                         let msg = if desc.is_empty() {
-                            summary
+                            summary.clone()
                         } else {
                             format!("{summary}\n\n{desc}")
                         };
                         let do_stage = stage_all && unstaged_count > 0;
+                        self.pending_commit_draft = Some((repo_root.clone(), summary, desc, amend));
+                        let tkey = Self::git_toast_key(&repo_root);
                         let _ = self.git.tx.send(GitCommand::Commit {
                             repo_root,
                             message: msg,
                             stage_all: do_stage,
+                            amend,
                         });
-                        self.show_toast("Committing...");
+                        self.show_toast_keyed(
+                            tkey,
+                            ToastKind::Loading,
+                            if amend { "Amending commit..." } else { "Committing..." },
+                        );
                     }
                 }
             }
             HitAction::GitCloneSubmit => {
-                if let Some(ActiveModal::GitClone { url_input, dest_dir }) = self.active_modal.take() {
-                    self.focus = FocusField::Pane(self.active_pane_idx);
+                if let Some(ActiveModal::GitClone { mut url_input, dest_dir }) = self.active_modal.take() {
                     let url = url_input.text.trim().to_string();
-                    if !url.is_empty() {
+                    if url.is_empty() {
+                        url_input.focused = true;
+                        self.active_modal = Some(ActiveModal::GitClone { url_input, dest_dir });
+                        self.focus = FocusField::Modal;
+                        self.show_toast_kind(ToastKind::Warning, "Enter a repository URL");
+                    } else {
+                        self.focus = FocusField::Pane(self.active_pane_idx);
                         let _ = self.git.tx.send(GitCommand::Clone { url, dest_dir });
-                        self.show_toast("Cloning repository...");
+                        self.show_toast_keyed("git:clone", ToastKind::Loading, "Cloning repository...");
                     }
                 }
             }
@@ -7568,16 +7604,23 @@ impl VelumApp {
                 }
             }
             HitAction::GitCreateBranchSubmit => {
-                if let Some(ActiveModal::GitCreateBranch { repo_root, input }) = self.active_modal.take() {
-                    self.focus = FocusField::Pane(self.active_pane_idx);
+                if let Some(ActiveModal::GitCreateBranch { repo_root, mut input }) = self.active_modal.take() {
                     let name = input.text.trim().to_string();
-                    if !name.is_empty() {
+                    if name.is_empty() {
+                        input.focused = true;
+                        self.active_modal = Some(ActiveModal::GitCreateBranch { repo_root, input });
+                        self.focus = FocusField::Modal;
+                        self.show_toast_kind(ToastKind::Warning, "Enter a branch name");
+                    } else {
+                        self.focus = FocusField::Pane(self.active_pane_idx);
+                        let tkey = Self::git_toast_key(&repo_root);
                         let _ = self.git.tx.send(GitCommand::Checkout {
                             repo_root,
                             branch: name,
                             create: true,
+                            is_remote: false,
                         });
-                        self.show_toast("Creating branch...");
+                        self.show_toast_keyed(tkey, ToastKind::Loading, "Creating branch...");
                     }
                 }
             }
@@ -8408,23 +8451,43 @@ impl VelumApp {
                     }
                 }
                 GitEvent::ActionFinished { repo_root, ok, message, cloned_dir } => {
-                    self.show_toast_kind(
+                    let tkey = if cloned_dir.is_some() || message.starts_with("Cloned ") || !repo_root.join(".git").exists() {
+                        if let Some(pos) = self.toasts.iter().position(|t| t.key.as_deref() == Some("git:clone")) {
+                            let _ = pos;
+                            "git:clone".to_string()
+                        } else {
+                            Self::git_toast_key(&repo_root)
+                        }
+                    } else {
+                        Self::git_toast_key(&repo_root)
+                    };
+                    self.show_toast_keyed(
+                        tkey,
                         if ok { ToastKind::Success } else { ToastKind::Error },
                         message,
                     );
+                    if ok && self.pending_commit_draft.as_ref().is_some_and(|(r, _, _, _)| r == &repo_root) {
+                        self.pending_commit_draft = None;
+                    }
                     self.diff_sel = DiffSelectionState::default();
                     if let Some(cd) = cloned_dir {
                         self.navigate_to(self.active_pane_idx, cd, true);
-                    } else {
+                    } else if ok {
                         let mut refresh_hist = Vec::new();
+                        let mut reload_branches = matches!(self.active_menu, Some(ActiveMenu::GitBranch { .. }));
                         for idx in 0..self.panes.len() {
                             if self.panes[idx].git.as_ref().map(|g| &g.root) == Some(&repo_root) {
+                                self.panes[idx].git_tree.details_cache.clear();
                                 let d = self.panes[idx].dir.clone();
                                 self.load_pane_dir(idx, d, false);
                                 if self.panes[idx].git_tree_open {
                                     refresh_hist.push(idx);
+                                    reload_branches = true;
                                 }
                             }
+                        }
+                        if reload_branches {
+                            let _ = self.git.tx.send(GitCommand::LoadBranches { repo_root });
                         }
                         for idx in refresh_hist {
                             self.request_git_history(idx);
@@ -9968,7 +10031,7 @@ impl WindowHandler for VelumApp {
                             | HitAction::MenuBatchRename
                             | HitAction::MenuGitTab(_)
                             | HitAction::MenuDeleteBranch(_)
-                            | HitAction::MenuSwitchBranch(_)
+                            | HitAction::MenuSwitchBranch(_, _)
                             | HitAction::MenuCreateBranch
                             | HitAction::CtxOpen
                             | HitAction::CtxOpenInNewPane(_)
@@ -10156,6 +10219,7 @@ impl WindowHandler for VelumApp {
                             | HitAction::GitStagePaths(_)
                             | HitAction::GitUnstagePaths(_)
                             | HitAction::GitCommitToggleStageAll
+                            | HitAction::GitCommitToggleAmend
                             | HitAction::ExtractModalToggleOpenAfter
                             | HitAction::ExtractModalToggleOverwrite
                             | HitAction::PreviewToggleDiff(_)
@@ -10448,6 +10512,27 @@ impl WindowHandler for VelumApp {
                             win.request_paint();
                         }
                         _ => {}
+                    }
+                    return;
+                }
+                if matches!(self.active_menu, Some(ActiveMenu::GitBranch { .. })) {
+                    let total_branches = self
+                        .active_pane()
+                        .git
+                        .as_ref()
+                        .map(|g| {
+                            g.branches
+                                .iter()
+                                .filter(|b| b.is_remote == self.git_branch_tab_remotes)
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    let max_scroll = total_branches.saturating_sub(9);
+                    let step = if delta_y > 0.0 { -1isize } else if delta_y < 0.0 { 1isize } else { 0 };
+                    if max_scroll > 0 && step != 0 {
+                        self.git_branch_scroll = ((self.git_branch_scroll as isize) + step * 2)
+                            .clamp(0, max_scroll as isize) as usize;
+                        win.request_paint();
                     }
                     return;
                 }

@@ -290,6 +290,7 @@ pub enum GitCommand {
         repo_root: PathBuf,
         branch: String,
         create: bool,
+        is_remote: bool,
     },
     DeleteBranch {
         repo_root: PathBuf,
@@ -351,6 +352,7 @@ pub enum GitCommand {
         repo_root: PathBuf,
         message: String,
         stage_all: bool,
+        amend: bool,
     },
     Clone {
         url: String,
@@ -546,7 +548,7 @@ impl GitEngine {
                             post_wake();
                         }
                         GitCommand::Push { repo_root } => {
-                            let (ok, msg) = run_git_action(&repo_root, &["push"], "Pushed commits");
+                            let (ok, msg) = run_git_push(&repo_root);
                             let _ = net_evt_tx.send(GitEvent::ActionFinished {
                                 repo_root,
                                 ok,
@@ -563,20 +565,26 @@ impl GitEngine {
                                 || repo_name.is_empty()
                             {
                                 (false, "Invalid repository URL".to_string(), None)
+                            } else if !dest_dir.is_dir() {
+                                (false, "Destination folder does not exist".to_string(), None)
                             } else {
                                 let target = dest_dir.join(&repo_name);
-                                let out = git_cmd()
-                                    .args(["clone", "--"])
-                                    .arg(trimmed_url)
-                                    .arg(&target)
-                                    .creation_flags_no_window()
-                                    .output();
-                                match out {
-                                    Ok(o) if o.status.success() => {
-                                        (true, format!("Cloned {repo_name}"), Some(target))
+                                if target.exists() {
+                                    (false, format!("Folder '{repo_name}' already exists here"), None)
+                                } else {
+                                    let out = git_cmd()
+                                        .args(["clone", "--"])
+                                        .arg(trimmed_url)
+                                        .arg(&target)
+                                        .creation_flags_no_window()
+                                        .output();
+                                    match out {
+                                        Ok(o) if o.status.success() => {
+                                            (true, format!("Cloned {repo_name}"), Some(target))
+                                        }
+                                        Ok(o) => (false, first_err_line(&o.stderr), None),
+                                        Err(e) => (false, e.to_string(), None),
                                     }
-                                    Ok(o) => (false, first_err_line(&o.stderr), None),
-                                    Err(e) => (false, e.to_string(), None),
                                 }
                             };
                             let _ = net_evt_tx.send(GitEvent::ActionFinished {
@@ -648,18 +656,9 @@ impl GitEngine {
                         repo_root,
                         branch,
                         create,
+                        is_remote,
                     } => {
-                        let b = branch.trim();
-                        let (ok, msg) = if b.is_empty() || b.starts_with('-') || b.contains('\0') {
-                            (false, "Invalid branch name".to_string())
-                        } else {
-                            let args: Vec<&str> = if create {
-                                vec!["checkout", "-b", b]
-                            } else {
-                                vec!["checkout", b]
-                            };
-                            run_git_action(&repo_root, &args, &format!("Switched to {b}"))
-                        };
+                        let (ok, msg) = run_git_checkout(&repo_root, &branch, create, is_remote);
                         let _ = evt_tx.send(GitEvent::ActionFinished {
                             repo_root,
                             ok,
@@ -836,25 +835,13 @@ impl GitEngine {
                         });
                         post_wake();
                     }
-                    GitCommand::Commit { repo_root, message, stage_all } => {
-                        let (ok, msg) = if stage_all {
-                            let st = run_git_action(&repo_root, &["add", "-A"], "Staged all changes");
-                            if !st.0 {
-                                st
-                            } else {
-                                run_git_action(
-                                    &repo_root,
-                                    &["commit", "-m", &message],
-                                    "Committed changes",
-                                )
-                            }
-                        } else {
-                            run_git_action(
-                                &repo_root,
-                                &["commit", "-m", &message],
-                                "Committed staged changes",
-                            )
-                        };
+                    GitCommand::Commit {
+                        repo_root,
+                        message,
+                        stage_all,
+                        amend,
+                    } => {
+                        let (ok, msg) = run_git_commit(&repo_root, &message, stage_all, amend);
                         let _ = evt_tx.send(GitEvent::ActionFinished {
                             repo_root,
                             ok,
@@ -1098,7 +1085,7 @@ fn read_commits_for_dir(
     targets: &[PathBuf],
 ) -> HashMap<PathBuf, GitCommitMeta> {
     let mut map = HashMap::new();
-    let rel_dir = dir.strip_prefix(root).unwrap_or(Path::new(""));
+    let rel_dir = strip_prefix_ci(dir, root).unwrap_or(Path::new(""));
     let mut cmd = git_cmd();
     cmd.arg("-C").arg(root).args([
         "-c",
@@ -1123,7 +1110,7 @@ fn read_commits_for_dir(
     let target_set: HashMap<String, PathBuf> = targets
         .iter()
         .filter_map(|p| {
-            let rel = p.strip_prefix(root).ok()?;
+            let rel = strip_prefix_ci(p, root)?;
             Some((rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase(), p.clone()))
         })
         .collect();
@@ -1338,11 +1325,40 @@ fn discard_git_paths(root: &Path, paths: &[PathBuf]) -> (bool, String) {
     (true, "Discarded changes".to_string())
 }
 
-fn read_remote_web_url(root: &Path) -> Option<String> {
+fn first_remote_name(root: &Path) -> Option<String> {
     let out = git_cmd()
         .arg("-C")
         .arg(root)
-        .args(["remote", "get-url", "origin"])
+        .args(["remote"])
+        .creation_flags_no_window()
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut first: Option<String> = None;
+    for line in text.lines() {
+        let name = line.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name == "origin" {
+            return Some("origin".to_string());
+        }
+        if first.is_none() {
+            first = Some(name.to_string());
+        }
+    }
+    first
+}
+
+fn read_remote_web_url(root: &Path) -> Option<String> {
+    let remote = first_remote_name(root)?;
+    let out = git_cmd()
+        .arg("-C")
+        .arg(root)
+        .args(["remote", "get-url", &remote])
         .creation_flags_no_window()
         .output()
         .ok()?;
@@ -1358,14 +1374,35 @@ pub fn remote_to_web_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let https = if let Some(rest) = trimmed.strip_prefix("git@") {
+    let https = if let Some(rest) = trimmed
+        .strip_prefix("git+ssh://")
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+    {
+        let without_user = rest.rsplit_once('@').map(|(_, rhs)| rhs).unwrap_or(rest);
+        let (host_port, path) = without_user.split_once('/')?;
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        if host.is_empty() || path.is_empty() {
+            return None;
+        }
+        format!("https://{host}/{path}")
+    } else if let Some(rest) = trimmed.strip_prefix("git@") {
         let (host, path) = rest.split_once(':')?;
         format!("https://{host}/{path}")
-    } else if let Some(rest) = trimmed.strip_prefix("ssh://git@") {
-        let (host, path) = rest.split_once('/')?;
-        format!("https://{host}/{path}")
-    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        trimmed.to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("http://")) {
+        let (scheme, after_scheme) = if trimmed.starts_with("https://") {
+            ("https://", rest)
+        } else {
+            ("http://", rest)
+        };
+        let (authority, path_opt) = match after_scheme.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (after_scheme, None),
+        };
+        let clean_auth = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+        match path_opt {
+            Some(p) if !p.is_empty() => format!("{scheme}{clean_auth}/{p}"),
+            _ => format!("{scheme}{clean_auth}"),
+        }
     } else {
         return None;
     };
@@ -1454,8 +1491,7 @@ fn load_working_tree_diffs(
 
     let mut out = Vec::with_capacity(entries.len());
     for (full_path, state, is_staged, is_unstaged) in entries {
-        let rel_path = full_path
-            .strip_prefix(root)
+        let rel_path = strip_prefix_ci(full_path, root)
             .unwrap_or(full_path)
             .to_string_lossy()
             .replace('\\', "/");
@@ -1517,7 +1553,7 @@ fn load_working_tree_diffs(
 }
 
 fn load_diff(root: &Path, path: &Path, staged: bool) -> (bool, Vec<DiffLine>) {
-    let rel = path.strip_prefix(root).unwrap_or(path);
+    let rel = strip_prefix_ci(path, root).unwrap_or(path);
     if !staged {
         if let Ok(st_out) = git_cmd()
             .arg("-C")
@@ -2146,6 +2182,130 @@ fn run_git_action(root: &Path, args: &[&str], ok_msg: &str) -> (bool, String) {
     }
 }
 
+fn run_git_commit(root: &Path, message: &str, stage_all: bool, amend: bool) -> (bool, String) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return (false, "Enter a commit message".to_string());
+    }
+    if stage_all {
+        let st = run_git_action(root, &["add", "-A"], "Staged all changes");
+        if !st.0 {
+            return st;
+        }
+    }
+    let mut cmd = git_cmd();
+    cmd.arg("-C").arg(root).arg("commit");
+    if amend {
+        cmd.arg("--amend");
+    }
+    cmd.args(["-F", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags_no_window();
+    let Ok(mut child) = cmd.spawn() else {
+        return (false, "Failed to launch git commit".to_string());
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(trimmed.as_bytes()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (false, format!("Failed to write commit message: {e}"));
+        }
+    }
+    match child.wait_with_output() {
+        Ok(o) if o.status.success() => (
+            true,
+            if amend {
+                "Amended commit".to_string()
+            } else {
+                "Committed changes".to_string()
+            },
+        ),
+        Ok(o) => {
+            let err = first_err_line(&o.stderr);
+            if err == "Git command failed" {
+                (false, first_err_line(&o.stdout))
+            } else {
+                (false, err)
+            }
+        }
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+fn run_git_push(root: &Path) -> (bool, String) {
+    let has_upstream = git_cmd()
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        .creation_flags_no_window()
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_upstream {
+        return run_git_action(root, &["push"], "Pushed commits");
+    }
+    let Some(remote) = first_remote_name(root) else {
+        return (false, "No remote configured for this repository".to_string());
+    };
+    let branch_out = git_cmd()
+        .arg("-C")
+        .arg(root)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .creation_flags_no_window()
+        .output();
+    let Ok(bo) = branch_out else {
+        return (false, "Could not inspect HEAD branch".to_string());
+    };
+    let branch = String::from_utf8_lossy(&bo.stdout).trim().to_string();
+    if !bo.status.success() || branch.is_empty() || branch.starts_with('-') {
+        return (false, "Cannot push from detached HEAD without upstream".to_string());
+    }
+    run_git_action(
+        root,
+        &["push", "-u", &remote, "--", &branch],
+        &format!("Pushed {branch} -> {remote}"),
+    )
+}
+
+fn run_git_checkout(root: &Path, branch: &str, create: bool, is_remote: bool) -> (bool, String) {
+    let b = branch.trim();
+    if b.is_empty() || b.starts_with('-') || b.contains('\0') {
+        return (false, "Invalid branch name".to_string());
+    }
+    if create {
+        return run_git_action(root, &["checkout", "-b", b], &format!("Created branch {b}"));
+    }
+    if is_remote {
+        if let Some((_, local_name)) = b.split_once('/') {
+            let local_ref = format!("refs/heads/{local_name}");
+            let local_exists = git_cmd()
+                .arg("-C")
+                .arg(root)
+                .args(["rev-parse", "--verify", "--quiet", &local_ref])
+                .creation_flags_no_window()
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if local_exists {
+                return run_git_action(
+                    root,
+                    &["checkout", local_name],
+                    &format!("Switched to {local_name}"),
+                );
+            }
+            return run_git_action(
+                root,
+                &["checkout", "--track", b],
+                &format!("Tracking {local_name} from {b}"),
+            );
+        }
+    }
+    run_git_action(root, &["checkout", b], &format!("Switched to {b}"))
+}
+
 fn first_err_line(bytes: &[u8]) -> String {
     let s = String::from_utf8_lossy(bytes);
     s.lines()
@@ -2254,19 +2414,32 @@ fn http_get_bytes(url: &str, is_api_json: bool) -> Option<Vec<u8>> {
 }
 
 fn extract_json_field_backward(window: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\":\"");
+    let pat = format!("\"{key}\"");
     let idx = window.rfind(&pat)?;
-    let rest = &window[idx + pat.len()..];
+    let after_key = window[idx + pat.len()..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    let rest = after_colon.strip_prefix('"')?;
     let end = rest.find('"')?;
     Some(rest[..end].to_string())
 }
 
 pub fn extract_github_commit_avatars(json: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
-    let needle = "\"avatar_url\":\"";
+    let needle = "\"avatar_url\"";
     let mut pos = 0usize;
     while let Some(rel) = json[pos..].find(needle) {
-        let val_start = pos + rel + needle.len();
+        let after_key = pos + rel + needle.len();
+        let trimmed = json[after_key..].trim_start();
+        let Some(after_colon) = trimmed.strip_prefix(':') else {
+            pos = after_key;
+            continue;
+        };
+        let after_ws = after_colon.trim_start();
+        let Some(after_quote) = after_ws.strip_prefix('"') else {
+            pos = after_key;
+            continue;
+        };
+        let val_start = json.len() - after_quote.len();
         let Some(rel_end) = json[val_start..].find('"') else {
             break;
         };
@@ -2277,8 +2450,8 @@ pub fn extract_github_commit_avatars(json: &str) -> Vec<(String, String, String)
                 lookback_start += 1;
             }
             let win = &json[lookback_start..pos + rel];
-            let author_key = win.rfind("\"author\":{");
-            let committer_key = win.rfind("\"committer\":{");
+            let author_key = win.rfind("\"author\":");
+            let committer_key = win.rfind("\"committer\":");
             let is_committer_avatar = match (author_key, committer_key) {
                 (Some(a), Some(c)) => c > a,
                 (None, Some(_)) => true,
@@ -2509,5 +2682,57 @@ mod tests {
         assert!(!untracked.exists());
         assert_eq!(std::fs::read_to_string(&tracked).unwrap().trim(), "v1");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_web_url_strips_credentials_and_ssh_ports() {
+        assert_eq!(
+            remote_to_web_url("https://x-access-token:ghp_secret@github.com/user/repo.git").as_deref(),
+            Some("https://github.com/user/repo")
+        );
+        assert_eq!(
+            remote_to_web_url("ssh://git@github.com:22/user/repo.git").as_deref(),
+            Some("https://github.com/user/repo")
+        );
+        assert_eq!(
+            remote_to_web_url("git@github.com:user/repo.git").as_deref(),
+            Some("https://github.com/user/repo")
+        );
+    }
+
+    #[test]
+    fn commit_amend_push_upstream_and_remote_checkout_work() {
+        let base = std::env::temp_dir().join(format!("velum_git_flow_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bare = base.join("remote.git");
+        let work = base.join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        assert!(run_git_action(&bare, &["init", "--bare"], "init bare").0);
+        assert!(run_git_action(&work, &["init"], "init work").0);
+        let _ = run_git_action(&work, &["config", "user.email", "t@example.com"], "email");
+        let _ = run_git_action(&work, &["config", "user.name", "Tester"], "name");
+        let bare_str = bare.to_string_lossy().to_string();
+        assert!(run_git_action(&work, &["remote", "add", "origin", &bare_str], "add origin").0);
+
+        let f = work.join("README.md");
+        std::fs::write(&f, "hello\n").unwrap();
+        assert!(run_git_commit(&work, "feat: initial\n\nBody line", true, false).0);
+        assert!(run_git_push(&work).0);
+
+        std::fs::write(&f, "hello2\n").unwrap();
+        assert!(run_git_commit(&work, "-flag-prefixed amend", true, true).0);
+
+        assert!(run_git_checkout(&work, "feature-x", true, false).0);
+        assert!(run_git_push(&work).0);
+        let branches = list_branches(&work);
+        assert!(branches.iter().any(|b| b.name == "origin/feature-x" && b.is_remote));
+        assert!(run_git_checkout(&work, "main", false, false).0 || run_git_checkout(&work, "master", false, false).0);
+        let _ = run_git_action(&work, &["branch", "-D", "feature-x"], "drop local feature-x");
+        assert!(run_git_checkout(&work, "origin/feature-x", false, true).0);
+        assert_eq!(read_head_branch_fast(&work), "feature-x");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

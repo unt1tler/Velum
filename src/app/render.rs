@@ -5997,7 +5997,11 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
         + if show_commit_btn { commit_w + 14.0 } else { 0.0 }
         + 22.0;
 
-    let visible_rows = branches.len().clamp(1, 9);
+    let total_branches = branches.len();
+    let max_scroll = total_branches.saturating_sub(9);
+    let scroll_off = app.git_branch_scroll.min(max_scroll);
+    app.git_branch_scroll = scroll_off;
+    let visible_rows = total_branches.clamp(1, 9);
     let menu_w = foot_req_w.max(356.0).min((win.w - 16.0).max(260.0));
     let header_h = 36.0;
     let row_h = 30.0;
@@ -6082,8 +6086,13 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
             TextAlign::Center,
         );
     } else {
-        for b in branches.into_iter().take(9) {
-            let rr = Rect::new(menu_r.x + 6.0, cy + 1.0, menu_r.w - 12.0, row_h - 2.0);
+        for b in branches.into_iter().skip(scroll_off).take(9) {
+            let rr = Rect::new(
+                menu_r.x + 6.0,
+                cy + 1.0,
+                menu_r.w - if max_scroll > 0 { 16.0 } else { 12.0 },
+                row_h - 2.0,
+            );
             let show_del = !b.is_head && !b.is_remote;
             let del_r = Rect::new(rr.x + rr.w - 26.0, rr.y + 3.0, 22.0, rr.h - 6.0);
             let del_hov = show_del && menu_hovered(app, del_r);
@@ -6111,7 +6120,7 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
                 if b.is_head || row_hov || row_press { pal.text_primary } else { pal.text_body },
                 TextAlign::Left,
             );
-            push_hit(app, rr, HitAction::MenuSwitchBranch(b.name.clone()), CursorKind::Pointer, None);
+            push_hit(app, rr, HitAction::MenuSwitchBranch(b.name.clone(), b.is_remote), CursorKind::Pointer, None);
 
             if b.is_head {
                 let cx = rr.x + rr.w - 15.0;
@@ -6136,6 +6145,19 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
             }
 
             cy += row_h;
+        }
+        if max_scroll > 0 {
+            let track_y = menu_r.y + header_h + 6.0;
+            let track_h = 9.0 * row_h;
+            let ratio = 9.0 / total_branches as f32;
+            let thumb_h = (track_h * ratio).max(20.0);
+            let prog = scroll_off as f32 / max_scroll as f32;
+            let thumb_y = track_y + prog * (track_h - thumb_h);
+            gfx.fill_rounded_rect(
+                Rect::new(menu_r.x + menu_r.w - 6.0, thumb_y + 2.0, 3.0, (thumb_h - 4.0).max(8.0)),
+                1.5,
+                pal.scrollbar_thumb,
+            );
         }
     }
 
@@ -6613,10 +6635,10 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             gfx.pop_clip();
             gfx.pop_opacity_scale(pal_guard);
         }
-        ActiveModal::GitCommit { repo_root: _, input, desc_input, active_field, stage_all, staged_count, unstaged_count } => {
+        ActiveModal::GitCommit { repo_root: _, input, desc_input, active_field, stage_all, amend, staged_count, unstaged_count } => {
             let mw = 440.0f32.min(win.w - 32.0);
             let show_stage_toggle = *unstaged_count > 0;
-            let mh = if show_stage_toggle { 268.0 } else { 244.0 };
+            let mh = if show_stage_toggle { 290.0 } else { 266.0 };
             let sub = if *staged_count > 0 && *unstaged_count > 0 {
                 format!("{staged_count} staged · {unstaged_count} unstaged")
             } else if *staged_count > 0 {
@@ -6639,8 +6661,9 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             desc_input.draw_wrapped(gfx, desc_r.inset(12.0, 8.0), FontKey::Ui12, pal);
             push_hit(app, desc_r, HitAction::GitCommitField(1), CursorKind::Text, None);
 
+            let mut opt_y = mr.y + 188.0;
             if show_stage_toggle {
-                let tg_r = Rect::new(mr.x + 20.0, mr.y + 190.0, mr.w - 40.0, 22.0);
+                let tg_r = Rect::new(mr.x + 20.0, opt_y, mr.w - 40.0, 22.0);
                 let tg_hov = modal_hovered(app, tg_r);
                 let cb_r = Rect::new(tg_r.x, tg_r.y + 4.0, 14.0, 14.0);
                 draw_ui_checkbox(gfx, cb_r, *stage_all, tg_hov, pal);
@@ -6652,20 +6675,46 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     TextAlign::Left,
                 );
                 push_hit(app, tg_r, HitAction::GitCommitToggleStageAll, CursorKind::Pointer, None);
+                opt_y += 24.0;
             }
 
-            let can_submit = !input.text.trim().is_empty() && (*staged_count > 0 || (*stage_all && *unstaged_count > 0));
+            let am_r = Rect::new(mr.x + 20.0, opt_y, mr.w - 40.0, 22.0);
+            let am_hov = modal_hovered(app, am_r);
+            draw_ui_checkbox(gfx, Rect::new(am_r.x, am_r.y + 4.0, 14.0, 14.0), *amend, am_hov, pal);
+            gfx.draw_text(
+                "Amend last commit",
+                Rect::new(am_r.x + 22.0, am_r.y, am_r.w - 22.0, am_r.h),
+                FontKey::Ui12,
+                if am_hov { pal.text_primary } else { pal.text_body },
+                TextAlign::Left,
+            );
+            push_hit(app, am_r, HitAction::GitCommitToggleAmend, CursorKind::Pointer, None);
+
+            let can_submit = !input.text.trim().is_empty() && (*amend || *staged_count > 0 || (*stage_all && *unstaged_count > 0));
+            gfx.draw_text(
+                "Ctrl+Enter to commit",
+                Rect::new(mr.x + 20.0, mr.y + mh - 46.0, 160.0, 28.0),
+                FontKey::Ui11,
+                pal.text_dim,
+                TextAlign::Left,
+            );
             let ok_r = Rect::new(mr.x + mr.w - 20.0 - 70.0, mr.y + mh - 46.0, 70.0, 28.0);
             let cancel_r = Rect::new(ok_r.x - 8.0 - 64.0, mr.y + mh - 46.0, 64.0, 28.0);
             draw_ui_button(app, gfx, cancel_r, "Cancel", UiBtnVariant::Secondary, true, pal);
-            draw_ui_button(app, gfx, ok_r, "Commit", UiBtnVariant::Primary, can_submit, pal);
+            draw_ui_button(app, gfx, ok_r, if *amend { "Amend" } else { "Commit" }, UiBtnVariant::Primary, can_submit, pal);
             push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
             push_hit(app, ok_r, if can_submit { HitAction::GitCommitSubmit } else { HitAction::Noop }, if can_submit { CursorKind::Pointer } else { CursorKind::Arrow }, None);
         }
-        ActiveModal::GitClone { url_input, .. } => {
+        ActiveModal::GitClone { url_input, dest_dir } => {
             let mw = 440.0f32.min(win.w - 32.0);
             let mh = 172.0;
-            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Clone Git Repository", Some("Enter HTTPS or SSH repository URL"), pal);
+            let dest_lbl = dest_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("Clone into {s}"))
+                .unwrap_or_else(|| format!("Clone into {}", dest_dir.to_string_lossy()));
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Clone Git Repository", Some(&dest_lbl), pal);
             let (_, _, inp_bg, _, inp_focus) = modal_card_colors(pal);
             let box_r = Rect::new(mr.x + 20.0, mr.y + 68.0, mr.w - 40.0, 34.0);
             gfx.fill_rounded_rect(box_r, 8.0, inp_bg);
@@ -9813,25 +9862,34 @@ fn draw_git_mode_bar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
         rx -= w + 6.0;
     };
 
-    if let Some(ref url) = g.remote_web_url {
-        let lbl = format!("{} ↗", remote_host_label(url));
-        push_right_btn(&lbl, None, false, HitAction::GitOpenRemote, Some("Open repository in browser"));
-    }
-    if g.stash_count > 0 {
-        let lbl = format!("Pop ({})", g.stash_count);
-        push_right_btn(&lbl, None, false, HitAction::GitStashPop, Some("Pop latest stash"));
-    }
-    if total_changes > 0 || g.staged_count > 0 {
-        push_right_btn("Stash", None, false, HitAction::GitStashPush, Some("Stash current changes"));
-    }
     if g.staged_count + g.modified_count + g.untracked_count > 0 {
         push_right_btn("Commit", Some(theme::icons::CHECK), true, HitAction::StatusGitCommitModal, Some("Commit changes"));
+    }
+    if g.remote_web_url.is_some() || g.upstream.is_some() {
+        let push_lbl = if g.ahead > 0 { format!("Push ↑{}", g.ahead) } else { "Push".to_string() };
+        push_right_btn(&push_lbl, Some(theme::icons::UPLOAD), false, HitAction::StatusGitPush, Some("Push commits to remote"));
+        let pull_lbl = if g.behind > 0 { format!("Pull ↓{}", g.behind) } else { "Pull".to_string() };
+        push_right_btn(&pull_lbl, Some(theme::icons::DOWNLOAD), false, HitAction::StatusGitPull, Some("Pull latest changes from remote"));
+    }
+    if g.modified_count + g.untracked_count > 0 {
+        push_right_btn("Stage all", Some(theme::icons::PLUS), false, HitAction::StatusGitStageAll, Some("Stage all repository changes"));
     }
     if g.staged_count > 0 {
         push_right_btn("Unstage all", Some(theme::icons::MINUS), false, HitAction::GitUnstagePaths(vec![g.root.clone()]), Some("Unstage all staged changes"));
     }
-    if g.modified_count + g.untracked_count > 0 {
-        push_right_btn("Stage all", Some(theme::icons::PLUS), false, HitAction::StatusGitStageAll, Some("Stage all repository changes"));
+    if let Some(ref url) = g.remote_web_url {
+        let lbl = format!("{} ↗", remote_host_label(url));
+        push_right_btn(&lbl, None, false, HitAction::GitOpenRemote, Some("Open repository in browser"));
+    }
+    if g.remote_web_url.is_some() || g.upstream.is_some() {
+        push_right_btn("Fetch", Some(theme::icons::SYNC), false, HitAction::StatusGitFetch, Some("Fetch remote updates"));
+    }
+    if total_changes > 0 || g.staged_count > 0 {
+        push_right_btn("Stash", None, false, HitAction::GitStashPush, Some("Stash current changes"));
+    }
+    if g.stash_count > 0 {
+        let lbl = format!("Pop ({})", g.stash_count);
+        push_right_btn(&lbl, None, false, HitAction::GitStashPop, Some("Pop latest stash"));
     }
 
     if rx - lx > 40.0 {
