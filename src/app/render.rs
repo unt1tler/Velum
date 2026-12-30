@@ -6469,18 +6469,24 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
         return;
     };
 
-    let backdrop_mul = match &modal {
+    let (backdrop_col, backdrop_mul) = match &modal {
         ActiveModal::Settings { open_progress, closing, .. } => {
-            if !app.animations_enabled() {
+            let mul = if !app.animations_enabled() {
                 1.0
             } else {
                 let p = open_progress.clamp(0.0, 1.0);
                 if *closing { p } else { 1.0 - (1.0 - p).powi(3) }
-            }
+            };
+            let scrim = if pal.is_dark {
+                Color::rgba(0, 0, 0, 0.64)
+            } else {
+                Color::rgba(0, 0, 0, 0.36)
+            };
+            (scrim, mul)
         }
-        _ => modal_anim_t(app),
+        _ => (pal.bg_modal_backdrop, modal_anim_t(app)),
     };
-    gfx.fill_rect(win, pal.bg_modal_backdrop.with_alpha(pal.bg_modal_backdrop.a * backdrop_mul));
+    gfx.fill_rect(win, backdrop_col.with_alpha(backdrop_col.a * backdrop_mul));
     push_hit(app, win, HitAction::ModalClose, CursorKind::Arrow, None);
 
     match &mut modal {
