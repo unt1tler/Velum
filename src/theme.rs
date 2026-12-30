@@ -533,6 +533,8 @@ pub struct AppSettings {
     pub spotlight_enabled: bool,
     pub spotlight_autostart: bool,
     pub spotlight_hotkey: String,
+    pub animations_enabled: bool,
+    pub spotlight_animations_enabled: bool,
     pub setup_prompted: bool,
     pub startup_page: StartupPage,
     pub default_view_mode: DefaultViewPreset,
@@ -567,6 +569,8 @@ impl Default for AppSettings {
             spotlight_enabled: false,
             spotlight_autostart: false,
             spotlight_hotkey: "Alt+Space".into(),
+            animations_enabled: true,
+            spotlight_animations_enabled: true,
             setup_prompted: false,
             startup_page: StartupPage::LastLocation,
             default_view_mode: DefaultViewPreset::List,
@@ -639,6 +643,8 @@ impl AppSettings {
                             s.spotlight_hotkey = canonical;
                         }
                     }
+                    "animations_enabled" => s.animations_enabled = val != "0",
+                    "spotlight_animations_enabled" => s.spotlight_animations_enabled = val != "0",
                     "setup_prompted" => s.setup_prompted = val == "1",
                     "startup_page" => s.startup_page = StartupPage::parse(val),
                     "default_view_mode" => s.default_view_mode = DefaultViewPreset::parse(val),
@@ -682,6 +688,8 @@ impl AppSettings {
         let _ = writeln!(body, "spotlight_enabled={}", u8::from(self.spotlight_enabled));
         let _ = writeln!(body, "spotlight_autostart={}", u8::from(self.spotlight_autostart));
         let _ = writeln!(body, "spotlight_hotkey={}", self.spotlight_hotkey);
+        let _ = writeln!(body, "animations_enabled={}", u8::from(self.animations_enabled));
+        let _ = writeln!(body, "spotlight_animations_enabled={}", u8::from(self.spotlight_animations_enabled));
         let _ = writeln!(body, "setup_prompted={}", u8::from(self.setup_prompted));
         let _ = writeln!(body, "startup_page={}", self.startup_page.serialize());
         let _ = writeln!(body, "default_view_mode={}", self.default_view_mode.serialize());

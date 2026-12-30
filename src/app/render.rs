@@ -206,6 +206,32 @@ fn modal_pressed(app: &VelumApp, rect: Rect) -> bool {
     rect_pressed(app, rect)
 }
 
+#[inline]
+fn hover_fill_color(app: &VelumApp, pal: &Palette) -> Color {
+    let t = if app.animations_enabled() {
+        app.hover_fade_t.clamp(0.4, 1.0)
+    } else {
+        1.0
+    };
+    pal.bg_hover.with_alpha(pal.bg_hover.a * t)
+}
+
+fn menu_anim_t(app: &VelumApp) -> f32 {
+    if !app.animations_enabled() {
+        return 1.0;
+    }
+    let u = (app.menu_opened_at.elapsed().as_secs_f32() / 0.095).clamp(0.0, 1.0);
+    1.0 - (1.0 - u).powi(3)
+}
+
+fn modal_anim_t(app: &VelumApp) -> f32 {
+    if !app.animations_enabled() {
+        return 1.0;
+    }
+    let u = (app.modal_opened_at.elapsed().as_secs_f32() / 0.12).clamp(0.0, 1.0);
+    1.0 - (1.0 - u).powi(3)
+}
+
 fn interactive_bg(
     hovered: bool,
     pressed: bool,
@@ -328,6 +354,14 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
 
     gfx.pop_clip();
     gfx.push_clip(items_rect);
+    if app.animations_enabled() {
+        if let Some((py, ph)) = app.sidebar_pill {
+            if py + ph >= items_rect.y && py <= items_rect.y + items_rect.h {
+                gfx.fill_rounded_rect(Rect::new(rect.x + 8.0, py, rect.w - 16.0, ph), 8.0, pal.bg_nav_active);
+            }
+        }
+    }
+    let mut active_pill_seen = false;
     let mut y = items_rect.y - sb_scroll_y;
 
     for (section_idx, (title, items)) in app.sidebar_groups.iter().enumerate() {
@@ -412,11 +446,16 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
                 gfx.fill_rounded_rect(row, 8.0, pal.selection_fill);
                 gfx.stroke_rounded_rect(row, 8.0, pal.border_focus, 1.2);
             } else if active {
-                gfx.fill_rounded_rect(row, 8.0, pal.bg_nav_active);
+                active_pill_seen = true;
+                app.sidebar_pill_target = Some((row.y, row.h));
+                if app.sidebar_pill.is_none() || !app.animations_enabled() {
+                    app.sidebar_pill = Some((row.y, row.h));
+                    gfx.fill_rounded_rect(row, 8.0, pal.bg_nav_active);
+                }
             } else if pressed && !drag_active {
                 gfx.fill_rounded_rect(row, 8.0, pal.bg_pressed);
             } else if hovered && !drag_active {
-                gfx.fill_rounded_rect(row, 8.0, pal.bg_hover);
+                gfx.fill_rounded_rect(row, 8.0, hover_fill_color(app, pal));
             }
 
             let nav_key = format!("nav:{}", item.id);
@@ -618,6 +657,10 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
             }
             y += row_h + 2.0;
         }
+    }
+    if !active_pill_seen {
+        app.sidebar_pill = None;
+        app.sidebar_pill_target = None;
     }
 
     gfx.pop_clip();
@@ -1078,19 +1121,23 @@ fn draw_toolbar(app: &mut VelumApp, gfx: &Renderer, layout: &ShellLayout, pal: &
             }
         };
 
-        let p1 = (phase as f32 / 0.68).clamp(0.0, 1.0);
-        if phase < 0.72 {
-            let lead = ease_out_cubic((p1 * 1.15).clamp(0.0, 1.0));
-            let tail = ease_in_out_cubic(((p1 - 0.16) / 0.84).clamp(0.0, 1.0));
-            let fade = if phase > 0.64 { 1.0 - (phase as f32 - 0.64) / 0.08 } else { 1.0 };
-            draw_seg(tail, lead, 0.92 * fade.clamp(0.0, 1.0));
-        }
+        if !app.animations_enabled() {
+            draw_seg(0.0, 1.0, 0.72);
+        } else {
+            let p1 = (phase as f32 / 0.68).clamp(0.0, 1.0);
+            if phase < 0.72 {
+                let lead = ease_out_cubic((p1 * 1.15).clamp(0.0, 1.0));
+                let tail = ease_in_out_cubic(((p1 - 0.16) / 0.84).clamp(0.0, 1.0));
+                let fade = if phase > 0.64 { 1.0 - (phase as f32 - 0.64) / 0.08 } else { 1.0 };
+                draw_seg(tail, lead, 0.92 * fade.clamp(0.0, 1.0));
+            }
 
-        if phase > 0.42 {
-            let p2 = ((phase as f32 - 0.42) / 0.58).clamp(0.0, 1.0);
-            let lead2 = ease_out_cubic((p2 * 1.12).clamp(0.0, 1.0));
-            let tail2 = ease_in_out_cubic(((p2 - 0.22) / 0.78).clamp(0.0, 1.0));
-            draw_seg(tail2, lead2, 0.85);
+            if phase > 0.42 {
+                let p2 = ((phase as f32 - 0.42) / 0.58).clamp(0.0, 1.0);
+                let lead2 = ease_out_cubic((p2 * 1.12).clamp(0.0, 1.0));
+                let tail2 = ease_in_out_cubic(((p2 - 0.22) / 0.78).clamp(0.0, 1.0));
+                draw_seg(tail2, lead2, 0.85);
+            }
         }
 
         gfx.pop_clip();
@@ -5609,11 +5656,13 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
         my = my.clamp(8.0, (win.h - total_h - 8.0).max(8.0));
     }
 
-    let menu_r = Rect::new(mx, my, menu_w, total_h);
+    let menu_t = menu_anim_t(app);
+    let anim_dy = 4.0 * (1.0 - menu_t);
+    let menu_r = Rect::new(mx, my + anim_dy, menu_w, total_h);
     app.ctx_menu_parent_rect = menu_r;
     push_hit(app, win, HitAction::MenuDismiss, CursorKind::Arrow, None);
-    gfx.fill_rounded_rect(menu_r, 10.0, pal.bg_menu);
-    gfx.stroke_rounded_rect(menu_r, 10.0, pal.border_menu, 1.0);
+    gfx.fill_rounded_rect(menu_r, 10.0, pal.bg_menu.with_alpha(pal.bg_menu.a * menu_t));
+    gfx.stroke_rounded_rect(menu_r, 10.0, pal.border_menu.with_alpha(pal.border_menu.a * menu_t), 1.0);
     push_hit(app, menu_r, HitAction::Noop, CursorKind::Arrow, None);
 
     let has_any_dot = items.iter().any(|e| matches!(e, MenuEntry::Row(r) if r.dot.is_some()));
@@ -6380,10 +6429,12 @@ fn draw_modal_shell(
     subtitle: Option<&str>,
     pal: &Palette,
 ) -> Rect {
-    let mr = Rect::new((win.w - mw) * 0.5, (win.h - mh) * 0.5, mw, mh);
+    let mt = modal_anim_t(app);
+    let dy = 5.0 * (1.0 - mt);
+    let mr = Rect::new((win.w - mw) * 0.5, (win.h - mh) * 0.5 + dy, mw, mh);
     let (bg, border, _, _, _) = modal_card_colors(pal);
-    gfx.fill_rounded_rect(mr, 12.0, bg);
-    gfx.stroke_rounded_rect(mr, 12.0, border, 1.0);
+    gfx.fill_rounded_rect(mr, 12.0, bg.with_alpha(bg.a * mt));
+    gfx.stroke_rounded_rect(mr, 12.0, border.with_alpha(border.a * mt), 1.0);
     push_hit(app, mr, HitAction::Noop, CursorKind::Arrow, None);
 
     gfx.draw_text(title, Rect::new(mr.x + 20.0, mr.y + 16.0, mr.w - 60.0, 20.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
@@ -6411,10 +6462,14 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
 
     let backdrop_mul = match &modal {
         ActiveModal::Settings { open_progress, closing, .. } => {
-            let p = open_progress.clamp(0.0, 1.0);
-            if *closing { p } else { 1.0 - (1.0 - p).powi(3) }
+            if !app.animations_enabled() {
+                1.0
+            } else {
+                let p = open_progress.clamp(0.0, 1.0);
+                if *closing { p } else { 1.0 - (1.0 - p).powi(3) }
+            }
         }
-        _ => 1.0,
+        _ => modal_anim_t(app),
     };
     gfx.fill_rect(win, pal.bg_modal_backdrop.with_alpha(pal.bg_modal_backdrop.a * backdrop_mul));
     push_hit(app, win, HitAction::ModalClose, CursorKind::Arrow, None);
@@ -6426,10 +6481,11 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             let total = filtered.len();
             let list_rows = total.min(9);
             let mh = 56.0 + (list_rows as f32 * 36.0) + if total == 0 { 42.0 } else { 12.0 };
-            let mr = Rect::new((win.w - mw) * 0.5, (win.h * 0.14).max(42.0), mw, mh);
+            let pt = modal_anim_t(app);
+            let mr = Rect::new((win.w - mw) * 0.5, (win.h * 0.14).max(42.0) + 5.0 * (1.0 - pt), mw, mh);
 
-            gfx.fill_rounded_rect(mr, 12.0, pal.bg_menu);
-            gfx.stroke_rounded_rect(mr, 12.0, pal.border_menu, 1.0);
+            gfx.fill_rounded_rect(mr, 12.0, pal.bg_menu.with_alpha(pal.bg_menu.a * pt));
+            gfx.stroke_rounded_rect(mr, 12.0, pal.border_menu.with_alpha(pal.border_menu.a * pt), 1.0);
             push_hit(app, mr, HitAction::Noop, CursorKind::Arrow, None);
 
             let input_box = Rect::new(mr.x + 14.0, mr.y + 10.0, mr.w - 28.0, 36.0);
@@ -7037,8 +7093,15 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             );
 
             let p = (*open_progress).clamp(0.0, 1.0);
-            let eased = if *closing { p } else { 1.0 - (1.0 - p).powi(3) };
-            let anim_scale = if !crate::platform::animations_enabled() {
+            let anims_on = app.animations_enabled();
+            let eased = if !anims_on {
+                1.0
+            } else if *closing {
+                p
+            } else {
+                1.0 - (1.0 - p).powi(3)
+            };
+            let anim_scale = if !anims_on {
                 1.0
             } else if *closing {
                 0.99 + 0.01 * eased
@@ -7672,6 +7735,19 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     draw_section_hdr(gfx, "Iconography & Density", &mut cy);
                     draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, icon_rows);
                 }
+
+                let mut motion_rows = Vec::new();
+                if matches_q("Animations", "Subtle transitions for menus, panels, scrolling, and modals", "animations motion reduced fade slide") {
+                    motion_rows.push(("Animations", "Subtle transitions for menus, panels, smooth scrolling, and modals", RowControl::Switch(app.settings.animations_enabled, HitAction::SettingsToggleAnimations)));
+                }
+                if matches_q("Spotlight animations", "Animate Spotlight preview panel, selection highlight, and height changes", "spotlight animations motion reduced") {
+                    motion_rows.push(("Spotlight animations", "Animate Spotlight preview drawer, selection highlight, and transitions", RowControl::Switch(app.settings.spotlight_animations_enabled, HitAction::SettingsToggleSpotlightAnimations)));
+                }
+                if !motion_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Motion", &mut cy);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, motion_rows);
+                }
             }
 
             if show_files {
@@ -7748,6 +7824,9 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 }
                 if matches_q("Spotlight shortcut", "Global keyboard shortcut used to summon Spotlight anywhere", "hotkey keybind shortcut alt+space") {
                     sp_rows.push(("Spotlight shortcut", "Click the keybind pill and press your desired shortcut", RowControl::Hotkey));
+                }
+                if matches_q("Spotlight animations", "Animate Spotlight preview panel, selection highlight, and height changes", "spotlight animations motion reduced") {
+                    sp_rows.push(("Spotlight animations", "Enable subtle transitions inside the Spotlight launcher", RowControl::Switch(app.settings.spotlight_animations_enabled, HitAction::SettingsToggleSpotlightAnimations)));
                 }
                 if !sp_rows.is_empty() {
                     rendered_any = true;
@@ -8732,14 +8811,18 @@ fn draw_toasts(app: &mut VelumApp, gfx: &Renderer, workspace: Rect, win: Rect, p
         }
         cur_bottom -= h + 8.0;
 
+        let anims_on = app.animations_enabled();
         let elapsed = (now - t.created_at).as_secs_f32();
         let rem = if t.hovered { 1.0 } else { (t.expires_at - now).as_secs_f32() };
-        let t_in = (elapsed / 0.16).clamp(0.0, 1.0);
-        let ease_in = 1.0 - (1.0 - t_in).powi(3);
-        let t_out = (rem / 0.20).clamp(0.0, 1.0);
-        let ease_out = t_out * t_out * (3.0 - 2.0 * t_out);
-        let alpha = ease_in * ease_out;
-        let exit_dy = 5.0 * (1.0 - ease_out);
+        let (alpha, exit_dy) = if anims_on {
+            let t_in = (elapsed / 0.16).clamp(0.0, 1.0);
+            let ease_in = 1.0 - (1.0 - t_in).powi(3);
+            let t_out = (rem / 0.20).clamp(0.0, 1.0);
+            let ease_out = t_out * t_out * (3.0 - 2.0 * t_out);
+            (ease_in * ease_out, 5.0 * (1.0 - ease_out))
+        } else {
+            (1.0, 0.0)
+        };
 
         let cx = if workspace.w > 120.0 {
             workspace.x + (workspace.w - w) * 0.5
@@ -8838,7 +8921,7 @@ fn draw_toasts(app: &mut VelumApp, gfx: &Renderer, workspace: Rect, win: Rect, p
             }
             ToastKind::Loading => {
                 gfx.stroke_ellipse(icx, icy, 5.0, 5.0, icon_col.with_alpha(0.22 * alpha), 1.4);
-                let base_ang = elapsed * 7.2;
+                let base_ang = if app.animations_enabled() { elapsed * 7.2 } else { 0.0 };
                 let mut arc_pts = [(0.0f32, 0.0f32); 9];
                 for (si, pt) in arc_pts.iter_mut().enumerate() {
                     let a = base_ang + (si as f32 / 8.0) * 3.8;
@@ -8959,6 +9042,9 @@ fn scrollbar_alpha(app: &VelumApp, rect: Rect, target: Option<ScrollTarget>) -> 
         return 0.0;
     };
     let el = Instant::now().saturating_duration_since(ts).as_secs_f32();
+    if !app.animations_enabled() {
+        return if el < 0.90 { 1.0 } else { 0.0 };
+    }
     if el < 0.90 {
         1.0
     } else if el < 1.35 {
@@ -9329,44 +9415,59 @@ fn draw_git_mode_bar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
 
     let all_w = 34.0;
     let all_r = Rect::new(lx, pill_y, all_w, pill_h);
-    let all_hov = ui_hovered(app, all_r);
-    let all_press = ui_pressed(app, all_r);
-    if all_active || all_hov || all_press {
-        gfx.fill_rounded_rect(all_r, 5.0, if all_active { pal.bg_selected } else if all_press { pal.bg_pressed } else { pal.bg_hover });
-    }
-    gfx.draw_text("All", all_r, FontKey::Ui115, if all_active || all_press { pal.text_primary } else { pal.text_muted }, TextAlign::Center);
-    push_hit(app, all_r, HitAction::StatusGitChangesFilter(false), CursorKind::Pointer, Some("Show all files in folder"));
-    lx += all_w + 4.0;
-
     let chg_lbl = if total_changes > 0 {
         format!("Changes ({total_changes})")
     } else {
         "Changes".to_string()
     };
     let chg_w = gfx.measure_text(&chg_lbl, FontKey::Ui115) + 16.0;
-    let chg_r = Rect::new(lx, pill_y, chg_w, pill_h);
+    let chg_r = Rect::new(all_r.x + all_w + 4.0, pill_y, chg_w, pill_h);
+    let tree_lbl = "Git Tree";
+    let tree_w = gfx.measure_text(tree_lbl, FontKey::Ui115) + 28.0;
+    let tree_r = Rect::new(chg_r.x + chg_w + 4.0, pill_y, tree_w, pill_h);
+
+    let active_r = if tree_open { tree_r } else if changes_only { chg_r } else { all_r };
+    app.git_mode_target = Some((pane_idx, active_r.x, active_r.w));
+    if app.animations_enabled() {
+        let cur_pill = match app.git_mode_pill {
+            Some((pi, px, pw)) if pi == pane_idx => (px, pw),
+            _ => {
+                app.git_mode_pill = Some((pane_idx, active_r.x, active_r.w));
+                (active_r.x, active_r.w)
+            }
+        };
+        gfx.fill_rounded_rect(Rect::new(cur_pill.0, pill_y, cur_pill.1, pill_h), 5.0, pal.bg_selected);
+    } else {
+        app.git_mode_pill = Some((pane_idx, active_r.x, active_r.w));
+        gfx.fill_rounded_rect(active_r, 5.0, pal.bg_selected);
+    }
+
+    let all_hov = ui_hovered(app, all_r);
+    let all_press = ui_pressed(app, all_r);
+    if !all_active && (all_hov || all_press) {
+        gfx.fill_rounded_rect(all_r, 5.0, if all_press { pal.bg_pressed } else { hover_fill_color(app, pal) });
+    }
+    gfx.draw_text("All", all_r, FontKey::Ui115, if all_active || all_press { pal.text_primary } else { pal.text_muted }, TextAlign::Center);
+    push_hit(app, all_r, HitAction::StatusGitChangesFilter(false), CursorKind::Pointer, Some("Show all files in folder"));
+
     let chg_hov = ui_hovered(app, chg_r);
     let chg_press = ui_pressed(app, chg_r);
-    if changes_only || chg_hov || chg_press {
-        gfx.fill_rounded_rect(chg_r, 5.0, if changes_only { pal.bg_selected } else if chg_press { pal.bg_pressed } else { pal.bg_hover });
+    if !changes_only && (chg_hov || chg_press) {
+        gfx.fill_rounded_rect(chg_r, 5.0, if chg_press { pal.bg_pressed } else { hover_fill_color(app, pal) });
     }
     gfx.draw_text(&chg_lbl, chg_r, FontKey::Ui115, if changes_only || chg_press { pal.text_primary } else { pal.text_muted }, TextAlign::Center);
     push_hit(app, chg_r, HitAction::StatusGitChangesFilter(true), CursorKind::Pointer, Some("Show all modified and untracked files in repository"));
-    lx += chg_w + 4.0;
 
-    let tree_lbl = "Git Tree";
-    let tree_w = gfx.measure_text(tree_lbl, FontKey::Ui115) + 28.0;
-    let tree_r = Rect::new(lx, pill_y, tree_w, pill_h);
     let tree_hov = ui_hovered(app, tree_r);
     let tree_press = ui_pressed(app, tree_r);
-    if tree_open || tree_hov || tree_press {
-        gfx.fill_rounded_rect(tree_r, 5.0, if tree_open { pal.bg_selected } else if tree_press { pal.bg_pressed } else { pal.bg_hover });
+    if !tree_open && (tree_hov || tree_press) {
+        gfx.fill_rounded_rect(tree_r, 5.0, if tree_press { pal.bg_pressed } else { hover_fill_color(app, pal) });
     }
     let tree_col = if tree_open || tree_press { pal.text_primary } else { pal.text_muted };
     draw_git_tree_icon(gfx, Rect::new(tree_r.x + 7.0, tree_r.y + 5.0, 12.0, 12.0), tree_col);
     gfx.draw_text(tree_lbl, Rect::new(tree_r.x + 21.0, tree_r.y, tree_r.w - 25.0, tree_r.h), FontKey::Ui115, tree_col, TextAlign::Left);
     push_hit(app, tree_r, HitAction::StatusGitToggleTree, CursorKind::Pointer, Some("View commit graph and history"));
-    lx += tree_w + 8.0;
+    lx = tree_r.x + tree_w + 8.0;
 
     if changes_only || tree_open {
         let diff_split = app.panes[pane_idx].git_tree.diff_split;

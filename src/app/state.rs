@@ -845,6 +845,8 @@ pub enum HitAction {
     SettingsToggleReplaceWinE,
     SettingsToggleSpotlight,
     SettingsToggleSpotlightAutostart,
+    SettingsToggleAnimations,
+    SettingsToggleSpotlightAnimations,
     ToggleSpotlightHotkeyRecord,
     SettingsApplyCustomHex,
     SettingsToggleColorPicker,

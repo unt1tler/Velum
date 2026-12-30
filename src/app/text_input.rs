@@ -15,6 +15,7 @@ pub struct TextInput {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub focused: bool,
+    pub steady_caret: bool,
     pub masked: bool,
     pub multiline: bool,
     pub last_blink: Instant,
@@ -34,6 +35,7 @@ impl TextInput {
             scroll_x: 0.0,
             scroll_y: 0.0,
             focused: false,
+            steady_caret: false,
             masked: false,
             multiline: false,
             last_blink: Instant::now(),
@@ -471,8 +473,8 @@ impl TextInput {
                 gfx.draw_text_wrapped(&self.placeholder, rect, font, pal.text_dim);
             }
             if self.focused {
-                let elapsed = self.last_blink.elapsed().as_millis();
-                if (elapsed / 530) % 2 == 0 {
+                let blink_on = self.steady_caret || (self.last_blink.elapsed().as_millis() / 530) % 2 == 0;
+                if blink_on {
                     let ch = font_caret_height(font).min((rect.h - 4.0).max(10.0));
                     gfx.fill_rect(Rect::new(rect.x + 1.0, rect.y + 1.0, 1.5, ch), pal.text_primary);
                 }
@@ -520,8 +522,8 @@ impl TextInput {
             gfx.draw_text_layout(&layout, rect.x, rect.y - sy, pal.text_primary);
 
             if self.focused {
-                let elapsed = self.last_blink.elapsed().as_millis();
-                if (elapsed / 530) % 2 == 0 {
+                let blink_on = self.steady_caret || (self.last_blink.elapsed().as_millis() / 530) % 2 == 0;
+                if blink_on {
                     gfx.fill_rect(
                         Rect::new((rect.x + cx).round(), rect.y + cy - sy + 1.0, 1.5, (ch - 2.0).max(10.0)),
                         pal.text_primary,
@@ -583,8 +585,8 @@ impl TextInput {
     }
 
     fn draw_caret(&self, gfx: &Renderer, rect: Rect, x: f32, font: FontKey, caret_color: Color) {
-        let elapsed = self.last_blink.elapsed().as_millis();
-        if (elapsed / 530) % 2 == 0 {
+        let blink_on = self.steady_caret || (self.last_blink.elapsed().as_millis() / 530) % 2 == 0;
+        if blink_on {
             let ch = font_caret_height(font).min((rect.h - 4.0).max(10.0));
             let cy = rect.y + (rect.h - ch) * 0.5;
             gfx.fill_rect(Rect::new(x.round(), cy, 1.5, ch), caret_color);

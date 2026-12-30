@@ -427,6 +427,9 @@ pub struct SpotlightApp {
     emoji_grid_focused: bool,
     scroll_y: f32,
     target_scroll_y: f32,
+    shell_h_anim: f32,
+    sel_anim_rect: Option<Rect>,
+    sel_target_rect: Option<Rect>,
     last_anim_at: Instant,
     show_preview: bool,
     visible_size: (f32, f32),
@@ -589,6 +592,9 @@ impl SpotlightApp {
             emoji_grid_focused: false,
             scroll_y: 0.0,
             target_scroll_y: 0.0,
+            shell_h_anim: HEADER_H,
+            sel_anim_rect: None,
+            sel_target_rect: None,
             last_anim_at: Instant::now(),
             show_preview: false,
             visible_size: (BASE_W + SHELL_PAD * 2.0, HEADER_H + SHELL_PAD * 2.0),
@@ -647,6 +653,7 @@ impl SpotlightApp {
         if !start_hidden {
             app.ensure_runtime_started(win);
         }
+        app.input.steady_caret = !app.animations_enabled();
         app.capture_clipboard();
         app.process_timers(win);
         app
@@ -783,8 +790,24 @@ impl SpotlightApp {
         }
     }
 
+    fn animations_enabled(&self) -> bool {
+        self.settings.spotlight_animations_enabled && platform::animations_enabled()
+    }
+
+    fn snap_all_animations(&mut self) {
+        self.scroll_y = self.target_scroll_y;
+        self.preview_anim = self.preview_target;
+        self.shell_h_anim = self.body_raw_height();
+        self.sel_anim_rect = self.sel_target_rect;
+    }
+
     fn refresh_theme(&mut self, win: &Window) {
         self.settings = AppSettings::load();
+        let anims_on = self.animations_enabled();
+        self.input.steady_caret = !anims_on;
+        if !anims_on {
+            self.snap_all_animations();
+        }
         let is_light = platform::is_windows_light_theme();
         self.palette = if is_light {
             Palette::light_mica()
@@ -906,10 +929,14 @@ impl SpotlightApp {
     fn current_shell_rect(&self, cw: f32, ch: f32) -> Rect {
         let has_rows = !self.results.is_empty();
         let t = if has_rows { ease_out_cubic(self.preview_anim) } else { 0.0 };
-        let raw_h = self.body_raw_height();
+        let base_h = if self.animations_enabled() {
+            self.shell_h_anim.max(HEADER_H)
+        } else {
+            self.body_raw_height()
+        };
         let card_w = (BASE_W + PREVIEW_PANEL_W * t).min((cw - SHELL_PAD * 2.0).max(80.0));
-        let open_h = if has_rows { raw_h.max(356.0) } else { raw_h };
-        let card_h = (raw_h + (open_h - raw_h) * t).min((ch - SHELL_PAD * 2.0).max(HEADER_H));
+        let open_h = if has_rows { base_h.max(356.0) } else { base_h };
+        let card_h = (base_h + (open_h - base_h) * t).min((ch - SHELL_PAD * 2.0).max(HEADER_H));
         let ox = ((cw - card_w) * 0.5).max(SHELL_PAD);
         Rect::new(ox, SHELL_PAD, card_w, card_h)
     }
@@ -921,7 +948,9 @@ impl SpotlightApp {
     fn set_preview_open(&mut self, win: &Window, open: bool) {
         self.show_preview = open;
         self.preview_target = if open { 1.0 } else { 0.0 };
-        if (self.preview_anim - self.preview_target).abs() > 0.004 {
+        if !self.animations_enabled() {
+            self.preview_anim = self.preview_target;
+        } else if (self.preview_anim - self.preview_target).abs() > 0.002 {
             self.last_anim_at = Instant::now();
         }
         self.refresh_preview_cache();
@@ -1233,6 +1262,9 @@ impl SpotlightApp {
         self.results.clear();
         self.rebuild_results(win);
         self.selected_idx = 0;
+        self.shell_h_anim = self.body_raw_height();
+        self.sel_anim_rect = None;
+        self.sel_target_rect = None;
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
         self.last_anim_at = Instant::now();
@@ -1776,8 +1808,13 @@ impl SpotlightApp {
         } else {
             self.selected_idx = 0;
             self.emoji_grid_focused = false;
+            self.sel_anim_rect = None;
+            self.sel_target_rect = None;
             self.scroll_y = 0.0;
             self.target_scroll_y = 0.0;
+        }
+        if !self.animations_enabled() {
+            self.shell_h_anim = self.body_raw_height();
         }
         self.refresh_preview_cache();
         win.request_paint();
@@ -2326,9 +2363,14 @@ impl SpotlightApp {
             saved_scroll: self.scroll_y,
         });
         self.selected_idx = 0;
+        self.sel_anim_rect = None;
+        self.sel_target_rect = None;
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
         self.hovered_row = None;
+        if !self.animations_enabled() {
+            self.shell_h_anim = self.body_raw_height();
+        }
         win.request_paint();
     }
 
@@ -2338,9 +2380,14 @@ impl SpotlightApp {
             self.sync_layout();
             self.selected_idx = menu.saved_selected.min(self.results.len().saturating_sub(1));
             self.emoji_grid_focused = self.is_in_emoji_grid(self.selected_idx);
+            self.sel_anim_rect = None;
+            self.sel_target_rect = None;
             self.scroll_y = menu.saved_scroll;
             self.target_scroll_y = menu.saved_scroll;
             self.hovered_row = None;
+            if !self.animations_enabled() {
+                self.shell_h_anim = self.body_raw_height();
+            }
             if self.pending_rebuild_on_menu_close {
                 self.pending_rebuild_on_menu_close = false;
                 self.rebuild_results_inner(win, true);
@@ -2638,7 +2685,68 @@ impl SpotlightApp {
             let scroll_y = self.scroll_y.clamp(0.0, max_scroll);
             self.scroll_y = scroll_y;
 
+            let emoji_grid_geom = (
+                list_x + 8.0,
+                (((list_w - 8.0 - row_right_pad - 2.0).max(200.0)
+                    - EMOJI_GRID_GAP * (EMOJI_GRID_COLS as f32 - 1.0))
+                    / (EMOJI_GRID_COLS as f32))
+                    .floor(),
+            );
+            let mut sel_target: Option<(Rect, f32)> = None;
+            for slot in &self.cached_layout.slots {
+                match *slot {
+                    LayoutSlot::EmojiGrid { y, start_idx, count } => {
+                        if self.selected_idx >= start_idx && self.selected_idx < start_idx + count {
+                            let col = self.selected_idx - start_idx;
+                            let sy = list_top + y - scroll_y;
+                            let tx = emoji_grid_geom.0 + (col as f32) * (emoji_grid_geom.1 + EMOJI_GRID_GAP);
+                            sel_target = Some((Rect::new(tx, sy, emoji_grid_geom.1, EMOJI_TILE_H), 10.0));
+                            break;
+                        }
+                    }
+                    LayoutSlot::Item { y, idx } => {
+                        if idx == self.selected_idx {
+                            let sy = list_top + y - scroll_y;
+                            sel_target = Some((
+                                Rect::new(list_x + 6.0, sy, (list_w - 6.0 - row_right_pad).max(120.0), ROW_H),
+                                8.0,
+                            ));
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             gfx.push_clip(Rect::new(list_x + 1.0, list_top, list_w - 2.0, view_h));
+            if let Some((tgt_r, radius)) = sel_target {
+                let anims_on = self.animations_enabled();
+                let draw_r = if !anims_on {
+                    self.sel_anim_rect = Some(tgt_r);
+                    self.sel_target_rect = Some(tgt_r);
+                    tgt_r
+                } else {
+                    let cur_r = match self.sel_anim_rect {
+                        Some(cur)
+                            if (cur.y - tgt_r.y).abs() <= 160.0
+                                && (cur.x - tgt_r.x).abs() <= 160.0 =>
+                        {
+                            cur
+                        }
+                        _ => tgt_r,
+                    };
+                    self.sel_anim_rect = Some(cur_r);
+                    self.sel_target_rect = Some(tgt_r);
+                    cur_r
+                };
+                if draw_r.y + draw_r.h >= list_top && draw_r.y <= list_bottom {
+                    gfx.fill_rounded_rect(draw_r, radius, pal.bg_selected);
+                    gfx.stroke_rounded_rect(draw_r, radius, pal.border_selected, 0.7);
+                }
+            } else {
+                self.sel_anim_rect = None;
+                self.sel_target_rect = None;
+            }
             for slot in &self.cached_layout.slots {
                 match *slot {
                     LayoutSlot::Divider { y } => {
@@ -2721,10 +2829,7 @@ impl SpotlightApp {
                             let tile_r = Rect::new(tx, sy, tile_w, EMOJI_TILE_H);
                             let selected = idx == self.selected_idx;
                             let hovered = self.hovered_row == Some(idx);
-                            if selected {
-                                gfx.fill_rounded_rect(tile_r, 10.0, pal.bg_selected);
-                                gfx.stroke_rounded_rect(tile_r, 10.0, pal.border_selected, 0.7);
-                            } else if hovered {
+                            if !selected && hovered {
                                 gfx.fill_rounded_rect(tile_r, 10.0, pal.bg_hover);
                             }
                             gfx.draw_text(
@@ -2754,10 +2859,7 @@ impl SpotlightApp {
                         let rr = Rect::new(list_x + 6.0, sy, (list_w - 6.0 - row_right_pad).max(120.0), ROW_H);
                         let selected = idx == self.selected_idx;
                         let hovered = self.hovered_row == Some(idx);
-                        if selected {
-                            gfx.fill_rounded_rect(rr, 8.0, pal.bg_selected);
-                            gfx.stroke_rounded_rect(rr, 8.0, pal.border_selected, 0.7);
-                        } else if hovered {
+                        if !selected && hovered {
                             gfx.fill_rounded_rect(rr, 8.0, pal.bg_hover);
                         }
 
@@ -2895,11 +2997,14 @@ impl SpotlightApp {
                     && self.mouse_x <= sb_right
                     && self.mouse_y >= list_top
                     && self.mouse_y <= list_bottom;
+                let anims_on = self.animations_enabled();
                 let sb_alpha = if near_sb {
                     1.0
                 } else if let Some(ts) = self.scroll_active_at {
                     let el = ts.elapsed().as_secs_f32();
-                    if el < 0.85 {
+                    if !anims_on {
+                        if el < 0.85 { 1.0 } else { 0.0 }
+                    } else if el < 0.85 {
                         1.0
                     } else if el < 1.25 {
                         (1.0 - (el - 0.85) / 0.40).clamp(0.0, 1.0)
@@ -2936,7 +3041,12 @@ impl SpotlightApp {
                     1.0,
                 );
                 gfx.push_clip(pr);
-                let inner = Rect::new(pr.x + 16.0, pr.y + 14.0, (PREVIEW_PANEL_W - 32.0).max(120.0), pr.h - 28.0);
+                let slide_dx = if self.animations_enabled() {
+                    (1.0 - preview_t) * 6.0
+                } else {
+                    0.0
+                };
+                let inner = Rect::new(pr.x + 16.0 + slide_dx, pr.y + 14.0, (PREVIEW_PANEL_W - 32.0).max(120.0), pr.h - 28.0);
                 let fade = |c: Color| c.with_alpha(c.a * preview_t);
                 let matching_shell = if let Some(ref st) = self.shell_output {
                     let sel_cmd = self.results.get(self.selected_idx).and_then(|r| match &r.action {
@@ -3292,30 +3402,67 @@ impl WindowHandler for SpotlightApp {
                 let raw_dt = now.duration_since(self.last_anim_at).as_secs_f32();
                 let dt = if raw_dt > 0.08 { 1.0 / 120.0 } else { raw_dt.clamp(0.001, 0.035) };
                 self.last_anim_at = now;
-                if (self.target_scroll_y - self.scroll_y).abs() > 0.001 {
-                    self.scroll_y = self.target_scroll_y;
-                }
-                let pdiff = self.preview_target - self.preview_anim;
-                if pdiff.abs() > 0.002 {
-                    let rate = if self.preview_target > self.preview_anim { 30.0 } else { 34.0 };
-                    let k = 1.0 - (-rate * dt).exp();
-                    self.preview_anim += pdiff * k;
-                    if (self.preview_target - self.preview_anim).abs() <= 0.002 {
+                let anims_on = self.animations_enabled();
+                if !anims_on {
+                    self.snap_all_animations();
+                    if let Some(ts) = self.scroll_active_at {
+                        if now.saturating_duration_since(ts).as_secs_f32() >= 0.85 {
+                            self.scroll_active_at = None;
+                        }
+                    }
+                } else {
+                    let k_scroll = 1.0 - (-34.0 * dt).exp();
+                    if (self.target_scroll_y - self.scroll_y).abs() > 0.25 {
+                        self.scroll_y += (self.target_scroll_y - self.scroll_y) * k_scroll;
+                    } else {
+                        self.scroll_y = self.target_scroll_y;
+                    }
+                    let target_h = self.body_raw_height();
+                    let k_h = 1.0 - (-38.0 * dt).exp();
+                    if (target_h - self.shell_h_anim).abs() > 0.25 {
+                        self.shell_h_anim += (target_h - self.shell_h_anim) * k_h;
+                    } else {
+                        self.shell_h_anim = target_h;
+                    }
+                    if let (Some(cur), Some(tgt)) = (self.sel_anim_rect, self.sel_target_rect) {
+                        let k_sel = 1.0 - (-40.0 * dt).exp();
+                        if (cur.x - tgt.x).abs() > 0.25
+                            || (cur.y - tgt.y).abs() > 0.25
+                            || (cur.w - tgt.w).abs() > 0.25
+                            || (cur.h - tgt.h).abs() > 0.25
+                        {
+                            self.sel_anim_rect = Some(Rect::new(
+                                cur.x + (tgt.x - cur.x) * k_sel,
+                                cur.y + (tgt.y - cur.y) * k_sel,
+                                cur.w + (tgt.w - cur.w) * k_sel,
+                                cur.h + (tgt.h - cur.h) * k_sel,
+                            ));
+                        } else {
+                            self.sel_anim_rect = Some(tgt);
+                        }
+                    }
+                    let pdiff = self.preview_target - self.preview_anim;
+                    if pdiff.abs() > 0.002 {
+                        let rate = if self.preview_target > self.preview_anim { 30.0 } else { 34.0 };
+                        let k = 1.0 - (-rate * dt).exp();
+                        self.preview_anim += pdiff * k;
+                        if (self.preview_target - self.preview_anim).abs() <= 0.002 {
+                            self.preview_anim = self.preview_target;
+                        }
+                    } else if (self.preview_anim - self.preview_target).abs() > 0.0001 {
                         self.preview_anim = self.preview_target;
                     }
-                } else if (self.preview_anim - self.preview_target).abs() > 0.0001 {
-                    self.preview_anim = self.preview_target;
-                }
-                if let Some(ts) = self.scroll_active_at {
-                    let el = now.duration_since(ts).as_secs_f32();
-                    if el >= 1.25 {
-                        self.scroll_active_at = None;
+                    if let Some(ts) = self.scroll_active_at {
+                        let el = now.duration_since(ts).as_secs_f32();
+                        if el >= 1.25 {
+                            self.scroll_active_at = None;
+                        }
                     }
-                }
-                if self.input.focused && win.is_visible() {
-                    let blink_on = (self.input.last_blink.elapsed().as_millis() / 530) % 2 == 0;
-                    if blink_on != self.last_blink_on {
-                        self.last_blink_on = blink_on;
+                    if self.input.focused && win.is_visible() {
+                        let blink_on = (self.input.last_blink.elapsed().as_millis() / 530) % 2 == 0;
+                        if blink_on != self.last_blink_on {
+                            self.last_blink_on = blink_on;
+                        }
                     }
                 }
                 self.process_timers(win);
@@ -3470,7 +3617,11 @@ impl WindowHandler for SpotlightApp {
                         let wheel_mul = (platform::wheel_scroll_lines() / 3.0).clamp(0.5, 4.0);
                         self.target_scroll_y = (self.target_scroll_y - delta_y * 88.0 * wheel_mul)
                             .clamp(0.0, max_scroll);
-                        self.scroll_y = self.target_scroll_y;
+                        if !self.animations_enabled() {
+                            self.scroll_y = self.target_scroll_y;
+                        } else {
+                            self.last_anim_at = Instant::now();
+                        }
                         self.hovered_row = None;
                         self.scroll_active_at = Some(Instant::now());
                         win.request_paint();
@@ -3602,10 +3753,25 @@ impl WindowHandler for SpotlightApp {
     }
 
     fn next_wakeup_ms(&self) -> Option<u32> {
-        if (self.target_scroll_y - self.scroll_y).abs() > 0.25
-            || (self.preview_target - self.preview_anim).abs() > 0.002
-        {
-            return Some(16);
+        let anims_on = self.animations_enabled();
+        if anims_on {
+            let h_moving = (self.body_raw_height() - self.shell_h_anim).abs() > 0.25;
+            let sel_moving = self
+                .sel_anim_rect
+                .zip(self.sel_target_rect)
+                .is_some_and(|(cur, tgt)| {
+                    (cur.x - tgt.x).abs() > 0.25
+                        || (cur.y - tgt.y).abs() > 0.25
+                        || (cur.w - tgt.w).abs() > 0.25
+                        || (cur.h - tgt.h).abs() > 0.25
+                });
+            if (self.target_scroll_y - self.scroll_y).abs() > 0.25
+                || (self.preview_target - self.preview_anim).abs() > 0.002
+                || h_moving
+                || sel_moving
+            {
+                return Some(16);
+            }
         }
         let mut best: Option<u32> = None;
         let mut consider = |ms: u32| {
@@ -3617,12 +3783,14 @@ impl WindowHandler for SpotlightApp {
         if let Some(ts) = self.scroll_active_at {
             let el = ts.elapsed().as_secs_f32();
             if el < 0.85 {
-                consider(((0.85 - el) * 1000.0).max(16.0) as u32);
-            } else if el < 1.25 {
+                consider(((0.85 - el) * 1000.0).ceil().max(16.0) as u32);
+            } else if anims_on && el < 1.25 {
+                consider(16);
+            } else if !anims_on {
                 consider(16);
             }
         }
-        if self.input.focused && self.is_visible {
+        if anims_on && self.input.focused && self.is_visible {
             let el_ms = self.input.last_blink.elapsed().as_millis() as u32;
             let rem_ms = 530 - (el_ms % 530);
             consider(rem_ms.max(16));

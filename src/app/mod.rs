@@ -177,6 +177,16 @@ pub struct VelumApp {
     pub anchor_more: crate::gfx::Rect,
     pub anchor_git_branch: crate::gfx::Rect,
     pub scroll_active_at: Option<Instant>,
+    pub menu_opened_at: Instant,
+    last_menu_disc: Option<std::mem::Discriminant<ActiveMenu>>,
+    pub modal_opened_at: Instant,
+    last_modal_disc: Option<std::mem::Discriminant<ActiveModal>>,
+    pub sidebar_pill: Option<(f32, f32)>,
+    pub sidebar_pill_target: Option<(f32, f32)>,
+    pub git_mode_pill: Option<(usize, f32, f32)>,
+    pub git_mode_target: Option<(usize, f32, f32)>,
+    pub hover_fade_sig: u64,
+    pub hover_fade_t: f32,
     typeahead_buf: String,
     typeahead_at: Instant,
     last_anim: Instant,
@@ -411,6 +421,16 @@ impl VelumApp {
             anchor_more: Default::default(),
             anchor_git_branch: Default::default(),
             scroll_active_at: None,
+            menu_opened_at: Instant::now(),
+            last_menu_disc: None,
+            modal_opened_at: Instant::now(),
+            last_modal_disc: None,
+            sidebar_pill: None,
+            sidebar_pill_target: None,
+            git_mode_pill: None,
+            git_mode_target: None,
+            hover_fade_sig: 0,
+            hover_fade_t: 1.0,
             typeahead_buf: String::new(),
             typeahead_at: Instant::now(),
             last_anim: Instant::now(),
@@ -934,6 +954,7 @@ impl VelumApp {
         let mut custom_hex_input = TextInput::new("#FFFFFF");
         custom_hex_input.set_text(hex, false);
         self.settings_kbd_hits.clear();
+        let open_progress = if self.animations_enabled() { 0.0 } else { 1.0 };
         self.active_modal = Some(ActiveModal::Settings {
             category: SettingsCategory::Appearance,
             search_input,
@@ -945,7 +966,7 @@ impl VelumApp {
             target_scroll_y: 0.0,
             max_scroll: 0.0,
             recording_hotkey: false,
-            open_progress: 0.0,
+            open_progress,
             closing: false,
             seg_anim_x: [None; 4],
             seg_target_x: [0.0; 4],
@@ -992,6 +1013,7 @@ impl VelumApp {
             self.settings.setup_prompted = true;
             self.settings.save();
         }
+        let anims_on = self.animations_enabled();
         if let Some(ActiveModal::Settings {
             ref mut closing,
             ref mut recording_hotkey,
@@ -1008,6 +1030,12 @@ impl VelumApp {
             search_input.blur();
             custom_hex_input.blur();
             if !*closing {
+                if !anims_on {
+                    self.active_modal = None;
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                    win.request_paint();
+                    return;
+                }
                 *closing = true;
                 self.focus = FocusField::Pane(self.active_pane_idx);
                 self.last_anim = Instant::now();
@@ -2037,8 +2065,104 @@ impl VelumApp {
         }
     }
 
+    pub fn animations_enabled(&self) -> bool {
+        self.settings.animations_enabled && platform::animations_enabled()
+    }
+
+    fn snap_all_animations(&mut self) {
+        self.sidebar_w = self.sidebar_target_w;
+        self.sidebar_scroll_y = self.sidebar_target_scroll_y;
+        self.preview.diff_scroll_y = self.preview.diff_target_scroll_y;
+        self.preview.pdf_scroll_y = self.preview.pdf_target_scroll_y;
+        self.sidebar_pill = self.sidebar_pill_target;
+        self.git_mode_pill = self.git_mode_target;
+        self.hover_fade_t = 1.0;
+        let mut close_settings = false;
+        match self.active_modal {
+            Some(ActiveModal::Settings {
+                ref mut scroll_y,
+                target_scroll_y,
+                ref mut open_progress,
+                closing,
+                ref mut seg_anim_x,
+                seg_target_x,
+                ..
+            }) => {
+                *scroll_y = target_scroll_y;
+                if closing {
+                    close_settings = true;
+                } else {
+                    *open_progress = 1.0;
+                }
+                for slot in 0..4 {
+                    if seg_anim_x[slot].is_some() {
+                        seg_anim_x[slot] = Some(seg_target_x[slot]);
+                    }
+                }
+            }
+            Some(ActiveModal::ExtractTo {
+                ref mut scroll_y,
+                target_scroll_y,
+                ..
+            }) => {
+                *scroll_y = target_scroll_y;
+            }
+            _ => {}
+        }
+        if close_settings {
+            self.active_modal = None;
+        }
+        for p in &mut self.panes {
+            p.scroll_y = p.target_scroll_y;
+            p.miller_scroll_x = p.miller_target_scroll_x;
+            for col in &mut p.miller_cols {
+                col.scroll_y = col.target_scroll_y;
+            }
+            p.git_tree.working_scroll_y = p.git_tree.working_target_scroll_y;
+            p.git_tree.diff_scroll_y = p.git_tree.diff_target_scroll_y;
+            p.git_tree.graph_scroll_y = p.git_tree.graph_target_scroll_y;
+            p.git_tree.collapse_anim.clear();
+        }
+        for t in &mut self.toasts {
+            if t.target_y >= 0.0 {
+                t.anim_y = t.target_y;
+            }
+        }
+    }
+
     fn render_frame(&mut self) {
         self.sync_search_placeholder();
+        let cur_menu_disc = self.active_menu.as_ref().map(std::mem::discriminant);
+        if cur_menu_disc.is_some() && cur_menu_disc != self.last_menu_disc {
+            self.menu_opened_at = Instant::now();
+        }
+        self.last_menu_disc = cur_menu_disc;
+        let cur_modal_disc = self.active_modal.as_ref().map(std::mem::discriminant);
+        if cur_modal_disc.is_some() && cur_modal_disc != self.last_modal_disc {
+            self.modal_opened_at = Instant::now();
+        }
+        self.last_modal_disc = cur_modal_disc;
+        let steady = !self.animations_enabled();
+        self.path_input.steady_caret = steady;
+        self.search_input.steady_caret = steady;
+        if let Some(ref mut ir) = self.inline_rename {
+            ir.input.steady_caret = steady;
+        }
+        match self.active_modal {
+            Some(ActiveModal::CommandPalette { ref mut input, .. })
+            | Some(ActiveModal::GitCreateBranch { ref mut input, .. }) => {
+                input.steady_caret = steady;
+            }
+            Some(ActiveModal::Settings {
+                ref mut search_input,
+                ref mut custom_hex_input,
+                ..
+            }) => {
+                search_input.steady_caret = steady;
+                custom_hex_input.steady_caret = steady;
+            }
+            _ => {}
+        }
         if let Some(mut gfx) = self.gfx.take() {
             if let Some(rx) = self.hw_device_rx.take() {
                 match rx.try_recv() {
@@ -5318,15 +5442,19 @@ impl VelumApp {
                     tree.collapsed_files.insert(path.clone());
                     true
                 };
-                if let Some(sha) = tree.selected_sha.as_ref() {
-                    let key = format!("commit:{sha}\0{path}");
-                    let cur = tree
-                        .collapse_anim
-                        .get(&key)
-                        .map(|a| a.value)
-                        .unwrap_or(if was_col { 0.0 } else { 1.0 });
-                    let target = if now_col { 0.0 } else { 1.0 };
-                    tree.collapse_anim.insert(key, DiffCollapseAnim::start(now, cur, target));
+                let anims_on = self.animations_enabled();
+                if anims_on {
+                    if let Some(sha) = self.active_pane().git_tree.selected_sha.as_ref() {
+                        let key = format!("commit:{sha}\0{path}");
+                        let tree = &mut self.active_pane_mut().git_tree;
+                        let cur = tree
+                            .collapse_anim
+                            .get(&key)
+                            .map(|a| a.value)
+                            .unwrap_or(if was_col { 0.0 } else { 1.0 });
+                        let target = if now_col { 0.0 } else { 1.0 };
+                        tree.collapse_anim.insert(key, DiffCollapseAnim::start(now, cur, target));
+                    }
                 }
             }
             HitAction::GitTreeOpenCommitRemote(sha) => {
@@ -5375,6 +5503,7 @@ impl VelumApp {
             HitAction::GitDiffCollapseToggleAll => {
                 self.active_menu = None;
                 let now = Instant::now();
+                let anims_on = self.animations_enabled();
                 let pane = self.active_pane_mut();
                 if pane.git_tree_open {
                     if let Some(sha) = pane.git_tree.selected_sha.clone() {
@@ -5382,16 +5511,18 @@ impl VelumApp {
                             let all_col = !detail.files.is_empty()
                                 && detail.files.iter().all(|f| pane.git_tree.collapsed_files.contains(&f.path));
                             let target = if all_col { 1.0 } else { 0.0 };
-                            for f in &detail.files {
-                                let was_col = pane.git_tree.collapsed_files.contains(&f.path);
-                                let key = format!("commit:{sha}\0{}", f.path);
-                                let cur = pane
-                                    .git_tree
-                                    .collapse_anim
-                                    .get(&key)
-                                    .map(|a| a.value)
-                                    .unwrap_or(if was_col { 0.0 } else { 1.0 });
-                                pane.git_tree.collapse_anim.insert(key, DiffCollapseAnim::start(now, cur, target));
+                            if anims_on {
+                                for f in &detail.files {
+                                    let was_col = pane.git_tree.collapsed_files.contains(&f.path);
+                                    let key = format!("commit:{sha}\0{}", f.path);
+                                    let cur = pane
+                                        .git_tree
+                                        .collapse_anim
+                                        .get(&key)
+                                        .map(|a| a.value)
+                                        .unwrap_or(if was_col { 0.0 } else { 1.0 });
+                                    pane.git_tree.collapse_anim.insert(key, DiffCollapseAnim::start(now, cur, target));
+                                }
                             }
                             if all_col {
                                 pane.git_tree.collapsed_files.clear();
@@ -5409,16 +5540,18 @@ impl VelumApp {
                             .iter()
                             .all(|f| pane.git_tree.working_collapsed.contains(&f.path));
                     let target = if all_col { 1.0 } else { 0.0 };
-                    for f in diffs.iter() {
-                        let was_col = pane.git_tree.working_collapsed.contains(&f.path);
-                        let key = format!("work:{}", f.rel_path);
-                        let cur = pane
-                            .git_tree
-                            .collapse_anim
-                            .get(&key)
-                            .map(|a| a.value)
-                            .unwrap_or(if was_col { 0.0 } else { 1.0 });
-                        pane.git_tree.collapse_anim.insert(key, DiffCollapseAnim::start(now, cur, target));
+                    if anims_on {
+                        for f in diffs.iter() {
+                            let was_col = pane.git_tree.working_collapsed.contains(&f.path);
+                            let key = format!("work:{}", f.rel_path);
+                            let cur = pane
+                                .git_tree
+                                .collapse_anim
+                                .get(&key)
+                                .map(|a| a.value)
+                                .unwrap_or(if was_col { 0.0 } else { 1.0 });
+                            pane.git_tree.collapse_anim.insert(key, DiffCollapseAnim::start(now, cur, target));
+                        }
                     }
                     if all_col {
                         pane.git_tree.working_collapsed.clear();
@@ -5432,6 +5565,7 @@ impl VelumApp {
             HitAction::GitWorkingToggleFile(path) => {
                 self.diff_sel = DiffSelectionState::default();
                 let now = Instant::now();
+                let anims_on = self.animations_enabled();
                 let tree = &mut self.active_pane_mut().git_tree;
                 let was_col = tree.working_collapsed.contains(&path);
                 let now_col = if was_col {
@@ -5441,15 +5575,17 @@ impl VelumApp {
                     tree.working_collapsed.insert(path.clone());
                     true
                 };
-                if let Some(rel) = tree.working_diffs.iter().find(|f| f.path == path).map(|f| f.rel_path.clone()) {
-                    let key = format!("work:{rel}");
-                    let cur = tree
-                        .collapse_anim
-                        .get(&key)
-                        .map(|a| a.value)
-                        .unwrap_or(if was_col { 0.0 } else { 1.0 });
-                    let target = if now_col { 0.0 } else { 1.0 };
-                    tree.collapse_anim.insert(key, DiffCollapseAnim::start(now, cur, target));
+                if anims_on {
+                    if let Some(rel) = tree.working_diffs.iter().find(|f| f.path == path).map(|f| f.rel_path.clone()) {
+                        let key = format!("work:{rel}");
+                        let cur = tree
+                            .collapse_anim
+                            .get(&key)
+                            .map(|a| a.value)
+                            .unwrap_or(if was_col { 0.0 } else { 1.0 });
+                        let target = if now_col { 0.0 } else { 1.0 };
+                        tree.collapse_anim.insert(key, DiffCollapseAnim::start(now, cur, target));
+                    }
                 }
             }
             HitAction::DiffTextRegion => {
@@ -6067,6 +6203,18 @@ impl VelumApp {
                     platform::stop_spotlight_daemon();
                     self.show_toast("Global Spotlight stopped");
                 }
+            }
+            HitAction::SettingsToggleAnimations => {
+                self.settings.animations_enabled = !self.settings.animations_enabled;
+                self.settings.save();
+                if !self.animations_enabled() {
+                    self.snap_all_animations();
+                    self.relayout(win);
+                }
+            }
+            HitAction::SettingsToggleSpotlightAnimations => {
+                self.settings.spotlight_animations_enabled = !self.settings.spotlight_animations_enabled;
+                self.settings.save();
             }
             HitAction::SettingsToggleSpotlightAutostart => {
                 let next = !self.settings.spotlight_autostart;
@@ -7836,8 +7984,26 @@ impl VelumApp {
         let raw_dt = (now - self.last_anim).as_secs_f32();
         let dt = if raw_dt > 0.08 { 1.0 / 120.0 } else { raw_dt.clamp(0.001, 0.035) };
         self.last_anim = now;
+        let anims_on = self.animations_enabled();
+
+        let prev_sb = self.sidebar_w;
+        if !anims_on {
+            self.snap_all_animations();
+            if let Some(ts) = self.scroll_active_at {
+                if now.saturating_duration_since(ts).as_secs_f32() >= 0.90 {
+                    self.scroll_active_at = None;
+                }
+            }
+            self.toasts.retain(|t| t.hovered || now < t.expires_at);
+            if (self.sidebar_w - prev_sb).abs() > 0.0 {
+                self.relayout(win);
+            }
+            return;
+        }
+
         let k = 1.0 - (-22.0 * dt).exp();
         let k_scroll = 1.0 - (-34.0 * dt).exp();
+        let k_hover = 1.0 - (-36.0 * dt).exp();
 
         let mut layout_dirty = false;
         if (self.sidebar_w - self.sidebar_target_w).abs() > 0.25 {
@@ -7870,7 +8036,27 @@ impl VelumApp {
 
         let mut close_settings_done = false;
         let k_indicator = 1.0 - (-26.0 * dt).exp();
-        let reduce_motion = !platform::animations_enabled();
+        if let (Some((sy, sh)), Some((ty, th))) = (self.sidebar_pill, self.sidebar_pill_target) {
+            if (sy - ty).abs() > 0.25 || (sh - th).abs() > 0.25 {
+                self.sidebar_pill = Some((sy + (ty - sy) * k_indicator, sh + (th - sh) * k_indicator));
+            } else {
+                self.sidebar_pill = Some((ty, th));
+            }
+        }
+        if let (Some((pi, gx, gw)), Some((ti, tx, tw))) = (self.git_mode_pill, self.git_mode_target) {
+            if pi != ti || ((gx - tx).abs() <= 0.25 && (gw - tw).abs() <= 0.25) {
+                self.git_mode_pill = Some((ti, tx, tw));
+            } else {
+                self.git_mode_pill = Some((ti, gx + (tx - gx) * k_indicator, gw + (tw - gw) * k_indicator));
+            }
+        }
+        if self.hover_fade_t < 0.995 {
+            self.hover_fade_t += (1.0 - self.hover_fade_t) * k_hover;
+            if self.hover_fade_t >= 0.995 {
+                self.hover_fade_t = 1.0;
+            }
+        }
+
         match self.active_modal {
             Some(ActiveModal::Settings {
                 ref mut scroll_y,
@@ -7893,13 +8079,12 @@ impl VelumApp {
                         close_settings_done = true;
                     }
                 } else if *open_progress < 1.0 {
-                    let dur = if reduce_motion { 0.12 } else { 0.18 };
-                    *open_progress = (*open_progress + dt / dur).min(1.0);
+                    *open_progress = (*open_progress + dt / 0.18).min(1.0);
                 }
                 for slot in 0..4 {
                     if let Some(sx) = seg_anim_x[slot] {
                         let tx = seg_target_x[slot];
-                        if reduce_motion || (sx - tx).abs() <= 0.25 {
+                        if (sx - tx).abs() <= 0.25 {
                             seg_anim_x[slot] = Some(tx);
                         } else {
                             seg_anim_x[slot] = Some(sx + (tx - sx) * k_indicator);
@@ -8504,43 +8689,59 @@ impl WindowHandler for VelumApp {
     }
 
     fn next_wakeup_ms(&self) -> Option<u32> {
-        let sb = (self.sidebar_w - self.sidebar_target_w).abs() > 0.25
-            || (self.sidebar_scroll_y - self.sidebar_target_scroll_y).abs() > 0.25;
-        let pv = (self.preview.diff_scroll_y - self.preview.diff_target_scroll_y).abs() > 0.25
-            || (self.preview.pdf_scroll_y - self.preview.pdf_target_scroll_y).abs() > 0.25;
-        let st = match self.active_modal {
-            Some(ActiveModal::Settings {
-                scroll_y,
-                target_scroll_y,
-                open_progress,
-                closing,
-                seg_anim_x,
-                seg_target_x,
-                ..
-            }) => {
-                (scroll_y - target_scroll_y).abs() > 0.25
-                    || closing
-                    || open_progress < 0.999
-                    || (0..4).any(|i| seg_anim_x[i].is_some_and(|sx| (sx - seg_target_x[i]).abs() > 0.25))
-            }
-            Some(ActiveModal::ExtractTo { scroll_y, target_scroll_y, .. }) => {
-                (scroll_y - target_scroll_y).abs() > 0.25
-            }
-            _ => false,
-        };
-        let sc = self.panes.iter().any(|p| {
-            (p.scroll_y - p.target_scroll_y).abs() > 0.25
-                || (p.miller_scroll_x - p.miller_target_scroll_x).abs() > 0.25
-                || (p.git_tree.working_scroll_y - p.git_tree.working_target_scroll_y).abs() > 0.25
-                || (p.git_tree.diff_scroll_y - p.git_tree.diff_target_scroll_y).abs() > 0.25
-                || (p.git_tree.graph_scroll_y - p.git_tree.graph_target_scroll_y).abs() > 0.25
-                || p.miller_cols.iter().any(|c| (c.scroll_y - c.target_scroll_y).abs() > 0.25)
-        });
+        let anims_on = self.animations_enabled();
         let pending_icons = !self.pending_icon_uploads.is_empty();
-        let searching = self.panes.iter().any(|p| p.is_search_mode && p.loading);
-        let diff_anim = self.panes.iter().any(|p| !p.git_tree.collapse_anim.is_empty());
-        if sb || pv || st || sc || pending_icons || diff_anim {
+        if pending_icons {
             return Some(16);
+        }
+        if anims_on {
+            let sb = (self.sidebar_w - self.sidebar_target_w).abs() > 0.25
+                || (self.sidebar_scroll_y - self.sidebar_target_scroll_y).abs() > 0.25;
+            let pv = (self.preview.diff_scroll_y - self.preview.diff_target_scroll_y).abs() > 0.25
+                || (self.preview.pdf_scroll_y - self.preview.pdf_target_scroll_y).abs() > 0.25;
+            let st = match self.active_modal {
+                Some(ActiveModal::Settings {
+                    scroll_y,
+                    target_scroll_y,
+                    open_progress,
+                    closing,
+                    seg_anim_x,
+                    seg_target_x,
+                    ..
+                }) => {
+                    (scroll_y - target_scroll_y).abs() > 0.25
+                        || closing
+                        || open_progress < 0.999
+                        || (0..4).any(|i| seg_anim_x[i].is_some_and(|sx| (sx - seg_target_x[i]).abs() > 0.25))
+                }
+                Some(ActiveModal::ExtractTo { scroll_y, target_scroll_y, .. }) => {
+                    (scroll_y - target_scroll_y).abs() > 0.25
+                }
+                Some(_) => self.modal_opened_at.elapsed().as_secs_f32() < 0.125,
+                None => false,
+            };
+            let sc = self.panes.iter().any(|p| {
+                (p.scroll_y - p.target_scroll_y).abs() > 0.25
+                    || (p.miller_scroll_x - p.miller_target_scroll_x).abs() > 0.25
+                    || (p.git_tree.working_scroll_y - p.git_tree.working_target_scroll_y).abs() > 0.25
+                    || (p.git_tree.diff_scroll_y - p.git_tree.diff_target_scroll_y).abs() > 0.25
+                    || (p.git_tree.graph_scroll_y - p.git_tree.graph_target_scroll_y).abs() > 0.25
+                    || p.miller_cols.iter().any(|c| (c.scroll_y - c.target_scroll_y).abs() > 0.25)
+            });
+            let diff_anim = self.panes.iter().any(|p| !p.git_tree.collapse_anim.is_empty());
+            let menu_anim = self.active_menu.is_some() && self.menu_opened_at.elapsed().as_secs_f32() < 0.10;
+            let pill_anim = self
+                .sidebar_pill
+                .zip(self.sidebar_pill_target)
+                .is_some_and(|((sy, sh), (ty, th))| (sy - ty).abs() > 0.25 || (sh - th).abs() > 0.25)
+                || self
+                    .git_mode_pill
+                    .zip(self.git_mode_target)
+                    .is_some_and(|((pi, gx, gw), (ti, tx, tw))| pi == ti && ((gx - tx).abs() > 0.25 || (gw - tw).abs() > 0.25));
+            let hover_anim = self.hover_fade_t < 0.995;
+            if sb || pv || st || sc || diff_anim || menu_anim || pill_anim || hover_anim {
+                return Some(16);
+            }
         }
 
         let mut best: Option<u32> = None;
@@ -8548,33 +8749,37 @@ impl WindowHandler for VelumApp {
             best = Some(best.map_or(ms, |cur| cur.min(ms)));
         };
 
-        if searching {
+        if anims_on && self.panes.iter().any(|p| p.is_search_mode && p.loading) {
             consider(33);
         }
 
+        let now = Instant::now();
         for t in &self.toasts {
-            let now = Instant::now();
             let elapsed = (now - t.created_at).as_secs_f32();
-            let moving = t.target_y >= 0.0 && (t.anim_y < 0.0 || (t.anim_y - t.target_y).abs() > 0.25);
-            if t.kind == ToastKind::Loading || elapsed < 0.20 || moving {
+            let moving = anims_on && t.target_y >= 0.0 && (t.anim_y < 0.0 || (t.anim_y - t.target_y).abs() > 0.25);
+            if anims_on && (t.kind == ToastKind::Loading || elapsed < 0.20 || moving) {
                 consider(16);
             } else if !t.hovered {
                 if now >= t.expires_at {
                     consider(16);
                 } else {
                     let rem = (t.expires_at - now).as_secs_f32();
-                    if rem < 0.24 {
-                        consider(16);
+                    if anims_on {
+                        if rem < 0.24 {
+                            consider(16);
+                        } else {
+                            let until_fade = ((rem - 0.22) * 1000.0).max(16.0) as u32;
+                            consider(until_fade);
+                        }
                     } else {
-                        let until_fade = ((rem - 0.22) * 1000.0).max(16.0) as u32;
-                        consider(until_fade);
+                        let until_exp = (rem * 1000.0).ceil().max(16.0) as u32;
+                        consider(until_exp);
                     }
                 }
             }
         }
 
         if let Some((_, expires, last_poll)) = self.pending_cloud_open {
-            let now = Instant::now();
             if now >= expires {
                 consider(16);
             } else {
@@ -8584,32 +8789,35 @@ impl WindowHandler for VelumApp {
         }
 
         if let Some(ts) = self.scroll_active_at {
-            let now = Instant::now();
             let el = now.saturating_duration_since(ts).as_secs_f32();
             if el < 0.90 {
-                let until_fade = ((0.90 - el) * 1000.0).max(16.0) as u32;
+                let until_fade = ((0.90 - el) * 1000.0).ceil().max(16.0) as u32;
                 consider(until_fade);
-            } else if el < 1.35 {
+            } else if anims_on && el < 1.35 {
+                consider(16);
+            } else if !anims_on {
                 consider(16);
             }
         }
 
-        let caret = match self.focus {
-            FocusField::PathInput
-            | FocusField::SearchInput
-            | FocusField::InlineRename
-            | FocusField::BatchRename => true,
-            FocusField::Modal => match self.active_modal {
-                Some(ActiveModal::Confirm { .. }) | Some(ActiveModal::InitialSetup { .. }) | None => false,
-                Some(ActiveModal::Settings { focus_search, ref custom_hex_input, .. }) => {
-                    focus_search || custom_hex_input.focused
-                }
-                _ => true,
-            },
-            FocusField::Pane(_) => false,
-        };
-        if caret {
-            consider(530);
+        if anims_on {
+            let caret = match self.focus {
+                FocusField::PathInput
+                | FocusField::SearchInput
+                | FocusField::InlineRename
+                | FocusField::BatchRename => true,
+                FocusField::Modal => match self.active_modal {
+                    Some(ActiveModal::Confirm { .. }) | Some(ActiveModal::InitialSetup { .. }) | None => false,
+                    Some(ActiveModal::Settings { focus_search, ref custom_hex_input, .. }) => {
+                        focus_search || custom_hex_input.focused
+                    }
+                    _ => true,
+                },
+                FocusField::Pane(_) => false,
+            };
+            if caret {
+                consider(530);
+            }
         }
 
         best
@@ -8847,13 +9055,25 @@ impl WindowHandler for VelumApp {
                 }
                 let prev_scroll_active = self.scroll_active_at.is_some();
                 {
-                    let near_sb = self.layout.pane_primary.contains(x, y) && x >= self.layout.pane_primary.x + self.layout.pane_primary.w - 20.0
-                        || self.layout.pane_secondary.is_some_and(|r| r.contains(x, y) && x >= r.x + r.w - 20.0)
-                        || self.layout.preview_pane.is_some_and(|r| r.contains(x, y) && x >= r.x + r.w - 20.0)
-                        || (self.active_pane().git_tree_open && {
-                            let t = &self.active_pane().git_tree;
-                            (t.graph_rect.contains(x, y) && x >= t.graph_rect.x + t.graph_rect.w - 20.0)
-                                || (t.diff_rect.contains(x, y) && x >= t.diff_rect.x + t.diff_rect.w - 20.0)
+                    let ap = self.active_pane();
+                    let near_sb = (ap.max_scroll > 0.5
+                        && self.layout.pane_primary.contains(x, y)
+                        && x >= self.layout.pane_primary.x + self.layout.pane_primary.w - 20.0)
+                        || self.layout.pane_secondary.is_some_and(|r| {
+                            self.panes.get(1).is_some_and(|p| p.max_scroll > 0.5)
+                                && r.contains(x, y)
+                                && x >= r.x + r.w - 20.0
+                        })
+                        || ((self.preview.diff_max_scroll > 0.5 || self.preview.pdf_max_scroll > 0.5)
+                            && self.layout.preview_pane.is_some_and(|r| r.contains(x, y) && x >= r.x + r.w - 20.0))
+                        || (ap.git_tree_open && {
+                            let t = &ap.git_tree;
+                            (t.graph_max_scroll > 0.5
+                                && t.graph_rect.contains(x, y)
+                                && x >= t.graph_rect.x + t.graph_rect.w - 20.0)
+                                || (t.diff_max_scroll > 0.5
+                                    && t.diff_rect.contains(x, y)
+                                    && x >= t.diff_rect.x + t.diff_rect.w - 20.0)
                         });
                     if near_sb {
                         self.scroll_active_at = Some(Instant::now());
@@ -9005,6 +9225,14 @@ impl WindowHandler for VelumApp {
                     || toast_hov_changed
                     || (self.mouse_down && matches!(self.focus, FocusField::PathInput | FocusField::SearchInput | FocusField::InlineRename | FocusField::BatchRename | FocusField::Modal))
                     || hover_sig != self.last_hover_sig;
+                if hover_sig != self.last_hover_sig {
+                    self.hover_fade_sig = hover_sig;
+                    self.hover_fade_t = if hover_sig != 0 && self.animations_enabled() {
+                        0.40
+                    } else {
+                        1.0
+                    };
+                }
                 self.last_hover_sig = hover_sig;
                 if drag_dirty {
                     win.request_paint();
@@ -9339,6 +9567,8 @@ impl WindowHandler for VelumApp {
                             | HitAction::SettingsToggleReplaceWinE
                             | HitAction::SettingsToggleSpotlight
                             | HitAction::SettingsToggleSpotlightAutostart
+                            | HitAction::SettingsToggleAnimations
+                            | HitAction::SettingsToggleSpotlightAnimations
                             | HitAction::InitialSetupToggleWinE
                             | HitAction::InitialSetupToggleSpotlight
                             | HitAction::InitialSetupToggleSpotlightAutostart
