@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 use crate::app::text_input::TextInput;
 use crate::fs::search::{PcSearchIndex, parse_query, recv_debounced};
 use crate::fs::{FileEntry, IconPayload, enumerate_drives, format_size};
-use crate::gfx::{FontKey, Rect, Renderer, TextAlign};
+use crate::gfx::{FontKey, Rect, Renderer, SendableD3DDevice, TextAlign, spawn_hardware_device_warmup};
 use crate::platform::{
     self, CursorKind, Modifiers, MouseButton, PlatformEvent, Window, WindowHandler,
     foreground_hwnd, paste_to_hwnd, post_wake, run_as_admin,
@@ -356,6 +356,7 @@ enum BgEvent {
     FileResults { gen_id: u64, query: String, hits: Vec<FileEntry> },
     IconReady { key: String, payload: IconPayload },
     ShellOutputReady { gen_id: u64, result: ShellRunOutput },
+    HwDeviceReady(SendableD3DDevice),
 }
 
 enum IconJob {
@@ -424,6 +425,7 @@ pub struct SpotlightApp {
     matcher: Matcher,
     utf_buf: Vec<char>,
     last_device_gen: u64,
+    pending_hw_device: Option<SendableD3DDevice>,
     scroll_active_at: Option<Instant>,
     mouse_x: f32,
     mouse_y: f32,
@@ -452,7 +454,7 @@ impl SpotlightApp {
             None
         } else {
             let (cw, ch) = win.client_size_px();
-            Renderer::new(win.hwnd, cw, ch, win.dpi).ok()
+            Renderer::new_fast(win.hwnd, cw, ch, win.dpi).ok()
         };
 
         let (bg_tx, bg_rx) = unbounded::<BgEvent>();
@@ -581,6 +583,7 @@ impl SpotlightApp {
             matcher: Matcher::new(Config::DEFAULT),
             utf_buf: Vec::with_capacity(64),
             last_device_gen: 0,
+            pending_hw_device: None,
             scroll_active_at: None,
             mouse_x: -1.0,
             mouse_y: -1.0,
@@ -603,7 +606,20 @@ impl SpotlightApp {
     fn ensure_runtime_started(&mut self, win: &Window) {
         if self.gfx.is_none() {
             let (cw, ch) = win.client_size_px();
-            self.gfx = Renderer::new(win.hwnd, cw.max(1), ch.max(1), win.dpi).ok();
+            self.gfx = Renderer::new_fast(win.hwnd, cw.max(1), ch.max(1), win.dpi).ok();
+            if self.gfx.is_some() {
+                let tx = self.bg_tx.clone();
+                spawn_hardware_device_warmup(move |dev| {
+                    let _ = tx.send(BgEvent::HwDeviceReady(dev));
+                    post_wake();
+                });
+            }
+        } else if !self.runtime_started {
+            let tx = self.bg_tx.clone();
+            spawn_hardware_device_warmup(move |dev| {
+                let _ = tx.send(BgEvent::HwDeviceReady(dev));
+                post_wake();
+            });
         }
         if self.runtime_started {
             return;
@@ -2202,6 +2218,10 @@ impl SpotlightApp {
                         need_paint = true;
                     }
                 }
+                BgEvent::HwDeviceReady(hw) => {
+                    self.pending_hw_device = Some(hw);
+                    need_paint = true;
+                }
             }
         }
         if need_rebuild && self.actions_menu.is_none() {
@@ -2217,6 +2237,47 @@ impl SpotlightApp {
         let Some(mut gfx) = self.gfx.take() else {
             return;
         };
+        if let Some(hw) = self.pending_hw_device.take() {
+            let mut failed_keys: Vec<String> = Vec::new();
+            let mut preserved: Vec<(String, (u32, u32, Vec<u8>))> = Vec::new();
+            for (k, bmp) in &self.icon_cache {
+                if k.starts_with("thumb:") {
+                    continue;
+                }
+                if let Some(px) = gfx.read_bitmap_bgra(bmp) {
+                    preserved.push((k.clone(), px));
+                } else {
+                    failed_keys.push(k.clone());
+                }
+            }
+            if gfx.install_hardware_device(hw) {
+                self.last_device_gen = gfx.device_generation;
+                self.icon_cache.clear();
+                self.preview_cache = None;
+                for k in failed_keys {
+                    self.requested_icons.remove(&k);
+                }
+                for (k, (w, h, bgra)) in preserved {
+                    if let Some(bmp) = gfx.create_bitmap_from_bgra(w, h, &bgra) {
+                        self.icon_cache.insert(k, bmp);
+                    } else {
+                        self.requested_icons.remove(&k);
+                    }
+                }
+                self.requested_icons.retain(|k| {
+                    !k.starts_with("thumb:") || self.icon_cache.contains_key(k)
+                });
+                self.icon_order.retain(|k| self.icon_cache.contains_key(k));
+                self.gfx = Some(gfx);
+                if !self.icon_cache.contains_key("__folder_sm__")
+                    && !self.requested_icons.contains("__folder_sm__")
+                {
+                    self.seed_core_icons();
+                }
+                let Some(taken) = self.gfx.take() else { return; };
+                gfx = taken;
+            }
+        }
         if gfx.device_generation != self.last_device_gen {
             self.last_device_gen = gfx.device_generation;
             self.icon_cache.clear();

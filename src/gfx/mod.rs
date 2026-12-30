@@ -1,6 +1,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
+
+use parking_lot::Mutex;
 
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -10,23 +13,24 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_1_0, D2D1_LAYER_OPTIONS1_NONE,
-    D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
-    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush,
-    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_1_0,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
     D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_SINGLETHREADED,
+    D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -180,6 +184,7 @@ pub struct Renderer {
     dcomp_device: Option<IDCompositionDevice>,
     _dcomp_target: Option<IDCompositionTarget>,
     _dcomp_visual: Option<IDCompositionVisual>,
+    dcomp_needs_commit: bool,
     d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
     d2d_ctx: ID2D1DeviceContext,
@@ -191,7 +196,7 @@ pub struct Renderer {
     velum_logo_body: ID2D1PathGeometry,
     github_mark: ID2D1PathGeometry,
     youtube_play: ID2D1PathGeometry,
-    fonts: HashMap<FontKey, IDWriteTextFormat>,
+    fonts: RefCell<[Option<IDWriteTextFormat>; 22]>,
     font_states: RefCell<HashMap<FontKey, (i32, i32, i32)>>,
     wide_buf: RefCell<Vec<u16>>,
     measure_buckets: RefCell<[MeasureCacheBucket; 22]>,
@@ -229,17 +234,126 @@ fn mul_matrix3x2(
     }
 }
 
+pub struct SendableD3DDevice(pub ID3D11Device, pub ID3D11DeviceContext);
+
+unsafe impl Send for SendableD3DDevice {}
+
+struct SendableDWrite {
+    dwrite: IDWriteFactory,
+    font_names: FontNames,
+}
+
+unsafe impl Send for SendableDWrite {}
+
+struct GfxPrewarm {
+    d3d: Option<SendableD3DDevice>,
+    dwrite: Option<SendableDWrite>,
+}
+
+struct GfxPrewarmHandles {
+    d3d: std::thread::JoinHandle<Option<SendableD3DDevice>>,
+    dwrite: std::thread::JoinHandle<Option<SendableDWrite>>,
+}
+
+static GFX_PREWARM: OnceLock<Mutex<Option<GfxPrewarmHandles>>> = OnceLock::new();
+
+pub fn prewarm_gfx() {
+    let slot = GFX_PREWARM.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock();
+    if guard.is_none() {
+        let d3d = std::thread::spawn(|| {
+            create_d3d_device_for_driver(
+                D3D_DRIVER_TYPE_WARP,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            )
+            .ok()
+            .map(|(d, c)| SendableD3DDevice(d, c))
+        });
+        let dwrite = std::thread::spawn(|| unsafe {
+            DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
+                .ok()
+                .map(|dw| {
+                    let font_names = detect_fonts(&dw);
+                    SendableDWrite { dwrite: dw, font_names }
+                })
+        });
+        *guard = Some(GfxPrewarmHandles { d3d, dwrite });
+    }
+}
+
+fn take_prewarm_gfx() -> Option<GfxPrewarm> {
+    GFX_PREWARM.get().and_then(|slot| slot.lock().take()).map(|h| GfxPrewarm {
+        d3d: h.d3d.join().ok().flatten(),
+        dwrite: h.dwrite.join().ok().flatten(),
+    })
+}
+
+pub fn spawn_hardware_device_warmup(on_ready: impl FnOnce(SendableD3DDevice) + Send + 'static) {
+    std::thread::spawn(move || {
+        if let Ok((d, c)) = create_d3d_device_for_driver(
+            D3D_DRIVER_TYPE_HARDWARE,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        ) {
+            on_ready(SendableD3DDevice(d, c));
+        }
+    });
+}
+
 impl Renderer {
     pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> Result<Self, windows::core::Error> {
+        Self::init_with_mode(hwnd, width_px, height_px, dpi, false)
+    }
+
+    pub fn new_fast(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> Result<Self, windows::core::Error> {
+        Self::init_with_mode(hwnd, width_px, height_px, dpi, true)
+    }
+
+    fn init_with_mode(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi: f32,
+        prefer_warp: bool,
+    ) -> Result<Self, windows::core::Error> {
         unsafe {
             let d2d_factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let prewarm = if prefer_warp { take_prewarm_gfx() } else { None };
+            let (d3d_pre, dw_pre) = match prewarm {
+                Some(p) => (p.d3d, p.dwrite),
+                None => (None, None),
+            };
+            let (dwrite, font_names) = match dw_pre {
+                Some(dw) => (dw.dwrite, dw.font_names),
+                None => {
+                    let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+                    let fnm = detect_fonts(&dw);
+                    (dw, fnm)
+                }
+            };
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
 
-            let font_names = detect_fonts(&dwrite);
-
+            let res = if let Some(SendableD3DDevice(d3d_dev, d3d_ctx)) = d3d_pre {
+                create_device_resources_from_d3d(
+                    hwnd,
+                    &d2d_factory,
+                    d3d_dev,
+                    d3d_ctx,
+                    width_px.max(1),
+                    height_px.max(1),
+                    dpi,
+                )?
+            } else {
+                create_device_resources(
+                    hwnd,
+                    &d2d_factory,
+                    width_px.max(1),
+                    height_px.max(1),
+                    dpi,
+                    prefer_warp,
+                )?
+            };
             let (
                 d3d_device,
                 d3d_ctx,
@@ -251,7 +365,7 @@ impl Renderer {
                 dcomp_visual,
                 d2d_device,
                 d2d_ctx,
-            ) = create_device_resources(hwnd, &d2d_factory, width_px.max(1), height_px.max(1), dpi)?;
+            ) = res;
 
             let rt: ID2D1RenderTarget = d2d_ctx.cast()?;
             let brush = rt.CreateSolidColorBrush(
@@ -276,7 +390,8 @@ impl Renderer {
             let github_mark = build_github_mark(&d2d_factory)?;
             let youtube_play = build_unit_youtube_play(&d2d_factory)?;
 
-            let mut renderer = Self {
+            let dcomp_needs_commit = dcomp_device.is_some();
+            let renderer = Self {
                 hwnd,
                 d3d_device,
                 _d3d_ctx: d3d_ctx,
@@ -286,6 +401,7 @@ impl Renderer {
                 dcomp_device,
                 _dcomp_target: dcomp_target,
                 _dcomp_visual: dcomp_visual,
+                dcomp_needs_commit,
                 d2d_factory,
                 _d2d_device: d2d_device,
                 d2d_ctx,
@@ -297,7 +413,7 @@ impl Renderer {
                 velum_logo_body,
                 github_mark,
                 youtube_play,
-                fonts: HashMap::new(),
+                fonts: RefCell::new(std::array::from_fn(|_| None)),
                 font_states: RefCell::new(HashMap::new()),
                 wide_buf: RefCell::new(Vec::with_capacity(128)),
                 measure_buckets: RefCell::new(std::array::from_fn(|_| MeasureCacheBucket::new())),
@@ -309,12 +425,21 @@ impl Renderer {
                 height_px: height_px.max(1),
                 dpi,
             };
-            renderer.init_fonts()?;
             Ok(renderer)
         }
     }
 
-    fn init_fonts(&mut self) -> Result<(), windows::core::Error> {
+    fn get_font(&self, key: FontKey) -> Option<IDWriteTextFormat> {
+        let idx = key as usize;
+        if let Some(ref fmt) = self.fonts.borrow()[idx] {
+            return Some(fmt.clone());
+        }
+        let fmt = self.create_font(key)?;
+        self.fonts.borrow_mut()[idx] = Some(fmt.clone());
+        Some(fmt)
+    }
+
+    fn create_font(&self, key: FontKey) -> Option<IDWriteTextFormat> {
         use FontKey::*;
         #[derive(Clone, Copy)]
         enum FamilyKind {
@@ -323,40 +448,40 @@ impl Renderer {
             Icon,
             Emoji,
         }
-        let specs = [
-            (Ui105Semi, FamilyKind::Ui, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
-            (Ui11, FamilyKind::Ui, 11.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Ui115, FamilyKind::Ui, 11.5, DWRITE_FONT_WEIGHT_NORMAL),
-            (Ui12, FamilyKind::Ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Ui12Medium, FamilyKind::Ui, 12.0, DWRITE_FONT_WEIGHT_MEDIUM),
-            (Ui125, FamilyKind::Ui, 12.5, DWRITE_FONT_WEIGHT_NORMAL),
-            (Ui125Semi, FamilyKind::Ui, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
-            (Ui13, FamilyKind::Ui, 13.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Ui14Semi, FamilyKind::Ui, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
-            (Mono11, FamilyKind::Mono, 11.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Mono115, FamilyKind::Mono, 11.5, DWRITE_FONT_WEIGHT_NORMAL),
-            (Mono12, FamilyKind::Mono, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Mono13, FamilyKind::Mono, 13.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon10, FamilyKind::Icon, 10.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon12, FamilyKind::Icon, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon14, FamilyKind::Icon, 14.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon16, FamilyKind::Icon, 16.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon22, FamilyKind::Icon, 22.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon32, FamilyKind::Icon, 32.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Icon44, FamilyKind::Icon, 44.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Emoji16, FamilyKind::Emoji, 16.0, DWRITE_FONT_WEIGHT_NORMAL),
-            (Emoji36, FamilyKind::Emoji, 36.0, DWRITE_FONT_WEIGHT_NORMAL),
-        ];
-
+        let (fam, size, weight) = match key {
+            Ui105Semi => (FamilyKind::Ui, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            Ui11 => (FamilyKind::Ui, 11.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Ui115 => (FamilyKind::Ui, 11.5, DWRITE_FONT_WEIGHT_NORMAL),
+            Ui12 => (FamilyKind::Ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Ui12Medium => (FamilyKind::Ui, 12.0, DWRITE_FONT_WEIGHT_MEDIUM),
+            Ui125 => (FamilyKind::Ui, 12.5, DWRITE_FONT_WEIGHT_NORMAL),
+            Ui125Semi => (FamilyKind::Ui, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            Ui13 => (FamilyKind::Ui, 13.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Ui14Semi => (FamilyKind::Ui, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            Mono11 => (FamilyKind::Mono, 11.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Mono115 => (FamilyKind::Mono, 11.5, DWRITE_FONT_WEIGHT_NORMAL),
+            Mono12 => (FamilyKind::Mono, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Mono13 => (FamilyKind::Mono, 13.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Icon10 => (FamilyKind::Icon, 10.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Icon12 => (FamilyKind::Icon, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Icon14 => (FamilyKind::Icon, 14.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Icon16 => (FamilyKind::Icon, 16.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Icon22 => (FamilyKind::Icon, 22.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Icon32 => (FamilyKind::Icon, 32.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Icon44 => (FamilyKind::Icon, 44.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Emoji16 => (FamilyKind::Emoji, 16.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Emoji36 => (FamilyKind::Emoji, 36.0, DWRITE_FONT_WEIGHT_NORMAL),
+        };
         unsafe {
-            for (key, fam, size, weight) in specs {
-                let family = match fam {
-                    FamilyKind::Ui => self.font_names.ui.as_ptr(),
-                    FamilyKind::Mono => self.font_names.mono.as_ptr(),
-                    FamilyKind::Icon => self.font_names.icon.as_ptr(),
-                    FamilyKind::Emoji => self.font_names.emoji.as_ptr(),
-                };
-                let fmt = self.dwrite.CreateTextFormat(
+            let family = match fam {
+                FamilyKind::Ui => self.font_names.ui.as_ptr(),
+                FamilyKind::Mono => self.font_names.mono.as_ptr(),
+                FamilyKind::Icon => self.font_names.icon.as_ptr(),
+                FamilyKind::Emoji => self.font_names.emoji.as_ptr(),
+            };
+            let fmt = self
+                .dwrite
+                .CreateTextFormat(
                     PCWSTR(family),
                     None,
                     weight,
@@ -364,20 +489,22 @@ impl Renderer {
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
                     w!(""),
-                )?;
-                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let ellipsis = self.dwrite.CreateEllipsisTrimmingSign(&fmt)?;
-                let trimming = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                let _ = fmt.SetTrimming(&trimming, Some(&ellipsis));
-                self.fonts.insert(key, fmt);
+                )
+                .ok()?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if !matches!(fam, FamilyKind::Icon | FamilyKind::Emoji) {
+                if let Ok(ellipsis) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                    let trimming = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    let _ = fmt.SetTrimming(&trimming, Some(&ellipsis));
+                }
             }
+            Some(fmt)
         }
-        Ok(())
     }
 
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) {
@@ -425,11 +552,53 @@ impl Renderer {
         self.frame_waitable.is_some()
     }
 
-    pub fn recreate(&mut self) {
+    fn release_dcomp_for_swap(&mut self) {
         unsafe {
             self.d2d_ctx.SetTarget(None);
         }
-        if let Ok((
+        self._dcomp_target = None;
+        self._dcomp_visual = None;
+        self.dcomp_device = None;
+        self.dcomp_needs_commit = false;
+    }
+
+    pub fn recreate(&mut self) {
+        self.release_dcomp_for_swap();
+        if let Ok(res) = create_device_resources(
+            self.hwnd,
+            &self.d2d_factory,
+            self.width_px,
+            self.height_px,
+            self.dpi,
+            false,
+        ) {
+            if !self.apply_device_resources(res) {
+                let _ = bind_swapchain_target(&self.swapchain, &self.d2d_ctx, self.dpi);
+            }
+        }
+    }
+
+    pub fn install_hardware_device(&mut self, hw: SendableD3DDevice) -> bool {
+        self.release_dcomp_for_swap();
+        if let Ok(res) = create_device_resources_from_d3d(
+            self.hwnd,
+            &self.d2d_factory,
+            hw.0,
+            hw.1,
+            self.width_px,
+            self.height_px,
+            self.dpi,
+        ) {
+            if self.apply_device_resources(res) {
+                return true;
+            }
+        }
+        self.recreate();
+        false
+    }
+
+    fn apply_device_resources(&mut self, res: DeviceResourceBundle) -> bool {
+        let (
             d3d_device,
             d3d_ctx,
             swapchain,
@@ -440,55 +609,50 @@ impl Renderer {
             dcomp_visual,
             d2d_device,
             d2d_ctx,
-        )) = create_device_resources(
-            self.hwnd,
-            &self.d2d_factory,
-            self.width_px,
-            self.height_px,
-            self.dpi,
-        ) {
-            unsafe {
-                let Ok(rt) = d2d_ctx.cast::<ID2D1RenderTarget>() else {
-                    if let Some(h) = frame_waitable {
-                        let _ = CloseHandle(h);
-                    }
-                    return;
-                };
-                let Ok(b) = rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
-                    },
-                    None,
-                ) else {
-                    if let Some(h) = frame_waitable {
-                        let _ = CloseHandle(h);
-                    }
-                    return;
-                };
-                self.brush = b;
-            }
-            if let Some(old) = self.frame_waitable.take() {
-                unsafe {
-                    let _ = CloseHandle(old);
+        ) = res;
+        unsafe {
+            let Ok(rt) = d2d_ctx.cast::<ID2D1RenderTarget>() else {
+                if let Some(h) = frame_waitable {
+                    let _ = CloseHandle(h);
                 }
-            }
-            self.d3d_device = d3d_device;
-            self._d3d_ctx = d3d_ctx;
-            self.swapchain = swapchain;
-            self.frame_waitable = frame_waitable;
-            self.waitable_enabled = waitable_enabled;
-            self.dcomp_device = dcomp_device;
-            self._dcomp_target = dcomp_target;
-            self._dcomp_visual = dcomp_visual;
-            self._d2d_device = d2d_device;
-            self.d2d_ctx = d2d_ctx;
-            self.fade_brushes.borrow_mut().clear();
-            self.transform_stack.borrow_mut().clear();
-            self.device_generation = self.device_generation.wrapping_add(1);
+                return false;
+            };
+            let Ok(b) = rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                None,
+            ) else {
+                if let Some(h) = frame_waitable {
+                    let _ = CloseHandle(h);
+                }
+                return false;
+            };
+            self.brush = b;
         }
+        if let Some(old) = self.frame_waitable.take() {
+            unsafe {
+                let _ = CloseHandle(old);
+            }
+        }
+        self.d3d_device = d3d_device;
+        self._d3d_ctx = d3d_ctx;
+        self.swapchain = swapchain;
+        self.frame_waitable = frame_waitable;
+        self.waitable_enabled = waitable_enabled;
+        self.dcomp_needs_commit = dcomp_device.is_some();
+        self.dcomp_device = dcomp_device;
+        self._dcomp_target = dcomp_target;
+        self._dcomp_visual = dcomp_visual;
+        self._d2d_device = d2d_device;
+        self.d2d_ctx = d2d_ctx;
+        self.fade_brushes.borrow_mut().clear();
+        self.transform_stack.borrow_mut().clear();
+        self.device_generation = self.device_generation.wrapping_add(1);
+        true
     }
 
     pub fn begin_draw(&self, clear: Color) {
@@ -522,6 +686,13 @@ impl Renderer {
             if hr_pres == DXGI_ERROR_DEVICE_REMOVED || hr_pres == DXGI_ERROR_DEVICE_RESET {
                 let _ = self.d3d_device.GetDeviceRemovedReason();
                 self.recreate();
+                return;
+            }
+            if self.dcomp_needs_commit {
+                self.dcomp_needs_commit = false;
+                if let Some(ref dc) = self.dcomp_device {
+                    let _ = dc.Commit();
+                }
             }
         }
     }
@@ -1116,7 +1287,7 @@ impl Renderer {
         if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 || color.a <= 0.0 {
             return;
         }
-        let Some(fmt) = self.fonts.get(&font) else {
+        let Some(fmt) = self.get_font(font) else {
             return;
         };
         unsafe {
@@ -1144,14 +1315,14 @@ impl Renderer {
             } else {
                 text
             };
-            self.apply_font_state(font, fmt, align, para, wrap);
+            self.apply_font_state(font, &fmt, align, para, wrap);
             let mut wide = self.wide_buf.borrow_mut();
             wide.clear();
             wide.extend(draw_str.encode_utf16());
             self.set_color(color);
             self.d2d_ctx.DrawText(
                 &wide,
-                fmt,
+                &fmt,
                 &rect.to_d2d(),
                 &self.brush,
                 opts,
@@ -1244,14 +1415,14 @@ impl Renderer {
                 return w;
             }
         }
-        let Some(fmt) = self.fonts.get(&font) else {
+        let Some(fmt) = self.get_font(font) else {
             return 0.0;
         };
         let mut result = text.len() as f32 * 7.0;
         unsafe {
             self.apply_font_state(
                 font,
-                fmt,
+                &fmt,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -1259,7 +1430,7 @@ impl Renderer {
             let mut wide = self.wide_buf.borrow_mut();
             wide.clear();
             wide.extend(text.encode_utf16());
-            if let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 64.0) {
+            if let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &fmt, 4096.0, 64.0) {
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 if layout.GetMetrics(&mut metrics).is_ok() {
                     result = metrics.widthIncludingTrailingWhitespace;
@@ -1274,11 +1445,11 @@ impl Renderer {
     }
 
     pub fn create_single_line_layout(&self, text: &str, font: FontKey) -> Option<IDWriteTextLayout> {
-        let fmt = self.fonts.get(&font)?;
+        let fmt = self.get_font(font)?;
         unsafe {
             self.apply_font_state(
                 font,
-                fmt,
+                &fmt,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -1286,7 +1457,7 @@ impl Renderer {
             let mut wide = self.wide_buf.borrow_mut();
             wide.clear();
             wide.extend(text.encode_utf16());
-            self.dwrite.CreateTextLayout(&wide, fmt, 8192.0, 64.0).ok()
+            self.dwrite.CreateTextLayout(&wide, &fmt, 8192.0, 64.0).ok()
         }
     }
 
@@ -1335,11 +1506,11 @@ impl Renderer {
     }
 
     pub fn create_wrapped_layout(&self, text: &str, font: FontKey, max_w: f32, max_h: f32) -> Option<IDWriteTextLayout> {
-        let fmt = self.fonts.get(&font)?;
+        let fmt = self.get_font(font)?;
         unsafe {
             self.apply_font_state(
                 font,
-                fmt,
+                &fmt,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                 DWRITE_WORD_WRAPPING_WRAP,
@@ -1348,7 +1519,7 @@ impl Renderer {
             wide.clear();
             wide.extend(text.encode_utf16());
             self.dwrite
-                .CreateTextLayout(&wide, fmt, max_w.max(20.0), max_h.max(20.0))
+                .CreateTextLayout(&wide, &fmt, max_w.max(20.0), max_h.max(20.0))
                 .ok()
         }
     }
@@ -1670,15 +1841,19 @@ impl Renderer {
                 }
             }
             if !any_alpha {
-                let _ = GetDIBits(
-                    CreateCompatibleDC(None),
-                    hbmp,
-                    0,
-                    h as u32,
-                    Some(pixels.as_mut_ptr() as *mut _),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                );
+                let hdc2 = CreateCompatibleDC(None);
+                if !hdc2.is_invalid() {
+                    let _ = GetDIBits(
+                        hdc2,
+                        hbmp,
+                        0,
+                        h as u32,
+                        Some(pixels.as_mut_ptr() as *mut _),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    );
+                    let _ = DeleteDC(hdc2);
+                }
                 for px in pixels.chunks_exact_mut(4) {
                     px[3] = 255;
                 }
@@ -1774,6 +1949,45 @@ impl Renderer {
             (sz.width, sz.height)
         }
     }
+
+    pub fn read_bitmap_bgra(&self, bmp: &ID2D1Bitmap1) -> Option<(u32, u32, Vec<u8>)> {
+        unsafe {
+            let px_sz = bmp.GetPixelSize();
+            if px_sz.width == 0 || px_sz.height == 0 {
+                return None;
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let staging = self
+                .d2d_ctx
+                .CreateBitmap(px_sz, None, 0, &props)
+                .ok()?;
+            staging.CopyFromBitmap(None, bmp, None).ok()?;
+            let mapped = staging.Map(D2D1_MAP_OPTIONS_READ).ok()?;
+            let row_bytes = (px_sz.width as usize) * 4;
+            let pitch = mapped.pitch as usize;
+            if mapped.bits.is_null() || pitch < row_bytes {
+                let _ = staging.Unmap();
+                return None;
+            }
+            let mut out = vec![0u8; row_bytes * (px_sz.height as usize)];
+            for y in 0..(px_sz.height as usize) {
+                let src_row = std::slice::from_raw_parts(mapped.bits.add(y * pitch), row_bytes);
+                let d_off = y * row_bytes;
+                out[d_off..d_off + row_bytes].copy_from_slice(src_row);
+            }
+            let _ = staging.Unmap();
+            Some((px_sz.width, px_sz.height, out))
+        }
+    }
 }
 
 pub(crate) fn crop_jumbo_corner_icon(pixels: &[u8], w: u32, h: u32) -> Option<(Vec<u8>, u32)> {
@@ -1849,15 +2063,9 @@ fn detect_fonts(dwrite: &IDWriteFactory) -> FontNames {
             }
             to_wide_null(fallback)
         };
-        let has_fluent_icons = if let Some(ref c) = coll {
-            let wide = to_wide_null("Segoe Fluent Icons");
-            let mut idx = 0u32;
-            let mut exists = false.into();
-            c.FindFamilyName(PCWSTR(wide.as_ptr()), &mut idx, &mut exists).is_ok()
-                && exists.as_bool()
-        } else {
-            false
-        };
+        let fluent_wide = to_wide_null("Segoe Fluent Icons");
+        let icon = pick(&["Segoe Fluent Icons", "Segoe MDL2 Assets"], "Segoe MDL2 Assets");
+        let has_fluent_icons = icon == fluent_wide;
         FontNames {
             ui: pick(
                 &["Segoe UI Variable Text", "Inter", "Segoe UI"],
@@ -1867,7 +2075,7 @@ fn detect_fonts(dwrite: &IDWriteFactory) -> FontNames {
                 &["Geist Mono", "JetBrains Mono", "Cascadia Mono", "Consolas"],
                 "Consolas",
             ),
-            icon: pick(&["Segoe Fluent Icons", "Segoe MDL2 Assets"], "Segoe MDL2 Assets"),
+            icon,
             emoji: pick(&["Segoe UI Emoji", "Segoe UI"], "Segoe UI"),
             has_fluent_icons,
         }
@@ -2032,27 +2240,23 @@ fn build_unit_youtube_play(factory: &ID2D1Factory1) -> Result<ID2D1PathGeometry,
     }
 }
 
-fn create_device_resources(
-    hwnd: HWND,
-    d2d_factory: &ID2D1Factory1,
-    width_px: u32,
-    height_px: u32,
-    dpi: f32,
-) -> Result<
-    (
-        ID3D11Device,
-        ID3D11DeviceContext,
-        IDXGISwapChain1,
-        Option<HANDLE>,
-        bool,
-        Option<IDCompositionDevice>,
-        Option<IDCompositionTarget>,
-        Option<IDCompositionVisual>,
-        ID2D1Device,
-        ID2D1DeviceContext,
-    ),
-    windows::core::Error,
-> {
+type DeviceResourceBundle = (
+    ID3D11Device,
+    ID3D11DeviceContext,
+    IDXGISwapChain1,
+    Option<HANDLE>,
+    bool,
+    Option<IDCompositionDevice>,
+    Option<IDCompositionTarget>,
+    Option<IDCompositionVisual>,
+    ID2D1Device,
+    ID2D1DeviceContext,
+);
+
+fn create_d3d_device_for_driver(
+    driver: D3D_DRIVER_TYPE,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), windows::core::Error> {
     unsafe {
         let mut d3d_device: Option<ID3D11Device> = None;
         let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
@@ -2062,35 +2266,67 @@ fn create_device_resources(
             D3D_FEATURE_LEVEL_10_1,
             D3D_FEATURE_LEVEL_10_0,
         ];
-        let mut hr = D3D11CreateDevice(
+        D3D11CreateDevice(
             None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            driver,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            flags,
             Some(&feature_levels),
             D3D11_SDK_VERSION,
             Some(&mut d3d_device),
             None,
             Some(&mut d3d_ctx),
-        );
-        if hr.is_err() {
-            d3d_device = None;
-            d3d_ctx = None;
-            hr = D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_WARP,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_device),
-                None,
-                Some(&mut d3d_ctx),
-            );
-        }
-        hr?;
+        )?;
         let d3d_device = d3d_device.ok_or_else(windows::core::Error::from_win32)?;
         let d3d_ctx = d3d_ctx.ok_or_else(windows::core::Error::from_win32)?;
+        Ok((d3d_device, d3d_ctx))
+    }
+}
+
+fn create_d3d_device(
+    prefer_warp: bool,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), windows::core::Error> {
+    let (first_drv, first_flags, second_drv, second_flags) = if prefer_warp {
+        (
+            D3D_DRIVER_TYPE_WARP,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+            D3D_DRIVER_TYPE_HARDWARE,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        )
+    } else {
+        (
+            D3D_DRIVER_TYPE_HARDWARE,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D_DRIVER_TYPE_WARP,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        )
+    };
+    create_d3d_device_for_driver(first_drv, first_flags)
+        .or_else(|_| create_d3d_device_for_driver(second_drv, second_flags))
+}
+
+fn create_device_resources(
+    hwnd: HWND,
+    d2d_factory: &ID2D1Factory1,
+    width_px: u32,
+    height_px: u32,
+    dpi: f32,
+    prefer_warp: bool,
+) -> Result<DeviceResourceBundle, windows::core::Error> {
+    let (d3d_device, d3d_ctx) = create_d3d_device(prefer_warp)?;
+    create_device_resources_from_d3d(hwnd, d2d_factory, d3d_device, d3d_ctx, width_px, height_px, dpi)
+}
+
+fn create_device_resources_from_d3d(
+    hwnd: HWND,
+    d2d_factory: &ID2D1Factory1,
+    d3d_device: ID3D11Device,
+    d3d_ctx: ID3D11DeviceContext,
+    width_px: u32,
+    height_px: u32,
+    dpi: f32,
+) -> Result<DeviceResourceBundle, windows::core::Error> {
+    unsafe {
 
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
         if let Ok(dxgi1) = dxgi_device.cast::<IDXGIDevice1>() {
@@ -2138,7 +2374,6 @@ fn create_device_resources(
                 ) {
                     if dcomp_visual.SetContent(&sc).is_ok()
                         && dcomp_target.SetRoot(&dcomp_visual).is_ok()
-                        && dcomp_device.Commit().is_ok()
                     {
                         comp_setup = Some((sc, dcomp_device, dcomp_target, dcomp_visual));
                     }
@@ -2176,11 +2411,32 @@ fn create_device_resources(
             None
         };
 
-        let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
-        let d2d_ctx = d2d_device.CreateDeviceContext(
+        let d2d_device = match d2d_factory.CreateDevice(&dxgi_device) {
+            Ok(d) => d,
+            Err(e) => {
+                if let Some(h) = frame_waitable {
+                    let _ = CloseHandle(h);
+                }
+                return Err(e);
+            }
+        };
+        let d2d_ctx = match d2d_device.CreateDeviceContext(
             windows::Win32::Graphics::Direct2D::D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-        )?;
-        bind_swapchain_target(&swapchain, &d2d_ctx, dpi)?;
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(h) = frame_waitable {
+                    let _ = CloseHandle(h);
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = bind_swapchain_target(&swapchain, &d2d_ctx, dpi) {
+            if let Some(h) = frame_waitable {
+                let _ = CloseHandle(h);
+            }
+            return Err(e);
+        }
 
         Ok((
             d3d_device,

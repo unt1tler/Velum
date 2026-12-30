@@ -777,12 +777,7 @@ fn run_window<H: WindowHandler + 'static>(
             );
         }
 
-        let _drop_target: Option<windows::Win32::System::Ole::IDropTarget> = if !is_spotlight {
-            let dt: windows::Win32::System::Ole::IDropTarget =
-                ole_dnd::VelumDropTarget::new(WindowDropCallback::<H>::new(hwnd)).into();
-            let _ = RegisterDragDrop(hwnd, &dt);
-            Some(dt)
-        } else {
+        if is_spotlight {
             register_configured_spotlight_hotkey(hwnd);
             let _ = AddClipboardFormatListener(hwnd);
             SPOTLIGHT_TRAY_HICON.store(icon_sm.0 as isize, Ordering::Relaxed);
@@ -791,8 +786,7 @@ fn run_window<H: WindowHandler + 'static>(
                 Ordering::Relaxed,
             );
             add_tray_icon(hwnd, icon_sm);
-            None
-        };
+        }
 
         let dpi = window_dpi_safe(hwnd);
         let win = Window { hwnd, dpi };
@@ -832,6 +826,15 @@ fn run_window<H: WindowHandler + 'static>(
 
         match mode {
             WindowMode::Normal => {
+                let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                    as *mut WindowState<H>;
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let paint_win = Window { hwnd, dpi: st.dpi };
+                    st.handler.on_event(&paint_win, PlatformEvent::Paint);
+                    sync_anim_timer_state(hwnd, st);
+                    let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
+                }
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
             WindowMode::Spotlight { start_hidden } => {
@@ -840,6 +843,16 @@ fn run_window<H: WindowHandler + 'static>(
                 }
             }
         }
+
+        let _drop_target: Option<windows::Win32::System::Ole::IDropTarget> =
+            if !is_spotlight && ole_init_ok {
+                let dt: windows::Win32::System::Ole::IDropTarget =
+                    ole_dnd::VelumDropTarget::new(WindowDropCallback::<H>::new(hwnd)).into();
+                let _ = RegisterDragDrop(hwnd, &dt);
+                Some(dt)
+            } else {
+                None
+            };
 
         let mut msg = MSG::default();
         'msg_loop: loop {
@@ -912,6 +925,10 @@ fn run_window<H: WindowHandler + 'static>(
         }
 
         MAIN_HWND.store(0, Ordering::Relaxed);
+        if _drop_target.is_some() {
+            let _ = RevokeDragDrop(hwnd);
+        }
+        drop(_drop_target);
         if ole_init_ok {
             OleUninitialize();
         }

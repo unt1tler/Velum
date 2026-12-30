@@ -4,9 +4,10 @@ pub mod text_input;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use parking_lot::Mutex;
@@ -25,7 +26,43 @@ use crate::fs::{
     StockKind, discover_places, scan_directory_with_tags,
 };
 use crate::ftp::{FtpCommand, FtpEngine, FtpEvent, FtpLocation, parse_ftp_url};
-use crate::gfx::{FontKey, Renderer};
+use crate::gfx::{FontKey, Renderer, SendableD3DDevice, spawn_hardware_device_warmup};
+
+struct StartupPrewarm {
+    places: KnownPlaces,
+    settings: theme::AppSettings,
+    actual_win_e: bool,
+}
+
+static STARTUP_PREWARM: OnceLock<Mutex<Option<std::thread::JoinHandle<StartupPrewarm>>>> =
+    OnceLock::new();
+
+pub fn prewarm_startup() {
+    let slot = STARTUP_PREWARM.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock();
+    if guard.is_none() {
+        *guard = Some(std::thread::spawn(|| StartupPrewarm {
+            places: discover_places(),
+            settings: theme::AppSettings::load(),
+            actual_win_e: ops::is_win_e_explorer_replaced(),
+        }));
+    }
+}
+
+fn take_prewarm_startup() -> StartupPrewarm {
+    if let Some(slot) = STARTUP_PREWARM.get() {
+        if let Some(handle) = slot.lock().take() {
+            if let Ok(res) = handle.join() {
+                return res;
+            }
+        }
+    }
+    StartupPrewarm {
+        places: discover_places(),
+        settings: theme::AppSettings::load(),
+        actual_win_e: ops::is_win_e_explorer_replaced(),
+    }
+}
 use crate::git::{GitCommand, GitEngine, GitEvent};
 use crate::layout::{ShellLayout, ShellLayoutEngine};
 use crate::platform::{self, CursorKind, Modifiers, MouseButton, PlatformEvent, Window, WindowHandler};
@@ -96,6 +133,9 @@ pub struct VelumApp {
     thumb_order: VecDeque<String>,
     last_verb_catalog_len: usize,
     last_device_gen: u64,
+    hw_device_rx: Option<Receiver<SendableD3DDevice>>,
+    hw_device_tx: Option<Sender<SendableD3DDevice>>,
+    pending_post_first_frame: bool,
     last_clip_seq: u32,
     last_has_clip_files: bool,
     pub batch_previews: HashMap<PathBuf, render::BatchPreview>,
@@ -144,13 +184,16 @@ pub struct VelumApp {
 
 impl VelumApp {
     pub fn new(win: &Window) -> Self {
+        prewarm_startup();
         let (w_px, h_px) = win.client_size_px();
         let (w_dip, h_dip) = win.client_size_dip();
-        let gfx = Renderer::new(win.hwnd, w_px, h_px, win.dpi).expect("Direct2D initialization failed");
+        let gfx = Renderer::new_fast(win.hwnd, w_px, h_px, win.dpi).expect("Direct2D initialization failed");
+        let (hw_tx, hw_rx) = unbounded::<SendableD3DDevice>();
 
-        let places = discover_places();
-        let mut settings = theme::AppSettings::load();
-        let actual_win_e = ops::is_win_e_explorer_replaced();
+        let prewarm = take_prewarm_startup();
+        let places = prewarm.places;
+        let mut settings = prewarm.settings;
+        let actual_win_e = prewarm.actual_win_e;
         settings.replace_win_e = actual_win_e;
         let show_initial_setup = !settings.setup_prompted && !actual_win_e;
         let cli_dir = std::env::args_os()
@@ -324,6 +367,9 @@ impl VelumApp {
             thumb_order: VecDeque::with_capacity(240),
             last_verb_catalog_len: 0,
             last_device_gen: 0,
+            hw_device_rx: Some(hw_rx),
+            hw_device_tx: Some(hw_tx),
+            pending_post_first_frame: true,
             last_clip_seq: u32::MAX,
             last_has_clip_files: false,
             batch_previews: HashMap::new(),
@@ -374,7 +420,6 @@ impl VelumApp {
         app.panes[0].view_mode = default_vm;
         app.panes[1].view_mode = default_vm;
         app.preload_shell_icons();
-        app.request_cloud_usage(false);
         if let Some(dir) = cli_dir {
             app.sync_sidebar_highlight(&dir);
             app.apply_dir_sort_defaults(0, &dir, true);
@@ -1995,6 +2040,64 @@ impl VelumApp {
     fn render_frame(&mut self) {
         self.sync_search_placeholder();
         if let Some(mut gfx) = self.gfx.take() {
+            if let Some(rx) = self.hw_device_rx.take() {
+                match rx.try_recv() {
+                    Ok(hw) => {
+                        let mut failed_keys: Vec<String> = Vec::new();
+                        let mut preserved: Vec<(String, (u32, u32, Vec<u8>))> = Vec::new();
+                        for (k, bmp) in &self.icon_cache {
+                            if k.starts_with("thumb:") {
+                                continue;
+                            }
+                            if let Some(px) = gfx.read_bitmap_bgra(bmp) {
+                                preserved.push((k.clone(), px));
+                            } else {
+                                failed_keys.push(k.clone());
+                            }
+                        }
+                        if gfx.install_hardware_device(hw) {
+                            self.last_device_gen = gfx.device_generation;
+                            self.icon_cache.clear();
+                            self.git_avatars.clear();
+                            self.color_picker_sv = None;
+                            self.color_picker_hue = None;
+                            self.preview.image_bmp = None;
+                            self.preview.pdf_pages.clear();
+                            self.preview.pdf_requested.clear();
+                            for k in failed_keys {
+                                self.requested_icons.remove(&k);
+                            }
+                            for (k, (w, h, bgra)) in preserved {
+                                if let Some(bmp) = gfx.create_bitmap_from_bgra(w, h, &bgra) {
+                                    self.icon_cache.insert(k, bmp);
+                                } else {
+                                    self.requested_icons.remove(&k);
+                                }
+                            }
+                            self.requested_icons.retain(|k| {
+                                !k.starts_with("thumb:") || self.icon_cache.contains_key(k)
+                            });
+                            self.thumb_order.retain(|k| self.icon_cache.contains_key(k));
+                            self.gfx = Some(gfx);
+                            self.ensure_installed_cloud_logos_loaded();
+                            if self.panes.iter().any(|p| p.is_cloud_view) {
+                                self.ensure_cloud_logos_loaded();
+                            }
+                            if !self.icon_cache.contains_key("__folder_sm__")
+                                && !self.requested_icons.contains("__folder_sm__")
+                            {
+                                self.preload_shell_icons();
+                            }
+                            let Some(taken) = self.gfx.take() else { return; };
+                            gfx = taken;
+                        }
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => {
+                        self.hw_device_rx = Some(rx);
+                    }
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {}
+                }
+            }
             if gfx.device_generation != self.last_device_gen {
                 self.last_device_gen = gfx.device_generation;
                 self.icon_cache.clear();
@@ -2028,6 +2131,16 @@ impl VelumApp {
             let layout = self.layout;
             render::render_app(self, &mut gfx, &layout);
             self.gfx = Some(gfx);
+            if self.pending_post_first_frame {
+                self.pending_post_first_frame = false;
+                if let Some(tx) = self.hw_device_tx.take() {
+                    spawn_hardware_device_warmup(move |dev| {
+                        let _ = tx.send(dev);
+                        platform::post_wake();
+                    });
+                }
+                self.request_cloud_usage(false);
+            }
             if self.pending_spotlight_spawn {
                 self.pending_spotlight_spawn = false;
                 platform::spawn_spotlight_daemon(false);

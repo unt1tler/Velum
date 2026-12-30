@@ -26,6 +26,8 @@ fn main() {
     if is_spotlight {
         spotlight::run_spotlight_app(start_hidden);
     } else {
+        app::prewarm_startup();
+        gfx::prewarm_gfx();
         platform::run_app("Velum", 1220, 760, VelumApp::new);
     }
 }
