@@ -136,9 +136,47 @@ pub fn move_items(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<(PathBuf, 
     .map_err(|e| e.message())
 }
 
+pub fn is_valid_windows_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with(['.', ' '])
+        || trimmed.chars().any(|c| (c as u32) < 0x20 || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return false;
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+pub fn encode_powershell_command(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        out.push(if chunk.len() > 1 { TABLE[((b1 & 0x0F) << 2) | (b2 >> 6)] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[b2 & 0x3F] as char } else { '=' });
+    }
+    out
+}
+
 pub fn rename_item(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     let trimmed = new_name.trim();
-    if trimmed.is_empty() || trimmed.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+    if !is_valid_windows_filename(trimmed) {
         return Err("Invalid file name".into());
     }
     let Some(parent) = path.parent() else {
@@ -166,7 +204,7 @@ pub fn rename_batch(pairs: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, PathBuf
     let mut source_set: HashSet<String> = HashSet::new();
     for (src, new_name) in pairs {
         let trimmed = new_name.trim();
-        if trimmed.is_empty() || trimmed.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        if !is_valid_windows_filename(trimmed) {
             return Err(format!("Invalid file name: {trimmed}"));
         }
         let Some(parent) = src.parent() else {
@@ -284,15 +322,37 @@ pub fn unique_path_in_dir(dir: &Path, base: &str, ext: Option<&str>) -> PathBuf 
 }
 
 pub fn create_folder(dir: &Path, base: &str) -> Result<PathBuf, String> {
-    let path = unique_path_in_dir(dir, base, None);
-    std::fs::create_dir(&path).map_err(|e| e.to_string())?;
-    Ok(path)
+    for i in 0..500 {
+        let name = if i == 0 { base.to_string() } else { format!("{base} ({i})") };
+        let cand = dir.join(name);
+        match std::fs::create_dir(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Could not pick unique folder name".into())
 }
 
 pub fn create_empty_file(dir: &Path, base: &str, ext: &str, initial: &str) -> Result<PathBuf, String> {
-    let path = unique_path_in_dir(dir, base, Some(ext));
-    std::fs::write(&path, initial.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(path)
+    use std::io::Write as _;
+    for i in 0..500 {
+        let name = if i == 0 {
+            format!("{base}.{ext}")
+        } else {
+            format!("{base} ({i}).{ext}")
+        };
+        let cand = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(mut f) => {
+                f.write_all(initial.as_bytes()).map_err(|e| e.to_string())?;
+                return Ok(cand);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Could not pick unique file name".into())
 }
 
 pub fn open_item(path: &Path) -> Result<(), String> {
@@ -491,10 +551,6 @@ pub fn open_terminal_at_with(dir: &Path, terminal: crate::theme::TerminalApp) ->
     } else {
         Path::new("C:\\")
     };
-    let ps_cmd = format!(
-        "Set-Location -LiteralPath '{}'",
-        target.to_string_lossy().replace('\'', "''")
-    );
     match terminal {
         TerminalApp::Auto => {
             if Command::new("wt.exe").arg("-d").arg(target).spawn().is_ok() {
@@ -502,8 +558,7 @@ pub fn open_terminal_at_with(dir: &Path, terminal: crate::theme::TerminalApp) ->
             }
             Command::new("powershell.exe")
                 .arg("-NoExit")
-                .arg("-Command")
-                .arg(ps_cmd)
+                .current_dir(target)
                 .spawn()
                 .map(|_| ())
                 .map_err(|e| format!("Failed to open terminal: {e}"))
@@ -517,8 +572,7 @@ pub fn open_terminal_at_with(dir: &Path, terminal: crate::theme::TerminalApp) ->
         TerminalApp::PowerShell => {
             if Command::new("pwsh.exe")
                 .arg("-NoExit")
-                .arg("-Command")
-                .arg(&ps_cmd)
+                .current_dir(target)
                 .spawn()
                 .is_ok()
             {
@@ -526,17 +580,14 @@ pub fn open_terminal_at_with(dir: &Path, terminal: crate::theme::TerminalApp) ->
             }
             Command::new("powershell.exe")
                 .arg("-NoExit")
-                .arg("-Command")
-                .arg(ps_cmd)
+                .current_dir(target)
                 .spawn()
                 .map(|_| ())
                 .map_err(|e| format!("Failed to launch PowerShell: {e}"))
         }
         TerminalApp::Cmd => Command::new("cmd.exe")
             .arg("/K")
-            .arg("cd")
-            .arg("/d")
-            .arg(target)
+            .current_dir(target)
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("Failed to launch Command Prompt: {e}")),
@@ -640,7 +691,12 @@ impl CommandNoWindow for Command {
 }
 
 pub fn open_url(url: &str) {
-    let w = to_wide_null(url);
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return;
+    }
+    let w = to_wide_null(trimmed);
     unsafe {
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -657,18 +713,33 @@ pub fn compress_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<(), Strin
     if sources.is_empty() {
         return Err("No items selected".into());
     }
+    let enc = |s: &str| {
+        let mut out = String::with_capacity(s.len() + 4);
+        out.push('\'');
+        for ch in s.chars() {
+            match ch {
+                '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                    out.push(ch);
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+        out.push('\'');
+        out
+    };
     let quoted_list: Vec<String> = sources
         .iter()
-        .map(|p| format!("'{}'", p.to_string_lossy().replace('\'', "''")))
+        .map(|p| enc(&p.to_string_lossy()))
         .collect();
-    let dest_esc = dest_zip.to_string_lossy().replace('\'', "''");
+    let dest_esc = enc(&dest_zip.to_string_lossy());
     let script = format!(
-        "Compress-Archive -LiteralPath @({}) -DestinationPath '{}' -Force",
-        quoted_list.join(","),
-        dest_esc
+        "Compress-Archive -LiteralPath @({}) -DestinationPath {dest_esc} -Force",
+        quoted_list.join(",")
     );
+    let encoded = encode_powershell_command(&script);
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &script])
+        .args(["-NoProfile", "-EncodedCommand", &encoded])
         .creation_flags_no_window()
         .output()
         .map_err(|e| e.to_string())?;
@@ -937,13 +1008,22 @@ pub fn open_disk_cleanup(path: &Path) {
 }
 
 pub fn mount_disk_image(path: &Path) -> Result<Option<PathBuf>, String> {
-    let escaped = path.to_string_lossy().replace('\'', "''");
+    let mut escaped = String::with_capacity(path.as_os_str().len() + 4);
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                escaped.push(ch);
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
     let script = format!(
-        "$img = Mount-DiskImage -ImagePath '{}' -PassThru; $vol = $img | Get-Volume | Select-Object -First 1 -ExpandProperty DriveLetter; if ($vol) {{ Write-Output $vol }}",
-        escaped
+        "$img = Mount-DiskImage -ImagePath '{escaped}' -PassThru; $vol = $img | Get-Volume | Select-Object -First 1 -ExpandProperty DriveLetter; if ($vol) {{ Write-Output $vol }}"
     );
+    let encoded = encode_powershell_command(&script);
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .creation_flags_no_window()
         .output()
         .map_err(|e| e.to_string())?;
@@ -1092,7 +1172,11 @@ pub fn open_files_with_app(app_path: &Path, files: &[PathBuf]) -> Result<(), Str
     let app_w = to_wide_null(&app_path.to_string_lossy());
     let params_str = files
         .iter()
-        .map(|p| format!("\"{}\"", p.to_string_lossy()))
+        .map(|p| {
+            let s = p.to_string_lossy();
+            let trimmed = s.trim_end_matches('\\');
+            format!("\"{trimmed}\"")
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let params_w = to_wide_null(&params_str);

@@ -579,7 +579,16 @@ impl Renderer {
             false,
             self.dcomp_device.is_some(),
         ) {
-            if !self.apply_device_resources(res) {
+            if self.apply_device_resources(res) {
+                if self.dcomp_device.is_some() {
+                    if let Some((dev, tgt, vis)) = create_persistent_dcomp(self.hwnd) {
+                        self.dcomp_device = Some(dev);
+                        self._dcomp_target = Some(tgt);
+                        self.dcomp_visual = Some(vis);
+                        self.dcomp_needs_commit = true;
+                    }
+                }
+            } else {
                 let _ = bind_swapchain_target(&self.swapchain, &self.d2d_ctx, self.dpi);
             }
         }
@@ -696,12 +705,14 @@ impl Renderer {
             if hr_end.is_err() {
                 let _ = self.d3d_device.GetDeviceRemovedReason();
                 self.recreate();
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
                 return;
             }
             let hr_pres = self.swapchain.Present(0, DXGI_PRESENT(0));
             if hr_pres == DXGI_ERROR_DEVICE_REMOVED || hr_pres == DXGI_ERROR_DEVICE_RESET {
                 let _ = self.d3d_device.GetDeviceRemovedReason();
                 self.recreate();
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
                 return;
             }
             if self.dcomp_needs_commit {
@@ -916,7 +927,7 @@ impl Renderer {
                     return;
                 };
                 b.SetOpacity(color.a.clamp(0.0, 1.0));
-                if cache.len() >= 16 {
+                if cache.len() >= 64 {
                     cache.clear();
                 }
                 cache.insert(key, b.clone());
@@ -1213,12 +1224,15 @@ impl Renderer {
                 self.d2d_ctx.SetTransform(&mul_matrix3x2(mat, prev));
             }
             if has_layer {
+                let scale_factor = (self.dpi / 96.0).max(1.0);
+                let vw = (self.width_px as f32 / scale_factor).max(1.0);
+                let vh = (self.height_px as f32 / scale_factor).max(1.0);
                 let params = D2D1_LAYER_PARAMETERS1 {
                     contentBounds: D2D_RECT_F {
-                        left: f32::NEG_INFINITY,
-                        top: f32::NEG_INFINITY,
-                        right: f32::INFINITY,
-                        bottom: f32::INFINITY,
+                        left: 0.0,
+                        top: 0.0,
+                        right: vw,
+                        bottom: vh,
                     },
                     geometricMask: std::mem::ManuallyDrop::new(None),
                     maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -1841,39 +1855,24 @@ impl Renderer {
                 return None;
             }
 
-            let mut any_alpha = false;
-            for px in pixels.chunks_exact_mut(4) {
-                let a = px[3];
-                if a == 0 {
-                    px[0] = 0;
-                    px[1] = 0;
-                    px[2] = 0;
-                } else {
-                    any_alpha = true;
-                    if a < 255 {
+            let any_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+            if !any_alpha {
+                for px in pixels.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            } else {
+                for px in pixels.chunks_exact_mut(4) {
+                    let a = px[3];
+                    if a == 0 {
+                        px[0] = 0;
+                        px[1] = 0;
+                        px[2] = 0;
+                    } else if a < 255 {
                         let a16 = a as u32;
                         px[0] = (((px[0] as u32 * a16 + 128) * 257) >> 16) as u8;
                         px[1] = (((px[1] as u32 * a16 + 128) * 257) >> 16) as u8;
                         px[2] = (((px[2] as u32 * a16 + 128) * 257) >> 16) as u8;
                     }
-                }
-            }
-            if !any_alpha {
-                let hdc2 = CreateCompatibleDC(None);
-                if !hdc2.is_invalid() {
-                    let _ = GetDIBits(
-                        hdc2,
-                        hbmp,
-                        0,
-                        h as u32,
-                        Some(pixels.as_mut_ptr() as *mut _),
-                        &mut bmi,
-                        DIB_RGB_COLORS,
-                    );
-                    let _ = DeleteDC(hdc2);
-                }
-                for px in pixels.chunks_exact_mut(4) {
-                    px[3] = 255;
                 }
             }
 

@@ -2254,11 +2254,24 @@ fn try_percentage_phrase(raw: &str) -> Option<EvalMatch> {
 struct MathParser<'a> {
     src: &'a [u8],
     pos: usize,
+    depth: u8,
 }
 
 impl<'a> MathParser<'a> {
     fn new(s: &'a str) -> Self {
-        Self { src: s.as_bytes(), pos: 0 }
+        Self { src: s.as_bytes(), pos: 0, depth: 0 }
+    }
+
+    fn enter(&mut self) -> Option<()> {
+        if self.depth >= 64 {
+            return None;
+        }
+        self.depth += 1;
+        Some(())
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn skip_ws(&mut self) {
@@ -2323,9 +2336,11 @@ impl<'a> MathParser<'a> {
     fn parse_power(&mut self) -> Option<f64> {
         let base = self.parse_unary()?;
         if self.peek() == Some(b'^') {
+            self.enter()?;
             self.pos += 1;
-            let exp = self.parse_power()?;
-            return Some(base.powf(exp));
+            let exp = self.parse_power();
+            self.leave();
+            return Some(base.powf(exp?));
         }
         Some(base)
     }
@@ -2333,12 +2348,18 @@ impl<'a> MathParser<'a> {
     fn parse_unary(&mut self) -> Option<f64> {
         match self.peek()? {
             b'-' => {
+                self.enter()?;
                 self.pos += 1;
-                Some(-self.parse_unary()?)
+                let v = self.parse_unary();
+                self.leave();
+                Some(-v?)
             }
             b'+' => {
+                self.enter()?;
                 self.pos += 1;
-                self.parse_unary()
+                let v = self.parse_unary();
+                self.leave();
+                v
             }
             _ => self.parse_primary(),
         }
@@ -2347,8 +2368,11 @@ impl<'a> MathParser<'a> {
     fn parse_primary(&mut self) -> Option<f64> {
         match self.peek()? {
             b'(' => {
+                self.enter()?;
                 self.pos += 1;
-                let v = self.parse_expr()?;
+                let v = self.parse_expr();
+                self.leave();
+                let v = v?;
                 if self.peek() != Some(b')') {
                     return None;
                 }
@@ -2390,8 +2414,11 @@ impl<'a> MathParser<'a> {
                 }
                 let ident = std::str::from_utf8(&self.src[start..self.pos]).ok()?.to_ascii_lowercase();
                 if self.peek() == Some(b'(') {
+                    self.enter()?;
                     self.pos += 1;
-                    let arg = self.parse_expr()?;
+                    let arg = self.parse_expr();
+                    self.leave();
+                    let arg = arg?;
                     if self.peek() != Some(b')') {
                         return None;
                     }
@@ -2756,5 +2783,15 @@ mod tests {
 
         assert!(try_natural_date_on_date("days until invalidmonth", (2026, 12, 29)).is_none());
         assert!(try_natural_date_on_date("report in dubai", (2025, 12, 27)).is_none());
+    }
+
+    #[test]
+    fn math_parser_rejects_excessive_recursion() {
+        let open: String = std::iter::repeat('(').take(200).collect();
+        let close: String = std::iter::repeat(')').take(200).collect();
+        let deep = format!("{open}1+2{close}");
+        assert!(MathParser::new(&deep).parse_expr().is_none());
+        let shallow = "((1 + 2) * (3 + 4))";
+        assert_eq!(MathParser::new(shallow).parse_expr(), Some(21.0));
     }
 }

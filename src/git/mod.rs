@@ -673,7 +673,7 @@ impl GitEngine {
                         let (ok, msg) = if b.is_empty() || b.starts_with('-') || b.contains('\0') {
                             (false, "Invalid branch name".to_string())
                         } else {
-                            run_git_action(&repo_root, &["branch", "-d", b], &format!("Deleted branch {b}"))
+                            run_git_action(&repo_root, &["branch", "-d", "--", b], &format!("Deleted branch {b}"))
                         };
                         let _ = evt_tx.send(GitEvent::ActionFinished {
                             repo_root,
@@ -1207,11 +1207,32 @@ fn list_branches(root: &Path) -> Vec<GitBranchInfo> {
         .collect()
 }
 
+fn strip_prefix_ci<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(rel);
+    }
+    let root_comps: Vec<_> = root.components().collect();
+    let path_comps: Vec<_> = path.components().collect();
+    if path_comps.len() < root_comps.len() {
+        return None;
+    }
+    for (rc, pc) in root_comps.iter().zip(path_comps.iter()) {
+        if !rc.as_os_str().to_string_lossy().eq_ignore_ascii_case(&pc.as_os_str().to_string_lossy()) {
+            return None;
+        }
+    }
+    let mut it = path.components();
+    for _ in 0..root_comps.len() {
+        let _ = it.next();
+    }
+    Some(it.as_path())
+}
+
 fn run_git_paths(root: &Path, prefix: &[&str], paths: &[PathBuf], ok_msg: &str) -> (bool, String) {
     let mut cmd = git_cmd();
     cmd.arg("-C").arg(root).args(prefix);
     for p in paths {
-        let rel = p.strip_prefix(root).unwrap_or(p);
+        let rel = strip_prefix_ci(p, root).unwrap_or(p);
         if rel.as_os_str().is_empty() {
             cmd.arg(".");
         } else {
@@ -1244,31 +1265,31 @@ fn discard_git_paths(root: &Path, paths: &[PathBuf]) -> (bool, String) {
         return (false, "No paths to discard".to_string());
     }
     for p in paths {
-        let rel = p.strip_prefix(root).unwrap_or(p);
+        let rel = strip_prefix_ci(p, root).unwrap_or(p);
         let rel_arg = if rel.as_os_str().is_empty() { Path::new(".") } else { rel };
         let status_out = git_cmd()
             .arg("-C")
             .arg(root)
-            .args(["status", "--porcelain=v1", "--"])
+            .args(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "--"])
             .arg(rel_arg)
             .creation_flags_no_window()
             .output();
-        let status_text = status_out
+        let status_bytes = status_out
             .as_ref()
             .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
+            .map(|o| o.stdout.as_slice())
+            .unwrap_or(&[]);
 
         let mut is_untracked = false;
         let mut is_added = false;
         let mut has_tracked_lines = false;
-        for line in status_text.lines() {
-            if line.len() < 2 {
+        for rec in status_bytes.split(|&b| b == 0) {
+            if rec.len() < 2 {
                 continue;
             }
-            if line.starts_with("??") {
+            if rec.starts_with(b"??") {
                 is_untracked = true;
-            } else if line.starts_with('A') {
+            } else if rec.starts_with(b"A") {
                 is_added = true;
             } else {
                 has_tracked_lines = true;
@@ -1279,15 +1300,12 @@ fn discard_git_paths(root: &Path, paths: &[PathBuf]) -> (bool, String) {
             let clean = run_git_paths(root, &["clean", "-fd", "--"], &[rel_arg.to_path_buf()], "Discarded untracked file");
             if !clean.0 {
                 let abs = if p.is_absolute() { p.clone() } else { root.join(rel_arg) };
-                let rm_res = if abs.is_dir() {
-                    std::fs::remove_dir_all(&abs)
-                } else if abs.exists() {
-                    std::fs::remove_file(&abs)
+                if abs.is_file() {
+                    if let Err(e) = std::fs::remove_file(&abs) {
+                        return (false, e.to_string());
+                    }
                 } else {
-                    Ok(())
-                };
-                if let Err(e) = rm_res {
-                    return (false, e.to_string());
+                    return clean;
                 }
             }
             continue;
@@ -1298,7 +1316,9 @@ fn discard_git_paths(root: &Path, paths: &[PathBuf]) -> (bool, String) {
             if !rm_res.0 {
                 let _ = run_git_paths(root, &["reset", "-q", "HEAD", "--"], &[rel_arg.to_path_buf()], "Discarded");
                 let abs = if p.is_absolute() { p.clone() } else { root.join(rel_arg) };
-                let _ = if abs.is_dir() { std::fs::remove_dir_all(&abs) } else { std::fs::remove_file(&abs) };
+                if abs.is_file() {
+                    let _ = std::fs::remove_file(&abs);
+                }
             }
             continue;
         }

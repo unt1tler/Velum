@@ -166,16 +166,29 @@ pub fn parse_ftp_url(raw: &str) -> Option<FtpLocation> {
     let (host, port) = if host_port.starts_with('[') {
         if let Some(end_bracket) = host_port.find(']') {
             let h = &host_port[..=end_bracket];
-            let p = host_port[end_bracket + 1..]
-                .strip_prefix(':')
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or_else(|| scheme.default_port());
+            let suffix = &host_port[end_bracket + 1..];
+            let p = if suffix.is_empty() {
+                scheme.default_port()
+            } else if let Some(p_str) = suffix.strip_prefix(':') {
+                let p = p_str.parse::<u16>().ok()?;
+                if p == 0 {
+                    return None;
+                }
+                p
+            } else {
+                return None;
+            };
             (h.to_string(), p)
         } else {
             return None;
         }
+    } else if host_port.matches(':').count() > 1 {
+        return None;
     } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
-        let p = p_str.parse::<u16>().unwrap_or_else(|_| scheme.default_port());
+        let p = p_str.parse::<u16>().ok()?;
+        if p == 0 {
+            return None;
+        }
         (h.to_string(), p)
     } else {
         (host_port.to_string(), scheme.default_port())
@@ -347,8 +360,25 @@ impl FtpEngine {
                             post_wake();
                             continue;
                         }
-                        let _ = std::fs::create_dir_all(&dest_dir);
-                        let local_target = dest_dir.join(&remote_name);
+                        if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+                            let _ = evt_tx.send(FtpEvent::ActionFinished {
+                                pane_id,
+                                loc,
+                                ok: false,
+                                message: format!("Download folder error: {e}"),
+                                refresh: false,
+                            });
+                            post_wake();
+                            continue;
+                        }
+                        let local_target = if open_after {
+                            dest_dir.join(&remote_name)
+                        } else {
+                            let p = Path::new(&remote_name);
+                            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&remote_name);
+                            let ext = p.extension().and_then(|s| s.to_str());
+                            ops::unique_path_in_dir(&dest_dir, stem, ext)
+                        };
                         let args = vec![
                             "-o".to_string(),
                             local_target.to_string_lossy().into_owned(),
@@ -672,7 +702,14 @@ fn run_curl(loc: &FtpLocation, args: &[String]) -> std::io::Result<std::process:
         } else {
             "user = \"anonymous:velum@local\"\n".to_string()
         };
-        let _ = stdin.write_all(user_line.as_bytes());
+        if stdin.write_all(user_line.as_bytes()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "Failed to write credentials to curl",
+            ));
+        }
     }
     child.wait_with_output()
 }

@@ -73,10 +73,10 @@ pub fn render_app(app: &mut VelumApp, gfx: &mut Renderer, layout: &ShellLayout) 
         draw_status_bar(app, gfx, layout.status_bar, &pal);
     }
 
-    draw_toasts(app, gfx, layout.workspace, layout.window, &pal);
     draw_drag_overlays(app, gfx, layout, &pal);
     draw_active_menu(app, gfx, layout.window, &pal);
     draw_active_modal(app, gfx, layout.window, &pal);
+    draw_toasts(app, gfx, layout.workspace, layout.window, &pal);
 
     gfx.stroke_rect(layout.window, pal.border_window, 1.0);
     gfx.end_draw();
@@ -417,15 +417,19 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
                 None
             };
             let row_h = if drive_storage.is_some() { 46.0 } else { 26.0 };
-            if y + row_h < items_rect.y {
+            let active = app.active_nav == item.id;
+            if active {
+                active_pill_seen = true;
+                app.sidebar_pill_target = Some((y, row_h));
+                if app.sidebar_pill.is_none() || !app.animations_enabled() {
+                    app.sidebar_pill = Some((y, row_h));
+                }
+            }
+            if y + row_h < items_rect.y || y > items_rect.y + items_rect.h {
                 y += row_h + 2.0;
                 continue;
             }
-            if y > items_rect.y + items_rect.h {
-                break;
-            }
             let row = Rect::new(rect.x + 8.0, y, rect.w - 16.0, row_h);
-            let active = app.active_nav == item.id;
             let hovered = ui_hovered(app, row);
             let pressed = ui_pressed(app, row);
             let drag_info = active_drag_info(app);
@@ -634,10 +638,12 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
                     None,
                 );
             }
-            if !collapsed && hovered && item.id.starts_with("drive-") && hy1 > hy0 {
+            if !collapsed && hovered && item.id.starts_with("drive-") && row.w > 48.0 && hy1 > hy0 {
                 if let SidebarTarget::Path(ref p) = item.target {
                     if app.places.drives.iter().any(|d| d.is_ejectable && d.path == *p) {
                         let ej_r = Rect::new(row.x + row.w - 22.0, row.y + (row.h - 18.0) * 0.5, 18.0, 18.0);
+                        let ej_y0 = ej_r.y.max(items_rect.y);
+                        let ej_y1 = (ej_r.y + ej_r.h).min(items_rect.y + items_rect.h);
                         let ej_hov = ui_hovered(app, ej_r);
                         if ej_hov {
                             gfx.fill_rounded_rect(ej_r, 4.0, pal.bg_nav_active);
@@ -647,13 +653,15 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
                             Rect::new(ej_r.x + 2.0, ej_r.y + 2.0, 14.0, 14.0),
                             if ej_hov { pal.text_primary } else { pal.text_secondary },
                         );
-                        push_hit_vec(
-                            &mut app.hits,
-                            ej_r,
-                            HitAction::CtxEjectDrive(p.clone()),
-                            CursorKind::Pointer,
-                            Some("Eject"),
-                        );
+                        if ej_y1 > ej_y0 {
+                            push_hit_vec(
+                                &mut app.hits,
+                                Rect::new(ej_r.x, ej_y0, ej_r.w, ej_y1 - ej_y0),
+                                HitAction::CtxEjectDrive(p.clone()),
+                                CursorKind::Pointer,
+                                Some("Eject"),
+                            );
+                        }
                     }
                 }
             }
@@ -701,10 +709,7 @@ fn draw_tab_bar(
 
     gfx.push_clip(strip);
     gfx.draw_active_tab_shape(active_rect, 10.0, active_idx == 0, pal.bg_tab_active);
-    gfx.pop_clip();
     gfx.draw_active_tab_border(bar, active_rect, 10.0, active_idx == 0, pal.border_subtle, 1.0);
-
-    gfx.push_clip(strip);
     let mut x = strip.x;
     for i in 0..app.tabs.len() {
         if x >= strip.x + strip.w {
@@ -760,62 +765,65 @@ fn draw_tab_bar(
 
         let content_y = bar.y + 6.0;
         let content_h = (bar.h - 9.0).max(20.0);
+        let show_icon = !(tab_w < 68.0 && app.tabs.len() > 1);
         let icon_x = if !is_active && i == active_idx + 1 {
             pill_r.x + 6.0
         } else {
             tab_rect.x + 12.0
         };
-        let icon_r = Rect::new(icon_x, content_y, 16.0, content_h);
-        let tab_bmp = if is_home {
-            app.icon_cache.get("nav:home")
-        } else if is_recycle {
-            app.icon_cache.get("nav:trash")
-        } else if is_network || has_ftp {
-            app.icon_cache.get("stock:network")
-        } else if is_cloud {
-            None
-        } else if let Some(ref ext) = arc_ext {
-            app.icon_cache
-                .get(&format!("ext_sm:{ext}"))
-                .or_else(|| app.icon_cache.get(&format!("ext_lg:{ext}")))
-                .or_else(|| app.icon_cache.get("__folder_sm__"))
-        } else {
-            special_folder_bitmap(app, &tab_dir)
-                .or_else(|| app.icon_cache.get("__folder_full_sm__"))
-                .or_else(|| app.icon_cache.get("__folder_sm__"))
-                .or_else(|| app.icon_cache.get("__folder_full_jumbo__"))
-                .or_else(|| app.icon_cache.get("__folder_jumbo__"))
-        };
-        if let Some(bmp) = tab_bmp {
-            let dst = Rect::new(icon_r.x, icon_r.y + (icon_r.h - 16.0) * 0.5, 16.0, 16.0);
-            draw_bitmap_fit(gfx, bmp, dst, 1.0);
-        } else if is_cloud {
-            let dst = Rect::new(icon_r.x, icon_r.y + (icon_r.h - 16.0) * 0.5, 16.0, 16.0);
-            draw_filled_cloud_icon(gfx, dst, pal.is_dark, is_active);
-        } else {
-            gfx.draw_text(
-                if is_home {
-                    theme::icons::HOME
-                } else if is_recycle {
-                    theme::icons::TRASH
-                } else if is_cloud {
-                    theme::icons::CLOUD
-                } else if is_network || has_ftp {
-                    theme::icons::GLOBE
-                } else {
-                    theme::icons::FOLDER
-                },
-                icon_r,
-                FontKey::Icon12,
-                if is_home || is_cloud {
-                    theme::ACCENT_CYAN
-                } else if is_active {
-                    pal.text_body
-                } else {
-                    pal.text_muted
-                },
-                TextAlign::Center,
-            );
+        let icon_r = Rect::new(icon_x, content_y, if show_icon { 16.0 } else { 0.0 }, content_h);
+        if show_icon {
+            let tab_bmp = if is_home {
+                app.icon_cache.get("nav:home")
+            } else if is_recycle {
+                app.icon_cache.get("nav:trash")
+            } else if is_network || has_ftp {
+                app.icon_cache.get("stock:network")
+            } else if is_cloud {
+                None
+            } else if let Some(ref ext) = arc_ext {
+                app.icon_cache
+                    .get(&format!("ext_sm:{ext}"))
+                    .or_else(|| app.icon_cache.get(&format!("ext_lg:{ext}")))
+                    .or_else(|| app.icon_cache.get("__folder_sm__"))
+            } else {
+                special_folder_bitmap(app, &tab_dir)
+                    .or_else(|| app.icon_cache.get("__folder_full_sm__"))
+                    .or_else(|| app.icon_cache.get("__folder_sm__"))
+                    .or_else(|| app.icon_cache.get("__folder_full_jumbo__"))
+                    .or_else(|| app.icon_cache.get("__folder_jumbo__"))
+            };
+            if let Some(bmp) = tab_bmp {
+                let dst = Rect::new(icon_r.x, icon_r.y + (icon_r.h - 16.0) * 0.5, 16.0, 16.0);
+                draw_bitmap_fit(gfx, bmp, dst, 1.0);
+            } else if is_cloud {
+                let dst = Rect::new(icon_r.x, icon_r.y + (icon_r.h - 16.0) * 0.5, 16.0, 16.0);
+                draw_filled_cloud_icon(gfx, dst, pal.is_dark, is_active);
+            } else {
+                gfx.draw_text(
+                    if is_home {
+                        theme::icons::HOME
+                    } else if is_recycle {
+                        theme::icons::TRASH
+                    } else if is_cloud {
+                        theme::icons::CLOUD
+                    } else if is_network || has_ftp {
+                        theme::icons::GLOBE
+                    } else {
+                        theme::icons::FOLDER
+                    },
+                    icon_r,
+                    FontKey::Icon12,
+                    if is_home || is_cloud {
+                        theme::ACCENT_CYAN
+                    } else if is_active {
+                        pal.text_body
+                    } else {
+                        pal.text_muted
+                    },
+                    TextAlign::Center,
+                );
+            }
         }
 
         let close_r = if app.tabs.len() > 1 {
@@ -833,7 +841,7 @@ fn draw_tab_bar(
         } else {
             None
         };
-        let title_x = icon_r.x + 22.0;
+        let title_x = if show_icon { icon_r.x + 22.0 } else { pill_r.x + 6.0 };
         let title_right = close_r
             .map(|r| r.x - 4.0)
             .unwrap_or_else(|| if !is_active && active_idx > 0 && i + 1 == active_idx { pill_r.x + pill_r.w - 6.0 } else { tab_rect.x + tab_rect.w - 10.0 });
@@ -892,8 +900,13 @@ fn draw_tab_bar(
         x += tab_w;
     }
 
-    let plus_r = Rect::new(x + 8.0, bar.y + 7.0, 26.0, 26.0);
+    let plus_overflow = x + 34.0 > strip.x + strip.w;
+    let plus_x = (x + 8.0).min(strip.x + strip.w - 30.0).max(strip.x + 4.0);
+    let plus_r = Rect::new(plus_x, bar.y + 7.0, 26.0, 26.0);
     if plus_r.x + plus_r.w <= strip.x + strip.w {
+        if plus_overflow {
+            gfx.fill_rect(Rect::new(plus_r.x - 4.0, bar.y, 34.0, bar.h), pal.bg_tab_bar);
+        }
         let plus_hov = ui_hovered(app, plus_r);
         let plus_press = ui_pressed(app, plus_r);
         if let Some(bg) = interactive_bg(plus_hov, plus_press, false, false, pal) {
@@ -2091,7 +2104,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                 .any(|e| e.cloud_state != crate::fs::CloudSyncState::None));
     let w_cloud = if show_cloud_col && usable >= 460.0 { 44.0 } else { 0.0 };
     if w_cloud > 0.0 && w_name > 120.0 {
-        w_name = (w_name - w_cloud).max(96.0);
+        w_name = (w_name - w_cloud).max(60.0);
     }
     if !git_mode && !app.show_file_sizes && w_size > 0.0 {
         w_name += w_size;
@@ -2355,7 +2368,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
         let mut git_badge_hit: Option<(Rect, PathBuf, &'static str)> = None;
         if let Some(st) = git_badge {
-            let br = Rect::new(cx + w_name - 24.0, row_r.y, 16.0, row_r.h);
+            let br = Rect::new((cx + w_name - 24.0).max(name_r.x + 24.0), row_r.y, 16.0, row_r.h);
             let pill = Rect::new(br.x - 1.0, row_r.y + (row_r.h - 18.0) * 0.5, 18.0, 18.0);
             let (badge_col, badge_tip) = git_badge_spec(&app.panes[pane_idx], entry, st);
             if git_mode && ui_hovered(app, pill) {
@@ -2868,7 +2881,25 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pal: &Palette) {
     let entries_len = app.panes[pane_idx].visible_entries.len();
     if entries_len == 0 {
-        let msg = if app.panes[pane_idx].loading { "Loading..." } else { "This folder is empty" };
+        if app.panes[pane_idx].is_network_view && !app.panes[pane_idx].loading {
+            draw_network_empty_state(app, gfx, rect, pane_idx, pal);
+            return;
+        }
+        let msg = if app.panes[pane_idx].loading {
+            if app.panes[pane_idx].ftp.is_some() {
+                "Connecting to FTP server..."
+            } else if app.panes[pane_idx].is_search_mode {
+                "Searching..."
+            } else {
+                "Loading..."
+            }
+        } else if app.panes[pane_idx].is_recycle_view {
+            "Recycle Bin is empty"
+        } else if app.panes[pane_idx].is_search_mode {
+            "No matching items found"
+        } else {
+            "This folder is empty"
+        };
         gfx.draw_text(msg, rect, FontKey::Ui13, pal.text_dim, TextAlign::Center);
         return;
     }
@@ -5658,6 +5689,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
             .sum::<f32>();
 
     let menu_w = (menu_w as f32).min((win.w - 16.0).max(180.0));
+    let total_h = total_h.min((win.h - 16.0).max(80.0));
     if is_context_menu {
         (mx, my) = compute_context_menu_origin(mx, my, menu_w, total_h, win.w, win.h, 8.0);
     } else {
@@ -5670,9 +5702,11 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
     let menu_r = Rect::new(mx, my + anim_dy, menu_w, total_h);
     app.ctx_menu_parent_rect = menu_r;
     push_hit(app, win, HitAction::MenuDismiss, CursorKind::Arrow, None);
-    gfx.fill_rounded_rect(menu_r, 10.0, pal.bg_menu.with_alpha(pal.bg_menu.a * menu_t));
-    gfx.stroke_rounded_rect(menu_r, 10.0, pal.border_menu.with_alpha(pal.border_menu.a * menu_t), 1.0);
+    let menu_guard = gfx.push_opacity_scale(menu_r.x + menu_r.w * 0.5, menu_r.y + menu_r.h * 0.5, 1.0, menu_t);
+    gfx.fill_rounded_rect(menu_r, 10.0, pal.bg_menu);
+    gfx.stroke_rounded_rect(menu_r, 10.0, pal.border_menu, 1.0);
     push_hit(app, menu_r, HitAction::Noop, CursorKind::Arrow, None);
+    gfx.push_clip(menu_r);
 
     let has_any_dot = items.iter().any(|e| matches!(e, MenuEntry::Row(r) if r.dot.is_some()));
     let has_any_icon = items.iter().any(|e| matches!(e, MenuEntry::Row(r) if r.icon.is_some() || r.icon_bmp.is_some()));
@@ -5822,6 +5856,8 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
             }
         }
     }
+    gfx.pop_clip();
+    gfx.pop_opacity_scale(menu_guard);
 
     if let Some((_, sub_items)) = flyout {
         let has_shortcuts = sub_items.iter().any(|e| matches!(e, MenuEntry::Row(r) if !r.right.is_empty()));
@@ -6494,14 +6530,17 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             let mw = 600.0f32.min(win.w - 32.0);
             let filtered = app.palette_filtered(input.text.trim());
             let total = filtered.len();
-            let list_rows = total.min(9);
-            let mh = 56.0 + (list_rows as f32 * 36.0) + if total == 0 { 42.0 } else { 12.0 };
+            let max_rows = (((win.h - 96.0).max(72.0)) / 36.0).floor().clamp(2.0, 9.0) as usize;
+            let list_rows = total.min(max_rows);
+            let mh = (56.0 + (list_rows as f32 * 36.0) + if total == 0 { 42.0 } else { 12.0 }).min((win.h - 24.0).max(120.0));
             let pt = modal_anim_t(app);
-            let mr = Rect::new((win.w - mw) * 0.5, (win.h * 0.14).max(42.0) + 5.0 * (1.0 - pt), mw, mh);
+            let mr = Rect::new((win.w - mw) * 0.5, (win.h * 0.14).max(12.0).min((win.h - mh - 12.0).max(12.0)) + 5.0 * (1.0 - pt), mw, mh);
 
-            gfx.fill_rounded_rect(mr, 12.0, pal.bg_menu.with_alpha(pal.bg_menu.a * pt));
-            gfx.stroke_rounded_rect(mr, 12.0, pal.border_menu.with_alpha(pal.border_menu.a * pt), 1.0);
+            let pal_guard = gfx.push_opacity_scale(mr.x + mr.w * 0.5, mr.y + mr.h * 0.5, 1.0, pt);
+            gfx.fill_rounded_rect(mr, 12.0, pal.bg_menu);
+            gfx.stroke_rounded_rect(mr, 12.0, pal.border_menu, 1.0);
             push_hit(app, mr, HitAction::Noop, CursorKind::Arrow, None);
+            gfx.push_clip(mr);
 
             let input_box = Rect::new(mr.x + 14.0, mr.y + 10.0, mr.w - 28.0, 36.0);
             gfx.draw_text(">", Rect::new(input_box.x, input_box.y, 18.0, input_box.h), FontKey::Mono12, theme::ACCENT_CYAN, TextAlign::Center);
@@ -6526,7 +6565,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             } else {
                 let start = (*scroll_offset).min(total.saturating_sub(1));
                 let mut cy = mr.y + 58.0;
-                for (offset_i, &cmd_idx) in filtered.iter().skip(start).take(9).enumerate() {
+                for (offset_i, &cmd_idx) in filtered.iter().skip(start).take(max_rows).enumerate() {
                     let abs_pos = start + offset_i;
                     let entry = &PALETTE_COMMANDS[cmd_idx];
                     let rr = Rect::new(mr.x + 8.0, cy, mr.w - if total > 9 { 24.0 } else { 16.0 }, 34.0);
@@ -6557,8 +6596,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     push_hit(app, rr, HitAction::PaletteItem(cmd_idx), CursorKind::Pointer, None);
                     cy += 36.0;
                 }
-                if total > 9 {
-                    let sb_rect = Rect::new(mr.x, mr.y + 58.0, mr.w, 9.0 * 36.0);
+                if total > max_rows {
+                    let sb_rect = Rect::new(mr.x, mr.y + 58.0, mr.w, list_rows as f32 * 36.0);
                     let content_h = total as f32 * 36.0;
                     draw_scrollbar_interactive(
                         app,
@@ -6571,6 +6610,8 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     );
                 }
             }
+            gfx.pop_clip();
+            gfx.pop_opacity_scale(pal_guard);
         }
         ActiveModal::GitCommit { repo_root: _, input, desc_input, active_field, stage_all, staged_count, unstaged_count } => {
             let mw = 440.0f32.min(win.w - 32.0);
@@ -6765,7 +6806,9 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             let panel_bg = if pal.is_dark { Color::rgb(0x1D, 0x1E, 0x22) } else { pal.bg_main };
             let bar_bg = if pal.is_dark { Color::rgb(0x20, 0x21, 0x25) } else { pal.bg_sidebar };
 
-            let exp_r = Rect::new(mr.x + 20.0, mr.y + 62.0, mw - 40.0, mh - 122.0);
+            let stack_cbs = mw < 436.0;
+            let exp_bottom_reserve = if stack_cbs { 146.0 } else { 122.0 };
+            let exp_r = Rect::new(mr.x + 20.0, mr.y + 62.0, mw - 40.0, (mh - exp_bottom_reserve).max(96.0));
             gfx.fill_rounded_rect(exp_r, 8.0, bar_bg);
 
             let top_h = 34.0;
@@ -7219,6 +7262,11 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             ];
             let nav_clip = Rect::new(mr.x, mr.y + 52.0, side_w - 2.0, (mh - 98.0).max(20.0));
             gfx.push_clip(nav_clip);
+            let compact_nav = mh < 380.0;
+            let grp_hdr_h = if compact_nav { 15.0 } else { 20.0 };
+            let nav_row_h = if compact_nav { 23.0 } else { 29.0 };
+            let nav_row_step = if compact_nav { 24.0 } else { 31.0 };
+            let grp_gap = if compact_nav { 4.0 } else { 10.0 };
             let mut ny = mr.y + 56.0;
             let query = search_input.text.trim().to_ascii_lowercase();
             let searching = !query.is_empty();
@@ -7232,9 +7280,9 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         TextAlign::Left,
                     );
                 }
-                ny += 20.0;
+                ny += grp_hdr_h;
                 for &cat in *items {
-                    let row_r = Rect::new(mr.x + 10.0, ny, side_w - 20.0, 29.0);
+                    let row_r = Rect::new(mr.x + 10.0, ny, side_w - 20.0, nav_row_h);
                     let active = !searching && *category == cat;
                     let hov = modal_hovered(app, row_r);
                     let press = modal_pressed(app, row_r);
@@ -7262,11 +7310,11 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                             CursorKind::Pointer,
                             None,
                         );
+                        reg_chrome_kbd(app, row_r, 6.0, HitAction::SettingsSelectCategory(cat), false);
                     }
-                    reg_chrome_kbd(app, row_r, 6.0, HitAction::SettingsSelectCategory(cat), false);
-                    ny += 31.0;
+                    ny += nav_row_step;
                 }
-                ny += 10.0;
+                ny += grp_gap;
             }
             gfx.pop_clip();
 
@@ -7386,13 +7434,21 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if rows.is_empty() {
                     return;
                 }
-                let card_h = rows.len() as f32 * row_h;
+                let is_stacked = |ctrl: &RowControl<'_>| {
+                    pw < 340.0 && matches!(ctrl, RowControl::Button(..) | RowControl::Segmented(..))
+                };
+                let card_h: f32 = rows
+                    .iter()
+                    .map(|(_, _, c)| if is_stacked(c) { 78.0 } else { row_h })
+                    .sum();
                 let card_r = Rect::new(px, *y, pw, card_h);
                 gfx.fill_rounded_rect(card_r, 8.0, row_card_bg);
                 gfx.stroke_rounded_rect(card_r, 8.0, pal.border_subtle, 1.0);
+                let mut ry = *y;
                 for (i, (title, desc, ctrl)) in rows.into_iter().enumerate() {
-                    let ry = *y + i as f32 * row_h;
-                    let rr = Rect::new(px, ry, pw, row_h);
+                    let stacked = is_stacked(&ctrl);
+                    let rh = if stacked { 78.0 } else { row_h };
+                    let rr = Rect::new(px, ry, pw, rh);
                     if i > 0 {
                         gfx.draw_line(px + 1.0, ry, px + pw - 1.0, ry, pal.border_subtle, 1.0);
                     }
@@ -7403,16 +7459,20 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         let bg = if press { pal.bg_pressed } else { pal.bg_hover };
                         gfx.fill_rounded_rect(rr.inset(2.0, 2.0), 6.0, bg);
                     }
-                    let row_visible = ry + row_h >= body_r.y && ry <= body_r.y + body_r.h;
-                    let ctrl_reserve = match &ctrl {
-                        RowControl::Segmented(_, opts) => (opts.len() as f32 * 80.0).min((pw * 0.52).max(120.0)),
-                        RowControl::Cycle(..) => 172.0_f32.min((pw * 0.44).max(100.0)),
-                        RowControl::Hotkey => 140.0_f32.min((pw * 0.44).max(96.0)),
-                        RowControl::Shortcut(_) | RowControl::TextValue(_) => 150.0_f32.min((pw * 0.42).max(90.0)),
-                        RowControl::Button(..) => 96.0_f32.min((pw * 0.36).max(68.0)),
-                        RowControl::Switch(..) => 44.0,
+                    let row_visible = ry + rh >= body_r.y && ry <= body_r.y + body_r.h;
+                    let ctrl_reserve = if stacked {
+                        0.0
+                    } else {
+                        match &ctrl {
+                            RowControl::Segmented(_, opts) => (opts.len() as f32 * 80.0).min((pw * 0.52).max(120.0)),
+                            RowControl::Cycle(..) => 172.0_f32.min((pw * 0.44).max(100.0)),
+                            RowControl::Hotkey => 140.0_f32.min((pw * 0.44).max(96.0)),
+                            RowControl::Shortcut(_) | RowControl::TextValue(_) => 150.0_f32.min((pw * 0.42).max(90.0)),
+                            RowControl::Button(..) => 96.0_f32.min((pw * 0.36).max(68.0)),
+                            RowControl::Switch(..) => 44.0,
+                        }
                     };
-                    let text_w = (pw - 30.0 - ctrl_reserve - 10.0).max(24.0);
+                    let text_w = (pw - 30.0 - ctrl_reserve - if stacked { 0.0 } else { 10.0 }).max(24.0);
                     if row_visible {
                         gfx.draw_text(
                             title,
@@ -7432,14 +7492,14 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
 
                     match ctrl {
                         RowControl::Switch(on, act) => {
-                            let cb_r = Rect::new(px + pw - 16.0 - 15.0, ry + (row_h - 15.0) * 0.5, 15.0, 15.0);
+                            let cb_r = Rect::new(px + pw - 16.0 - 15.0, ry + (rh - 15.0) * 0.5, 15.0, 15.0);
                             draw_ui_checkbox(gfx, cb_r, on, hov || press, pal);
                             push_clipped(app, rr, act.clone(), CursorKind::Pointer, None);
                             reg_body_kbd(app, rr.inset(1.0, 1.0), 6.0, act, None, None, false);
                         }
                         RowControl::Cycle(val, act) => {
                             let pill_w = (gfx.measure_text(val, FontKey::Ui12) + 34.0).clamp(108.0, 176.0_f32.min(pw * 0.44));
-                            let pill_r = Rect::new(px + pw - 14.0 - pill_w, ry + (row_h - 26.0) * 0.5, pill_w, 26.0);
+                            let pill_r = Rect::new(px + pw - 14.0 - pill_w, ry + (rh - 26.0) * 0.5, pill_w, 26.0);
                             gfx.fill_rounded_rect(pill_r, 6.0, inp_bg);
                             gfx.stroke_rounded_rect(
                                 pill_r,
@@ -7466,14 +7526,18 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         }
                         RowControl::Button(lbl, act) => {
                             let bw = (gfx.measure_text(lbl, FontKey::Ui12) + 24.0).max(72.0);
-                            let br = Rect::new(px + pw - 14.0 - bw, ry + (row_h - 26.0) * 0.5, bw, 26.0);
+                            let br = if stacked {
+                                Rect::new(px + 14.0, ry + 45.0, bw.min(pw - 28.0), 26.0)
+                            } else {
+                                Rect::new(px + pw - 14.0 - bw, ry + (rh - 26.0) * 0.5, bw, 26.0)
+                            };
                             draw_ui_button(app, gfx, br, lbl, UiBtnVariant::Secondary, true, pal);
                             gfx.stroke_rounded_rect(br, 6.0, pal.border_subtle, 1.0);
                             push_clipped(app, br, act.clone(), CursorKind::Pointer, None);
                             reg_body_kbd(app, br, 6.0, act, None, None, false);
                         }
                         RowControl::Hotkey => {
-                            let hk_pill = Rect::new(px + pw - 14.0 - 132.0, ry + (row_h - 26.0) * 0.5, 132.0, 26.0);
+                            let hk_pill = Rect::new(px + pw - 14.0 - 132.0, ry + (rh - 26.0) * 0.5, 132.0, 26.0);
                             let hk_y0 = hk_pill.y.max(body_r.y);
                             let hk_y1 = (hk_pill.y + hk_pill.h).min(body_r.y + body_r.h);
                             draw_hotkey_recorder_pill(
@@ -7489,7 +7553,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         }
                         RowControl::Shortcut(keys) => {
                             let kw = (gfx.measure_text(keys, FontKey::Mono11) + 16.0).max(48.0);
-                            let kr = Rect::new(px + pw - 14.0 - kw, ry + (row_h - 24.0) * 0.5, kw, 24.0);
+                            let kr = Rect::new(px + pw - 14.0 - kw, ry + (rh - 24.0) * 0.5, kw, 24.0);
                             gfx.fill_rounded_rect(kr, 5.0, inp_bg);
                             gfx.stroke_rounded_rect(kr, 5.0, pal.border_subtle, 1.0);
                             gfx.draw_text(keys, kr, FontKey::Mono11, pal.text_primary, TextAlign::Center);
@@ -7498,7 +7562,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                             let val_w = 140.0_f32.min((pw * 0.40).max(76.0));
                             gfx.draw_text(
                                 val,
-                                Rect::new(px + pw - 14.0 - val_w, ry, val_w, row_h),
+                                Rect::new(px + pw - 14.0 - val_w, ry, val_w, rh),
                                 FontKey::Ui12,
                                 pal.text_secondary,
                                 TextAlign::Right,
@@ -7506,8 +7570,16 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         }
                         RowControl::Segmented(slot, opts) => {
                             let gap = 4.0_f32;
-                            let seg_total = (opts.len() as f32 * 78.0).min((pw * 0.52).max(120.0));
-                            let seg_bg = Rect::new(px + pw - 14.0 - seg_total, ry + (row_h - 26.0) * 0.5, seg_total, 26.0);
+                            let seg_total = if stacked {
+                                (opts.len() as f32 * 78.0).min((pw - 28.0).max(120.0))
+                            } else {
+                                (opts.len() as f32 * 78.0).min((pw * 0.52).max(120.0))
+                            };
+                            let seg_bg = if stacked {
+                                Rect::new(px + 14.0, ry + 45.0, seg_total, 26.0)
+                            } else {
+                                Rect::new(px + pw - 14.0 - seg_total, ry + (rh - 26.0) * 0.5, seg_total, 26.0)
+                            };
                             let n_opts = opts.len().max(1);
                             let sw = (seg_total - gap * (n_opts - 1) as f32) / n_opts as f32;
                             let active_pos = opts.iter().position(|(_, a, _)| *a).unwrap_or(0);
@@ -7549,6 +7621,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                             reg_body_kbd(app, seg_bg, 6.0, next_act.clone(), Some(prev_act), Some(next_act), false);
                         }
                     }
+                    ry += rh;
                 }
                 *y += card_h + 14.0;
             };
@@ -8028,6 +8101,13 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             draw_scrollbar_interactive(app, gfx, body_r, content_h, *scroll_y, Some(ScrollTarget::SettingsModal), pal);
             gfx.stroke_rounded_rect(mr, 8.0, card_border, 1.0);
             gfx.pop_opacity_scale(anim_guard);
+            if *color_picker_open
+                && (color_trig_rect.w <= 0.0
+                    || color_trig_rect.y + color_trig_rect.h <= body_r.y
+                    || color_trig_rect.y >= body_r.y + body_r.h)
+            {
+                *color_picker_open = false;
+            }
             if *closing {
                 app.hits.truncate(hits_base);
             } else if *color_picker_open
@@ -9253,7 +9333,7 @@ fn draw_hscrollbar_interactive(
         return;
     }
     let ratio = (rect.w / content_w).clamp(0.08, 1.0);
-    let thumb_w = (rect.w * ratio).max(32.0);
+    let thumb_w = (rect.w * ratio).max(32.0).min((rect.w - 4.0).max(8.0));
     let max_scroll = (content_w - rect.w).max(1.0);
     let progress = (scroll_x / max_scroll).clamp(0.0, 1.0);
     let thumb_x = rect.x + progress * (rect.w - thumb_w);
@@ -9587,18 +9667,19 @@ fn draw_git_mode_bar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
     let tree_r = Rect::new(chg_r.x + chg_w + 4.0, pill_y, tree_w, pill_h);
 
     let active_r = if tree_open { tree_r } else if changes_only { chg_r } else { all_r };
-    app.git_mode_target = Some((pane_idx, active_r.x, active_r.w));
+    app.git_mode_target = Some((pane_idx, active_r.x - rect.x, active_r.w));
     if app.animations_enabled() {
         let cur_pill = match app.git_mode_pill {
             Some((pi, px, pw)) if pi == pane_idx => (px, pw),
             _ => {
-                app.git_mode_pill = Some((pane_idx, active_r.x, active_r.w));
-                (active_r.x, active_r.w)
+                let rel_x = active_r.x - rect.x;
+                app.git_mode_pill = Some((pane_idx, rel_x, active_r.w));
+                (rel_x, active_r.w)
             }
         };
-        gfx.fill_rounded_rect(Rect::new(cur_pill.0, pill_y, cur_pill.1, pill_h), 5.0, pal.bg_selected);
+        gfx.fill_rounded_rect(Rect::new(rect.x + cur_pill.0, pill_y, cur_pill.1, pill_h), 5.0, pal.bg_selected);
     } else {
-        app.git_mode_pill = Some((pane_idx, active_r.x, active_r.w));
+        app.git_mode_pill = Some((pane_idx, active_r.x - rect.x, active_r.w));
         gfx.fill_rounded_rect(active_r, 5.0, pal.bg_selected);
     }
 
@@ -10854,7 +10935,7 @@ fn draw_git_refs_popup(
         if hov {
             gfx.fill_rounded_rect(rr, 5.0, pal.bg_hover);
         }
-        draw_zed_ref_pill(gfx, rr.x + 4.0, rr.y + 4.0, 18.0, lbl, rb.kind, true, pal);
+        draw_zed_ref_pill(gfx, rr.x + 4.0, rr.y + 4.0, 18.0, (rr.w - 58.0).max(24.0), lbl, rb.kind, true, pal);
         let kind_txt = match rb.kind {
             GitRefKind::Head => "HEAD",
             GitRefKind::Branch => "Local",
@@ -10957,6 +11038,7 @@ fn draw_zed_ref_pill(
     x: f32,
     y: f32,
     h: f32,
+    max_w: f32,
     name: &str,
     kind: GitRefKind,
     show_icon: bool,
@@ -10964,7 +11046,7 @@ fn draw_zed_ref_pill(
 ) -> f32 {
     let text_w = gfx.measure_text(name, FontKey::Ui11);
     let icon_w = if show_icon { 14.0 } else { 0.0 };
-    let w = (text_w + icon_w + 12.0).min(148.0);
+    let w = (text_w + icon_w + 12.0).min(148.0).min(max_w.max(24.0));
     let r = Rect::new(x, y, w, h);
     let (bg, border, fg) = match kind {
         GitRefKind::Head => (
@@ -10990,6 +11072,7 @@ fn draw_zed_ref_pill(
     };
     gfx.fill_rounded_rect(r, 4.0, bg);
     gfx.stroke_rounded_rect(r, 4.0, border, 1.0);
+    gfx.push_clip(r);
     if show_icon {
         if kind == GitRefKind::Head {
             let cx = r.x + 8.5;
@@ -11010,6 +11093,7 @@ fn draw_zed_ref_pill(
     } else {
         gfx.draw_text(name, r, FontKey::Ui11, fg, TextAlign::Center);
     }
+    gfx.pop_clip();
     w
 }
 
@@ -11190,9 +11274,9 @@ fn draw_git_tree_graph_list(
             let label = zed_ref_label(first);
             let has_extra = entry.refs.len() > 1;
             let max_pill_w = if has_extra { w_refs - 32.0 } else { w_refs - 8.0 };
-            let raw_w = (gfx.measure_text(&label, FontKey::Ui11) + 24.0).min(max_pill_w.max(36.0));
-            let pr = Rect::new(rx0, y + 4.5, raw_w, 18.0);
-            let pw = draw_zed_ref_pill(gfx, pr.x, pr.y, pr.h, &label, first.kind, true, pal);
+            let pill_cap = max_pill_w.max(24.0);
+            let pr = Rect::new(rx0, y + 4.5, pill_cap, 18.0);
+            let pw = draw_zed_ref_pill(gfx, pr.x, pr.y, pr.h, pill_cap, &label, first.kind, true, pal);
             let mut end_x = pr.x + pw + 4.0;
             if has_extra {
                 let extra = format!("+{}", entry.refs.len() - 1);
@@ -11388,13 +11472,15 @@ fn draw_git_tree_commit_diff(
 
     if !detail.refs.is_empty() {
         let mut rx = lx;
+        let max_rx = lx + inner_w;
         for rb in detail.refs.iter().take(4) {
-            let lbl = zed_ref_label(rb);
-            let pw = draw_zed_ref_pill(gfx, rx, y, 18.0, &lbl, rb.kind, true, pal);
-            rx += pw + 6.0;
-            if rx > lx + inner_w - 40.0 {
+            let rem_w = max_rx - rx;
+            if rem_w < 32.0 {
                 break;
             }
+            let lbl = zed_ref_label(rb);
+            let pw = draw_zed_ref_pill(gfx, rx, y, 18.0, rem_w, &lbl, rb.kind, true, pal);
+            rx += pw + 6.0;
         }
         y += 24.0;
     }

@@ -338,7 +338,7 @@ impl ShellLayoutEngine {
             },
             min_size: Size {
                 width: length(if dual_pane && split_vertical { 180.0_f32 } else { 0.0_f32 }),
-                height: length(if dual_pane && !split_vertical { 120.0_f32 } else { 0.0_f32 }),
+                height: length(0.0_f32),
             },
             ..Default::default()
         };
@@ -380,7 +380,8 @@ impl ShellLayoutEngine {
             )
             .ok()?;
 
-        let show_preview = preview_open && win_w > 780.0_f32;
+        let min_panes_w = if dual_pane && split_vertical { 366.0_f32 } else { 220.0_f32 };
+        let show_preview = preview_open && win_w >= effective_sidebar_w + min_panes_w + theme::PREVIEW_PANE_WIDTH;
         self.tree
             .set_style(
                 self.preview,

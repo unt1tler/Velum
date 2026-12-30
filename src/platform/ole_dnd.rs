@@ -279,9 +279,12 @@ impl IDataObject_Impl for VelumDataObject_Impl {
         DV_E_FORMATETC
     }
 
-    fn GetCanonicalFormatEtc(&self, _pformatectin: *const FORMATETC, pformatetcout: *mut FORMATETC) -> HRESULT {
+    fn GetCanonicalFormatEtc(&self, pformatectin: *const FORMATETC, pformatetcout: *mut FORMATETC) -> HRESULT {
         if !pformatetcout.is_null() {
             unsafe {
+                if !pformatectin.is_null() {
+                    *pformatetcout = *pformatectin;
+                }
                 (*pformatetcout).ptd = std::ptr::null_mut();
             }
         }

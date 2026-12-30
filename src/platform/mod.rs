@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 mod ole_dnd;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM,
-    LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, FreeLibrary, GetLastError, GlobalFree, HANDLE, HGLOBAL,
+    HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -96,23 +96,26 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 unsafe fn enable_dpi_awareness() {
     unsafe {
-        if let Ok(u32_mod) = LoadLibraryW(w!("user32.dll")) {
+        if let Ok(u32_mod) = GetModuleHandleW(w!("user32.dll")).or_else(|_| LoadLibraryW(w!("user32.dll"))) {
             if let Some(pfn) = GetProcAddress(u32_mod, windows::core::s!("SetProcessDpiAwarenessContext")) {
-                let func: extern "system" fn(isize) -> i32 = std::mem::transmute(pfn);
+                let func: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(pfn);
                 if func(-4) != 0 {
                     return;
                 }
             }
             if let Ok(sh_mod) = LoadLibraryW(w!("shcore.dll")) {
+                let mut ok = false;
                 if let Some(pfn) = GetProcAddress(sh_mod, windows::core::s!("SetProcessDpiAwareness")) {
-                    let func: extern "system" fn(u32) -> i32 = std::mem::transmute(pfn);
-                    if func(2) == 0 {
-                        return;
-                    }
+                    let func: unsafe extern "system" fn(u32) -> i32 = std::mem::transmute(pfn);
+                    ok = func(2) == 0;
+                }
+                let _ = FreeLibrary(sh_mod);
+                if ok {
+                    return;
                 }
             }
             if let Some(pfn) = GetProcAddress(u32_mod, windows::core::s!("SetProcessDPIAware")) {
-                let func: extern "system" fn() -> i32 = std::mem::transmute(pfn);
+                let func: unsafe extern "system" fn() -> i32 = std::mem::transmute(pfn);
                 let _ = func();
             }
         }
@@ -510,7 +513,7 @@ impl Window {
             let target_dpi = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut mx, &mut my).is_ok() && mx >= 96 {
                 mx as f32
             } else {
-                self.dpi
+                window_dpi_safe(self.hwnd)
             };
             let scale = target_dpi / 96.0;
             let work_w = (work.right - work.left).max(320);
@@ -528,7 +531,13 @@ impl Window {
                 px_h,
                 SWP_NOACTIVATE,
             );
+            let ptr = GetWindowLongPtrW(self.hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut u8;
+            let _ = ptr;
         }
+    }
+
+    pub fn current_dpi(&self) -> f32 {
+        unsafe { window_dpi_safe(self.hwnd) }
     }
 
     pub fn reveal_spotlight(&self) {
@@ -848,8 +857,12 @@ fn run_window<H: WindowHandler + 'static>(
             );
         }
 
+        let mut startup_hotkey_err: Option<String> = None;
         if is_spotlight {
-            register_configured_spotlight_hotkey(hwnd);
+            let (lbl, ok) = register_configured_spotlight_hotkey(hwnd);
+            if !ok {
+                startup_hotkey_err = Some(lbl);
+            }
             let _ = AddClipboardFormatListener(hwnd);
             SPOTLIGHT_TRAY_HICON.store(icon_sm.0 as isize, Ordering::Relaxed);
             TASKBAR_CREATED_MSG.store(
@@ -857,11 +870,19 @@ fn run_window<H: WindowHandler + 'static>(
                 Ordering::Relaxed,
             );
             add_tray_icon(hwnd, icon_sm);
+            if let Some(lbl) = startup_hotkey_err {
+                show_spotlight_notification(
+                    hwnd,
+                    "Velum Spotlight",
+                    &format!("Shortcut {lbl} is in use by another app"),
+                );
+            }
         }
 
-        let dpi = window_dpi_safe(hwnd);
-        let win = Window { hwnd, dpi };
+        let init_dpi = window_dpi_safe(hwnd);
+        let win = Window { hwnd, dpi: init_dpi };
         let handler = init_handler(&win);
+        let dpi = window_dpi_safe(hwnd);
 
         let cursors = [
             LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -901,11 +922,14 @@ fn run_window<H: WindowHandler + 'static>(
                 let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                     as *mut WindowState<H>;
                 if !ptr.is_null() {
-                    let st = &mut *ptr;
-                    start_max = st.handler.initial_show_maximized();
-                    let paint_win = Window { hwnd, dpi: st.dpi };
-                    st.handler.on_event(&paint_win, PlatformEvent::Paint);
-                    sync_anim_timer_state(hwnd, st);
+                    start_max = (*ptr).handler.initial_show_maximized();
+                    let paint_win = Window { hwnd, dpi: (*ptr).dpi };
+                    (*ptr).handler.on_event(&paint_win, PlatformEvent::Paint);
+                    let ptr_now = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                        as *mut WindowState<H>;
+                    if !ptr_now.is_null() {
+                        sync_anim_timer_state(hwnd, &mut *ptr_now);
+                    }
                     let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
                 }
                 let _ = ShowWindow(hwnd, if start_max { SW_SHOWMAXIMIZED } else { SW_SHOW });
@@ -936,11 +960,16 @@ fn run_window<H: WindowHandler + 'static>(
                 }
                 if msg.message == WM_MOUSEMOVE && msg.hwnd == hwnd {
                     let mut peek = MSG::default();
-                    if PeekMessageW(&mut peek, Some(hwnd), WM_MOUSEMOVE, WM_MOUSEMOVE, PM_NOREMOVE).as_bool() {
+                    if PeekMessageW(&mut peek, Some(hwnd), 0, 0, PM_NOREMOVE).as_bool()
+                        && peek.message == WM_MOUSEMOVE
+                    {
                         continue;
                     }
                 }
-                if msg.message == WM_PAINT && msg.hwnd == hwnd {
+                if msg.hwnd == hwnd
+                    && (msg.message == WM_PAINT
+                        || (msg.message == WM_TIMER && msg.wParam.0 == TIMER_ANIM_ID))
+                {
                     painted_in_loop = true;
                 }
                 let _ = TranslateMessage(&msg);
@@ -951,32 +980,32 @@ fn run_window<H: WindowHandler + 'static>(
                 as *mut WindowState<H>;
             let want_vsync = !painted_in_loop
                 && if !ptr.is_null() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-                    let state = &*ptr;
-                    state.handler.next_wakeup_ms().is_some_and(|ms| ms <= 16)
+                    (*ptr).handler.next_wakeup_ms().is_some_and(|ms| ms <= 16)
                 } else {
                     false
                 };
 
             if want_vsync {
-                (&*ptr).handler.before_vsync_frame();
+                (*ptr).handler.before_vsync_frame();
                 let ptr_now = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                     as *mut WindowState<H>;
                 if !ptr_now.is_null() {
                     let t_frame = std::time::Instant::now();
-                    {
-                        let state = &mut *ptr_now;
-                        state.last_frame_at = t_frame;
-                        let win = Window { hwnd, dpi: state.dpi };
-                        state.handler.on_event(&win, PlatformEvent::AnimTick);
-                        state.handler.on_event(&win, PlatformEvent::Paint);
+                    (*ptr_now).last_frame_at = t_frame;
+                    let win = Window { hwnd, dpi: (*ptr_now).dpi };
+                    (*ptr_now).handler.on_event(&win, PlatformEvent::AnimTick);
+                    let ptr_p = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                        as *mut WindowState<H>;
+                    if !ptr_p.is_null() {
+                        let win_p = Window { hwnd, dpi: (*ptr_p).dpi };
+                        (*ptr_p).handler.on_event(&win_p, PlatformEvent::Paint);
                         let _ = ValidateRect(Some(hwnd), None);
                     }
                     let ptr_after = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                         as *mut WindowState<H>;
                     if !ptr_after.is_null() {
-                        let state_after = &mut *ptr_after;
-                        sync_anim_timer_state(hwnd, state_after);
-                        let still_fast = state_after.handler.next_wakeup_ms().is_some_and(|ms| ms <= 16);
+                        sync_anim_timer_state(hwnd, &mut *ptr_after);
+                        let still_fast = (*ptr_after).handler.next_wakeup_ms().is_some_and(|ms| ms <= 16);
                         if still_fast && t_frame.elapsed().as_millis() < 12 {
                             let t_dwm = std::time::Instant::now();
                             let _ = DwmFlush();
@@ -1002,6 +1031,9 @@ fn run_window<H: WindowHandler + 'static>(
             let _ = RevokeDragDrop(hwnd);
         }
         drop(_drop_target);
+        if let Some(h) = _spotlight_mutex {
+            let _ = CloseHandle(h);
+        }
         if ole_init_ok {
             OleUninitialize();
         }
@@ -1051,12 +1083,16 @@ impl<H: WindowHandler + 'static> ole_dnd::OleDropCallback for WindowDropCallback
             if ptr.is_null() {
                 return 0;
             }
-            let state = &mut *ptr;
-            let scale = state.dpi / 96.0;
+            let dpi = (*ptr).dpi;
+            let scale = dpi / 96.0;
             let (dx, dy) = self.client_pos(x, y, scale);
-            let win = Window { hwnd, dpi: state.dpi };
-            let eff = state.handler.ole_drag_hover(&win, dx, dy, paths, Self::mods_from_flags(key_flags));
-            sync_anim_timer_state(hwnd, state);
+            let win = Window { hwnd, dpi };
+            let eff = (*ptr).handler.ole_drag_hover(&win, dx, dy, paths, Self::mods_from_flags(key_flags));
+            let ptr2 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if !ptr2.is_null() {
+                sync_anim_timer_state(hwnd, &mut *ptr2);
+            }
             eff
         }
     }
@@ -1069,10 +1105,13 @@ impl<H: WindowHandler + 'static> ole_dnd::OleDropCallback for WindowDropCallback
             if ptr.is_null() {
                 return;
             }
-            let state = &mut *ptr;
-            let win = Window { hwnd, dpi: state.dpi };
-            state.handler.ole_drag_leave(&win);
-            sync_anim_timer_state(hwnd, state);
+            let win = Window { hwnd, dpi: (*ptr).dpi };
+            (*ptr).handler.ole_drag_leave(&win);
+            let ptr2 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if !ptr2.is_null() {
+                sync_anim_timer_state(hwnd, &mut *ptr2);
+            }
         }
     }
 
@@ -1084,12 +1123,16 @@ impl<H: WindowHandler + 'static> ole_dnd::OleDropCallback for WindowDropCallback
             if ptr.is_null() {
                 return 0;
             }
-            let state = &mut *ptr;
-            let scale = state.dpi / 96.0;
+            let dpi = (*ptr).dpi;
+            let scale = dpi / 96.0;
             let (dx, dy) = self.client_pos(x, y, scale);
-            let win = Window { hwnd, dpi: state.dpi };
-            let eff = state.handler.ole_drag_drop(&win, dx, dy, paths, Self::mods_from_flags(key_flags));
-            sync_anim_timer_state(hwnd, state);
+            let win = Window { hwnd, dpi };
+            let eff = (*ptr).handler.ole_drag_drop(&win, dx, dy, paths, Self::mods_from_flags(key_flags));
+            let ptr2 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if !ptr2.is_null() {
+                sync_anim_timer_state(hwnd, &mut *ptr2);
+            }
             eff
         }
     }
@@ -1098,11 +1141,10 @@ impl<H: WindowHandler + 'static> ole_dnd::OleDropCallback for WindowDropCallback
 fn sync_anim_timer_state<H: WindowHandler>(hwnd: HWND, state: &mut WindowState<H>) {
     let want = unsafe {
         let vis = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
-        let allow_bg = vis || state.is_spotlight;
         state
             .handler
             .next_wakeup_ms()
-            .filter(|_| allow_bg)
+            .filter(|&ms| vis || (state.is_spotlight && ms > 50))
             .map(|ms| ms.max(16))
     };
     unsafe {
@@ -1188,6 +1230,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         }
 
         if msg == WM_NCDESTROY {
+            let mut drop_msg = MSG::default();
+            while PeekMessageW(&mut drop_msg, Some(hwnd), WM_VELUM_OLE_DRAG, WM_VELUM_OLE_DRAG, PM_REMOVE).as_bool() {
+                drop(Box::from_raw(drop_msg.lParam.0 as *mut Vec<PathBuf>));
+            }
             let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                 as *mut WindowState<H>;
             if !ptr.is_null() {
@@ -1206,10 +1252,13 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 let ptr2 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                     as *mut WindowState<H>;
                 if !ptr2.is_null() {
-                    let state = &mut *ptr2;
-                    let win = Window { hwnd, dpi: state.dpi };
-                    state.handler.on_event(&win, PlatformEvent::OleDragFinished { moved });
-                    sync_anim_timer_state(hwnd, state);
+                    let win = Window { hwnd, dpi: (*ptr2).dpi };
+                    (*ptr2).handler.on_event(&win, PlatformEvent::OleDragFinished { moved });
+                    let ptr3 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                        as *mut WindowState<H>;
+                    if !ptr3.is_null() {
+                        sync_anim_timer_state(hwnd, &mut *ptr3);
+                    }
                 }
             }
             return LRESULT(0);
@@ -1221,26 +1270,46 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
+        let dispatch = |evt: PlatformEvent| {
+            let p = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if !p.is_null() {
+                let w = Window { hwnd, dpi: (*p).dpi };
+                (*p).handler.on_event(&w, evt);
+            }
+        };
+        let resync_timer = || {
+            let p = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if !p.is_null() {
+                sync_anim_timer_state(hwnd, &mut *p);
+            }
+        };
+        let re_cursor = |sx: f32, sy: f32| {
+            let p = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowState<H>;
+            if !p.is_null() {
+                apply_cursor(&mut *p, sx, sy);
+            }
+        };
+
         if msg == WM_DPICHANGED {
             let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
             let rect = *(lparam.0 as *const RECT);
+            let hidden_spotlight = (*ptr).is_spotlight && !IsWindowVisible(hwnd).as_bool();
             (*ptr).dpi = new_dpi;
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            let ptr2 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
-                as *mut WindowState<H>;
-            if !ptr2.is_null() {
-                let state = &mut *ptr2;
-                let w = Window { hwnd, dpi: state.dpi };
-                state.handler.on_event(&w, PlatformEvent::DpiChanged { dpi: state.dpi });
+            if !hidden_spotlight {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
+            dispatch(PlatformEvent::DpiChanged { dpi: new_dpi });
             return LRESULT(0);
         }
 
@@ -1254,21 +1323,15 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         }
 
         if msg == WM_CAPTURECHANGED || msg == WM_KILLFOCUS {
-            let state = &mut *ptr;
-            state.pending_high_surrogate = None;
-            let win = Window { hwnd, dpi: state.dpi };
-            state.handler.on_event(&win, PlatformEvent::CaptureLost);
-            sync_anim_timer_state(hwnd, state);
+            (*ptr).pending_high_surrogate = None;
+            dispatch(PlatformEvent::CaptureLost);
+            resync_timer();
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        let state = &mut *ptr;
-        let win = Window { hwnd, dpi: state.dpi };
-        let scale = state.dpi / 96.0;
-
-        let sync_anim_timer = |state: &mut WindowState<H>| {
-            sync_anim_timer_state(hwnd, state);
-        };
+        let cur_dpi = (*ptr).dpi;
+        let is_spotlight_win = (*ptr).is_spotlight;
+        let scale = cur_dpi / 96.0;
 
         match msg {
             WM_NCHITTEST => {
@@ -1281,7 +1344,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 let _ = GetClientRect(hwnd, &mut rc);
                 let border = (6.0 * scale).round() as i32;
 
-                if !state.is_spotlight && !IsZoomed(hwnd).as_bool() {
+                if !is_spotlight_win && !IsZoomed(hwnd).as_bool() {
                     let left = pt.x < border;
                     let right = pt.x >= rc.right - border;
                     let top = pt.y < border;
@@ -1314,14 +1377,14 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
 
                 let dx = pt.x as f32 / scale;
                 let dy = pt.y as f32 / scale;
-                if state.handler.is_caption_area(dx, dy) {
+                if (*ptr).handler.is_caption_area(dx, dy) {
                     return LRESULT(HTCAPTION as isize);
                 }
                 return LRESULT(HTCLIENT as isize);
             }
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => {
-                state.handler.on_event(&win, PlatformEvent::NonClientClick);
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::NonClientClick);
+                resync_timer();
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             WM_SETCURSOR => {
@@ -1329,7 +1392,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() {
                         let _ = ScreenToClient(hwnd, &mut pt);
-                        apply_cursor(state, pt.x as f32 / scale, pt.y as f32 / scale);
+                        re_cursor(pt.x as f32 / scale, pt.y as f32 / scale);
                         return LRESULT(1);
                     }
                 }
@@ -1339,49 +1402,53 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 WHEEL_LINES_DIRTY.store(true, Ordering::Relaxed);
                 ANIM_ENABLED_DIRTY.store(true, Ordering::Relaxed);
                 let is_light = is_windows_light_theme();
-                state.handler.on_event(&win, PlatformEvent::SystemThemeChanged { is_light });
+                dispatch(PlatformEvent::SystemThemeChanged { is_light });
                 return LRESULT(0);
             }
             WM_SIZE => {
+                if wparam.0 == 1 {
+                    return LRESULT(0);
+                }
+                let win = Window { hwnd, dpi: cur_dpi };
                 let (w, h) = win.client_size_px();
-                state.handler.on_event(&win, PlatformEvent::Resize { width: w, height: h, dpi: state.dpi });
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::Resize { width: w, height: h, dpi: cur_dpi });
+                resync_timer();
                 return LRESULT(0);
             }
             WM_PAINT => {
                 let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
                 let _ = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-                state.handler.on_event(&win, PlatformEvent::Paint);
+                dispatch(PlatformEvent::Paint);
                 let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
-                sync_anim_timer(state);
+                resync_timer();
                 return LRESULT(0);
             }
             WM_TIMER => {
                 if wparam.0 == TIMER_ANIM_ID {
-                    if state.last_frame_at.elapsed().as_millis() >= 11 {
-                        state.last_frame_at = std::time::Instant::now();
-                        state.handler.on_event(&win, PlatformEvent::AnimTick);
+                    if (*ptr).last_frame_at.elapsed().as_millis() >= 11 {
+                        (*ptr).last_frame_at = std::time::Instant::now();
+                        dispatch(PlatformEvent::AnimTick);
                         if IsWindowVisible(hwnd).as_bool() {
-                            state.handler.on_event(&win, PlatformEvent::Paint);
+                            dispatch(PlatformEvent::Paint);
                             let _ = ValidateRect(Some(hwnd), None);
                         }
-                        sync_anim_timer(state);
+                        resync_timer();
                     }
                 }
                 return LRESULT(0);
             }
             WM_VELUM_WAKE => {
-                state.handler.on_event(&win, PlatformEvent::Wake);
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::Wake);
+                resync_timer();
                 return LRESULT(0);
             }
             WM_VELUM_SPOTLIGHT_SHOW => {
-                state.handler.on_event(&win, PlatformEvent::SpotlightShow);
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::SpotlightShow);
+                resync_timer();
                 return LRESULT(0);
             }
             WM_VELUM_SPOTLIGHT_RELOAD_HOTKEY => {
-                if state.is_spotlight {
+                if is_spotlight_win {
                     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SPOTLIGHT_ID);
                     let (lbl, ok) = register_configured_spotlight_hotkey(hwnd);
                     update_tray_tooltip(hwnd, &lbl);
@@ -1397,33 +1464,33 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             }
             WM_HOTKEY => {
                 if wparam.0 as i32 == HOTKEY_SPOTLIGHT_ID {
-                    state.handler.on_event(&win, PlatformEvent::SpotlightToggle);
-                    sync_anim_timer(state);
+                    dispatch(PlatformEvent::SpotlightToggle);
+                    resync_timer();
                 }
                 return LRESULT(0);
             }
             WM_ACTIVATE => {
                 let active_kind = wparam.0 & 0xFFFF;
-                if state.is_spotlight && active_kind == 0 {
-                    state.handler.on_event(&win, PlatformEvent::WindowDeactivated);
-                    sync_anim_timer(state);
-                } else if !state.is_spotlight && active_kind == 2 {
-                    state.handler.on_event(&win, PlatformEvent::WindowClickActivated);
+                if is_spotlight_win && active_kind == 0 {
+                    dispatch(PlatformEvent::WindowDeactivated);
+                    resync_timer();
+                } else if !is_spotlight_win && active_kind == 2 {
+                    dispatch(PlatformEvent::WindowClickActivated);
                 }
                 return LRESULT(0);
             }
             WM_CLIPBOARDUPDATE => {
-                if state.is_spotlight {
-                    state.handler.on_event(&win, PlatformEvent::ClipboardChanged);
-                    sync_anim_timer(state);
+                if is_spotlight_win {
+                    dispatch(PlatformEvent::ClipboardChanged);
+                    resync_timer();
                 }
                 return LRESULT(0);
             }
             WM_VELUM_TRAY_ICON => {
                 let mouse_msg = (lparam.0 & 0xFFFF) as u32;
                 if mouse_msg == WM_LBUTTONUP {
-                    state.handler.on_event(&win, PlatformEvent::SpotlightToggle);
-                    sync_anim_timer(state);
+                    dispatch(PlatformEvent::SpotlightToggle);
+                    resync_timer();
                 } else if mouse_msg == WM_RBUTTONUP {
                     if let Ok(menu) = CreatePopupMenu() {
                         let hk = crate::theme::AppSettings::load().spotlight_hotkey;
@@ -1439,8 +1506,8 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                         let _ = DestroyMenu(menu);
                         match cmd.0 {
                             1 => {
-                                state.handler.on_event(&win, PlatformEvent::SpotlightShow);
-                                sync_anim_timer(state);
+                                dispatch(PlatformEvent::SpotlightShow);
+                                resync_timer();
                             }
                             2 => {
                                 if let Ok(exe) = std::env::current_exe() {
@@ -1457,7 +1524,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
-                if !state.tracking_leave {
+                if !(*ptr).tracking_leave {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -1465,63 +1532,63 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                         dwHoverTime: 0,
                     };
                     if TrackMouseEvent(&mut tme).is_ok() {
-                        state.tracking_leave = true;
+                        (*ptr).tracking_leave = true;
                     }
                 }
                 let (x, y) = unpack_pos(lparam, scale);
-                state.handler.on_event(&win, PlatformEvent::MouseMove { x, y, mods: Modifiers::current() });
-                apply_cursor(state, x, y);
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::MouseMove { x, y, mods: Modifiers::current() });
+                re_cursor(x, y);
+                resync_timer();
                 return LRESULT(0);
             }
             WM_MOUSELEAVE => {
-                state.tracking_leave = false;
-                state.handler.on_event(&win, PlatformEvent::MouseLeave);
-                sync_anim_timer(state);
+                (*ptr).tracking_leave = false;
+                dispatch(PlatformEvent::MouseLeave);
+                resync_timer();
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = unpack_pos(lparam, scale);
-                state.handler.on_event(&win, PlatformEvent::MouseDown { x, y, button: MouseButton::Left, mods: Modifiers::current() });
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::MouseDown { x, y, button: MouseButton::Left, mods: Modifiers::current() });
+                resync_timer();
                 return LRESULT(0);
             }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = unpack_pos(lparam, scale);
-                state.handler.on_event(&win, PlatformEvent::MouseDoubleClick { x, y, button: MouseButton::Left, mods: Modifiers::current() });
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::MouseDoubleClick { x, y, button: MouseButton::Left, mods: Modifiers::current() });
+                resync_timer();
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
                 let (x, y) = unpack_pos(lparam, scale);
-                state.handler.on_event(&win, PlatformEvent::MouseUp { x, y, button: MouseButton::Left, mods: Modifiers::current() });
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::MouseUp { x, y, button: MouseButton::Left, mods: Modifiers::current() });
+                resync_timer();
                 return LRESULT(0);
             }
             WM_RBUTTONDOWN => {
                 let (x, y) = unpack_pos(lparam, scale);
-                state.handler.on_event(&win, PlatformEvent::MouseDown { x, y, button: MouseButton::Right, mods: Modifiers::current() });
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::MouseDown { x, y, button: MouseButton::Right, mods: Modifiers::current() });
+                resync_timer();
                 return LRESULT(0);
             }
             WM_RBUTTONUP => {
                 let (x, y) = unpack_pos(lparam, scale);
-                state.handler.on_event(&win, PlatformEvent::MouseUp { x, y, button: MouseButton::Right, mods: Modifiers::current() });
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::MouseUp { x, y, button: MouseButton::Right, mods: Modifiers::current() });
+                resync_timer();
                 return LRESULT(0);
             }
             WM_MBUTTONDOWN => {
                 let (x, y) = unpack_pos(lparam, scale);
-                state.handler.on_event(&win, PlatformEvent::MouseDown { x, y, button: MouseButton::Middle, mods: Modifiers::current() });
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::MouseDown { x, y, button: MouseButton::Middle, mods: Modifiers::current() });
+                resync_timer();
                 return LRESULT(0);
             }
             WM_XBUTTONDOWN => {
                 let (x, y) = unpack_pos(lparam, scale);
                 let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
                 let button = if xbtn == 1 { MouseButton::X1 } else { MouseButton::X2 };
-                state.handler.on_event(&win, PlatformEvent::MouseDown { x, y, button, mods: Modifiers::current() });
-                sync_anim_timer(state);
+                dispatch(PlatformEvent::MouseDown { x, y, button, mods: Modifiers::current() });
+                resync_timer();
                 return LRESULT(1);
             }
             WM_MOUSEWHEEL => {
@@ -1536,14 +1603,14 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 } else {
                     (0.0, raw_delta / 120.0)
                 };
-                state.handler.on_event(&win, PlatformEvent::MouseWheel {
+                dispatch(PlatformEvent::MouseWheel {
                     x: pt.x as f32 / scale,
                     y: pt.y as f32 / scale,
                     delta_y: dy,
                     delta_x: dx,
                     mods,
                 });
-                sync_anim_timer(state);
+                resync_timer();
                 return LRESULT(0);
             }
             WM_MOUSEHWHEEL => {
@@ -1552,14 +1619,14 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 let mut pt = POINT { x: sx, y: sy };
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let raw_delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                state.handler.on_event(&win, PlatformEvent::MouseWheel {
+                dispatch(PlatformEvent::MouseWheel {
                     x: pt.x as f32 / scale,
                     y: pt.y as f32 / scale,
                     delta_y: 0.0,
                     delta_x: raw_delta / 120.0,
                     mods: Modifiers::current(),
                 });
-                sync_anim_timer(state);
+                resync_timer();
                 return LRESULT(0);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -1568,47 +1635,47 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 if msg == WM_SYSKEYDOWN && mods.alt && !mods.ctrl && !mods.shift && vk == 0x73 {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 }
-                state.handler.on_event(&win, PlatformEvent::KeyDown { vk, mods });
+                dispatch(PlatformEvent::KeyDown { vk, mods });
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() {
                     let _ = ScreenToClient(hwnd, &mut pt);
-                    apply_cursor(state, pt.x as f32 / scale, pt.y as f32 / scale);
+                    re_cursor(pt.x as f32 / scale, pt.y as f32 / scale);
                 }
-                sync_anim_timer(state);
+                resync_timer();
                 return LRESULT(0);
             }
             WM_KEYUP => {
                 let vk = (wparam.0 & 0xFFFF) as u16;
                 let mods = Modifiers::current();
-                state.handler.on_event(&win, PlatformEvent::KeyUp { vk, mods });
+                dispatch(PlatformEvent::KeyUp { vk, mods });
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() {
                     let _ = ScreenToClient(hwnd, &mut pt);
-                    apply_cursor(state, pt.x as f32 / scale, pt.y as f32 / scale);
+                    re_cursor(pt.x as f32 / scale, pt.y as f32 / scale);
                 }
-                sync_anim_timer(state);
+                resync_timer();
                 return LRESULT(0);
             }
             WM_CHAR => {
                 let code = (wparam.0 & 0xFFFF) as u16;
                 if (0xD800..=0xDBFF).contains(&code) {
-                    state.pending_high_surrogate = Some(code);
+                    (*ptr).pending_high_surrogate = Some(code);
                     return LRESULT(0);
                 }
                 let resolved = if (0xDC00..=0xDFFF).contains(&code) {
-                    if let Some(hi) = state.pending_high_surrogate.take() {
+                    if let Some(hi) = (*ptr).pending_high_surrogate.take() {
                         let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (code as u32 - 0xDC00));
                         char::from_u32(cp)
                     } else {
                         None
                     }
                 } else {
-                    state.pending_high_surrogate = None;
+                    (*ptr).pending_high_surrogate = None;
                     char::from_u32(code as u32)
                 };
                 if let Some(ch) = resolved {
-                    state.handler.on_event(&win, PlatformEvent::Char { ch, mods: Modifiers::current() });
-                    sync_anim_timer(state);
+                    dispatch(PlatformEvent::Char { ch, mods: Modifiers::current() });
+                    resync_timer();
                 }
                 return LRESULT(0);
             }
@@ -1628,32 +1695,32 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     }
                 }
                 DragFinish(hdrop);
-                state.handler.on_event(&win, PlatformEvent::DropFiles {
+                dispatch(PlatformEvent::DropFiles {
                     x: pt.x as f32 / scale,
                     y: pt.y as f32 / scale,
                     paths,
                 });
-                sync_anim_timer(state);
+                resync_timer();
                 return LRESULT(0);
             }
             0x0219 => {
                 if matches!(wparam.0, 0x8000 | 0x8004 | 0x0007) {
-                    state.handler.on_event(&win, PlatformEvent::DeviceChange);
-                    sync_anim_timer(state);
+                    dispatch(PlatformEvent::DeviceChange);
+                    resync_timer();
                 }
                 return LRESULT(1);
             }
             WM_CLOSE => {
-                if state.is_spotlight {
+                if is_spotlight_win {
                     windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd).ok();
                 } else {
-                    state.handler.on_event(&win, PlatformEvent::CloseRequested);
-                    sync_anim_timer(state);
+                    dispatch(PlatformEvent::CloseRequested);
+                    resync_timer();
                 }
                 return LRESULT(0);
             }
             WM_DESTROY => {
-                if state.is_spotlight {
+                if is_spotlight_win {
                     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SPOTLIGHT_ID);
                     let _ = RemoveClipboardFormatListener(hwnd);
                     remove_tray_icon(hwnd);
@@ -2152,8 +2219,13 @@ pub fn paste_to_hwnd(hwnd: Option<HWND>, text: &str) {
             if !IsWindow(Some(h)).as_bool() {
                 return;
             }
-            let _ = SetForegroundWindow(h);
+            if !SetForegroundWindow(h).as_bool() {
+                return;
+            }
             std::thread::sleep(std::time::Duration::from_millis(25));
+            if GetForegroundWindow() != h {
+                return;
+            }
             let inputs = [
                 make_key_input(VK_CONTROL, false),
                 make_key_input(VK_V, false),

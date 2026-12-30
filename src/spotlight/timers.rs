@@ -198,6 +198,9 @@ impl SpotlightTimerStore {
                     let Ok(target_epoch_secs) = parts[6].parse::<u64>() else { continue };
                     let Ok(hour) = parts[7].parse::<u32>() else { continue };
                     let Ok(minute) = parts[8].parse::<u32>() else { continue };
+                    if hour > 23 || minute > 59 {
+                        continue;
+                    }
                     TimedKind::Alarm {
                         target_epoch_secs,
                         hour,
@@ -302,21 +305,30 @@ impl SpotlightTimerStore {
     }
 
     pub fn save(&self) {
+        use std::io::Write;
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let Some(ref p) = self.path else {
             return;
         };
         if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if std::fs::create_dir_all(parent).is_err() {
+                return;
+            }
         }
         let body = self.serialize_body();
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, &body).is_ok() {
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = p.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
+        let Ok(mut f) = std::fs::File::create(&tmp) else {
+            return;
+        };
+        if f.write_all(body.as_bytes()).is_ok() && f.sync_all().is_ok() {
+            drop(f);
             if std::fs::rename(&tmp, p).is_err() {
-                let _ = std::fs::write(p, &body);
                 let _ = std::fs::remove_file(&tmp);
             }
         } else {
-            let _ = std::fs::write(p, &body);
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -1443,6 +1455,18 @@ mod tests {
 
         let reloaded_again = SpotlightTimerStore::load_from(path);
         assert_eq!(reloaded_again.entries()[2].state, EntryState::Fired);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_invalid_alarm_time_on_load() {
+        let dir = std::env::temp_dir().join(format!("velum_timer_bounds_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("timers.txt");
+        let body = "V1\t2\n1\talarm\tactive\t1766966400\t1766966400\tBad\t1766966400\t25\t99\n";
+        std::fs::write(&path, body).unwrap();
+        let store = SpotlightTimerStore::load_from(path);
+        assert!(store.entries().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

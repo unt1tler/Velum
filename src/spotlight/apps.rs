@@ -279,6 +279,7 @@ pub fn execute_system_command(kind: SystemCmdKind, hwnd: HWND, prev_hwnd: Option
                         let func: extern "system" fn(u8, u8, u8) -> u8 = std::mem::transmute(pfn);
                         func(0, 1, 0);
                     }
+                    let _ = windows::Win32::Foundation::FreeLibrary(lib);
                 }
             });
             None

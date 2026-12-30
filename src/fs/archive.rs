@@ -527,7 +527,7 @@ fn run_7z_list(exe: &Path, archive: &Path) -> Result<Vec<ArchiveEntry>, String> 
 
 fn run_unrar_list(exe: &Path, archive: &Path) -> Result<Vec<ArchiveEntry>, String> {
     let out = Command::new(exe)
-        .args(["l", "-p-"])
+        .args(["l", "-p-", "--"])
         .arg(archive)
         .creation_flags_no_window()
         .output()
@@ -809,6 +809,27 @@ pub fn search_entries_in_tree(
     out
 }
 
+pub fn cleanup_stale_archive_temp() {
+    let root = std::env::temp_dir().join("Velum").join("archive");
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let max_age = std::time::Duration::from_secs(24 * 3600);
+    let now = std::time::SystemTime::now();
+    for ent in rd.flatten() {
+        let path = ent.path();
+        let stale = ent
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > max_age);
+        if stale && path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 pub fn archive_temp_dir(archive: &Path) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -853,9 +874,9 @@ pub fn extract_items_to_dir(
                 .map(|s| s.eq_ignore_ascii_case("WinRAR.exe"))
                 .unwrap_or(false);
             if is_winrar {
-                cmd.args(["x", "-ibck", "-y", "-p-"]);
+                cmd.args(["x", "-ibck", "-y", "-p-", "--"]);
             } else {
-                cmd.args(["x", "-y", "-p-"]);
+                cmd.args(["x", "-y", "-p-", "--"]);
             }
             cmd.arg(archive);
             for item in &clean {
@@ -1132,7 +1153,7 @@ pub fn extract_all_with_opts(
             if is_winrar {
                 cmd.args(["x", "-ibck", "-y", "-p-", if overwrite { "-o+" } else { "-o-" }]);
             } else {
-                cmd.args(["x", "-y", "-p-", if overwrite { "-o+" } else { "-o-" }]);
+                cmd.args(["x", "-y", "-p-", if overwrite { "-o+" } else { "-o-" }, "--"]);
             }
             cmd.arg(archive).arg(format!(
                 "{}\\",
@@ -1199,18 +1220,30 @@ pub fn extract_all_with_opts(
 
     if !ok && ext == "zip" {
         if !ok {
+            let ps_q = |s: &str| {
+                let mut o = String::with_capacity(s.len() + 4);
+                o.push('\'');
+                for ch in s.chars() {
+                    match ch {
+                        '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                            o.push(ch);
+                            o.push(ch);
+                        }
+                        _ => o.push(ch),
+                    }
+                }
+                o.push('\'');
+                o
+            };
             let force_flag = if overwrite { " -Force" } else { "" };
+            let script = format!(
+                "Expand-Archive -LiteralPath {} -DestinationPath {}{force_flag}",
+                ps_q(&archive.to_string_lossy()),
+                ps_q(&target_dir.to_string_lossy())
+            );
+            let encoded = super::ops::encode_powershell_command(&script);
             if let Ok(out) = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!(
-                        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}'{force_flag}",
-                        archive.to_string_lossy().replace('\'', "''"),
-                        target_dir.to_string_lossy().replace('\'', "''")
-                    ),
-                ])
+                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
                 .creation_flags_no_window()
                 .output()
             {

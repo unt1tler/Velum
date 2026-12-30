@@ -235,7 +235,7 @@ impl TextInput {
                     return (true, false);
                 }
                 b'V' => {
-                    if let Some(clip) = platform::get_clipboard_text() {
+                    if let Some(clip) = platform::get_clipboard_text_capped(1_048_576) {
                         let clean: String = if self.multiline {
                             clip.replace("\r\n", "\n").replace('\r', "\n")
                         } else {
@@ -472,11 +472,13 @@ impl TextInput {
             if !self.placeholder.is_empty() {
                 gfx.draw_text_wrapped(&self.placeholder, rect, font, pal.text_dim);
             }
-            if self.focused {
+            if self.focused && rect.h > 4.0 {
                 let blink_on = self.steady_caret || (self.last_blink.elapsed().as_millis() / 530) % 2 == 0;
                 if blink_on {
                     let ch = font_caret_height(font).min((rect.h - 4.0).max(10.0));
+                    gfx.push_clip(rect);
                     gfx.fill_rect(Rect::new(rect.x + 1.0, rect.y + 1.0, 1.5, ch), pal.text_primary);
+                    gfx.pop_clip();
                 }
             }
             return;
@@ -631,7 +633,11 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
 }
 
 fn prev_word_boundary(s: &str, idx: usize) -> usize {
-    let mut i = prev_char_boundary(s, idx);
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i = prev_char_boundary(s, i);
     while i > 0 && !s[..i].chars().next_back().map(is_word_char).unwrap_or(false) {
         i = prev_char_boundary(s, i);
     }
@@ -643,6 +649,9 @@ fn prev_word_boundary(s: &str, idx: usize) -> usize {
 
 fn next_word_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
     while i < s.len() && !s[i..].chars().next().map(is_word_char).unwrap_or(false) {
         i = next_char_boundary(s, i);
     }

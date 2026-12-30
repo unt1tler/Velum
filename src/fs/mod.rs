@@ -28,7 +28,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
     FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW,
     GetLogicalDriveStringsW, GetVolumeInformationW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
@@ -780,11 +780,17 @@ impl TagStore {
         let mut tmp_os = self.db_path.as_os_str().to_os_string();
         tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
         let tmp = PathBuf::from(tmp_os);
-        if std::fs::write(&tmp, out.as_bytes()).is_ok() {
-            if std::fs::rename(&tmp, &self.db_path).is_err() {
-                let _ = std::fs::write(&self.db_path, out.as_bytes());
-                let _ = std::fs::remove_file(&tmp);
-            }
+        let ok = (|| -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(out.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &self.db_path)?;
+            Ok(())
+        })();
+        if ok.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -1219,7 +1225,6 @@ impl Drop for FsEngine {
             unsafe {
                 let h = windows::Win32::Foundation::HANDLE(self.watch_wake as *mut _);
                 let _ = SetEvent(h);
-                let _ = CloseHandle(h);
             }
         }
     }
@@ -1266,12 +1271,17 @@ impl FsEngine {
             let index_dirty = index_dirty.clone();
             let index_cancel = index_cancel.clone();
             thread::spawn(move || {
+                archive::cleanup_stale_archive_temp();
                 thread::sleep(std::time::Duration::from_millis(350));
                 if index_cancel.load(Ordering::Relaxed) {
                     return;
                 }
                 let drive_roots = || -> Vec<PathBuf> {
-                    enumerate_drives().into_iter().map(|d| d.path).collect()
+                    enumerate_drives()
+                        .into_iter()
+                        .filter(|d| matches!(d.kind, DriveKind::Fixed | DriveKind::ExternalUsb | DriveKind::RamDisk))
+                        .map(|d| d.path)
+                        .collect()
                 };
                 let roots = drive_roots();
                 if let Some(full) = search::PcSearchIndex::build(&roots, true, &index_cancel) {
@@ -1279,14 +1289,26 @@ impl FsEngine {
                 }
                 let mut last_build = std::time::Instant::now();
                 loop {
-                    let _ = index_wake_rx.recv_timeout(std::time::Duration::from_secs(90));
+                    if index_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match index_wake_rx.recv_timeout(std::time::Duration::from_secs(90)) {
+                        Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                    }
                     while index_wake_rx.try_recv().is_ok() {}
+                    if index_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
                     if !index_dirty.load(Ordering::Relaxed) {
                         continue;
                     }
                     let since = last_build.elapsed();
                     if since < std::time::Duration::from_secs(20) {
                         thread::sleep(std::time::Duration::from_secs(20) - since);
+                    }
+                    if index_cancel.load(Ordering::Relaxed) {
+                        return;
                     }
                     index_dirty.store(false, Ordering::Relaxed);
                     let roots = drive_roots();
@@ -1439,7 +1461,8 @@ impl FsEngine {
                 });
             }
             let _ = hash_tx.clone();
-            {
+            for _ in 0..2 {
+                let slow_rx = slow_rx.clone();
                 let evt_tx = evt_tx.clone();
                 let tags = tags.clone();
                 let scan_gen = scan_gen.clone();
@@ -2196,6 +2219,11 @@ impl FsEngine {
 
     pub fn release_watch(&self, fallback: PathBuf) {
         let _ = self.watch_tx.send(fallback);
+        if self.watch_wake != 0 {
+            unsafe {
+                let _ = SetEvent(windows::Win32::Foundation::HANDLE(self.watch_wake as *mut _));
+            }
+        }
     }
 
     pub fn request_eject_drive(&self, path: PathBuf) {
@@ -3812,13 +3840,26 @@ fn compute_folder_size_fast(
 
 fn build_preview(path: &Path, is_dir: bool, kind: FileKind) -> QuickPreviewData {
     if is_dir {
-        let items = scan_directory_raw(path, false);
-        let folder_count = items.iter().filter(|e| e.is_dir).count();
-        let file_count = items.len() - folder_count;
-        let direct_bytes: u64 = items.iter().map(|e| e.size).sum();
+        let mut item_count = 0usize;
+        let mut folder_count = 0usize;
+        let mut file_count = 0usize;
+        let mut direct_bytes = 0u64;
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for ent in rd.flatten().take(2000) {
+                if let Ok(meta) = ent.metadata() {
+                    item_count += 1;
+                    if meta.is_dir() {
+                        folder_count += 1;
+                    } else {
+                        file_count += 1;
+                        direct_bytes = direct_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
         return QuickPreviewData::Folder {
             path: path.to_path_buf(),
-            item_count: items.len(),
+            item_count,
             folder_count,
             file_count,
             direct_bytes,
@@ -4529,12 +4570,23 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
     } else {
         None
     };
+    let mut last_notify: Option<(PathBuf, std::time::Instant)> = None;
+    let close_wake = |wh: Option<windows::Win32::Foundation::HANDLE>| {
+        if let Some(h) = wh {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    };
     loop {
         let dir = match current_dir.take() {
             Some(d) => d,
             None => match watch_rx.recv() {
                 Ok(d) => d,
-                Err(_) => return,
+                Err(_) => {
+                    close_wake(wake_handle);
+                    return;
+                }
             },
         };
         let mut latest = dir;
@@ -4609,7 +4661,6 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                     false,
                     FILE_NOTIFY_CHANGE_FILE_NAME
                         | FILE_NOTIFY_CHANGE_DIR_NAME
-                        | FILE_NOTIFY_CHANGE_SIZE
                         | FILE_NOTIFY_CHANGE_LAST_WRITE,
                     None,
                     Some(&mut overlapped),
@@ -4638,58 +4689,66 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                         let handles = [io_event];
                         WaitForMultipleObjects(&handles, false, 180)
                     };
+                    if wait.0 == WAIT_OBJECT_0.0 + 1 {
+                        if let Some(wh) = wake_handle {
+                            let _ = ResetEvent(wh);
+                        }
+                        continue;
+                    }
                     if wait == WAIT_OBJECT_0 {
                         let mut bytes = 0u32;
                         if GetOverlappedResult(dir_handle, &overlapped, &mut bytes, false).is_ok() {
-                            if bytes == 0 {
-                                let _ = evt_tx.send(FsEvent::DirChanged {
-                                    dir: latest.clone(),
-                                });
-                                post_wake();
-                            } else {
-                            let buf_len = (bytes as usize).min(buf.len());
-                            let mut off = 0usize;
-                            let mut relevant = false;
-                            let header_size = std::mem::size_of::<FILE_NOTIFY_INFORMATION>();
-                            while off + header_size <= buf_len {
-                                let info = &*(buf.as_ptr().add(off) as *const FILE_NOTIFY_INFORMATION);
-                                let name_bytes = info.FileNameLength as usize;
-                                let name_off = off + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
-                                if name_off + name_bytes <= buf_len {
-                                    let name_len = name_bytes / 2;
-                                    let name_slice = std::slice::from_raw_parts(info.FileName.as_ptr(), name_len);
-                                    let fname = String::from_utf16_lossy(name_slice);
-                                    let is_git_internal = fname.eq_ignore_ascii_case(".git")
-                                        || fname.starts_with(".git\\")
-                                        || fname.starts_with(".git/");
-                                    let is_dir_action = matches!(
-                                        info.Action,
-                                        FILE_ACTION_ADDED
-                                            | FILE_ACTION_REMOVED
-                                            | FILE_ACTION_MODIFIED
-                                            | FILE_ACTION_RENAMED_OLD_NAME
-                                            | FILE_ACTION_RENAMED_NEW_NAME
-                                    );
-                                    if is_dir_action && !is_git_internal {
-                                        relevant = true;
+                            let mut relevant = bytes == 0;
+                            if bytes > 0 {
+                                let buf_len = (bytes as usize).min(buf.len());
+                                let mut off = 0usize;
+                                let header_size = std::mem::size_of::<FILE_NOTIFY_INFORMATION>();
+                                while off + header_size <= buf_len {
+                                    let info = &*(buf.as_ptr().add(off) as *const FILE_NOTIFY_INFORMATION);
+                                    let name_bytes = info.FileNameLength as usize;
+                                    let name_off = off + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+                                    if name_off + name_bytes <= buf_len {
+                                        let name_len = name_bytes / 2;
+                                        let name_slice = std::slice::from_raw_parts(info.FileName.as_ptr(), name_len);
+                                        let fname = String::from_utf16_lossy(name_slice);
+                                        let is_git_internal = fname.eq_ignore_ascii_case(".git")
+                                            || fname.starts_with(".git\\")
+                                            || fname.starts_with(".git/");
+                                        let is_dir_action = matches!(
+                                            info.Action,
+                                            FILE_ACTION_ADDED
+                                                | FILE_ACTION_REMOVED
+                                                | FILE_ACTION_MODIFIED
+                                                | FILE_ACTION_RENAMED_OLD_NAME
+                                                | FILE_ACTION_RENAMED_NEW_NAME
+                                        );
+                                        if is_dir_action && !is_git_internal {
+                                            relevant = true;
+                                            break;
+                                        }
+                                    }
+                                    if info.NextEntryOffset == 0 {
                                         break;
                                     }
+                                    let next = off.saturating_add(info.NextEntryOffset as usize);
+                                    if next <= off || next >= buf_len {
+                                        break;
+                                    }
+                                    off = next;
                                 }
-                                if info.NextEntryOffset == 0 {
-                                    break;
-                                }
-                                let next = off.saturating_add(info.NextEntryOffset as usize);
-                                if next <= off || next >= buf_len {
-                                    break;
-                                }
-                                off = next;
                             }
                             if relevant {
-                                let _ = evt_tx.send(FsEvent::DirChanged {
-                                    dir: latest.clone(),
+                                let now = std::time::Instant::now();
+                                let throttled = last_notify.as_ref().is_some_and(|(prev_d, ts)| {
+                                    *prev_d == latest && now.duration_since(*ts) < std::time::Duration::from_millis(220)
                                 });
-                                post_wake();
-                            }
+                                if !throttled {
+                                    last_notify = Some((latest.clone(), now));
+                                    let _ = evt_tx.send(FsEvent::DirChanged {
+                                        dir: latest.clone(),
+                                    });
+                                    post_wake();
+                                }
                             }
                         }
                         break;
@@ -4704,6 +4763,7 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
             let _ = CloseHandle(io_event);
             let _ = CloseHandle(dir_handle);
             if disconnected {
+                close_wake(wake_handle);
                 return;
             }
         }
