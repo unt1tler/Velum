@@ -2684,12 +2684,12 @@ impl SpotlightApp {
                                 });
                             if let Some(e_idx) = active_emoji {
                                 if let Some(item) = self.results.get(e_idx) {
-                                    let name_x = list_x + 66.0;
+                                    let hdr_w = gfx.measure_text(label, FontKey::Ui115).ceil();
+                                    let name_x = list_x + 16.0 + hdr_w + 8.0;
                                     let max_name_w = (hint_x - 8.0 - name_x).max(0.0);
                                     if max_name_w > 24.0 {
-                                        let lbl = format!("·  {}", item.title);
                                         gfx.draw_text(
-                                            &lbl,
+                                            &item.title,
                                             Rect::new(name_x, sy + 2.0, max_name_w, GROUP_HDR_H - 2.0),
                                             FontKey::Ui11,
                                             pal.text_muted,
