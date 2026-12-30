@@ -55,6 +55,9 @@ const ROW_H: f32 = 44.0;
 const ROW_GAP: f32 = 2.0;
 const GROUP_HDR_H: f32 = 24.0;
 const GROUP_DIV_H: f32 = 11.0;
+const EMOJI_GRID_COLS: usize = 8;
+const EMOJI_TILE_H: f32 = 56.0;
+const EMOJI_GRID_GAP: f32 = 6.0;
 const CARD_PAD_X: f32 = 6.0;
 const CARD_INNER_PAD_Y: f32 = 6.0;
 const MAX_BODY_H: f32 = 380.0;
@@ -160,11 +163,13 @@ enum LayoutSlot {
     Divider { y: f32 },
     Header { y: f32, label: &'static str },
     Item { y: f32, idx: usize },
+    EmojiGrid { y: f32, start_idx: usize, count: usize },
 }
 
 struct SpotlightLayout {
     slots: Vec<LayoutSlot>,
     item_bounds: Vec<(f32, f32)>,
+    emoji_range: Option<(usize, usize)>,
     total_h: f32,
 }
 
@@ -175,14 +180,17 @@ fn build_spotlight_layout(results: &[SpotlightResult]) -> SpotlightLayout {
         return SpotlightLayout {
             slots,
             item_bounds,
+            emoji_range: None,
             total_h: 0.0,
         };
     }
 
     let mut y = CARD_INNER_PAD_Y;
     let mut prev_group: Option<&'static str> = None;
-    for (idx, item) in results.iter().enumerate() {
-        let grp = result_group_name(item.category);
+    let mut emoji_range: Option<(usize, usize)> = None;
+    let mut idx = 0usize;
+    while idx < results.len() {
+        let grp = result_group_name(results[idx].category);
         let top_bound;
         if prev_group != Some(grp) {
             if prev_group.is_some() {
@@ -196,17 +204,47 @@ fn build_spotlight_layout(results: &[SpotlightResult]) -> SpotlightLayout {
         } else {
             top_bound = y;
         }
-        slots.push(LayoutSlot::Item { y, idx });
-        y += ROW_H;
-        item_bounds.push((top_bound, y));
-        if idx + 1 < results.len() && result_group_name(results[idx + 1].category) == grp {
-            y += ROW_GAP;
+        if grp == "Emojis" {
+            let mut end = idx;
+            while end < results.len()
+                && end - idx < EMOJI_GRID_COLS
+                && result_group_name(results[end].category) == "Emojis"
+            {
+                end += 1;
+            }
+            let count = end - idx;
+            emoji_range = Some(match emoji_range {
+                Some((s, n)) => (s, n + count),
+                None => (idx, count),
+            });
+            slots.push(LayoutSlot::EmojiGrid {
+                y,
+                start_idx: idx,
+                count,
+            });
+            y += EMOJI_TILE_H;
+            for _ in 0..count {
+                item_bounds.push((top_bound, y));
+            }
+            if end < results.len() && result_group_name(results[end].category) == "Emojis" {
+                y += EMOJI_GRID_GAP;
+            }
+            idx = end;
+        } else {
+            slots.push(LayoutSlot::Item { y, idx });
+            y += ROW_H;
+            item_bounds.push((top_bound, y));
+            if idx + 1 < results.len() && result_group_name(results[idx + 1].category) == grp {
+                y += ROW_GAP;
+            }
+            idx += 1;
         }
     }
     let total_h = y + CARD_INNER_PAD_Y;
     SpotlightLayout {
         slots,
         item_bounds,
+        emoji_range,
         total_h,
     }
 }
@@ -383,6 +421,7 @@ pub struct SpotlightApp {
     results: Vec<SpotlightResult>,
     cached_layout: SpotlightLayout,
     selected_idx: usize,
+    emoji_grid_focused: bool,
     scroll_y: f32,
     target_scroll_y: f32,
     last_anim_at: Instant,
@@ -537,9 +576,11 @@ impl SpotlightApp {
             cached_layout: SpotlightLayout {
                 slots: Vec::new(),
                 item_bounds: Vec::new(),
+                emoji_range: None,
                 total_h: 0.0,
             },
             selected_idx: 0,
+            emoji_grid_focused: false,
             scroll_y: 0.0,
             target_scroll_y: 0.0,
             last_anim_at: Instant::now(),
@@ -769,6 +810,79 @@ impl SpotlightApp {
 
     fn sync_layout(&mut self) {
         self.cached_layout = build_spotlight_layout(&self.results);
+    }
+
+    fn is_in_emoji_grid(&self, idx: usize) -> bool {
+        self.cached_layout
+            .emoji_range
+            .is_some_and(|(s, n)| idx >= s && idx < s + n)
+    }
+
+    fn step_selection_vertical(&mut self, down: bool) {
+        let len = self.results.len();
+        if len == 0 {
+            return;
+        }
+        let next = if let Some((e_start, e_len)) = self.cached_layout.emoji_range {
+            if self.selected_idx >= e_start && self.selected_idx < e_start + e_len {
+                let rel = self.selected_idx - e_start;
+                if down {
+                    if rel + EMOJI_GRID_COLS < e_len {
+                        e_start + rel + EMOJI_GRID_COLS
+                    } else if e_start + e_len < len {
+                        e_start + e_len
+                    } else {
+                        self.selected_idx
+                    }
+                } else if rel >= EMOJI_GRID_COLS {
+                    e_start + rel - EMOJI_GRID_COLS
+                } else if e_start > 0 {
+                    e_start - 1
+                } else {
+                    0
+                }
+            } else if !down && self.selected_idx == e_start + e_len && e_len > 0 {
+                let last_row = (e_len - 1) / EMOJI_GRID_COLS;
+                e_start + last_row * EMOJI_GRID_COLS
+            } else if down {
+                (self.selected_idx + 1).min(len - 1)
+            } else {
+                self.selected_idx.saturating_sub(1)
+            }
+        } else if down {
+            (self.selected_idx + 1).min(len - 1)
+        } else {
+            self.selected_idx.saturating_sub(1)
+        };
+        self.selected_idx = next;
+        self.emoji_grid_focused = self.is_in_emoji_grid(next);
+        self.ensure_selected_visible();
+        self.refresh_preview_cache();
+    }
+
+    fn step_selection_horizontal(&mut self, right: bool) -> bool {
+        let Some((e_start, e_len)) = self.cached_layout.emoji_range else {
+            return false;
+        };
+        if e_len == 0 || self.selected_idx < e_start || self.selected_idx >= e_start + e_len {
+            return false;
+        }
+        let at_input_end =
+            self.input.cursor >= self.input.text.len() && self.input.selection_range().is_none();
+        if !self.emoji_grid_focused && !(right && at_input_end) {
+            return false;
+        }
+        let rel = self.selected_idx - e_start;
+        let next_rel = if right {
+            (rel + 1) % e_len
+        } else {
+            (rel + e_len - 1) % e_len
+        };
+        self.selected_idx = e_start + next_rel;
+        self.emoji_grid_focused = true;
+        self.ensure_selected_visible();
+        self.refresh_preview_cache();
+        true
     }
 
     fn current_shell_rect(&self, cw: f32, ch: f32) -> Rect {
@@ -1470,7 +1584,7 @@ impl SpotlightApp {
                     )
                 }));
         if !skip_emoji {
-            let max_emojis = if explicit_emoji { 12 } else { 6 };
+            let max_emojis = if explicit_emoji { 24 } else { 12 };
             for hit in search_emojis(raw, max_emojis) {
                 let kws: Vec<&str> = hit.entry.keywords.iter().copied().take(5).collect();
                 out.push(SpotlightResult {
@@ -1552,6 +1666,7 @@ impl SpotlightApp {
         self.results = out;
         self.sync_layout();
         self.selected_idx = 0;
+        self.emoji_grid_focused = false;
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
         self.refresh_preview_cache();
@@ -2420,6 +2535,71 @@ impl SpotlightApp {
                             pal.text_dim,
                             TextAlign::Left,
                         );
+                        if label == "Emojis" {
+                            let active_emoji = self
+                                .hovered_row
+                                .filter(|&idx| self.results.get(idx).is_some_and(|r| r.category == "Emoji"))
+                                .or_else(|| {
+                                    self.results
+                                        .get(self.selected_idx)
+                                        .filter(|r| r.category == "Emoji")
+                                        .map(|_| self.selected_idx)
+                                });
+                            if let Some(e_idx) = active_emoji {
+                                if let Some(item) = self.results.get(e_idx) {
+                                    gfx.draw_text(
+                                        &item.title,
+                                        Rect::new(list_x + 86.0, sy + 2.0, list_w - 96.0 - row_right_pad, GROUP_HDR_H - 2.0),
+                                        FontKey::Ui11,
+                                        pal.text_muted,
+                                        TextAlign::Right,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    LayoutSlot::EmojiGrid { y, start_idx, count } => {
+                        let sy = list_top + y - scroll_y;
+                        if sy + EMOJI_TILE_H < list_top || sy > list_bottom {
+                            continue;
+                        }
+                        let grid_x = list_x + 8.0;
+                        let grid_w = (list_w - 8.0 - row_right_pad - 2.0).max(200.0);
+                        let tile_w = ((grid_w - EMOJI_GRID_GAP * (EMOJI_GRID_COLS as f32 - 1.0))
+                            / (EMOJI_GRID_COLS as f32))
+                            .floor();
+                        let hit_y0 = sy.max(list_top);
+                        let hit_y1 = (sy + EMOJI_TILE_H).min(list_bottom);
+                        for col in 0..count {
+                            let idx = start_idx + col;
+                            let Some(item) = self.results.get(idx) else {
+                                continue;
+                            };
+                            let tx = grid_x + (col as f32) * (tile_w + EMOJI_GRID_GAP);
+                            let tile_r = Rect::new(tx, sy, tile_w, EMOJI_TILE_H);
+                            let selected = idx == self.selected_idx;
+                            let hovered = self.hovered_row == Some(idx);
+                            if selected {
+                                gfx.fill_rounded_rect(tile_r, 10.0, pal.bg_selected);
+                                gfx.stroke_rounded_rect(tile_r, 10.0, pal.border_selected, 0.7);
+                            } else if hovered {
+                                gfx.fill_rounded_rect(tile_r, 10.0, pal.bg_hover);
+                            }
+                            gfx.draw_text(
+                                item.icon_glyph,
+                                tile_r,
+                                FontKey::Emoji36,
+                                pal.text_primary,
+                                TextAlign::Center,
+                            );
+                            if hit_y1 > hit_y0 + 2.0 {
+                                self.hits.push(HitBox {
+                                    rect: Rect::new(tx, hit_y0, tile_w, hit_y1 - hit_y0),
+                                    kind: HitKind::Row(idx),
+                                    cursor: CursorKind::Pointer,
+                                });
+                            }
+                        }
                     }
                     LayoutSlot::Item { y, idx } => {
                         let sy = list_top + y - scroll_y;
@@ -2908,7 +3088,9 @@ impl WindowHandler for SpotlightApp {
         const VK_TAB: u16 = 0x09;
         const VK_RETURN: u16 = 0x0D;
         const VK_ESCAPE: u16 = 0x1B;
+        const VK_LEFT: u16 = 0x25;
         const VK_UP: u16 = 0x26;
+        const VK_RIGHT: u16 = 0x27;
         const VK_DOWN: u16 = 0x28;
         const VK_PRIOR: u16 = 0x21;
         const VK_NEXT: u16 = 0x22;
@@ -3115,6 +3297,7 @@ impl WindowHandler for SpotlightApp {
                         if !shell_r.contains(x, y) {
                             self.hide_bar(win);
                         } else if y <= shell_r.y + HEADER_H {
+                            self.emoji_grid_focused = false;
                             let (inp_r, _, _) = self.header_geometry(self.gfx.as_ref(), shell_r);
                             if let Some(ref gfx) = self.gfx {
                                 self.input.on_mouse_down(gfx, FontKey::Ui14Semi, inp_r, x, mods);
@@ -3180,26 +3363,27 @@ impl WindowHandler for SpotlightApp {
                     return;
                 }
                 if vk == VK_UP {
-                    if !self.results.is_empty() {
-                        self.selected_idx = self.selected_idx.saturating_sub(1);
-                        self.ensure_selected_visible();
-                        self.refresh_preview_cache();
-                        win.request_paint();
-                    }
+                    self.step_selection_vertical(false);
+                    win.request_paint();
                     return;
                 }
                 if vk == VK_DOWN {
-                    if !self.results.is_empty() {
-                        self.selected_idx = (self.selected_idx + 1).min(self.results.len() - 1);
-                        self.ensure_selected_visible();
-                        self.refresh_preview_cache();
-                        win.request_paint();
-                    }
+                    self.step_selection_vertical(true);
+                    win.request_paint();
+                    return;
+                }
+                if vk == VK_LEFT && self.step_selection_horizontal(false) {
+                    win.request_paint();
+                    return;
+                }
+                if vk == VK_RIGHT && self.step_selection_horizontal(true) {
+                    win.request_paint();
                     return;
                 }
                 if vk == VK_PRIOR {
                     if !self.results.is_empty() {
                         self.selected_idx = self.selected_idx.saturating_sub(6);
+                        self.emoji_grid_focused = self.is_in_emoji_grid(self.selected_idx);
                         self.ensure_selected_visible();
                         self.refresh_preview_cache();
                         win.request_paint();
@@ -3208,6 +3392,7 @@ impl WindowHandler for SpotlightApp {
                 }
                 if vk == VK_NEXT && !self.results.is_empty() {
                     self.selected_idx = (self.selected_idx + 6).min(self.results.len() - 1);
+                    self.emoji_grid_focused = self.is_in_emoji_grid(self.selected_idx);
                     self.ensure_selected_visible();
                     self.refresh_preview_cache();
                     win.request_paint();
@@ -3224,6 +3409,7 @@ impl WindowHandler for SpotlightApp {
                 if vk == VK_BACK && self.input.text.is_empty() {
                     return;
                 }
+                self.emoji_grid_focused = false;
                 let (handled, changed) = self.input.on_key_down(vk, mods);
                 if changed {
                     self.actions_menu = None;
@@ -3234,6 +3420,7 @@ impl WindowHandler for SpotlightApp {
                 }
             }
             PlatformEvent::Char { ch, mods } => {
+                self.emoji_grid_focused = false;
                 if self.input.on_char(ch, mods) {
                     self.actions_menu = None;
                     self.rebuild_results(win);
