@@ -1390,6 +1390,7 @@ pub struct FsEngine {
     transfer_tx: Sender<transfer::TransferRequest>,
     transfer_gen: Arc<AtomicU64>,
     index_dirty: Arc<AtomicBool>,
+    index_enabled: Arc<AtomicBool>,
     index_cancel: Arc<AtomicBool>,
     index_wake_tx: Sender<()>,
 }
@@ -1445,35 +1446,35 @@ impl FsEngine {
         let transfer_gen = Arc::new(AtomicU64::new(0));
         let pc_index: Arc<RwLock<Option<Arc<search::PcSearchIndex>>>> = Arc::new(RwLock::new(None));
         let index_dirty = Arc::new(AtomicBool::new(false));
+        let index_enabled = Arc::new(AtomicBool::new(false));
         let index_cancel = Arc::new(AtomicBool::new(false));
 
         {
             let pc_index = pc_index.clone();
             let index_dirty = index_dirty.clone();
+            let index_enabled = index_enabled.clone();
             let index_cancel = index_cancel.clone();
             thread::spawn(move || {
                 archive::cleanup_stale_archive_temp();
-                thread::sleep(std::time::Duration::from_millis(350));
-                if index_cancel.load(Ordering::Relaxed) {
-                    return;
-                }
                 let drive_roots = || -> Vec<PathBuf> {
                     enumerate_drives()
                         .into_iter()
-                        .filter(|d| matches!(d.kind, DriveKind::Fixed | DriveKind::ExternalUsb | DriveKind::RamDisk))
+                        .filter(|d| matches!(d.kind, DriveKind::Fixed | DriveKind::RamDisk))
                         .map(|d| d.path)
                         .collect()
                 };
-                let roots = drive_roots();
-                if let Some(full) = search::PcSearchIndex::build(&roots, true, &index_cancel) {
-                    *pc_index.write() = Some(Arc::new(full));
-                }
+                let mut built_once = false;
                 let mut last_build = std::time::Instant::now();
                 loop {
                     if index_cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    match index_wake_rx.recv_timeout(std::time::Duration::from_secs(90)) {
+                    let timeout = if index_enabled.load(Ordering::Relaxed) {
+                        std::time::Duration::from_secs(90)
+                    } else {
+                        std::time::Duration::from_secs(3600)
+                    };
+                    match index_wake_rx.recv_timeout(timeout) {
                         Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
                     }
@@ -1481,21 +1482,27 @@ impl FsEngine {
                     if index_cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    if !index_dirty.load(Ordering::Relaxed) {
+                    if !index_enabled.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let since = last_build.elapsed();
-                    if since < std::time::Duration::from_secs(300) {
-                        thread::sleep(std::time::Duration::from_secs(300) - since);
-                    }
-                    if index_cancel.load(Ordering::Relaxed) {
-                        return;
+                    if built_once {
+                        if !index_dirty.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let since = last_build.elapsed();
+                        if since < std::time::Duration::from_secs(300) {
+                            thread::sleep(std::time::Duration::from_secs(300) - since);
+                        }
+                        if index_cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
                     }
                     index_dirty.store(false, Ordering::Relaxed);
                     let roots = drive_roots();
                     if let Some(full) = search::PcSearchIndex::build(&roots, true, &index_cancel) {
                         *pc_index.write() = Some(Arc::new(full));
                     }
+                    built_once = true;
                     last_build = std::time::Instant::now();
                 }
             });
@@ -1629,9 +1636,8 @@ impl FsEngine {
             let preview_gen = preview_gen.clone();
             let (slow_tx, slow_rx) = unbounded::<FsCommand>();
             let (hash_tx, hash_rx) = unbounded::<PathBuf>();
-            for _ in 0..2 {
+            {
                 let evt_tx = evt_tx.clone();
-                let hash_rx = hash_rx.clone();
                 thread::spawn(move || {
                     while let Ok(path) = hash_rx.recv() {
                         if let Ok(sha256) = hash::sha256_file(&path) {
@@ -1642,8 +1648,7 @@ impl FsEngine {
                 });
             }
             let _ = hash_tx.clone();
-            for _ in 0..2 {
-                let slow_rx = slow_rx.clone();
+            {
                 let evt_tx = evt_tx.clone();
                 let tags = tags.clone();
                 let scan_gen = scan_gen.clone();
@@ -2070,7 +2075,7 @@ impl FsEngine {
             });
         }
 
-        for _ in 0..3 {
+        for _ in 0..2 {
             let fast_rx = fast_icon_rx.clone();
             let evt_tx = evt_tx.clone();
             thread::spawn(move || {
@@ -2092,8 +2097,7 @@ impl FsEngine {
             });
         }
 
-        for _ in 0..2 {
-            let probe_rx = probe_rx.clone();
+        {
             let evt_tx = evt_tx.clone();
             thread::spawn(move || {
                 while let Ok(req) = probe_rx.recv() {
@@ -2273,14 +2277,17 @@ impl FsEngine {
             transfer_tx,
             transfer_gen,
             index_dirty,
+            index_enabled,
             index_cancel,
             index_wake_tx,
         }
     }
 
     pub fn invalidate_search_index(&self) {
-        self.index_dirty.store(true, Ordering::Relaxed);
-        let _ = self.index_wake_tx.try_send(());
+        if self.index_enabled.load(Ordering::Relaxed) {
+            self.index_dirty.store(true, Ordering::Relaxed);
+            let _ = self.index_wake_tx.try_send(());
+        }
     }
 
     pub fn request_dir(&self, pane_id: usize, dir: PathBuf, show_hidden: bool, show_system_files: bool) -> u64 {
@@ -2316,6 +2323,9 @@ impl FsEngine {
     }
 
     pub fn request_search_roots(&self, pane_id: usize, roots: Vec<PathBuf>, raw_query: String) -> u64 {
+        if !self.index_enabled.swap(true, Ordering::AcqRel) {
+            let _ = self.index_wake_tx.try_send(());
+        }
         let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.search_tx.send(SearchRequest {
             pane_id,

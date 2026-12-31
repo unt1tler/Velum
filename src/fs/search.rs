@@ -912,7 +912,7 @@ impl PcSearchIndex {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 10);
+            .clamp(1, 4);
 
         let mut shards = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
@@ -1408,7 +1408,7 @@ pub fn recursive_search_roots_scoped(
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .clamp(1, 12);
+        .clamp(1, 6);
     let sent_count = AtomicUsize::new(0);
     let stop_flag = AtomicBool::new(false);
     let (tx, rx) = crossbeam_channel::bounded::<super::FileEntry>(512);

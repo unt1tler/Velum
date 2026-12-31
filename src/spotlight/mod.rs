@@ -697,7 +697,11 @@ impl SpotlightApp {
             let tx = self.bg_tx.clone();
             thread::spawn(move || {
                 let cancel = AtomicBool::new(false);
-                let roots: Vec<PathBuf> = enumerate_drives().into_iter().map(|d| d.path).collect();
+                let roots: Vec<PathBuf> = enumerate_drives()
+                    .into_iter()
+                    .filter(|d| matches!(d.kind, crate::fs::DriveKind::Fixed | crate::fs::DriveKind::RamDisk))
+                    .map(|d| d.path)
+                    .collect();
                 if let Some(full) = PcSearchIndex::build(&roots, true, &cancel) {
                     *idx_lock.write() = Some(Arc::new(full));
                     let _ = tx.send(BgEvent::IndexReady { complete: true });
