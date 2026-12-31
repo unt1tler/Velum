@@ -724,6 +724,17 @@ struct JobShared {
     paused: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     pause_signal: Arc<(Mutex<bool>, Condvar)>,
+    large_gate: (Mutex<usize>, Condvar),
+}
+
+struct LargeStreamGuard<'a>(&'a JobShared);
+impl<'a> Drop for LargeStreamGuard<'a> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.large_gate.0.lock() {
+            *active = active.saturating_sub(1);
+            self.0.large_gate.1.notify_all();
+        }
+    }
 }
 
 impl JobShared {
@@ -742,7 +753,26 @@ impl JobShared {
             paused: Arc::clone(&control.paused),
             cancelled: Arc::clone(&control.cancelled),
             pause_signal: Arc::clone(&control.pause_signal),
+            large_gate: (Mutex::new(0), Condvar::new()),
         })
+    }
+
+    fn acquire_large_stream(&self, max_concurrent: usize) -> Option<LargeStreamGuard<'_>> {
+        let cap = max_concurrent.max(1);
+        let mut guard = self.large_gate.0.lock().ok()?;
+        while *guard >= cap {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (next_g, _) = self
+                .large_gate
+                .1
+                .wait_timeout(guard, Duration::from_millis(80))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_g;
+        }
+        *guard += 1;
+        Some(LargeStreamGuard(self))
     }
 
     #[inline]
@@ -1909,11 +1939,6 @@ fn copy_file_ex_with_progress(
         prev_reported: AtomicU64::new(0),
     };
     let mut cancel = BOOL(0);
-    let flags = if size >= 32 * 1024 * 1024 {
-        COPYFILE_FLAGS(0x0000_1000)
-    } else {
-        COPYFILE_FLAGS(0)
-    };
     let ok = with_two_wide(src, dst, |ws, wd| unsafe {
         CopyFileExW(
             ws,
@@ -1921,7 +1946,7 @@ fn copy_file_ex_with_progress(
             Some(Some(copy_ex_progress_cb)),
             Some(&ctx as *const _ as *const c_void),
             Some(&mut cancel),
-            flags,
+            COPYFILE_FLAGS(0),
         )
         .is_ok()
     });
@@ -1952,10 +1977,12 @@ fn copy_file_small_cached(
     if !shared.wait_if_paused() {
         return Err("Cancelled".to_string());
     }
+    const CLOUD_OR_SPECIAL_ATTRS: u32 = 0x0044_1000;
     let special = (attrs
         & (FILE_ATTRIBUTE_ENCRYPTED.0
             | FILE_ATTRIBUTE_SPARSE_FILE.0
-            | FILE_ATTRIBUTE_REPARSE_POINT.0))
+            | FILE_ATTRIBUTE_REPARSE_POINT.0
+            | CLOUD_OR_SPECIAL_ATTRS))
         != 0;
     if special {
         return copy_file_ex_with_progress(src, dst, size, shared);
@@ -2102,18 +2129,21 @@ fn copy_one_item_smart(
         return copy_file_small_cached(src, dst, size, mtime, attrs, replace_existing, shared);
     }
 
-    let safe_replace_tmp = replace_existing && size >= policy.large_threshold;
+    const CLOUD_ATTRS: u32 = 0x0044_1000;
+    let safe_replace_tmp = replace_existing
+        && size >= policy.large_threshold
+        && policy.dst_caps.free_bytes.is_none_or(|f| f >= size);
     let write_target = if safe_replace_tmp {
         temp_stage_path(dst, job_id)
     } else {
         dst.to_path_buf()
     };
 
-    let special_encrypted_or_reparse = (attrs
-        & (FILE_ATTRIBUTE_ENCRYPTED.0 | FILE_ATTRIBUTE_REPARSE_POINT.0))
+    let special_or_cloud = (attrs
+        & (FILE_ATTRIBUTE_ENCRYPTED.0 | FILE_ATTRIBUTE_REPARSE_POINT.0 | CLOUD_ATTRS))
         != 0;
 
-    let copy_res = if policy.src_same_vol_refs && !special_encrypted_or_reparse {
+    let copy_res = if policy.src_same_vol_refs && !special_or_cloud {
         match try_refs_block_clone(
             src,
             &write_target,
@@ -2124,21 +2154,25 @@ fn copy_one_item_smart(
             shared,
         ) {
             Some(r) => r,
-            None => copy_file_overlapped_nobuf(
-                src,
-                &write_target,
-                size,
-                mtime,
-                attrs,
-                policy.dst_caps.sector_align,
-                policy.large_chunk_bytes,
-                policy.large_qd,
-                shared,
-            ),
+            None => {
+                let _lg = shared.acquire_large_stream(2);
+                copy_file_overlapped_nobuf(
+                    src,
+                    &write_target,
+                    size,
+                    mtime,
+                    attrs,
+                    policy.dst_caps.sector_align,
+                    policy.large_chunk_bytes,
+                    policy.large_qd,
+                    shared,
+                )
+            }
         }
-    } else if policy.src_remote || policy.dst_caps.is_remote || special_encrypted_or_reparse {
+    } else if policy.src_remote || policy.dst_caps.is_remote || special_or_cloud {
         copy_file_ex_with_progress(src, &write_target, size, shared)
     } else {
+        let _lg = shared.acquire_large_stream(2);
         copy_file_overlapped_nobuf(
             src,
             &write_target,
@@ -2257,18 +2291,6 @@ fn execute_streaming_copy(
             if (src_attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
                 let (sz, ft) = stat_size_and_filetime(src);
                 if sz >= policy.large_threshold {
-                    if !policy.src_same_vol_refs {
-                        if let Some(free) = policy.dst_caps.free_bytes {
-                            if free < sz {
-                                shared.push_error(format!(
-                                    "Not enough free space on destination (need {}, free {})",
-                                    super::format_size(sz),
-                                    super::format_size(free)
-                                ));
-                                return;
-                            }
-                        }
-                    }
                     let src_name_os = src.file_name().map(|s| s.to_os_string()).unwrap_or_else(|| OsString::from("Item"));
                     let src_name_str = src_name_os.to_string_lossy().into_owned();
                     let needs_unique = kind == TransferKind::Duplicate || src.parent().is_some_and(|p| p == dest_dir);
@@ -2306,6 +2328,21 @@ fn execute_streaming_copy(
                         target
                     };
 
+                    if !policy.src_same_vol_refs {
+                        if let Some(free) = policy.dst_caps.free_bytes {
+                            let existing_sz = if replace { stat_size_and_filetime(&final_dst).0 } else { 0 };
+                            let net_need = sz.saturating_sub(existing_sz);
+                            if free < net_need {
+                                shared.push_error(format!(
+                                    "Not enough free space on destination (need {}, free {})",
+                                    super::format_size(net_need),
+                                    super::format_size(free)
+                                ));
+                                return;
+                            }
+                        }
+                    }
+
                     shared.set_current_now(&src_name_str);
                     shared.total_items.store(1, Ordering::Relaxed);
                     shared.total_bytes.store(sz, Ordering::Relaxed);
@@ -2329,17 +2366,88 @@ fn execute_streaming_copy(
     let mut planned_top: Vec<Option<(PathBuf, PathBuf)>> = vec![None; sources.len()];
     let mut created_dirs_rollback: Vec<PathBuf> = Vec::new();
 
-    let (batch_tx, batch_rx) = bounded::<Vec<CompactFileWork>>(256);
     let policy_arc = Arc::new(policy.clone());
-    let mut handles = Vec::with_capacity(policy.worker_count);
-    for _ in 0..policy.worker_count {
-        let rx = batch_rx.clone();
-        let sh = Arc::clone(&shared);
-        let pol = Arc::clone(&policy_arc);
-        let tf = Arc::clone(&top_failed);
-        handles.push(thread::spawn(move || {
-            while let Ok(batch) = rx.recv() {
-                for item in batch {
+    let mut small_tx: Option<Sender<Vec<CompactFileWork>>> = None;
+    let mut small_handles: Vec<thread::JoinHandle<()>> = Vec::new();
+    let mut large_tx: Option<Sender<CompactFileWork>> = None;
+    let mut large_handles: Vec<thread::JoinHandle<()>> = Vec::new();
+
+    let spawn_small_lane = |small_tx: &mut Option<Sender<Vec<CompactFileWork>>>,
+                            small_handles: &mut Vec<thread::JoinHandle<()>>| {
+        if small_tx.is_some() {
+            return;
+        }
+        let (tx, rx) = bounded::<Vec<CompactFileWork>>(256);
+        *small_tx = Some(tx);
+        for _ in 0..policy.worker_count {
+            let rx_c = rx.clone();
+            let sh = Arc::clone(&shared);
+            let pol = Arc::clone(&policy_arc);
+            let tf = Arc::clone(&top_failed);
+            small_handles.push(thread::spawn(move || {
+                while let Ok(batch) = rx_c.recv() {
+                    for item in batch {
+                        if !sh.wait_if_paused() {
+                            return;
+                        }
+                        let src = item.dir.src_dir.join(&item.name);
+                        let dst = match item.dst_override {
+                            Some(ref over) => item.dir.dst_dir.join(over),
+                            None => item.dir.dst_dir.join(&item.name),
+                        };
+                        if let Some(s_name) = src.file_name().and_then(|s| s.to_str()) {
+                            sh.set_current_throttled(s_name);
+                        }
+                        match copy_one_item_smart(
+                            job_id,
+                            &src,
+                            &dst,
+                            item.size,
+                            item.mtime,
+                            item.attrs,
+                            item.replace_existing,
+                            &pol,
+                            &sh,
+                        ) {
+                            Ok(()) => {
+                                sh.succeeded.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                if let Some(ti) = item.top_idx {
+                                    tf[ti].store(true, Ordering::Relaxed);
+                                }
+                                if e == "Cancelled" {
+                                    return;
+                                }
+                                sh.push_error(e);
+                            }
+                        }
+                        sh.completed_items.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+    };
+
+    let large_workers = if policy.dst_caps.is_hdd || policy.dst_caps.is_usb_sd || policy.same_physical_disk {
+        1
+    } else {
+        2
+    };
+    let spawn_large_lane = |large_tx: &mut Option<Sender<CompactFileWork>>,
+                            large_handles: &mut Vec<thread::JoinHandle<()>>| {
+        if large_tx.is_some() {
+            return;
+        }
+        let (tx, rx) = bounded::<CompactFileWork>(64);
+        *large_tx = Some(tx);
+        for _ in 0..large_workers {
+            let rx_c = rx.clone();
+            let sh = Arc::clone(&shared);
+            let pol = Arc::clone(&policy_arc);
+            let tf = Arc::clone(&top_failed);
+            large_handles.push(thread::spawn(move || {
+                while let Ok(item) = rx_c.recv() {
                     if !sh.wait_if_paused() {
                         return;
                     }
@@ -2377,18 +2485,40 @@ fn execute_streaming_copy(
                     }
                     sh.completed_items.fetch_add(1, Ordering::Relaxed);
                 }
-            }
-        }));
-    }
-    drop(batch_rx);
+            }));
+        }
+    };
 
     let mut cur_batch: Vec<CompactFileWork> = Vec::with_capacity(64);
-    let flush_batch = |batch: &mut Vec<CompactFileWork>, tx: &Sender<Vec<CompactFileWork>>| -> bool {
+    let flush_batch = |batch: &mut Vec<CompactFileWork>,
+                       stx: &mut Option<Sender<Vec<CompactFileWork>>>,
+                       shs: &mut Vec<thread::JoinHandle<()>>|
+     -> bool {
         if batch.is_empty() {
             return true;
         }
+        spawn_small_lane(stx, shs);
         let send_vec = std::mem::replace(batch, Vec::with_capacity(64));
-        tx.send(send_vec).is_ok()
+        stx.as_ref().is_some_and(|tx| tx.send(send_vec).is_ok())
+    };
+    let enqueue_work = |item: CompactFileWork,
+                        batch: &mut Vec<CompactFileWork>,
+                        stx: &mut Option<Sender<Vec<CompactFileWork>>>,
+                        shs: &mut Vec<thread::JoinHandle<()>>,
+                        ltx: &mut Option<Sender<CompactFileWork>>,
+                        lhs: &mut Vec<thread::JoinHandle<()>>|
+     -> bool {
+        if item.size >= policy_arc.large_threshold {
+            spawn_large_lane(ltx, lhs);
+            ltx.as_ref().is_some_and(|tx| tx.send(item).is_ok())
+        } else {
+            batch.push(item);
+            if batch.len() >= 64 {
+                flush_batch(batch, stx, shs)
+            } else {
+                true
+            }
+        }
     };
 
     let use_dst_set = kind == TransferKind::Duplicate || sources.len() >= 4;
@@ -2516,7 +2646,8 @@ fn execute_streaming_copy(
             };
             if !policy.src_same_vol_refs {
                 if let Some(free) = policy.dst_caps.free_bytes {
-                    known_sum_bytes = known_sum_bytes.saturating_add(sz);
+                    let existing_sz = if replace { stat_size_and_filetime(&final_top_dst).0 } else { 0 };
+                    known_sum_bytes = known_sum_bytes.saturating_add(sz.saturating_sub(existing_sz));
                     if known_sum_bytes > free {
                         shared.push_error(format!(
                             "Not enough free space on destination (free {})",
@@ -2543,17 +2674,24 @@ fn execute_streaming_copy(
             planned_top[top_idx] = Some((src.clone(), final_top_dst));
             shared.total_items.fetch_add(1, Ordering::Relaxed);
             shared.total_bytes.fetch_add(sz, Ordering::Relaxed);
-            cur_batch.push(CompactFileWork {
-                dir: pair,
-                name: src_name_os,
-                size: sz,
-                mtime: ft,
-                attrs: src_attrs,
-                dst_override,
-                replace_existing: replace,
-                top_idx: Some(top_idx),
-            });
-            if cur_batch.len() >= 64 && !flush_batch(&mut cur_batch, &batch_tx) {
+            let ok_send = enqueue_work(
+                CompactFileWork {
+                    dir: pair,
+                    name: src_name_os,
+                    size: sz,
+                    mtime: ft,
+                    attrs: src_attrs,
+                    dst_override,
+                    replace_existing: replace,
+                    top_idx: Some(top_idx),
+                },
+                &mut cur_batch,
+                &mut small_tx,
+                &mut small_handles,
+                &mut large_tx,
+                &mut large_handles,
+            );
+            if !ok_send {
                 break;
             }
             continue;
@@ -2725,19 +2863,23 @@ fn execute_streaming_copy(
 
                 shared.total_items.fetch_add(1, Ordering::Relaxed);
                 shared.total_bytes.fetch_add(size, Ordering::Relaxed);
-                cur_batch.push(CompactFileWork {
-                    dir: Arc::clone(&pair),
-                    name,
-                    size,
-                    mtime,
-                    attrs,
-                    dst_override,
-                    replace_existing: replace,
-                    top_idx: Some(top_idx),
-                });
-                if cur_batch.len() >= 64 {
-                    let _ = flush_batch(&mut cur_batch, &batch_tx);
-                }
+                let _ = enqueue_work(
+                    CompactFileWork {
+                        dir: Arc::clone(&pair),
+                        name,
+                        size,
+                        mtime,
+                        attrs,
+                        dst_override,
+                        replace_existing: replace,
+                        top_idx: Some(top_idx),
+                    },
+                    &mut cur_batch,
+                    &mut small_tx,
+                    &mut small_handles,
+                    &mut large_tx,
+                    &mut large_handles,
+                );
             });
 
             for (sub_name, sub_bn) in subdir_batch.into_iter().rev() {
@@ -2753,9 +2895,13 @@ fn execute_streaming_copy(
         }
     }
 
-    let _ = flush_batch(&mut cur_batch, &batch_tx);
-    drop(batch_tx);
-    for h in handles {
+    let _ = flush_batch(&mut cur_batch, &mut small_tx, &mut small_handles);
+    drop(small_tx);
+    drop(large_tx);
+    for h in small_handles {
+        let _ = h.join();
+    }
+    for h in large_handles {
         let _ = h.join();
     }
 
@@ -3845,7 +3991,100 @@ mod tests {
         assert_eq!(std::fs::metadata(&dst_file).unwrap().len(), sz as u64);
         assert_eq!(std::fs::read(&dst_file).unwrap(), data);
 
-        std::fs::write(&src, b"small-override").unwrap();
+        let mut data2 = vec![0x77u8; sz];
+        data2[0] = 0x11;
+        data2[sz - 1] = 0x99;
+        std::fs::write(&src, &data2).unwrap();
+        let (ctrl2, c_rx2) = create_control(21, TransferKind::Copy);
+        ctrl2.resolve_conflict(Some(ConflictDecision {
+            choice: ConflictChoice::Replace,
+            apply_to_all: false,
+        }));
+        let res2 = execute_transfer_job(
+            21,
+            TransferKind::Copy,
+            vec![src.clone()],
+            Some(dst_dir.clone()),
+            false,
+            ctrl2,
+            c_rx2,
+            &tx,
+            noop_wake,
+        );
+        assert!(res2.errors.is_empty(), "{:?}", res2.errors);
+        assert_eq!(std::fs::read(&dst_file).unwrap(), data2);
+        let leftovers: Vec<_> = std::fs::read_dir(&dst_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".velum_tmp_"))
+            .collect();
+        assert!(leftovers.is_empty(), "stale temp files found: {:?}", leftovers);
+
+        std::fs::write(&src, b"newer-should-not-overwrite-on-skip").unwrap();
+        let (ctrl3, c_rx3) = create_control(22, TransferKind::Copy);
+        ctrl3.resolve_conflict(Some(ConflictDecision {
+            choice: ConflictChoice::Skip,
+            apply_to_all: false,
+        }));
+        let res3 = execute_transfer_job(
+            22,
+            TransferKind::Copy,
+            vec![src.clone()],
+            Some(dst_dir.clone()),
+            false,
+            ctrl3,
+            c_rx3,
+            &tx,
+            noop_wake,
+        );
+        assert!(res3.errors.is_empty());
+        assert_eq!(res3.skipped, 1);
+        assert_eq!(std::fs::read(&dst_file).unwrap(), data2);
+        assert!(src.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mixed_folder_with_small_and_large_files_transfers_cleanly() {
+        let base = std::env::temp_dir().join(format!("velum_mixed_xfer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("mixed_src");
+        let dst_dir = base.join("mixed_dst");
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let big_sz = 17 * 1024 * 1024 + 513;
+        let big_data = vec![0x42u8; big_sz];
+        std::fs::write(src_dir.join("big_0.bin"), &big_data).unwrap();
+        std::fs::write(src_dir.join("sub/big_1.bin"), &big_data).unwrap();
+        for i in 0..150 {
+            let p = if i % 2 == 0 {
+                src_dir.join(format!("small_{i:03}.txt"))
+            } else {
+                src_dir.join(format!("sub/small_{i:03}.txt"))
+            };
+            std::fs::write(p, format!("tiny-{i}")).unwrap();
+        }
+
+        let (tx, _rx) = unbounded::<super::super::FsEvent>();
+        fn noop_wake() {}
+        let (ctrl, c_rx) = create_control(30, TransferKind::Copy);
+        let res = execute_transfer_job(
+            30,
+            TransferKind::Copy,
+            vec![src_dir.clone()],
+            Some(dst_dir.clone()),
+            false,
+            ctrl,
+            c_rx,
+            &tx,
+            noop_wake,
+        );
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+        assert_eq!(res.succeeded, 152);
+        assert_eq!(std::fs::metadata(dst_dir.join("mixed_src/big_0.bin")).unwrap().len(), big_sz as u64);
+        assert_eq!(std::fs::metadata(dst_dir.join("mixed_src/sub/big_1.bin")).unwrap().len(), big_sz as u64);
+        assert_eq!(std::fs::read_to_string(dst_dir.join("mixed_src/sub/small_149.txt")).unwrap(), "tiny-149");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
