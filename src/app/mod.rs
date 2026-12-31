@@ -145,7 +145,11 @@ pub struct VelumApp {
     pub dir_non_empty: HashMap<PathBuf, bool>,
     pub(crate) dir_exists_cache: std::cell::RefCell<HashMap<PathBuf, bool>>,
     pub(crate) probed_dirs: HashSet<PathBuf>,
+    pub(crate) pending_dir_probes: std::cell::RefCell<Vec<PathBuf>>,
     pub folder_sizes: HashMap<PathBuf, (u64, bool)>,
+    pub(crate) requested_fsizes: HashSet<PathBuf>,
+    pub(crate) pending_fsize_req: std::cell::RefCell<Vec<PathBuf>>,
+    last_fsize_sort_at: Instant,
     pub undo_stack: Vec<UndoAction>,
     pub marquee: Option<MarqueeState>,
     pub file_drag: Option<FileDragState>,
@@ -421,7 +425,11 @@ impl VelumApp {
             dir_non_empty: HashMap::new(),
             dir_exists_cache: std::cell::RefCell::new(HashMap::with_capacity(32)),
             probed_dirs: HashSet::new(),
+            pending_dir_probes: std::cell::RefCell::new(Vec::with_capacity(64)),
             folder_sizes: HashMap::new(),
+            requested_fsizes: HashSet::new(),
+            pending_fsize_req: std::cell::RefCell::new(Vec::with_capacity(32)),
+            last_fsize_sort_at: Instant::now(),
             undo_stack: Vec::new(),
             marquee: None,
             file_drag: None,
@@ -770,7 +778,7 @@ impl VelumApp {
                             continue;
                         }
                     }
-                    self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path: p, size_px: 64 });
+                    self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path: p, size_px: 64, is_dir: true });
                 }
                 SidebarTarget::RecycleBin => {
                     self.request_icon_key(&key, IconRequest::RecycleBin { key: key.clone() });
@@ -791,13 +799,13 @@ impl VelumApp {
             ("qa:videos", self.places.videos.clone()),
         ];
         for (key, path) in qa_dirs {
-            if path.is_dir() {
-                self.request_icon_key(key, IconRequest::PathIconOnly { key: key.into(), path, size_px: 64 });
+            if self.cached_is_dir(&path) {
+                self.request_icon_key(key, IconRequest::PathIconOnly { key: key.into(), path, size_px: 64, is_dir: true });
             }
         }
         if let Some(ref repos) = self.places.repos.clone() {
-            if repos.is_dir() {
-                self.request_icon_key("qa:repos", IconRequest::PathIconOnly { key: "qa:repos".into(), path: repos.clone(), size_px: 64 });
+            if self.cached_is_dir(repos) {
+                self.request_icon_key("qa:repos", IconRequest::PathIconOnly { key: "qa:repos".into(), path: repos.clone(), size_px: 64, is_dir: true });
             }
         }
         let drive_paths: Vec<(String, PathBuf)> = self
@@ -807,7 +815,7 @@ impl VelumApp {
             .map(|d| (format!("drive:{}", d.id), d.path.clone()))
             .collect();
         for (key, path) in drive_paths {
-            self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path, size_px: 64 });
+            self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path, size_px: 64, is_dir: true });
         }
 
         for ext in ["txt", "ps1", "md", "zip"] {
@@ -828,11 +836,11 @@ impl VelumApp {
         );
         let explorer_exe = win_root.join("explorer.exe");
         if explorer_exe.is_file() {
-            self.request_icon_key("app:explorer", IconRequest::PathIconOnly { key: "app:explorer".into(), path: explorer_exe, size_px: 64 });
+            self.request_icon_key("app:explorer", IconRequest::PathIconOnly { key: "app:explorer".into(), path: explorer_exe, size_px: 64, is_dir: false });
         }
         let ps_exe = win_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         if ps_exe.is_file() {
-            self.request_icon_key("app:powershell", IconRequest::PathIconOnly { key: "app:powershell".into(), path: ps_exe, size_px: 64 });
+            self.request_icon_key("app:powershell", IconRequest::PathIconOnly { key: "app:powershell".into(), path: ps_exe, size_px: 64, is_dir: false });
         }
     }
 
@@ -853,6 +861,68 @@ impl VelumApp {
         self.palette_cache.1.clone()
     }
 
+    pub(crate) fn invalidate_folder_size_tree(&mut self, dir: &Path) {
+        self.folder_sizes.remove(dir);
+        self.requested_fsizes.remove(dir);
+        for anc in dir.ancestors().skip(1) {
+            self.folder_sizes.remove(anc);
+            self.requested_fsizes.remove(anc);
+        }
+        self.folder_sizes.retain(|p, _| p.parent() != Some(dir));
+        self.requested_fsizes.retain(|p| p.parent() != Some(dir));
+    }
+
+    pub(crate) fn queue_missing_folder_size(&self, entry: &FileEntry) {
+        if !entry.is_dir
+            || !self.show_file_sizes
+            || !self.show_folder_sizes
+            || entry.is_reparse
+            || entry.cloud_state == crate::fs::CloudSyncState::OnlineOnly
+        {
+            return;
+        }
+        if !self.folder_sizes.contains_key(&entry.path) && !self.requested_fsizes.contains(&entry.path) {
+            let mut pend = self.pending_fsize_req.borrow_mut();
+            if pend.len() < 64 && !pend.contains(&entry.path) {
+                pend.push(entry.path.clone());
+            }
+        }
+    }
+
+    pub(crate) fn flush_pending_viewport_requests(&mut self) {
+        let probes = {
+            let mut p = self.pending_dir_probes.borrow_mut();
+            if p.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *p)
+            }
+        };
+        if !probes.is_empty() {
+            self.fs.request_icon_req(IconRequest::DirProbeBatch { paths: probes });
+        }
+
+        let fsizes = {
+            let mut f = self.pending_fsize_req.borrow_mut();
+            if f.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *f)
+            }
+        };
+        if !fsizes.is_empty() {
+            let mut unique = Vec::with_capacity(fsizes.len());
+            for d in fsizes {
+                if !self.folder_sizes.contains_key(&d) && self.requested_fsizes.insert(d.clone()) {
+                    unique.push(d);
+                }
+            }
+            if !unique.is_empty() {
+                self.fs.request_folder_sizes_append(unique);
+            }
+        }
+    }
+
     pub(crate) fn queue_entry_icon(&mut self, entry: &FileEntry, size_px: i32) {
         if self.settings.icon_style == theme::IconStyle::Minimal {
             return;
@@ -871,11 +941,8 @@ impl VelumApp {
                 .panes
                 .iter()
                 .any(|p| p.archive.as_ref().is_some_and(|a| entry.path.starts_with(&a.archive_path)));
-            if !is_archive_item && !self.probed_dirs.contains(&entry.path) {
-                self.probed_dirs.insert(entry.path.clone());
-                self.fs.request_icon_req(IconRequest::DirProbeBatch {
-                    paths: vec![entry.path.clone()],
-                });
+            if !is_archive_item && self.probed_dirs.insert(entry.path.clone()) {
+                self.pending_dir_probes.borrow_mut().push(entry.path.clone());
             }
 
             let is_known_special = entry.path == self.places.desktop
@@ -900,6 +967,7 @@ impl VelumApp {
                             key: tkey.clone(),
                             path: entry.path.clone(),
                             size_px: 256,
+                            is_dir: true,
                         },
                     );
                 }
@@ -964,6 +1032,7 @@ impl VelumApp {
                             key: tkey.clone(),
                             path: entry.path.clone(),
                             size_px: 256,
+                            is_dir: false,
                         },
                     );
                 }
@@ -2329,7 +2398,7 @@ impl VelumApp {
             } else if let Some(spec) = info.icon_spec {
                 self.request_icon_key(&key, IconRequest::IconResource { key: key.clone(), spec });
             } else if !crate::fs::has_broken_desktop_ini_icon(&info.path) {
-                self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path: info.path, size_px: 256 });
+                self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path: info.path, size_px: 256, is_dir: true });
             }
         }
         self.request_cloud_usage(false);
@@ -2351,7 +2420,7 @@ impl VelumApp {
             }
         }
         if !pending.is_empty() {
-            self.fs.request_folder_sizes(pending);
+            self.fs.request_cloud_folder_sizes(pending);
         }
     }
 
@@ -3237,16 +3306,17 @@ impl VelumApp {
             pane.scroll_y = 0.0;
             pane.target_scroll_y = 0.0;
             pane.raw_entries.clear();
-        pane.visible_entries.clear();
-        pane.selected.clear();
+            pane.visible_entries.clear();
+            pane.selected.clear();
+            pane.selected_bytes = 0;
+            pane.has_any_tags = false;
+            pane.has_any_cloud_state = false;
             pane.primary_selected = None;
             pane.anchor_idx = None;
         }
         if pane.view_mode == ViewMode::Columns {
             self.rebuild_miller_columns(pane_idx);
         }
-        let g_gen = self.git.inspect_dir(pane_idx, dir, Vec::new());
-        self.panes[pane_idx].git_gen = g_gen;
     }
 
     fn rebuild_miller_columns(&mut self, pane_idx: usize) {
@@ -3475,6 +3545,8 @@ impl VelumApp {
         }
 
         let (icon_px, is_archive_pane, skip_bg_probes): (i32, bool, bool) = {
+            self.panes[pane_idx].refresh_entry_flags();
+            self.panes[pane_idx].refresh_selected_bytes(&self.folder_sizes);
             let pane = &self.panes[pane_idx];
             (
                 pane.view_mode.icon_px(),
@@ -3500,10 +3572,18 @@ impl VelumApp {
                 let pending: Vec<PathBuf> = self.panes[pane_idx]
                     .visible_entries
                     .iter()
-                    .filter(|e| e.is_dir && !self.folder_sizes.contains_key(&e.path))
+                    .filter(|e| {
+                        e.is_dir
+                            && !e.is_reparse
+                            && e.cloud_state != crate::fs::CloudSyncState::OnlineOnly
+                            && !self.folder_sizes.contains_key(&e.path)
+                    })
                     .take(80)
                     .map(|e| e.path.clone())
                     .collect();
+                for p in &pending {
+                    self.requested_fsizes.insert(p.clone());
+                }
                 if !pending.is_empty() {
                     self.fs.request_folder_sizes(pending);
                 }
@@ -3533,6 +3613,7 @@ impl VelumApp {
             let dir = self.panes[idx].dir.clone();
             self.dir_non_empty.retain(|p, _| p.parent() != Some(dir.as_path()));
             self.probed_dirs.retain(|p| p.parent() != Some(dir.as_path()));
+            self.invalidate_folder_size_tree(&dir);
             self.load_pane_dir(idx, dir, false);
         }
     }
@@ -3671,12 +3752,15 @@ impl VelumApp {
             let gen_id = self.fs.request_preview(e.path.clone(), e.is_dir, e.kind);
             self.preview.gen_id = gen_id;
             self.request_diff_for_preview(&e.path);
-            if e.kind == crate::fs::FileKind::Image {
-                if self.preview.image_bmp.as_ref().map(|(p, _)| p) != Some(&e.path) {
-                    if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&e.path, 512)) {
-                        self.preview.image_bmp = Some((e.path, bmp));
-                    }
-                }
+            if e.is_dir
+                && !e.is_reparse
+                && e.cloud_state != crate::fs::CloudSyncState::OnlineOnly
+                && self.show_file_sizes
+                && self.show_folder_sizes
+                && !self.folder_sizes.contains_key(&e.path)
+                && self.requested_fsizes.insert(e.path.clone())
+            {
+                self.fs.request_folder_sizes_append(vec![e.path]);
             }
         }
     }
@@ -3838,6 +3922,8 @@ impl VelumApp {
             pane.primary_selected = Some(path);
             pane.anchor_idx = Some(idx);
         }
+        let fsizes_ref = &self.folder_sizes;
+        self.panes[pane_idx].refresh_selected_bytes(fsizes_ref);
         self.ensure_index_visible(pane_idx, idx);
         self.trigger_preview_for_selection();
     }
@@ -5059,12 +5145,15 @@ impl VelumApp {
             PaletteCmd::UndoAction => self.undo_last(),
             PaletteCmd::SelectAll => {
                 let idx = self.active_pane_idx;
+                let fsizes = &self.folder_sizes;
                 let pane = &mut self.panes[idx];
                 pane.selected = pane.visible_entries.iter().map(|e| e.path.clone()).collect();
                 pane.primary_selected = pane.visible_entries.first().map(|e| e.path.clone());
+                pane.refresh_selected_bytes(fsizes);
             }
             PaletteCmd::InvertSelection => {
                 let idx = self.active_pane_idx;
+                let fsizes = &self.folder_sizes;
                 let pane = &mut self.panes[idx];
                 let old = std::mem::take(&mut pane.selected);
                 for e in &pane.visible_entries {
@@ -5073,10 +5162,12 @@ impl VelumApp {
                     }
                 }
                 pane.primary_selected = pane.selected.iter().next().cloned();
+                pane.refresh_selected_bytes(fsizes);
             }
             PaletteCmd::ClearSelection => {
                 let pane = self.active_pane_mut();
                 pane.selected.clear();
+                pane.selected_bytes = 0;
                 pane.primary_selected = None;
             }
             PaletteCmd::CopyPath | PaletteCmd::CopyPathQuoted => {
@@ -5900,11 +5991,12 @@ impl VelumApp {
                     {
                         let paths = self.selected_paths();
                         if !paths.is_empty() {
+                            let sel_set = &self.panes[pane_id].selected;
                             let archive_source = self.panes[pane_id].archive.as_ref().and_then(|loc| {
                                 let rels: Vec<String> = self.panes[pane_id]
                                     .visible_entries
                                     .iter()
-                                    .filter(|e| paths.contains(&e.path))
+                                    .filter(|e| sel_set.contains(&e.path))
                                     .map(|e| e.display_rel.clone())
                                     .collect();
                                 if rels.is_empty() {
@@ -6708,19 +6800,23 @@ impl VelumApp {
             HitAction::MenuSelectAll => {
                 self.active_menu = None;
                 let idx = self.active_pane_idx;
+                let fsizes = &self.folder_sizes;
                 let pane = &mut self.panes[idx];
                 pane.selected = pane.visible_entries.iter().map(|e| e.path.clone()).collect();
                 pane.primary_selected = pane.visible_entries.first().map(|e| e.path.clone());
+                pane.refresh_selected_bytes(fsizes);
             }
             HitAction::MenuClearSelection => {
                 self.active_menu = None;
                 let pane = self.active_pane_mut();
                 pane.selected.clear();
+                pane.selected_bytes = 0;
                 pane.primary_selected = None;
             }
             HitAction::MenuInvertSelection => {
                 self.active_menu = None;
                 let idx = self.active_pane_idx;
+                let fsizes = &self.folder_sizes;
                 let pane = &mut self.panes[idx];
                 let old = std::mem::take(&mut pane.selected);
                 for e in &pane.visible_entries {
@@ -6729,6 +6825,7 @@ impl VelumApp {
                     }
                 }
                 pane.primary_selected = pane.selected.iter().next().cloned();
+                pane.refresh_selected_bytes(fsizes);
             }
             HitAction::MenuSwitchBranch(branch, is_remote) => {
                 self.active_menu = None;
@@ -8334,16 +8431,19 @@ impl VelumApp {
         }
     }
 
-    fn drain_async_events(&mut self) {
+    fn drain_async_events(&mut self) -> bool {
+        let mut dirty = false;
         let catalog_len = self.shell_verbs.catalog.read().len();
         if catalog_len != self.last_verb_catalog_len {
             self.last_verb_catalog_len = catalog_len;
             let catalog_snapshot = self.shell_verbs.catalog.read().clone();
             if !catalog_snapshot.is_empty() {
                 self.ensure_verb_icons(&catalog_snapshot);
+                dirty = true;
             }
         }
         while let Ok(evt) = self.fs.rx.try_recv() {
+            dirty = true;
             match evt {
                 FsEvent::ExtractDirLoaded { gen_id, dir, entries } => {
                     let preload_list: Vec<FileEntry> = entries.iter().take(48).cloned().collect();
@@ -8434,6 +8534,8 @@ impl VelumApp {
                             pane.visible_entries = entries;
                             pane.anchor_idx = None;
                             pane.loading = !done;
+                            pane.refresh_entry_flags();
+                            pane.refresh_selected_bytes(&self.folder_sizes);
                         }
                     }
                 }
@@ -8443,12 +8545,9 @@ impl VelumApp {
                     if !throttle_xfer {
                         if self.transfer_active.is_some() {
                             self.last_transfer_refresh_at = Instant::now();
-                        } else {
-                            self.fs.invalidate_search_index();
                         }
                         self.dir_exists_cache.borrow_mut().clear();
-                        self.folder_sizes.remove(&dir);
-                        self.folder_sizes.retain(|p, _| p.parent() != Some(dir.as_path()));
+                        self.invalidate_folder_size_tree(&dir);
                         self.dir_non_empty.remove(&dir);
                         self.dir_non_empty.retain(|p, _| p.parent() != Some(dir.as_path()));
                         self.probed_dirs.remove(&dir);
@@ -8488,11 +8587,52 @@ impl VelumApp {
                         self.dir_non_empty.insert(p, non_empty);
                     }
                 }
-                FsEvent::FolderSizeReady { path, bytes, approx } => {
-                    if self.folder_sizes.len() > 4096 {
+                FsEvent::FolderDirtyHint { children } => {
+                    for child in children {
+                        self.folder_sizes.remove(&child);
+                        self.requested_fsizes.remove(&child);
+                        self.dir_non_empty.remove(&child);
+                        self.probed_dirs.remove(&child);
+                        for anc in child.ancestors().skip(1) {
+                            self.folder_sizes.remove(anc);
+                            self.requested_fsizes.remove(anc);
+                        }
+                    }
+                }
+                FsEvent::FolderSizeBatchReady { updates } => {
+                    if self.folder_sizes.len() > 8192 {
                         prune_half_map(&mut self.folder_sizes);
                     }
-                    self.folder_sizes.insert(path, (bytes, approx));
+                    let mut any_final = false;
+                    for (path, bytes, approx, is_final) in updates {
+                        if !is_final && self.folder_sizes.contains_key(&path) {
+                            continue;
+                        }
+                        if is_final {
+                            any_final = true;
+                        }
+                        self.folder_sizes.insert(path, (bytes, approx));
+                    }
+                    let folders_first = self.settings.folders_first;
+                    let natural_sort = self.settings.natural_sort;
+                    let do_resort = any_final && self.last_fsize_sort_at.elapsed().as_millis() >= 250;
+                    if do_resort {
+                        self.last_fsize_sort_at = Instant::now();
+                    }
+                    for pane in &mut self.panes {
+                        pane.refresh_selected_bytes(&self.folder_sizes);
+                        if do_resort && pane.sort_by == SortBy::Size && !pane.is_search_mode && pane.group_by == GroupBy::None {
+                            sort_entries_configured(
+                                &mut pane.visible_entries,
+                                pane.sort_by,
+                                pane.sort_asc,
+                                GroupBy::None,
+                                folders_first,
+                                natural_sort,
+                                &self.folder_sizes,
+                            );
+                        }
+                    }
                 }
                 FsEvent::NetworkLoaded { pane_id, gen_id, container, entries } => {
                     if let Some(pane) = self.panes.get_mut(pane_id) {
@@ -8501,6 +8641,8 @@ impl VelumApp {
                             pane.raw_entries = entries;
                             pane.loading = false;
                             pane.visible_entries = pane.raw_entries.clone();
+                            pane.refresh_entry_flags();
+                            pane.refresh_selected_bytes(&self.folder_sizes);
                         }
                     }
                 }
@@ -8521,6 +8663,8 @@ impl VelumApp {
                             pane.raw_entries = filtered_recent.clone();
                             pane.visible_entries = filtered_recent;
                             pane.loading = false;
+                            pane.refresh_entry_flags();
+                            pane.refresh_selected_bytes(&self.folder_sizes);
                         }
                     }
                     self.request_cloud_usage(false);
@@ -8531,11 +8675,29 @@ impl VelumApp {
                             pane.raw_entries = entries.clone();
                             pane.visible_entries = entries;
                             pane.loading = false;
+                            pane.refresh_entry_flags();
+                            pane.refresh_selected_bytes(&self.folder_sizes);
                         }
                     }
                 }
                 FsEvent::PreviewLoaded { gen_id, data } => {
                     if self.preview.gen_id == gen_id {
+                        if let crate::fs::QuickPreviewData::Image {
+                            ref path,
+                            decoded: Some(ref dec),
+                            ..
+                        } = data
+                        {
+                            if self.preview.image_bmp.as_ref().map(|(p, _)| p) != Some(path) {
+                                if let Some(bmp) = self
+                                    .gfx
+                                    .as_ref()
+                                    .and_then(|g| g.create_bitmap_from_bgra(dec.0, dec.1, &dec.2))
+                                {
+                                    self.preview.image_bmp = Some((path.clone(), bmp));
+                                }
+                            }
+                        }
                         self.preview.data = Some(data);
                     }
                 }
@@ -8651,7 +8813,7 @@ impl VelumApp {
                     for d in &result.affected_dirs {
                         self.dir_non_empty.remove(d);
                         self.probed_dirs.remove(d);
-                        self.folder_sizes.remove(d);
+                        self.invalidate_folder_size_tree(d);
                     }
                     if result.trashed_any {
                         self.fs.request_icon_req(IconRequest::RecycleBin { key: "nav:trash".into() });
@@ -9175,8 +9337,10 @@ impl VelumApp {
                 break;
             };
             uploaded += 1;
+            dirty = true;
             self.upload_icon_payload(key, payload);
         }
+        dirty
     }
 
     fn upload_icon_payload(&mut self, key: String, payload: IconPayload) {
@@ -9947,6 +10111,10 @@ impl WindowHandler for VelumApp {
         }
     }
 
+    fn has_waitable_frame(&self) -> bool {
+        self.gfx.as_ref().is_some_and(|g| g.has_waitable_frame())
+    }
+
     fn next_wakeup_ms(&self) -> Option<u32> {
         let anims_on = self.animations_enabled();
         let pending_icons = !self.pending_icon_uploads.is_empty();
@@ -10121,7 +10289,7 @@ impl WindowHandler for VelumApp {
                 self.render_frame();
             }
             PlatformEvent::Wake => {
-                self.drain_async_events();
+                let dirty = self.drain_async_events();
                 if let Some(deadline) = self.closing_after_transfer {
                     if self.transfer_controls.is_empty() || Instant::now() >= deadline {
                         self.closing_after_transfer = None;
@@ -10130,7 +10298,9 @@ impl WindowHandler for VelumApp {
                         return;
                     }
                 }
-                win.request_paint();
+                if dirty {
+                    win.request_paint();
+                }
             }
             PlatformEvent::AnimTick => {
                 self.drain_async_events();
@@ -10484,6 +10654,7 @@ impl WindowHandler for VelumApp {
                                 }
                             }
                         }
+                        let fsizes = &self.folder_sizes;
                         let pane = &mut self.panes[pane_idx];
                         pane.selected.clear();
                         for idx in sel_indices {
@@ -10492,6 +10663,7 @@ impl WindowHandler for VelumApp {
                                 pane.primary_selected = Some(e.path.clone());
                             }
                         }
+                        pane.refresh_selected_bytes(fsizes);
                     }
                 }
                 let mut toast_hov_changed = false;
@@ -12162,8 +12334,10 @@ impl VelumApp {
                 } else if self.diff_sel.anchor.is_some() {
                     self.diff_sel = DiffSelectionState::default();
                 } else if !self.active_pane().selected.is_empty() {
-                    self.active_pane_mut().selected.clear();
-                    self.active_pane_mut().primary_selected = None;
+                    let pane = self.active_pane_mut();
+                    pane.selected.clear();
+                    pane.selected_bytes = 0;
+                    pane.primary_selected = None;
                 } else {
                     self.toasts.pop();
                 }
@@ -12837,17 +13011,35 @@ fn prune_half_map<K, V>(map: &mut HashMap<K, V>) {
     });
 }
 
+#[inline]
+fn path_trim_slash(s: &str) -> &str {
+    s.trim_end_matches(['\\', '/'])
+}
+
+#[inline]
+fn path_starts_with_dir_ci(child: &str, parent: &str) -> bool {
+    let cb = path_trim_slash(child).as_bytes();
+    let pb = path_trim_slash(parent).as_bytes();
+    cb.len() > pb.len()
+        && cb.get(pb.len()) == Some(&b'\\')
+        && cb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
 pub(crate) fn is_drag_target_forbidden(drag_paths: &[PathBuf], dest_dir: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
-    let dest_n = norm(dest_dir);
+    let dest_cow = dest_dir.to_string_lossy();
+    let dest_t = path_trim_slash(dest_cow.as_ref());
     let hits_self_or_child = drag_paths.iter().any(|s| {
-        let sn = norm(s);
-        sn == dest_n || dest_n.starts_with(&format!("{sn}\\"))
+        let s_cow = s.to_string_lossy();
+        let st = path_trim_slash(s_cow.as_ref());
+        st.eq_ignore_ascii_case(dest_t) || path_starts_with_dir_ci(dest_t, st)
     });
     let already_here = !drag_paths.is_empty()
-        && drag_paths
-            .iter()
-            .all(|s| s.parent().is_some_and(|p| norm(p) == dest_n));
+        && drag_paths.iter().all(|s| {
+            s.parent().is_some_and(|p| {
+                let p_cow = p.to_string_lossy();
+                path_trim_slash(p_cow.as_ref()).eq_ignore_ascii_case(dest_t)
+            })
+        });
     hits_self_or_child || already_here
 }
 

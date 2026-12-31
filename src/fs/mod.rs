@@ -6,14 +6,14 @@ pub mod shell_new;
 pub mod shell_verbs;
 pub mod transfer;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, FreeLibrary, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH, PROPERTYKEY, SIZE, WAIT_OBJECT_0};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -31,9 +31,10 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
     FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
-    FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW,
-    GetLogicalDriveStringsW, GetVolumeInformationW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
-    ReadDirectoryChangesW, WIN32_FIND_DATAW,
+    FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesExW,
+    GetFileAttributesW, GetFileExInfoStandard, GetLogicalDriveStringsW, GetVolumeInformationW,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReadDirectoryChangesW, WIN32_FILE_ATTRIBUTE_DATA,
+    WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -607,28 +608,121 @@ fn filetime_to_unix(ft: FILETIME) -> u64 {
     ticks.saturating_sub(116_444_736_000_000_000) / 10_000_000
 }
 
-pub fn format_local_date_parts(unix_secs: u64) -> (u16, u16, u16, u16, u16, u16) {
+#[inline]
+fn win32_local_offset_secs(unix_secs: u64) -> Option<i64> {
     use windows::Win32::Foundation::SYSTEMTIME;
+    let ticks = unix_secs.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+    let ft = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
     unsafe {
-        let local = if unix_secs == 0 {
-            GetLocalTime()
+        let mut utc = SYSTEMTIME::default();
+        let mut loc = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&ft, &mut utc).is_ok()
+            && SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).is_ok()
+        {
+            let loc_days = civil_days(loc.wYear as i32, loc.wMonth as u32, loc.wDay as u32);
+            let loc_unix = loc_days
+                .saturating_mul(86_400)
+                .saturating_add(loc.wHour as i64 * 3600)
+                .saturating_add(loc.wMinute as i64 * 60)
+                .saturating_add(loc.wSecond as i64);
+            Some(loc_unix - unix_secs as i64)
         } else {
-            let ticks = unix_secs.saturating_add(11_644_473_600).saturating_mul(10_000_000);
-            let ft = FILETIME {
-                dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
-                dwHighDateTime: (ticks >> 32) as u32,
-            };
-            let mut utc = SYSTEMTIME::default();
-            let mut loc = SYSTEMTIME::default();
-            if FileTimeToSystemTime(&ft, &mut utc).is_ok()
-                && SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).is_ok()
-            {
-                loc
-            } else {
-                GetLocalTime()
-            }
+            None
+        }
+    }
+}
+
+#[inline]
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = y + if m <= 2 { 1 } else { 0 };
+    (yr as i32, m as u32, d as u32)
+}
+
+pub fn format_local_date_parts(unix_secs: u64) -> (u16, u16, u16, u16, u16, u16) {
+    use std::cell::RefCell;
+    use windows::Win32::Foundation::SYSTEMTIME;
+    if unix_secs == 0 {
+        unsafe {
+            let loc = GetLocalTime();
+            return (loc.wYear, loc.wMonth, loc.wDay, loc.wHour, loc.wMinute, loc.wSecond);
+        }
+    }
+
+    struct TzCache {
+        refreshed: std::time::Instant,
+        slots: [(u64, i64); 128],
+    }
+    thread_local! {
+        static TZ_CACHE: RefCell<TzCache> = RefCell::new(TzCache {
+            refreshed: std::time::Instant::now(),
+            slots: [(u64::MAX, i64::MIN); 128],
+        });
+    }
+
+    let bucket = unix_secs / 1800;
+    let slot_idx = (bucket as usize) & 127;
+    let cached_off = TZ_CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        if c.refreshed.elapsed() > std::time::Duration::from_secs(60) {
+            c.slots.fill((u64::MAX, i64::MIN));
+            c.refreshed = std::time::Instant::now();
+        }
+        let (b, off) = c.slots[slot_idx];
+        if b == bucket {
+            return Some(off);
+        }
+        let b_start = bucket.saturating_mul(1800);
+        let b_end = b_start.saturating_add(1799);
+        if let (Some(o1), Some(o2)) = (win32_local_offset_secs(b_start), win32_local_offset_secs(b_end)) {
+            let val = if o1 == o2 { o1 } else { i64::MIN + 1 };
+            c.slots[slot_idx] = (bucket, val);
+            Some(val)
+        } else {
+            None
+        }
+    });
+
+    if let Some(off) = cached_off {
+        if off > i64::MIN + 1 {
+            let loc_unix = (unix_secs as i64).saturating_add(off);
+            let days = loc_unix.div_euclid(86_400);
+            let rem = loc_unix.rem_euclid(86_400) as u32;
+            let (yy, mm, dd) = civil_from_days(days);
+            let hh = (rem / 3600) as u16;
+            let min = ((rem % 3600) / 60) as u16;
+            let sec = (rem % 60) as u16;
+            return (yy.clamp(1601, 30000) as u16, mm as u16, dd as u16, hh, min, sec);
+        }
+    }
+
+    unsafe {
+        let ticks = unix_secs.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+        let ft = FILETIME {
+            dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
         };
-        (local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond)
+        let mut utc = SYSTEMTIME::default();
+        let mut loc = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&ft, &mut utc).is_ok()
+            && SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).is_ok()
+        {
+            (loc.wYear, loc.wMonth, loc.wDay, loc.wHour, loc.wMinute, loc.wSecond)
+        } else {
+            let g = GetLocalTime();
+            (g.wYear, g.wMonth, g.wDay, g.wHour, g.wMinute, g.wSecond)
+        }
     }
 }
 
@@ -818,16 +912,27 @@ pub fn scan_directory_raw(dir: &Path, show_hidden: bool) -> Vec<FileEntry> {
 }
 
 pub fn scan_directory_raw_opts(dir: &Path, show_hidden: bool, show_system_files: bool) -> Vec<FileEntry> {
-    let mut entries = Vec::with_capacity(64);
-    let mut pattern = dir.to_string_lossy().to_string();
-    if !pattern.ends_with('\\') && !pattern.ends_with('/') {
-        pattern.push('\\');
+    scan_directory_raw_opts_cancel(dir, show_hidden, show_system_files, None).unwrap_or_default()
+}
+
+pub fn scan_directory_raw_opts_cancel(
+    dir: &Path,
+    show_hidden: bool,
+    show_system_files: bool,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Option<Vec<FileEntry>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut entries = Vec::with_capacity(256);
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if !matches!(wide.last().copied(), Some(92) | Some(47)) {
+        wide.push(b'\\' as u16);
     }
-    pattern.push('*');
-    let wide = to_wide_null(&pattern);
+    wide.push(b'*' as u16);
+    wide.push(0);
     let now = search::now_unix_secs();
     let (ny, nm, nd, _, _, _) = format_local_date_parts(now);
     let now_day = civil_days(ny as i32, nm as u32, nd as u32);
+    let mut seen_steps = 0u32;
 
     unsafe {
         let mut data = WIN32_FIND_DATAW::default();
@@ -840,13 +945,22 @@ pub fn scan_directory_raw_opts(dir: &Path, show_hidden: bool, show_system_files:
             FIND_FIRST_EX_LARGE_FETCH,
         );
         let Ok(handle) = handle else {
-            return entries;
+            return Some(entries);
         };
         if handle == INVALID_HANDLE_VALUE {
-            return entries;
+            return Some(entries);
         }
 
         loop {
+            seen_steps = seen_steps.wrapping_add(1);
+            if (seen_steps & 511) == 0 {
+                if let Some((gen_atom, gen_id)) = cancel {
+                    if gen_atom.load(Ordering::Relaxed) != gen_id {
+                        let _ = FindClose(handle);
+                        return None;
+                    }
+                }
+            }
             let end = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
             let name_u16 = &data.cFileName[..end];
             let is_dot = (name_u16.len() == 1 && name_u16[0] == b'.' as u16)
@@ -869,12 +983,14 @@ pub fn scan_directory_raw_opts(dir: &Path, show_hidden: bool, show_system_files:
                     let modified_unix = filetime_to_unix(data.ftLastWriteTime);
                     let ext = if is_dir {
                         String::new()
+                    } else if let Some(dot) = name.as_bytes().iter().rposition(|&b| b == b'.') {
+                        if dot + 1 < name.len() {
+                            name[dot + 1..].to_ascii_lowercase()
+                        } else {
+                            String::new()
+                        }
                     } else {
-                        Path::new(&name)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_default()
+                        String::new()
                     };
                     let kind = if is_dir {
                         FileKind::Folder
@@ -906,19 +1022,34 @@ pub fn scan_directory_raw_opts(dir: &Path, show_hidden: bool, show_system_files:
         }
         let _ = FindClose(handle);
     }
-    entries
+    Some(entries)
 }
 
 pub fn scan_directory_with_tags(dir: &Path, show_hidden: bool, show_system_files: bool, tags: &TagStore) -> Vec<FileEntry> {
-    let mut entries = scan_directory_raw_opts(dir, show_hidden, show_system_files);
+    scan_directory_with_tags_cancel(dir, show_hidden, show_system_files, tags, None).unwrap_or_default()
+}
+
+pub fn scan_directory_with_tags_cancel(
+    dir: &Path,
+    show_hidden: bool,
+    show_system_files: bool,
+    tags: &TagStore,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Option<Vec<FileEntry>> {
+    let mut entries = scan_directory_raw_opts_cancel(dir, show_hidden, show_system_files, cancel)?;
     let guard = tags.map.read();
     if !guard.is_empty() {
+        let mut key_buf = String::with_capacity(260);
         for e in &mut entries {
-            let key = e.path.to_string_lossy().to_ascii_lowercase();
-            e.tag = guard.get(&key).copied();
+            key_buf.clear();
+            let s = e.path.to_string_lossy();
+            for ch in s.chars() {
+                key_buf.push(ch.to_ascii_lowercase());
+            }
+            e.tag = guard.get(key_buf.as_str()).copied();
         }
     }
-    entries
+    Some(entries)
 }
 
 #[derive(Clone, Debug)]
@@ -932,6 +1063,7 @@ pub enum QuickPreviewData {
     Image {
         path: PathBuf,
         size_bytes: u64,
+        decoded: Option<Arc<(u32, u32, Vec<u8>)>>,
     },
     Pdf {
         path: PathBuf,
@@ -972,8 +1104,8 @@ pub enum IconPayload {
 
 #[derive(Clone, Debug)]
 pub enum IconRequest {
-    Path { key: String, path: PathBuf, size_px: i32 },
-    PathIconOnly { key: String, path: PathBuf, size_px: i32 },
+    Path { key: String, path: PathBuf, size_px: i32, is_dir: bool },
+    PathIconOnly { key: String, path: PathBuf, size_px: i32, is_dir: bool },
     ShellUri { key: String, uri: String, size_px: i32 },
     Ext { key: String, ext: String, size_px: i32 },
     Folder { key: String, size_px: i32, stuffed: bool },
@@ -1015,6 +1147,9 @@ pub enum FsEvent {
     DirChanged {
         dir: PathBuf,
     },
+    FolderDirtyHint {
+        children: Vec<PathBuf>,
+    },
     PreviewLoaded {
         gen_id: u64,
         data: QuickPreviewData,
@@ -1039,10 +1174,8 @@ pub enum FsEvent {
     DirOccupancy {
         states: Vec<(PathBuf, bool)>,
     },
-    FolderSizeReady {
-        path: PathBuf,
-        bytes: u64,
-        approx: bool,
+    FolderSizeBatchReady {
+        updates: Vec<(PathBuf, u64, bool, bool)>,
     },
     NetworkLoaded {
         pane_id: usize,
@@ -1215,6 +1348,19 @@ enum PdfCommand {
     RenderPage { gen_id: u64, path: PathBuf, page_idx: u32 },
 }
 
+enum FolderSizeCmd {
+    Replace { gen_id: u64, folders: Vec<PathBuf> },
+    Append { gen_id: u64, folders: Vec<PathBuf> },
+    Cloud { gen_id: u64, folders: Vec<PathBuf> },
+}
+
+struct PreviewReq {
+    gen_id: u64,
+    path: PathBuf,
+    is_dir: bool,
+    kind: FileKind,
+}
+
 struct SearchRequest {
     pane_id: usize,
     gen_id: u64,
@@ -1231,12 +1377,14 @@ pub struct FsEngine {
     pub search_gen: Arc<AtomicU64>,
     pub preview_gen: Arc<AtomicU64>,
     pub folder_size_gen: Arc<AtomicU64>,
+    pub cloud_size_gen: Arc<AtomicU64>,
     watch_tx: Sender<PathBuf>,
     watch_wake: isize,
     fast_icon_tx: Sender<IconRequest>,
     icon_tx: Sender<IconRequest>,
     probe_tx: Sender<IconRequest>,
-    folder_size_tx: Sender<(u64, Vec<PathBuf>)>,
+    folder_size_tx: Sender<FolderSizeCmd>,
+    preview_tx: Sender<PreviewReq>,
     pdf_tx: Sender<PdfCommand>,
     search_tx: Sender<SearchRequest>,
     transfer_tx: Sender<transfer::TransferRequest>,
@@ -1267,7 +1415,8 @@ impl FsEngine {
         let (fast_icon_tx, fast_icon_rx) = unbounded::<IconRequest>();
         let (icon_tx, icon_rx) = unbounded::<IconRequest>();
         let (probe_tx, probe_rx) = unbounded::<IconRequest>();
-        let (fsize_tx, fsize_rx) = unbounded::<(u64, Vec<PathBuf>)>();
+        let (fsize_tx, fsize_rx) = unbounded::<FolderSizeCmd>();
+        let (preview_tx, preview_rx) = unbounded::<PreviewReq>();
         let watch_wake = unsafe {
             CreateEventW(None, true, false, None)
                 .map(|h| h.0 as isize)
@@ -1292,6 +1441,7 @@ impl FsEngine {
         let search_gen = Arc::new(AtomicU64::new(0));
         let preview_gen = Arc::new(AtomicU64::new(0));
         let folder_size_gen = Arc::new(AtomicU64::new(0));
+        let cloud_size_gen = Arc::new(AtomicU64::new(0));
         let transfer_gen = Arc::new(AtomicU64::new(0));
         let pc_index: Arc<RwLock<Option<Arc<search::PcSearchIndex>>>> = Arc::new(RwLock::new(None));
         let index_dirty = Arc::new(AtomicBool::new(false));
@@ -1335,8 +1485,8 @@ impl FsEngine {
                         continue;
                     }
                     let since = last_build.elapsed();
-                    if since < std::time::Duration::from_secs(20) {
-                        thread::sleep(std::time::Duration::from_secs(20) - since);
+                    if since < std::time::Duration::from_secs(300) {
+                        thread::sleep(std::time::Duration::from_secs(300) - since);
                     }
                     if index_cancel.load(Ordering::Relaxed) {
                         return;
@@ -1821,17 +1971,25 @@ impl FsEngine {
                             show_hidden,
                             show_system_files,
                         } => {
-                            if scan_gen[pane_id.min(1)].load(Ordering::Relaxed) != gen_id {
+                            let pane_atom = &scan_gen[pane_id.min(1)];
+                            if pane_atom.load(Ordering::Relaxed) != gen_id {
                                 continue;
                             }
-                            let entries = scan_directory_with_tags(&dir, show_hidden, show_system_files, &tags);
-                            let _ = evt_tx.send(FsEvent::DirLoaded {
-                                pane_id,
-                                gen_id,
-                                dir,
-                                entries,
-                            });
-                            post_wake();
+                            if let Some(entries) = scan_directory_with_tags_cancel(
+                                &dir,
+                                show_hidden,
+                                show_system_files,
+                                &tags,
+                                Some((pane_atom, gen_id)),
+                            ) {
+                                let _ = evt_tx.send(FsEvent::DirLoaded {
+                                    pane_id,
+                                    gen_id,
+                                    dir,
+                                    entries,
+                                });
+                                post_wake();
+                            }
                         }
                         FsCommand::LoadExtractDir {
                             gen_id,
@@ -1934,11 +2092,36 @@ impl FsEngine {
             });
         }
 
-        {
+        for _ in 0..2 {
+            let probe_rx = probe_rx.clone();
             let evt_tx = evt_tx.clone();
             thread::spawn(move || {
                 while let Ok(req) = probe_rx.recv() {
                     process_icon_request(req, &evt_tx);
+                }
+            });
+        }
+
+        {
+            let evt_tx = evt_tx.clone();
+            let preview_gen = preview_gen.clone();
+            thread::spawn(move || {
+                let _com = init_sta();
+                while let Ok(mut req) = preview_rx.recv() {
+                    while let Ok(newer) = preview_rx.try_recv() {
+                        req = newer;
+                    }
+                    if preview_gen.load(Ordering::Relaxed) != req.gen_id {
+                        continue;
+                    }
+                    let data = build_preview(&req.path, req.is_dir, req.kind);
+                    if preview_gen.load(Ordering::Relaxed) == req.gen_id {
+                        let _ = evt_tx.send(FsEvent::PreviewLoaded {
+                            gen_id: req.gen_id,
+                            data,
+                        });
+                        post_wake();
+                    }
                 }
             });
         }
@@ -1956,37 +2139,9 @@ impl FsEngine {
         {
             let evt_tx = evt_tx.clone();
             let fsize_gen = folder_size_gen.clone();
+            let csize_gen = cloud_size_gen.clone();
             thread::spawn(move || {
-                while let Ok((mut batch_gen, mut folders)) = fsize_rx.recv() {
-                    let mut seen_batch: HashSet<PathBuf> = folders.iter().cloned().collect();
-                    while let Ok((newer_gen, newer_folders)) = fsize_rx.try_recv() {
-                        if newer_gen != batch_gen {
-                            batch_gen = newer_gen;
-                            seen_batch = newer_folders.iter().cloned().collect();
-                            folders = newer_folders;
-                        } else {
-                            for d in newer_folders {
-                                if seen_batch.insert(d.clone()) {
-                                    folders.push(d);
-                                }
-                            }
-                        }
-                    }
-                    let cur = fsize_gen.load(Ordering::Relaxed);
-                    for dir in folders {
-                        if fsize_gen.load(Ordering::Relaxed) != cur {
-                            break;
-                        }
-                        if let Some((bytes, approx)) = compute_folder_size_fast(&dir, cur, &fsize_gen) {
-                            let _ = evt_tx.send(FsEvent::FolderSizeReady {
-                                path: dir,
-                                bytes,
-                                approx,
-                            });
-                            post_wake();
-                        }
-                    }
-                }
+                run_folder_size_coordinator(fsize_rx, evt_tx, fsize_gen, csize_gen);
             });
         }
 
@@ -2105,12 +2260,14 @@ impl FsEngine {
             search_gen,
             preview_gen,
             folder_size_gen,
+            cloud_size_gen,
             watch_tx,
             watch_wake,
             fast_icon_tx,
             icon_tx,
             probe_tx,
             folder_size_tx: fsize_tx,
+            preview_tx,
             pdf_tx,
             search_tx,
             transfer_tx,
@@ -2184,7 +2341,7 @@ impl FsEngine {
         if is_pdf {
             let _ = self.pdf_tx.send(PdfCommand::OpenDoc { gen_id, path });
         } else {
-            let _ = self.tx.send(FsCommand::LoadPreview {
+            let _ = self.preview_tx.send(PreviewReq {
                 gen_id,
                 path,
                 is_dir,
@@ -2225,8 +2382,27 @@ impl FsEngine {
     }
 
     pub fn request_folder_sizes(&self, folders: Vec<PathBuf>) {
+        if folders.is_empty() {
+            return;
+        }
         let gen_id = self.folder_size_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.folder_size_tx.send((gen_id, folders));
+        let _ = self.folder_size_tx.send(FolderSizeCmd::Replace { gen_id, folders });
+    }
+
+    pub fn request_folder_sizes_append(&self, folders: Vec<PathBuf>) {
+        if folders.is_empty() {
+            return;
+        }
+        let gen_id = self.folder_size_gen.load(Ordering::Relaxed);
+        let _ = self.folder_size_tx.send(FolderSizeCmd::Append { gen_id, folders });
+    }
+
+    pub fn request_cloud_folder_sizes(&self, folders: Vec<PathBuf>) {
+        if folders.is_empty() {
+            return;
+        }
+        let gen_id = self.cloud_size_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.folder_size_tx.send(FolderSizeCmd::Cloud { gen_id, folders });
     }
 
     pub fn request_network(&self, pane_id: usize, container: Option<String>) -> u64 {
@@ -3832,102 +4008,760 @@ pub fn enumerate_recycle_bin() -> Vec<FileEntry> {
     }
 }
 
-fn compute_folder_size_fast(
-    root: &Path,
+#[inline]
+fn utf16_dir_pattern(path_w: &mut Vec<u16>) -> usize {
+    let base_len = path_w.len();
+    if !matches!(path_w.last().copied(), Some(92) | Some(47)) {
+        path_w.push(b'\\' as u16);
+    }
+    let prefix_len = path_w.len();
+    path_w.push(b'*' as u16);
+    path_w.push(0);
+    let _ = base_len;
+    prefix_len
+}
+
+fn walk_utf16_dfs(
+    path_w: &mut Vec<u16>,
+    depth: usize,
+    total_bytes: &AtomicU64,
+    total_seen: &AtomicUsize,
+    local_bytes: &mut u64,
+    local_seen: &mut usize,
+    max_entries: usize,
     gen_id: u64,
     current_gen: &AtomicU64,
-) -> Option<(u64, bool)> {
-    const MAX_ENTRIES: usize = 200_000;
+    name_arena: &mut Vec<u16>,
+    on_live: &mut impl FnMut(u64),
+) -> Option<bool> {
     const MAX_DEPTH: usize = 64;
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    let mut total: u64 = 0;
-    let mut seen: usize = 0;
+    if total_seen.load(Ordering::Relaxed) >= max_entries {
+        return Some(true);
+    }
+    if current_gen.load(Ordering::Relaxed) != gen_id {
+        return None;
+    }
+
+    let orig_len = path_w.len();
+    let arena_base = name_arena.len();
+    let prefix_len = utf16_dir_pattern(path_w);
+    let mut sub_ranges: Vec<(usize, usize)> = Vec::new();
     let mut approx = false;
-    let mut pattern_buf = String::with_capacity(260);
-    let mut wide_buf = Vec::<u16>::with_capacity(260);
+    let mut batch_bytes = 0u64;
+    let mut batch_seen = 0usize;
 
-    while let Some((dir, depth)) = stack.pop() {
-        if current_gen.load(Ordering::Relaxed) != gen_id {
-            return None;
-        }
-        pattern_buf.clear();
-        pattern_buf.push_str(&dir.to_string_lossy());
-        if !pattern_buf.ends_with('\\') && !pattern_buf.ends_with('/') {
-            pattern_buf.push('\\');
-        }
-        pattern_buf.push('*');
-        use std::os::windows::ffi::OsStrExt;
-        wide_buf.clear();
-        wide_buf.extend(std::ffi::OsStr::new(&pattern_buf).encode_wide());
-        wide_buf.push(0);
-
-        unsafe {
-            let mut data = WIN32_FIND_DATAW::default();
-            let Ok(handle) = FindFirstFileExW(
-                PCWSTR(wide_buf.as_ptr()),
-                FindExInfoBasic,
-                &mut data as *mut _ as *mut _,
-                FindExSearchNameMatch,
-                None,
-                FIND_FIRST_EX_LARGE_FETCH,
-            ) else {
-                continue;
-            };
-            if handle == INVALID_HANDLE_VALUE {
-                continue;
-            }
-            loop {
-                let end = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
-                let name_u16 = &data.cFileName[..end];
-                let is_dot = (name_u16.len() == 1 && name_u16[0] == b'.' as u16)
-                    || (name_u16.len() == 2 && name_u16[0] == b'.' as u16 && name_u16[1] == b'.' as u16);
-                if !is_dot {
-                    seen += 1;
-                    let attrs = data.dwFileAttributes;
-                    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-                    if is_dir {
-                        if !is_reparse && depth < MAX_DEPTH {
-                            let name = String::from_utf16_lossy(name_u16);
-                            stack.push((dir.join(name), depth + 1));
+    unsafe {
+        let mut data = WIN32_FIND_DATAW::default();
+        if let Ok(handle) = FindFirstFileExW(
+            PCWSTR(path_w.as_ptr()),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        ) {
+            if handle != INVALID_HANDLE_VALUE {
+                loop {
+                    let end = data
+                        .cFileName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(data.cFileName.len());
+                    let name_u16 = &data.cFileName[..end];
+                    let is_dot = (name_u16.len() == 1 && name_u16[0] == b'.' as u16)
+                        || (name_u16.len() == 2
+                            && name_u16[0] == b'.' as u16
+                            && name_u16[1] == b'.' as u16);
+                    if !is_dot {
+                        batch_seen += 1;
+                        let attrs = data.dwFileAttributes;
+                        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                        let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                        if is_dir {
+                            if !is_reparse && depth < MAX_DEPTH {
+                                let start = name_arena.len();
+                                name_arena.extend_from_slice(name_u16);
+                                sub_ranges.push((start, name_arena.len()));
+                            }
+                        } else {
+                            let sz = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                            batch_bytes = batch_bytes.saturating_add(sz);
                         }
-                    } else {
-                        total = total.saturating_add(((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64));
+                        if (batch_seen & 63) == 0 {
+                            *local_seen = local_seen.saturating_add(batch_seen);
+                            *local_bytes = local_bytes.saturating_add(batch_bytes);
+                            let new_tot = total_bytes.fetch_add(batch_bytes, Ordering::Relaxed) + batch_bytes;
+                            let prev_seen = total_seen.fetch_add(batch_seen, Ordering::Relaxed);
+                            batch_seen = 0;
+                            batch_bytes = 0;
+                            if (prev_seen & 1023) < 64 {
+                                if current_gen.load(Ordering::Relaxed) != gen_id {
+                                    let _ = FindClose(handle);
+                                    path_w.truncate(orig_len);
+                                    name_arena.truncate(arena_base);
+                                    return None;
+                                }
+                                on_live(new_tot);
+                            }
+                            if prev_seen + 64 >= max_entries {
+                                approx = true;
+                                break;
+                            }
+                        }
                     }
-                    if seen >= MAX_ENTRIES {
-                        approx = true;
+                    if FindNextFileW(handle, &mut data).is_err() {
                         break;
                     }
                 }
-                if FindNextFileW(handle, &mut data).is_err() {
+                let _ = FindClose(handle);
+            }
+        }
+    }
+
+    if batch_seen > 0 || batch_bytes > 0 {
+        *local_seen = local_seen.saturating_add(batch_seen);
+        *local_bytes = local_bytes.saturating_add(batch_bytes);
+        let new_tot = total_bytes.fetch_add(batch_bytes, Ordering::Relaxed) + batch_bytes;
+        let prev_seen = total_seen.fetch_add(batch_seen, Ordering::Relaxed);
+        on_live(new_tot);
+        if prev_seen + batch_seen >= max_entries {
+            approx = true;
+        }
+    }
+
+    path_w.truncate(prefix_len);
+    if !approx {
+        for (s, e) in sub_ranges {
+            path_w.truncate(prefix_len);
+            path_w.extend_from_slice(&name_arena[s..e]);
+            match walk_utf16_dfs(
+                path_w,
+                depth + 1,
+                total_bytes,
+                total_seen,
+                local_bytes,
+                local_seen,
+                max_entries,
+                gen_id,
+                current_gen,
+                name_arena,
+                on_live,
+            ) {
+                Some(true) => {
+                    approx = true;
+                    break;
+                }
+                Some(false) => {}
+                None => {
+                    path_w.truncate(orig_len);
+                    name_arena.truncate(arena_base);
+                    return None;
+                }
+            }
+        }
+    }
+
+    path_w.truncate(orig_len);
+    name_arena.truncate(arena_base);
+    Some(approx)
+}
+
+fn flush_fsize_updates(
+    updates: &Mutex<Vec<(PathBuf, u64, bool, bool)>>,
+    last_flush: &Mutex<std::time::Instant>,
+    evt_tx: &Sender<FsEvent>,
+    force: bool,
+) {
+    let should_flush = {
+        let g = updates.lock();
+        if g.is_empty() {
+            false
+        } else if force || g.len() >= 16 {
+            true
+        } else {
+            last_flush.lock().elapsed() >= std::time::Duration::from_millis(45)
+        }
+    };
+    if !should_flush {
+        return;
+    }
+    let batch = {
+        let mut g = updates.lock();
+        if g.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *g)
+    };
+    *last_flush.lock() = std::time::Instant::now();
+    let _ = evt_tx.send(FsEvent::FolderSizeBatchReady { updates: batch });
+    post_wake();
+}
+
+fn compute_folder_size_smart(
+    root: &Path,
+    gen_id: u64,
+    current_gen: &AtomicU64,
+    workers: usize,
+    updates: &Mutex<Vec<(PathBuf, u64, bool, bool)>>,
+    last_flush: &Mutex<std::time::Instant>,
+    evt_tx: &Sender<FsEvent>,
+) -> Option<(u64, bool)> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    const MAX_ENTRIES: usize = 500_000;
+    if current_gen.load(Ordering::Relaxed) != gen_id {
+        return None;
+    }
+
+    let mut path_w: Vec<u16> = root.as_os_str().encode_wide().collect();
+    let prefix_len = utf16_dir_pattern(&mut path_w);
+    let mut direct_bytes = 0u64;
+    let mut direct_seen = 0usize;
+    let mut approx = false;
+    let mut subdirs: Vec<(PathBuf, Vec<u16>)> = Vec::new();
+
+    unsafe {
+        let mut data = WIN32_FIND_DATAW::default();
+        let Ok(handle) = FindFirstFileExW(
+            PCWSTR(path_w.as_ptr()),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        ) else {
+            return Some((0, false));
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Some((0, false));
+        }
+        loop {
+            let end = data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.cFileName.len());
+            let name_u16 = &data.cFileName[..end];
+            let is_dot = (name_u16.len() == 1 && name_u16[0] == b'.' as u16)
+                || (name_u16.len() == 2
+                    && name_u16[0] == b'.' as u16
+                    && name_u16[1] == b'.' as u16);
+            if !is_dot {
+                direct_seen += 1;
+                if (direct_seen & 255) == 0 && current_gen.load(Ordering::Relaxed) != gen_id {
+                    let _ = FindClose(handle);
+                    return None;
+                }
+                let attrs = data.dwFileAttributes;
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                if is_dir {
+                    if !is_reparse {
+                        let mut sub_w = Vec::with_capacity(prefix_len + name_u16.len());
+                        sub_w.extend_from_slice(&path_w[..prefix_len]);
+                        sub_w.extend_from_slice(name_u16);
+                        let sub_os = OsString::from_wide(name_u16);
+                        subdirs.push((root.join(sub_os), sub_w));
+                    }
+                } else {
+                    direct_bytes = direct_bytes
+                        .saturating_add(((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64));
+                }
+                if direct_seen >= MAX_ENTRIES {
+                    approx = true;
                     break;
                 }
             }
-            let _ = FindClose(handle);
+            if FindNextFileW(handle, &mut data).is_err() {
+                break;
+            }
         }
-        if approx {
-            break;
-        }
+        let _ = FindClose(handle);
     }
-    Some((total, approx))
+
+    if subdirs.is_empty() || approx {
+        updates.lock().push((root.to_path_buf(), direct_bytes, approx, true));
+        flush_fsize_updates(updates, last_flush, evt_tx, false);
+        return Some((direct_bytes, approx));
+    }
+
+    let total_bytes = AtomicU64::new(direct_bytes);
+    let total_seen = AtomicUsize::new(direct_seen);
+    let approx_flag = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(false);
+    let last_live = Mutex::new(std::time::Instant::now());
+
+    let push_live = |running_bytes: u64| {
+        if let Some(mut ts) = last_live.try_lock() {
+            if ts.elapsed() >= std::time::Duration::from_millis(100) {
+                *ts = std::time::Instant::now();
+                drop(ts);
+                updates.lock().push((root.to_path_buf(), running_bytes, true, false));
+                flush_fsize_updates(updates, last_flush, evt_tx, true);
+            }
+        }
+    };
+
+    let n_threads = if workers > 1 {
+        subdirs.len().min(workers)
+    } else {
+        1
+    };
+
+    if n_threads <= 1 {
+        let mut arena = Vec::with_capacity(1024);
+        let mut live_fn = |rb: u64| push_live(rb);
+        for (sub_path, mut sub_w) in subdirs {
+            if current_gen.load(Ordering::Relaxed) != gen_id {
+                return None;
+            }
+            let mut sub_bytes = 0u64;
+            let mut sub_seen = 0usize;
+            match walk_utf16_dfs(
+                &mut sub_w,
+                1,
+                &total_bytes,
+                &total_seen,
+                &mut sub_bytes,
+                &mut sub_seen,
+                MAX_ENTRIES,
+                gen_id,
+                current_gen,
+                &mut arena,
+                &mut live_fn,
+            ) {
+                Some(sub_approx) => {
+                    updates.lock().push((sub_path, sub_bytes, sub_approx, true));
+                    flush_fsize_updates(updates, last_flush, evt_tx, false);
+                    if sub_approx {
+                        approx_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                None => return None,
+            }
+        }
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let subdirs_ref = &subdirs;
+        thread::scope(|s| {
+            for _ in 0..n_threads {
+                s.spawn(|| {
+                    let mut arena = Vec::with_capacity(1024);
+                    let mut scratch_w = Vec::with_capacity(512);
+                    let mut live_fn = |rb: u64| push_live(rb);
+                    loop {
+                        if cancelled.load(Ordering::Relaxed)
+                            || approx_flag.load(Ordering::Relaxed)
+                            || current_gen.load(Ordering::Relaxed) != gen_id
+                        {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some((sub_path, sub_w)) = subdirs_ref.get(idx) else {
+                            break;
+                        };
+                        scratch_w.clear();
+                        scratch_w.extend_from_slice(sub_w);
+                        let mut sub_bytes = 0u64;
+                        let mut sub_seen = 0usize;
+                        match walk_utf16_dfs(
+                            &mut scratch_w,
+                            1,
+                            &total_bytes,
+                            &total_seen,
+                            &mut sub_bytes,
+                            &mut sub_seen,
+                            MAX_ENTRIES,
+                            gen_id,
+                            current_gen,
+                            &mut arena,
+                            &mut live_fn,
+                        ) {
+                            Some(sub_approx) => {
+                                updates
+                                    .lock()
+                                    .push((sub_path.clone(), sub_bytes, sub_approx, true));
+                                flush_fsize_updates(updates, last_flush, evt_tx, false);
+                                if sub_approx {
+                                    approx_flag.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            None => {
+                                cancelled.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    if cancelled.load(Ordering::Relaxed) || current_gen.load(Ordering::Relaxed) != gen_id {
+        return None;
+    }
+    let final_total = total_bytes.load(Ordering::Relaxed);
+    let final_approx = approx_flag.load(Ordering::Relaxed)
+        || total_seen.load(Ordering::Relaxed) >= MAX_ENTRIES;
+    updates.lock().push((root.to_path_buf(), final_total, final_approx, true));
+    flush_fsize_updates(updates, last_flush, evt_tx, false);
+    Some((final_total, final_approx))
+}
+
+fn run_folder_size_coordinator(
+    fsize_rx: Receiver<FolderSizeCmd>,
+    evt_tx: Sender<FsEvent>,
+    ui_gen_atom: Arc<AtomicU64>,
+    cloud_gen_atom: Arc<AtomicU64>,
+) {
+    let mut ui_queue: VecDeque<PathBuf> = VecDeque::new();
+    let mut ui_seen: HashSet<PathBuf> = HashSet::new();
+    let mut ui_gen: u64 = 0;
+
+    let mut cloud_queue: VecDeque<PathBuf> = VecDeque::new();
+    let mut cloud_seen: HashSet<PathBuf> = HashSet::new();
+    let mut cloud_gen: u64 = 0;
+
+    let updates = Mutex::new(Vec::<(PathBuf, u64, bool, bool)>::with_capacity(32));
+    let last_flush = Mutex::new(std::time::Instant::now());
+
+    let apply_cmd = |cmd: FolderSizeCmd,
+                     ui_queue: &mut VecDeque<PathBuf>,
+                     ui_seen: &mut HashSet<PathBuf>,
+                     ui_gen: &mut u64,
+                     cloud_queue: &mut VecDeque<PathBuf>,
+                     cloud_seen: &mut HashSet<PathBuf>,
+                     cloud_gen: &mut u64| {
+        match cmd {
+            FolderSizeCmd::Replace { gen_id, folders } => {
+                *ui_gen = gen_id;
+                ui_queue.clear();
+                ui_seen.clear();
+                for d in folders {
+                    if ui_seen.insert(d.clone()) {
+                        ui_queue.push_back(d);
+                    }
+                }
+            }
+            FolderSizeCmd::Append { gen_id, folders } => {
+                if *ui_gen == 0 || *ui_gen == gen_id {
+                    *ui_gen = gen_id;
+                    for d in folders {
+                        if ui_seen.insert(d.clone()) {
+                            ui_queue.push_back(d);
+                        }
+                    }
+                }
+            }
+            FolderSizeCmd::Cloud { gen_id, folders } => {
+                *cloud_gen = gen_id;
+                cloud_queue.clear();
+                cloud_seen.clear();
+                for d in folders {
+                    if cloud_seen.insert(d.clone()) {
+                        cloud_queue.push_back(d);
+                    }
+                }
+            }
+        }
+    };
+
+    loop {
+        if ui_queue.is_empty() && cloud_queue.is_empty() {
+            flush_fsize_updates(&updates, &last_flush, &evt_tx, true);
+            let Ok(first) = fsize_rx.recv() else {
+                break;
+            };
+            apply_cmd(
+                first,
+                &mut ui_queue,
+                &mut ui_seen,
+                &mut ui_gen,
+                &mut cloud_queue,
+                &mut cloud_seen,
+                &mut cloud_gen,
+            );
+        }
+        while let Ok(newer) = fsize_rx.try_recv() {
+            apply_cmd(
+                newer,
+                &mut ui_queue,
+                &mut ui_seen,
+                &mut ui_gen,
+                &mut cloud_queue,
+                &mut cloud_seen,
+                &mut cloud_gen,
+            );
+        }
+
+        let (is_ui, batch_gen, gen_atom) = if !ui_queue.is_empty() {
+            (true, ui_gen, ui_gen_atom.as_ref())
+        } else if !cloud_queue.is_empty() {
+            (false, cloud_gen, cloud_gen_atom.as_ref())
+        } else {
+            continue;
+        };
+
+        if gen_atom.load(Ordering::Relaxed) != batch_gen {
+            if is_ui {
+                ui_queue.clear();
+                ui_seen.clear();
+            } else {
+                cloud_queue.clear();
+                cloud_seen.clear();
+            }
+            continue;
+        }
+
+        let (first_dir, q_len) = if is_ui {
+            (ui_queue.front().cloned(), ui_queue.len())
+        } else {
+            (cloud_queue.front().cloned(), cloud_queue.len())
+        };
+        let Some(first_dir) = first_dir else {
+            continue;
+        };
+        let workers = transfer::folder_scan_workers_for(&first_dir);
+
+        if q_len == 1 || workers <= 1 {
+            loop {
+                while let Ok(newer) = fsize_rx.try_recv() {
+                    apply_cmd(
+                        newer,
+                        &mut ui_queue,
+                        &mut ui_seen,
+                        &mut ui_gen,
+                        &mut cloud_queue,
+                        &mut cloud_seen,
+                        &mut cloud_gen,
+                    );
+                }
+                if gen_atom.load(Ordering::Relaxed) != batch_gen {
+                    break;
+                }
+                let next_dir = if is_ui {
+                    ui_queue.pop_front()
+                } else {
+                    cloud_queue.pop_front()
+                };
+                let Some(dir) = next_dir else {
+                    break;
+                };
+                if compute_folder_size_smart(
+                    &dir,
+                    batch_gen,
+                    gen_atom,
+                    workers,
+                    &updates,
+                    &last_flush,
+                    &evt_tx,
+                )
+                .is_none()
+                {
+                    break;
+                }
+            }
+            flush_fsize_updates(&updates, &last_flush, &evt_tx, true);
+            continue;
+        }
+
+        let shared_ui = Mutex::new((
+            std::mem::take(&mut ui_queue),
+            std::mem::take(&mut ui_seen),
+        ));
+        let shared_cloud = Mutex::new((
+            std::mem::take(&mut cloud_queue),
+            std::mem::take(&mut cloud_seen),
+        ));
+        let ui_gen_mut = Mutex::new(ui_gen);
+        let cloud_gen_mut = Mutex::new(cloud_gen);
+        let outer_workers = workers.min(4).min(q_len);
+        let sub_workers = if outer_workers <= 2 { 2 } else { 1 };
+
+        thread::scope(|s| {
+            for _ in 0..outer_workers {
+                s.spawn(|| loop {
+                    while let Ok(newer) = fsize_rx.try_recv() {
+                        match newer {
+                            FolderSizeCmd::Replace { gen_id, folders } => {
+                                *ui_gen_mut.lock() = gen_id;
+                                let mut g = shared_ui.lock();
+                                g.0.clear();
+                                g.1.clear();
+                                for d in folders {
+                                    if g.1.insert(d.clone()) {
+                                        g.0.push_back(d);
+                                    }
+                                }
+                            }
+                            FolderSizeCmd::Append { gen_id, folders } => {
+                                let cur_g = *ui_gen_mut.lock();
+                                if cur_g == 0 || cur_g == gen_id {
+                                    *ui_gen_mut.lock() = gen_id;
+                                    let mut g = shared_ui.lock();
+                                    for d in folders {
+                                        if g.1.insert(d.clone()) {
+                                            g.0.push_back(d);
+                                        }
+                                    }
+                                }
+                            }
+                            FolderSizeCmd::Cloud { gen_id, folders } => {
+                                *cloud_gen_mut.lock() = gen_id;
+                                let mut g = shared_cloud.lock();
+                                g.0.clear();
+                                g.1.clear();
+                                for d in folders {
+                                    if g.1.insert(d.clone()) {
+                                        g.0.push_back(d);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if gen_atom.load(Ordering::Relaxed) != batch_gen {
+                        break;
+                    }
+                    let next_dir = if is_ui {
+                        shared_ui.lock().0.pop_front()
+                    } else {
+                        shared_cloud.lock().0.pop_front()
+                    };
+                    let Some(dir) = next_dir else {
+                        break;
+                    };
+                    if compute_folder_size_smart(
+                        &dir,
+                        batch_gen,
+                        gen_atom,
+                        sub_workers,
+                        &updates,
+                        &last_flush,
+                        &evt_tx,
+                    )
+                    .is_none()
+                    {
+                        break;
+                    }
+                });
+            }
+        });
+
+        ui_gen = ui_gen_mut.into_inner();
+        cloud_gen = cloud_gen_mut.into_inner();
+        let (uq, us) = shared_ui.into_inner();
+        ui_queue = uq;
+        ui_seen = us;
+        let (cq, cs) = shared_cloud.into_inner();
+        cloud_queue = cq;
+        cloud_seen = cs;
+        flush_fsize_updates(&updates, &last_flush, &evt_tx, true);
+    }
+}
+
+fn dir_has_any_child_win32(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if !matches!(wide.last().copied(), Some(92) | Some(47)) {
+        wide.push(b'\\' as u16);
+    }
+    wide.push(b'*' as u16);
+    wide.push(0);
+    unsafe {
+        let mut data = WIN32_FIND_DATAW::default();
+        let Ok(handle) = FindFirstFileExW(
+            PCWSTR(wide.as_ptr()),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        ) else {
+            return false;
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut found = false;
+        loop {
+            let end = data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.cFileName.len());
+            let name_u16 = &data.cFileName[..end];
+            let is_dot = (name_u16.len() == 1 && name_u16[0] == b'.' as u16)
+                || (name_u16.len() == 2
+                    && name_u16[0] == b'.' as u16
+                    && name_u16[1] == b'.' as u16);
+            if !is_dot {
+                found = true;
+                break;
+            }
+            if FindNextFileW(handle, &mut data).is_err() {
+                break;
+            }
+        }
+        let _ = FindClose(handle);
+        found
+    }
 }
 
 fn build_preview(path: &Path, is_dir: bool, kind: FileKind) -> QuickPreviewData {
+    use std::os::windows::ffi::OsStrExt;
     if is_dir {
         let mut item_count = 0usize;
         let mut folder_count = 0usize;
         let mut file_count = 0usize;
         let mut direct_bytes = 0u64;
-        if let Ok(rd) = std::fs::read_dir(path) {
-            for ent in rd.flatten().take(2000) {
-                if let Ok(meta) = ent.metadata() {
-                    item_count += 1;
-                    if meta.is_dir() {
-                        folder_count += 1;
-                    } else {
-                        file_count += 1;
-                        direct_bytes = direct_bytes.saturating_add(meta.len());
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if !matches!(wide.last().copied(), Some(92) | Some(47)) {
+            wide.push(b'\\' as u16);
+        }
+        wide.push(b'*' as u16);
+        wide.push(0);
+        unsafe {
+            let mut data = WIN32_FIND_DATAW::default();
+            if let Ok(handle) = FindFirstFileExW(
+                PCWSTR(wide.as_ptr()),
+                FindExInfoBasic,
+                &mut data as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            ) {
+                if handle != INVALID_HANDLE_VALUE {
+                    loop {
+                        let end = data
+                            .cFileName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(data.cFileName.len());
+                        let name_u16 = &data.cFileName[..end];
+                        let is_dot = (name_u16.len() == 1 && name_u16[0] == b'.' as u16)
+                            || (name_u16.len() == 2
+                                && name_u16[0] == b'.' as u16
+                                && name_u16[1] == b'.' as u16);
+                        if !is_dot {
+                            item_count += 1;
+                            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                                folder_count += 1;
+                            } else {
+                                file_count += 1;
+                                direct_bytes = direct_bytes.saturating_add(
+                                    ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64),
+                                );
+                            }
+                            if item_count >= 2000 {
+                                break;
+                            }
+                        }
+                        if FindNextFileW(handle, &mut data).is_err() {
+                            break;
+                        }
                     }
+                    let _ = FindClose(handle);
                 }
             }
         }
@@ -3940,8 +4774,23 @@ fn build_preview(path: &Path, is_dir: bool, kind: FileKind) -> QuickPreviewData 
         };
     }
 
-    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    if file_cloud_state(path) == CloudSyncState::OnlineOnly {
+    let wide = to_wide_null(&path.to_string_lossy());
+    let mut fad = WIN32_FILE_ATTRIBUTE_DATA::default();
+    let (size_bytes, cloud_state) = unsafe {
+        if GetFileAttributesExW(
+            PCWSTR(wide.as_ptr()),
+            GetFileExInfoStandard,
+            &mut fad as *mut _ as *mut _,
+        )
+        .is_ok()
+        {
+            let sz = ((fad.nFileSizeHigh as u64) << 32) | (fad.nFileSizeLow as u64);
+            (sz, CloudSyncState::from_attrs(fad.dwFileAttributes))
+        } else {
+            (0, CloudSyncState::None)
+        }
+    };
+    if cloud_state == CloudSyncState::OnlineOnly {
         return QuickPreviewData::CloudOnlineOnly {
             path: path.to_path_buf(),
             size_bytes,
@@ -3949,9 +4798,11 @@ fn build_preview(path: &Path, is_dir: bool, kind: FileKind) -> QuickPreviewData 
         };
     }
     if kind == FileKind::Image {
+        let decoded = crate::gfx::Renderer::decode_image_bgra_from_path(path, 512).map(Arc::new);
         return QuickPreviewData::Image {
             path: path.to_path_buf(),
             size_bytes,
+            decoded,
         };
     }
 
@@ -4456,8 +5307,8 @@ fn extract_stock_payload(kind: StockKind) -> Option<IconPayload> {
 
 fn process_icon_request(req: IconRequest, evt_tx: &Sender<FsEvent>) {
     match req {
-        IconRequest::Path { key, path, size_px } => {
-            if path.is_dir() && has_broken_desktop_ini_icon(&path) {
+        IconRequest::Path { key, path, size_px, is_dir } => {
+            if is_dir && has_broken_desktop_ini_icon(&path) {
                 if let Some(hicon) = extract_folder_hicon(size_px, false) {
                     let _ = evt_tx.send(FsEvent::IconReady {
                         key,
@@ -4473,8 +5324,8 @@ fn process_icon_request(req: IconRequest, evt_tx: &Sender<FsEvent>) {
                 post_wake();
             }
         }
-        IconRequest::PathIconOnly { key, path, size_px } => {
-            if path.is_dir() && has_broken_desktop_ini_icon(&path) {
+        IconRequest::PathIconOnly { key, path, size_px, is_dir } => {
+            if is_dir && has_broken_desktop_ini_icon(&path) {
                 if let Some(hicon) = extract_folder_hicon(size_px, false) {
                     let _ = evt_tx.send(FsEvent::IconReady {
                         key,
@@ -4520,9 +5371,7 @@ fn process_icon_request(req: IconRequest, evt_tx: &Sender<FsEvent>) {
         IconRequest::DirProbeBatch { paths } => {
             let mut states = Vec::with_capacity(paths.len());
             for p in paths {
-                let non_empty = std::fs::read_dir(&p)
-                    .map(|mut it| it.next().is_some())
-                    .unwrap_or(false);
+                let non_empty = dir_has_any_child_win32(&p);
                 states.push((p, non_empty));
             }
             if !states.is_empty() {
@@ -4645,6 +5494,7 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
         None
     };
     let mut last_notify: Option<(PathBuf, std::time::Instant)> = None;
+    let mut last_sub_notify: Option<(PathBuf, std::time::Instant)> = None;
     let close_wake = |wh: Option<windows::Win32::Foundation::HANDLE>| {
         if let Some(h) = wh {
             unsafe {
@@ -4694,7 +5544,7 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                 continue;
             };
 
-            let mut buf = vec![0u8; 16 * 1024];
+            let mut buf = vec![0u8; 64 * 1024];
             let mut overlapped = windows::Win32::System::IO::OVERLAPPED {
                 hEvent: io_event,
                 ..Default::default()
@@ -4728,11 +5578,12 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                     Err(crossbeam_channel::TryRecvError::Empty) => {}
                 }
                 let _ = ResetEvent(io_event);
+                let watch_subtree = latest.parent().is_some();
                 let ok = ReadDirectoryChangesW(
                     dir_handle,
                     buf.as_mut_ptr() as *mut _,
                     buf.len() as u32,
-                    false,
+                    watch_subtree,
                     FILE_NOTIFY_CHANGE_FILE_NAME
                         | FILE_NOTIFY_CHANGE_DIR_NAME
                         | FILE_NOTIFY_CHANGE_LAST_WRITE,
@@ -4772,7 +5623,8 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                     if wait == WAIT_OBJECT_0 {
                         let mut bytes = 0u32;
                         if GetOverlappedResult(dir_handle, &overlapped, &mut bytes, false).is_ok() {
-                            let mut relevant = bytes == 0;
+                            let mut direct_relevant = bytes == 0;
+                            let mut dirty_children: Vec<PathBuf> = Vec::new();
                             if bytes > 0 {
                                 let buf_len = (bytes as usize).min(buf.len());
                                 let mut off = 0usize;
@@ -4785,9 +5637,11 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                                         let name_len = name_bytes / 2;
                                         let name_slice = std::slice::from_raw_parts(info.FileName.as_ptr(), name_len);
                                         let fname = String::from_utf16_lossy(name_slice);
-                                        let is_git_internal = fname.eq_ignore_ascii_case(".git")
-                                            || fname.starts_with(".git\\")
-                                            || fname.starts_with(".git/");
+                                        let top_part = fname.split(['\\', '/']).next().unwrap_or("");
+                                        let is_noisy = top_part.is_empty()
+                                            || top_part.eq_ignore_ascii_case(".git")
+                                            || top_part.eq_ignore_ascii_case("AppData")
+                                            || top_part.eq_ignore_ascii_case("$Recycle.Bin");
                                         let is_dir_action = matches!(
                                             info.Action,
                                             FILE_ACTION_ADDED
@@ -4796,9 +5650,17 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                                                 | FILE_ACTION_RENAMED_OLD_NAME
                                                 | FILE_ACTION_RENAMED_NEW_NAME
                                         );
-                                        if is_dir_action && !is_git_internal {
-                                            relevant = true;
-                                            break;
+                                        if is_dir_action && !is_noisy {
+                                            if fname.contains('\\') || fname.contains('/') {
+                                                if dirty_children.len() < 16 {
+                                                    let child = latest.join(top_part);
+                                                    if !dirty_children.contains(&child) {
+                                                        dirty_children.push(child);
+                                                    }
+                                                }
+                                            } else {
+                                                direct_relevant = true;
+                                            }
                                         }
                                     }
                                     if info.NextEntryOffset == 0 {
@@ -4811,8 +5673,9 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                                     off = next;
                                 }
                             }
-                            if relevant {
-                                let now = std::time::Instant::now();
+                            let now = std::time::Instant::now();
+                            let mut woke = false;
+                            if direct_relevant {
                                 let throttled = last_notify.as_ref().is_some_and(|(prev_d, ts)| {
                                     *prev_d == latest && now.duration_since(*ts) < std::time::Duration::from_millis(220)
                                 });
@@ -4821,8 +5684,23 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                                     let _ = evt_tx.send(FsEvent::DirChanged {
                                         dir: latest.clone(),
                                     });
-                                    post_wake();
+                                    woke = true;
                                 }
+                            }
+                            if !dirty_children.is_empty() {
+                                let sub_throttled = last_sub_notify.as_ref().is_some_and(|(prev_d, ts)| {
+                                    *prev_d == latest && now.duration_since(*ts) < std::time::Duration::from_millis(1500)
+                                });
+                                if !sub_throttled {
+                                    last_sub_notify = Some((latest.clone(), now));
+                                    let _ = evt_tx.send(FsEvent::FolderDirtyHint {
+                                        children: dirty_children,
+                                    });
+                                    woke = true;
+                                }
+                            }
+                            if woke {
+                                post_wake();
                             }
                         }
                         break;
@@ -5318,5 +6196,55 @@ mod tests {
         assert!(!drives.is_empty());
         assert!(drives.iter().any(|d| d.path.to_string_lossy().starts_with("C:\\") || d.path.to_string_lossy().starts_with("c:\\")));
         assert!(drives.iter().all(|d| !ops::is_system_drive(&d.path) || !d.is_ejectable));
+    }
+
+    #[test]
+    fn fast_local_date_and_parallel_folder_size_match_reference() {
+        use windows::Win32::Foundation::SYSTEMTIME;
+        let samples = [1_700_000_000u64, 1_719_800_000, 1_735_689_600, 1_798_700_000, 1_798_700_555];
+        for ts in samples {
+            let fast = format_local_date_parts(ts);
+            let fast2 = format_local_date_parts(ts + 42);
+            let ref_parts = |u: u64| unsafe {
+                let ticks = u.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+                let ft = FILETIME {
+                    dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+                    dwHighDateTime: (ticks >> 32) as u32,
+                };
+                let mut utc = SYSTEMTIME::default();
+                let mut loc = SYSTEMTIME::default();
+                FileTimeToSystemTime(&ft, &mut utc).unwrap();
+                SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).unwrap();
+                (loc.wYear, loc.wMonth, loc.wDay, loc.wHour, loc.wMinute, loc.wSecond)
+            };
+            assert_eq!(fast, ref_parts(ts));
+            assert_eq!(fast2, ref_parts(ts + 42));
+        }
+
+        let base = std::env::temp_dir().join(format!("velum_fsize_par_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub_a/nested")).unwrap();
+        std::fs::create_dir_all(base.join("sub_b")).unwrap();
+        std::fs::create_dir_all(base.join("sub_c")).unwrap();
+        std::fs::write(base.join("root.bin"), vec![1u8; 1000]).unwrap();
+        std::fs::write(base.join("sub_a/a.bin"), vec![2u8; 2500]).unwrap();
+        std::fs::write(base.join("sub_a/nested/n.bin"), vec![3u8; 500]).unwrap();
+        std::fs::write(base.join("sub_b/b.bin"), vec![4u8; 4000]).unwrap();
+
+        let (tx, _rx) = unbounded::<FsEvent>();
+        let gen_atom = AtomicU64::new(1);
+        let updates = Mutex::new(Vec::new());
+        let last_flush = Mutex::new(std::time::Instant::now());
+        let (tot, approx) =
+            compute_folder_size_smart(&base, 1, &gen_atom, 4, &updates, &last_flush, &tx).unwrap();
+        assert_eq!(tot, 8000);
+        assert!(!approx);
+
+        let all_updates = updates.into_inner();
+        assert!(all_updates.iter().any(|(p, b, _, done)| p == &base.join("sub_a") && *b == 3000 && *done));
+        assert!(all_updates.iter().any(|(p, b, _, done)| p == &base.join("sub_b") && *b == 4000 && *done));
+        assert!(all_updates.iter().any(|(p, b, _, done)| p == &base.join("sub_c") && *b == 0 && *done));
+        assert!(all_updates.iter().any(|(p, b, _, done)| p == &base && *b == 8000 && *done));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -198,7 +198,7 @@ pub struct Renderer {
     github_mark: ID2D1PathGeometry,
     youtube_play: ID2D1PathGeometry,
     fonts: RefCell<[Option<IDWriteTextFormat>; 22]>,
-    font_states: RefCell<HashMap<FontKey, (i32, i32, i32)>>,
+    font_states: RefCell<[(i32, i32, i32); 22]>,
     wide_buf: RefCell<Vec<u16>>,
     measure_buckets: RefCell<[MeasureCacheBucket; 22]>,
     fade_brushes: RefCell<HashMap<(u32, u32, u32, bool), ID2D1LinearGradientBrush>>,
@@ -431,7 +431,7 @@ impl Renderer {
                 github_mark,
                 youtube_play,
                 fonts: RefCell::new(std::array::from_fn(|_| None)),
-                font_states: RefCell::new(HashMap::new()),
+                font_states: RefCell::new([(i32::MIN, i32::MIN, i32::MIN); 22]),
                 wide_buf: RefCell::new(Vec::with_capacity(128)),
                 measure_buckets: RefCell::new(std::array::from_fn(|_| MeasureCacheBucket::new())),
                 fade_brushes: RefCell::new(HashMap::new()),
@@ -1418,7 +1418,8 @@ impl Renderer {
         wrap: windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING,
     ) {
         let mut states = self.font_states.borrow_mut();
-        let entry = states.entry(font).or_insert((i32::MIN, i32::MIN, i32::MIN));
+        let idx = font as usize;
+        let entry = &mut states[idx];
         unsafe {
             if entry.0 != align.0 {
                 let _ = fmt.SetTextAlignment(align);
@@ -1808,6 +1809,63 @@ impl Renderer {
                 .ok()?;
 
             self.d2d_ctx.CreateBitmapFromWicBitmap(&converter, None).ok()
+        }
+    }
+
+    pub fn decode_image_bgra_from_path(path: &Path, max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+        unsafe {
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let wide = to_wide_null(&path.to_string_lossy());
+            let decoder = wic
+                .CreateDecoderFromFilename(
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnLoad,
+                )
+                .ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            let mut src_w = 0u32;
+            let mut src_h = 0u32;
+            frame.GetSize(&mut src_w, &mut src_h).ok()?;
+            if src_w == 0 || src_h == 0 {
+                return None;
+            }
+            let (out_w, out_h, source): (u32, u32, IWICBitmapSource) =
+                if src_w > max_dim || src_h > max_dim {
+                    let scale = (max_dim as f32 / src_w as f32).min(max_dim as f32 / src_h as f32);
+                    let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
+                    let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
+                    let scaler = wic.CreateBitmapScaler().ok()?;
+                    scaler
+                        .Initialize(
+                            &frame,
+                            dst_w,
+                            dst_h,
+                            windows::Win32::Graphics::Imaging::WICBitmapInterpolationModeFant,
+                        )
+                        .ok()?;
+                    (dst_w, dst_h, scaler.cast().ok()?)
+                } else {
+                    (src_w, src_h, frame.cast().ok()?)
+                };
+            let converter = wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &source,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+            let stride = out_w.checked_mul(4)?;
+            let total = (stride as usize).checked_mul(out_h as usize)?;
+            let mut pixels = vec![0u8; total];
+            converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+            Some((out_w, out_h, pixels))
         }
     }
 

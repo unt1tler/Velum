@@ -81,6 +81,7 @@ pub fn render_app(app: &mut VelumApp, gfx: &mut Renderer, layout: &ShellLayout) 
 
     gfx.stroke_rect(layout.window, pal.border_window, 1.0);
     gfx.end_draw();
+    app.flush_pending_viewport_requests();
 }
 
 fn push_hit_vec(
@@ -156,7 +157,7 @@ fn is_drag_drop_dir(app: &VelumApp, r: Rect, target_dir: &std::path::Path) -> bo
         return false;
     };
     r.contains(mx, my)
-        && target_dir.is_dir()
+        && app.cached_is_dir(target_dir)
         && !crate::app::is_drag_target_forbidden(paths, target_dir)
 }
 
@@ -169,7 +170,7 @@ fn is_drag_drop_target(app: &VelumApp, r: Rect, path: &std::path::Path, is_dir: 
         return false;
     }
     if is_dir {
-        return path.is_dir() && !crate::app::is_drag_target_forbidden(paths, path);
+        return !crate::app::is_drag_target_forbidden(paths, path);
     }
     let eq = paths.iter().any(|s| {
         s.to_string_lossy()
@@ -2070,7 +2071,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
     let is_search = app.panes[pane_idx].is_search_mode;
     let has_git = app.panes[pane_idx].git.is_some();
     let git_mode = app.panes[pane_idx].git_mode && has_git && !is_recycle && !is_search;
-    let has_tags = app.show_tags && app.panes[pane_idx].visible_entries.iter().any(|e| e.tag.is_some());
+    let has_tags = app.show_tags && app.panes[pane_idx].has_any_tags;
 
     let x_pad = 16.0;
     let dual_close_pad = if app.dual_pane { 24.0 } else { 0.0 };
@@ -2099,10 +2100,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
     let show_cloud_col = !is_recycle
         && !git_mode
         && (app.cloud_drive_for_path(&app.panes[pane_idx].dir).is_some()
-            || app.panes[pane_idx]
-                .visible_entries
-                .iter()
-                .any(|e| e.cloud_state != crate::fs::CloudSyncState::None));
+            || app.panes[pane_idx].has_any_cloud_state);
     let w_cloud = if show_cloud_col && usable >= 460.0 { 44.0 } else { 0.0 };
     if w_cloud > 0.0 && w_name > 120.0 {
         w_name = (w_name - w_cloud).max(60.0);
@@ -2292,6 +2290,9 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         let row_r = Rect::new(body.x + 8.0, y + 1.0, body.w - 16.0, row_h - 2.0);
         let entry = &entries[idx];
         ensure_icon_for_entry(app, entry, false);
+        if entry.is_dir && !is_search {
+            app.queue_missing_folder_size(entry);
+        }
 
         let is_sel = app.panes[pane_idx].selected.contains(&entry.path);
         let is_hov = ui_hovered(app, row_r);
@@ -2689,6 +2690,9 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         let card = Rect::new(x, y, cell_w, cell_h);
         let entry = &entries[idx];
         ensure_icon_for_entry_px(app, entry, icon_px);
+        if entry.is_dir && !is_search {
+            app.queue_missing_folder_size(entry);
+        }
 
         let is_sel = app.panes[pane_idx].selected.contains(&entry.path);
         let is_hov = ui_hovered(app, card);
@@ -2996,6 +3000,9 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
         let row_r = Rect::new(rect.x + pad_x, y + 2.0, (rect.w - pad_x * 2.0 - 8.0).max(160.0), row_h - 4.0);
         let entry = &entries[idx];
         ensure_icon_for_entry_px(app, entry, 64);
+        if entry.is_dir && !is_search {
+            app.queue_missing_folder_size(entry);
+        }
 
         let is_sel = app.panes[pane_idx].selected.contains(&entry.path);
         let is_hov = ui_hovered(app, row_r);
@@ -3355,7 +3362,7 @@ fn draw_cloud_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usi
                     gfx.draw_line(text_x, ry + 48.5, rx + conn_col_w, ry + 48.5, pal.border_row, 1.0);
                 }
                 if let Some(ref exe) = info.launch_exe {
-                    if !info.path.is_dir() {
+                    if !app.cached_is_dir(&info.path) {
                         push_hit(
                             app,
                             row_r,
@@ -4776,18 +4783,7 @@ fn draw_status_bar(app: &mut VelumApp, gfx: &Renderer, bar: Rect, pal: &Palette)
 
     let (total, sel_count, sel_bytes, git_opt) = {
         let pane = app.active_pane();
-        let total = pane.visible_entries.len();
-        let sel_count = pane.selected.len();
-        let sel_bytes: u64 = if sel_count > 0 {
-            pane.visible_entries
-                .iter()
-                .filter(|e| pane.selected.contains(&e.path))
-                .map(|e| e.size)
-                .sum()
-        } else {
-            0
-        };
-        (total, sel_count, sel_bytes, pane.git.clone())
+        (pane.visible_entries.len(), pane.selected.len(), pane.selected_bytes, pane.git.clone())
     };
 
     let left_text = if sel_count > 0 {
@@ -5244,9 +5240,9 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                 if pane.is_home_view || pane.is_recycle_view || pane.is_network_view || pane.is_cloud_view || pane.ftp.is_some() {
                     None
                 } else if let Some(ref sel) = pane.primary_selected {
-                    sel.is_dir().then(|| sel.clone())
+                    app.cached_is_dir(sel).then(|| sel.clone())
                 } else {
-                    pane.dir.is_dir().then(|| pane.dir.clone())
+                    app.cached_is_dir(&pane.dir).then(|| pane.dir.clone())
                 }
             };
             if let Some(target) = pin_target {
@@ -5334,7 +5330,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if p.is_dir() && !is_ftp {
+                    if app.cached_is_dir(p) && !is_ftp {
                         items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::OPEN_NEW_WINDOW), None, "Open in new tab", "", HitAction::CtxOpenInNewTab(p.clone()))));
                         if app.settings.ctx_open_in_new_pane {
                             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SPLIT), None, "Open in new pane", "", HitAction::CtxOpenInNewPane(p.clone()))));
@@ -5418,7 +5414,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                 if !is_ftp && app.panes[*pane_id].git_mode {
                     if let Some(ref git) = app.panes[*pane_id].git {
                         let any_unstaged = sel_paths.iter().any(|p| {
-                            git.unstaged_paths.contains(p) || (p.is_dir() && git.folder_dirty.contains_key(p))
+                            git.unstaged_paths.contains(p) || (git.folder_dirty.contains_key(p) && app.cached_is_dir(p))
                         });
                         let any_staged = sel_paths.iter().any(|p| git.staged_paths.contains(p));
                         let discard_paths: Vec<PathBuf> = sel_paths
@@ -5484,7 +5480,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                 }
                 if !is_ftp {
                     if let Some(ref p) = primary_sel {
-                        let target = if p.is_dir() {
+                        let target = if app.cached_is_dir(p) {
                             crate::fs::shell_verbs::ShellVerbTarget::Directory(p.clone())
                         } else {
                             crate::fs::shell_verbs::ShellVerbTarget::File(p.clone())
@@ -5501,7 +5497,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     if *show_more {
                         let target = primary_sel.clone().unwrap_or_else(|| pane_dir.clone());
                         let mut more_items = Vec::new();
-                        if target.is_dir() {
+                        if app.cached_is_dir(&target) {
                             if is_pinned_in_quick_access(&app.places, &app.settings, &target) {
                                 more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::UNPIN), None, "Unpin from Quick access", "", HitAction::CtxUnpinQuickAccess(target.clone()))));
                             } else {
@@ -5562,7 +5558,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     if *show_more {
                         let target = pane_dir.clone();
                         let mut more_items = Vec::new();
-                        if target.is_dir() {
+                        if app.cached_is_dir(&target) {
                             if is_pinned_in_quick_access(&app.places, &app.settings, &target) {
                                 more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::UNPIN), None, "Unpin from Quick access", "", HitAction::CtxUnpinQuickAccess(target.clone()))));
                             } else {
@@ -5590,7 +5586,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
         ActiveMenu::HomeContext { x, y, pane_id: _, path, is_drive, is_recent, show_more } => {
             if let Some(p) = path.clone() {
                 items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::FOLDER_OPEN), None, "Open", "Enter", HitAction::CtxHomeOpen(p.clone()))));
-                if p.is_dir() {
+                if app.cached_is_dir(&p) {
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::OPEN_NEW_WINDOW), None, "Open in new tab", "", HitAction::CtxOpenInNewTab(p.clone()))));
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SPLIT), None, "Open in new pane", "", HitAction::CtxOpenInNewPane(p.clone()))));
                 }
@@ -5629,7 +5625,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                 items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::INFO), None, "Properties", "Alt+Enter", HitAction::CtxHomeProperties(p.clone()))));
                 let target = if *is_drive {
                     crate::fs::shell_verbs::ShellVerbTarget::Drive(p.clone())
-                } else if p.is_dir() {
+                } else if app.cached_is_dir(&p) {
                     crate::fs::shell_verbs::ShellVerbTarget::Directory(p.clone())
                 } else {
                     crate::fs::shell_verbs::ShellVerbTarget::File(p.clone())
@@ -5648,7 +5644,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                         }
                         more_items.push(MenuEntry::Sep);
                     }
-                    if !*is_drive && p.is_dir() {
+                    if !*is_drive && app.cached_is_dir(&p) {
                         if is_pinned_in_sidebar(&app.places, &app.settings, &p) {
                             let sb_id = default_sidebar_id_for_path(&app.places, &p).unwrap_or("pin-sb-").to_string();
                             more_items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::UNPIN), None, "Unpin from sidebar", "", HitAction::CtxRemoveSidebar { id: sb_id, path: Some(p.clone()) })));

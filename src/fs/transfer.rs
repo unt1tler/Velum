@@ -626,6 +626,32 @@ fn probe_volume_caps(path: &Path) -> VolumeCaps {
     caps
 }
 
+pub(crate) fn folder_scan_workers_for(path: &Path) -> usize {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<parking_lot::Mutex<HashMap<String, usize>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let key = volume_root_for(path).unwrap_or_else(|| {
+        if path.to_string_lossy().starts_with("\\\\") {
+            "__remote__".to_string()
+        } else {
+            "__local__".to_string()
+        }
+    });
+    if let Some(&n) = cache.lock().get(&key) {
+        return n;
+    }
+    let caps = probe_volume_caps(path);
+    let workers = if caps.is_remote || caps.is_hdd || caps.is_usb_sd {
+        1
+    } else {
+        thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 6))
+            .unwrap_or(4)
+    };
+    cache.lock().insert(key, workers);
+    workers
+}
+
 #[derive(Clone, Debug)]
 struct CopyPolicy {
     src_same_vol_refs: bool,

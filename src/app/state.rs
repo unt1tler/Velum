@@ -355,7 +355,10 @@ pub struct PaneState {
     pub archive_gen: u64,
     pub raw_entries: Vec<FileEntry>,
     pub visible_entries: Vec<FileEntry>,
+    pub has_any_tags: bool,
+    pub has_any_cloud_state: bool,
     pub selected: HashSet<PathBuf>,
+    pub selected_bytes: u64,
     pub primary_selected: Option<PathBuf>,
     pub anchor_idx: Option<usize>,
     pub scroll_y: f32,
@@ -409,7 +412,10 @@ impl PaneState {
             archive_gen: 0,
             raw_entries: Vec::new(),
             visible_entries: Vec::new(),
+            has_any_tags: false,
+            has_any_cloud_state: false,
             selected: HashSet::new(),
+            selected_bytes: 0,
             primary_selected: None,
             anchor_idx: None,
             scroll_y: 0.0,
@@ -439,6 +445,33 @@ impl PaneState {
             back: Vec::new(),
             forward: Vec::new(),
         }
+    }
+
+    pub fn refresh_entry_flags(&mut self) {
+        self.has_any_tags = self.visible_entries.iter().any(|e| e.tag.is_some());
+        self.has_any_cloud_state = self
+            .visible_entries
+            .iter()
+            .any(|e| e.cloud_state != crate::fs::CloudSyncState::None);
+    }
+
+    pub fn refresh_selected_bytes(&mut self, folder_sizes: &HashMap<PathBuf, (u64, bool)>) {
+        if self.selected.is_empty() {
+            self.selected_bytes = 0;
+            return;
+        }
+        let mut total = 0u64;
+        for e in &self.visible_entries {
+            if self.selected.contains(&e.path) {
+                let sz = if e.is_dir {
+                    folder_sizes.get(&e.path).map(|&(b, _)| b).unwrap_or(0)
+                } else {
+                    e.size
+                };
+                total = total.saturating_add(sz);
+            }
+        }
+        self.selected_bytes = total;
     }
 
     pub fn clear_view_flags(&mut self) {

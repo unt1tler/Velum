@@ -91,6 +91,7 @@ const CF_UNICODETEXT_U32: u32 = 13;
 const CF_HDROP_U32: u32 = 15;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static WAKE_QUEUED: AtomicBool = AtomicBool::new(false);
 static SPOTLIGHT_TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -152,9 +153,11 @@ unsafe fn window_dpi_safe(hwnd: HWND) -> f32 {
 
 pub fn post_wake() {
     let raw = MAIN_HWND.load(Ordering::Relaxed);
-    if raw != 0 {
+    if raw != 0 && WAKE_QUEUED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
         unsafe {
-            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_VELUM_WAKE, WPARAM(0), LPARAM(0));
+            if PostMessageW(Some(HWND(raw as *mut _)), WM_VELUM_WAKE, WPARAM(0), LPARAM(0)).is_err() {
+                WAKE_QUEUED.store(false, Ordering::Release);
+            }
         }
     }
 }
@@ -243,6 +246,9 @@ pub trait WindowHandler {
         false
     }
     fn before_vsync_frame(&self) {}
+    fn has_waitable_frame(&self) -> bool {
+        false
+    }
     fn ole_drag_hover(&mut self, _win: &Window, _x: f32, _y: f32, _paths: &[PathBuf], _mods: Modifiers) -> u32 {
         0
     }
@@ -1006,7 +1012,7 @@ fn run_window<H: WindowHandler + 'static>(
                     if !ptr_after.is_null() {
                         sync_anim_timer_state(hwnd, &mut *ptr_after);
                         let still_fast = (*ptr_after).handler.next_wakeup_ms().is_some_and(|ms| ms <= 16);
-                        if still_fast && t_frame.elapsed().as_millis() < 12 {
+                        if still_fast && !(*ptr_after).handler.has_waitable_frame() && t_frame.elapsed().as_millis() < 12 {
                             let t_dwm = std::time::Instant::now();
                             let _ = DwmFlush();
                             if t_dwm.elapsed().as_micros() < 1000 && t_frame.elapsed().as_millis() < 2 {
@@ -1438,6 +1444,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 return LRESULT(0);
             }
             WM_VELUM_WAKE => {
+                WAKE_QUEUED.store(false, Ordering::SeqCst);
                 dispatch(PlatformEvent::Wake);
                 resync_timer();
                 return LRESULT(0);
