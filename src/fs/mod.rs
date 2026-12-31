@@ -1368,6 +1368,147 @@ struct SearchRequest {
     raw_query: String,
 }
 
+struct LazyPdfQueue {
+    tx: Sender<PdfCommand>,
+    rx: Mutex<Option<Receiver<PdfCommand>>>,
+    evt_tx: Sender<FsEvent>,
+    preview_gen: Arc<AtomicU64>,
+}
+
+impl LazyPdfQueue {
+    fn send(&self, cmd: PdfCommand) {
+        if let Some(pdf_rx) = self.rx.lock().take() {
+            let evt_tx = self.evt_tx.clone();
+            let preview_gen = self.preview_gen.clone();
+            thread::spawn(move || {
+                unsafe {
+                    let _ = windows::Win32::System::WinRT::RoInitialize(
+                        windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+                    );
+                }
+                let mut cached: Option<(PathBuf, windows::Data::Pdf::PdfDocument)> = None;
+                while let Ok(cmd) = pdf_rx.recv() {
+                    match cmd {
+                        PdfCommand::OpenDoc { gen_id, path } => {
+                            if preview_gen.load(Ordering::Relaxed) != gen_id {
+                                continue;
+                            }
+                            if file_cloud_state(&path) == CloudSyncState::OnlineOnly {
+                                let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                                let _ = evt_tx.send(FsEvent::PreviewLoaded {
+                                    gen_id,
+                                    data: QuickPreviewData::CloudOnlineOnly {
+                                        path,
+                                        size_bytes,
+                                        kind: FileKind::Pdf,
+                                    },
+                                });
+                                post_wake();
+                                continue;
+                            }
+                            if let Some((doc, page_count, preview_limit, page_aspects)) = open_pdf_doc_winrt(&path) {
+                                if preview_gen.load(Ordering::Relaxed) != gen_id {
+                                    continue;
+                                }
+                                let _ = evt_tx.send(FsEvent::PreviewLoaded {
+                                    gen_id,
+                                    data: QuickPreviewData::Pdf {
+                                        path: path.clone(),
+                                        page_count,
+                                        preview_limit,
+                                        page_aspects,
+                                    },
+                                });
+                                post_wake();
+
+                                for idx in 0..preview_limit.min(2) {
+                                    if preview_gen.load(Ordering::Relaxed) != gen_id {
+                                        break;
+                                    }
+                                    if let Some(png_bytes) = render_pdf_doc_page(&doc, idx) {
+                                        let _ = evt_tx.send(FsEvent::PdfPageLoaded {
+                                            gen_id,
+                                            path: path.clone(),
+                                            page_idx: idx,
+                                            png_bytes,
+                                        });
+                                        post_wake();
+                                    }
+                                }
+                                cached = Some((path, doc));
+                            } else if preview_gen.load(Ordering::Relaxed) == gen_id {
+                                cached = None;
+                                let _ = evt_tx.send(FsEvent::PreviewLoaded {
+                                    gen_id,
+                                    data: QuickPreviewData::Pdf {
+                                        path,
+                                        page_count: 0,
+                                        preview_limit: 0,
+                                        page_aspects: Vec::new(),
+                                    },
+                                });
+                                post_wake();
+                            }
+                        }
+                        PdfCommand::RenderPage { gen_id, path, page_idx } => {
+                            if preview_gen.load(Ordering::Relaxed) != gen_id {
+                                continue;
+                            }
+                            let needs_open = cached.as_ref().map(|(p, _)| p != &path).unwrap_or(true);
+                            if needs_open {
+                                cached = open_pdf_doc_winrt(&path).map(|(d, _, _, _)| (path.clone(), d));
+                            }
+                            if let Some((ref cp, ref doc)) = cached {
+                                if cp == &path {
+                                    if let Some(png_bytes) = render_pdf_doc_page(doc, page_idx) {
+                                        if preview_gen.load(Ordering::Relaxed) == gen_id {
+                                            let _ = evt_tx.send(FsEvent::PdfPageLoaded {
+                                                gen_id,
+                                                path,
+                                                page_idx,
+                                                png_bytes,
+                                            });
+                                            post_wake();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                drop(cached);
+                unsafe {
+                    windows::Win32::System::WinRT::RoUninitialize();
+                }
+            });
+        }
+        let _ = self.tx.send(cmd);
+    }
+}
+
+struct LazyHashQueue {
+    tx: Sender<PathBuf>,
+    rx: Mutex<Option<Receiver<PathBuf>>>,
+    evt_tx: Sender<FsEvent>,
+}
+
+impl LazyHashQueue {
+    fn send(&self, path: PathBuf) {
+        if let Some(hash_rx) = self.rx.lock().take() {
+            let evt_tx = self.evt_tx.clone();
+            thread::spawn(move || {
+                while let Ok(path) = hash_rx.recv() {
+                    if let Ok(sha256) = hash::sha256_file(&path) {
+                        let _ = evt_tx.send(FsEvent::HashComputed { path, sha256 });
+                        post_wake();
+                    }
+                }
+            });
+        }
+        let _ = self.tx.send(path);
+    }
+}
+
 pub struct FsEngine {
     pub tx: Sender<FsCommand>,
     pub rx: Receiver<FsEvent>,
@@ -1385,7 +1526,8 @@ pub struct FsEngine {
     probe_tx: Sender<IconRequest>,
     folder_size_tx: Sender<FolderSizeCmd>,
     preview_tx: Sender<PreviewReq>,
-    pdf_tx: Sender<PdfCommand>,
+    pdf_queue: Arc<LazyPdfQueue>,
+    hash_queue: Arc<LazyHashQueue>,
     search_tx: Sender<SearchRequest>,
     transfer_tx: Sender<transfer::TransferRequest>,
     transfer_gen: Arc<AtomicU64>,
@@ -1424,6 +1566,7 @@ impl FsEngine {
                 .unwrap_or(0)
         };
         let (pdf_tx, pdf_rx) = unbounded::<PdfCommand>();
+        let (hash_tx, hash_rx) = unbounded::<PathBuf>();
         let (search_tx, search_rx) = unbounded::<SearchRequest>();
         let (transfer_tx, transfer_rx) = unbounded::<transfer::TransferRequest>();
         let (index_wake_tx, index_wake_rx) = bounded::<()>(1);
@@ -1444,6 +1587,17 @@ impl FsEngine {
         let folder_size_gen = Arc::new(AtomicU64::new(0));
         let cloud_size_gen = Arc::new(AtomicU64::new(0));
         let transfer_gen = Arc::new(AtomicU64::new(0));
+        let pdf_queue = Arc::new(LazyPdfQueue {
+            tx: pdf_tx,
+            rx: Mutex::new(Some(pdf_rx)),
+            evt_tx: evt_tx.clone(),
+            preview_gen: preview_gen.clone(),
+        });
+        let hash_queue = Arc::new(LazyHashQueue {
+            tx: hash_tx,
+            rx: Mutex::new(Some(hash_rx)),
+            evt_tx: evt_tx.clone(),
+        });
         let pc_index: Arc<RwLock<Option<Arc<search::PcSearchIndex>>>> = Arc::new(RwLock::new(None));
         let index_dirty = Arc::new(AtomicBool::new(false));
         let index_enabled = Arc::new(AtomicBool::new(false));
@@ -1635,25 +1789,13 @@ impl FsEngine {
             let extract_gen = extract_gen.clone();
             let preview_gen = preview_gen.clone();
             let (slow_tx, slow_rx) = unbounded::<FsCommand>();
-            let (hash_tx, hash_rx) = unbounded::<PathBuf>();
-            {
-                let evt_tx = evt_tx.clone();
-                thread::spawn(move || {
-                    while let Ok(path) = hash_rx.recv() {
-                        if let Ok(sha256) = hash::sha256_file(&path) {
-                            let _ = evt_tx.send(FsEvent::HashComputed { path, sha256 });
-                            post_wake();
-                        }
-                    }
-                });
-            }
-            let _ = hash_tx.clone();
+            let hash_q = hash_queue.clone();
+            let pdf_q = pdf_queue.clone();
             {
                 let evt_tx = evt_tx.clone();
                 let tags = tags.clone();
                 let scan_gen = scan_gen.clone();
                 let preview_gen = preview_gen.clone();
-                let pdf_tx = pdf_tx.clone();
                 thread::spawn(move || {
                     let _com = init_sta();
                     while let Ok(cmd) = slow_rx.recv() {
@@ -1856,7 +1998,7 @@ impl FsEngine {
                                                         kind,
                                                     });
                                                     if is_pdf {
-                                                        let _ = pdf_tx.send(PdfCommand::OpenDoc {
+                                                        pdf_q.send(PdfCommand::OpenDoc {
                                                             gen_id,
                                                             path: extracted_path,
                                                         });
@@ -2044,7 +2186,7 @@ impl FsEngine {
                             }
                         }
                         FsCommand::ComputeHash { path } => {
-                            let _ = hash_tx.send(path);
+                            hash_q.send(path);
                         }
                         FsCommand::EjectDrive { path } => {
                             let evt_tx_bg = evt_tx.clone();
@@ -2149,112 +2291,6 @@ impl FsEngine {
             });
         }
 
-        {
-            let evt_tx = evt_tx.clone();
-            let preview_gen = preview_gen.clone();
-            thread::spawn(move || {
-                unsafe {
-                    let _ = windows::Win32::System::WinRT::RoInitialize(
-                        windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-                    );
-                }
-                let mut cached: Option<(PathBuf, windows::Data::Pdf::PdfDocument)> = None;
-                while let Ok(cmd) = pdf_rx.recv() {
-                    match cmd {
-                        PdfCommand::OpenDoc { gen_id, path } => {
-                            if preview_gen.load(Ordering::Relaxed) != gen_id {
-                                continue;
-                            }
-                            if file_cloud_state(&path) == CloudSyncState::OnlineOnly {
-                                let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                                let _ = evt_tx.send(FsEvent::PreviewLoaded {
-                                    gen_id,
-                                    data: QuickPreviewData::CloudOnlineOnly {
-                                        path,
-                                        size_bytes,
-                                        kind: FileKind::Pdf,
-                                    },
-                                });
-                                post_wake();
-                                continue;
-                            }
-                            if let Some((doc, page_count, preview_limit, page_aspects)) = open_pdf_doc_winrt(&path) {
-                                if preview_gen.load(Ordering::Relaxed) != gen_id {
-                                    continue;
-                                }
-                                let _ = evt_tx.send(FsEvent::PreviewLoaded {
-                                    gen_id,
-                                    data: QuickPreviewData::Pdf {
-                                        path: path.clone(),
-                                        page_count,
-                                        preview_limit,
-                                        page_aspects,
-                                    },
-                                });
-                                post_wake();
-
-                                for idx in 0..preview_limit.min(2) {
-                                    if preview_gen.load(Ordering::Relaxed) != gen_id {
-                                        break;
-                                    }
-                                    if let Some(png_bytes) = render_pdf_doc_page(&doc, idx) {
-                                        let _ = evt_tx.send(FsEvent::PdfPageLoaded {
-                                            gen_id,
-                                            path: path.clone(),
-                                            page_idx: idx,
-                                            png_bytes,
-                                        });
-                                        post_wake();
-                                    }
-                                }
-                                cached = Some((path, doc));
-                            } else if preview_gen.load(Ordering::Relaxed) == gen_id {
-                                cached = None;
-                                let _ = evt_tx.send(FsEvent::PreviewLoaded {
-                                    gen_id,
-                                    data: QuickPreviewData::Pdf {
-                                        path,
-                                        page_count: 0,
-                                        preview_limit: 0,
-                                        page_aspects: Vec::new(),
-                                    },
-                                });
-                                post_wake();
-                            }
-                        }
-                        PdfCommand::RenderPage { gen_id, path, page_idx } => {
-                            if preview_gen.load(Ordering::Relaxed) != gen_id {
-                                continue;
-                            }
-                            let needs_open = cached.as_ref().map(|(p, _)| p != &path).unwrap_or(true);
-                            if needs_open {
-                                cached = open_pdf_doc_winrt(&path).map(|(d, _, _, _)| (path.clone(), d));
-                            }
-                            if let Some((ref cp, ref doc)) = cached {
-                                if cp == &path {
-                                    if let Some(png_bytes) = render_pdf_doc_page(doc, page_idx) {
-                                        if preview_gen.load(Ordering::Relaxed) == gen_id {
-                                            let _ = evt_tx.send(FsEvent::PdfPageLoaded {
-                                                gen_id,
-                                                path,
-                                                page_idx,
-                                                png_bytes,
-                                            });
-                                            post_wake();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                drop(cached);
-                unsafe {
-                    windows::Win32::System::WinRT::RoUninitialize();
-                }
-            });
-        }
-
         Self {
             tx: cmd_tx,
             rx: evt_rx,
@@ -2272,7 +2308,8 @@ impl FsEngine {
             probe_tx,
             folder_size_tx: fsize_tx,
             preview_tx,
-            pdf_tx,
+            pdf_queue,
+            hash_queue,
             search_tx,
             transfer_tx,
             transfer_gen,
@@ -2349,7 +2386,7 @@ impl FsEngine {
                 .map(|e| e.eq_ignore_ascii_case("pdf"))
                 .unwrap_or(false);
         if is_pdf {
-            let _ = self.pdf_tx.send(PdfCommand::OpenDoc { gen_id, path });
+            self.pdf_queue.send(PdfCommand::OpenDoc { gen_id, path });
         } else {
             let _ = self.preview_tx.send(PreviewReq {
                 gen_id,
@@ -2366,11 +2403,11 @@ impl FsEngine {
     }
 
     pub fn request_pdf_page(&self, gen_id: u64, path: PathBuf, page_idx: u32) {
-        let _ = self.pdf_tx.send(PdfCommand::RenderPage { gen_id, path, page_idx });
+        self.pdf_queue.send(PdfCommand::RenderPage { gen_id, path, page_idx });
     }
 
     pub fn request_hash(&self, path: PathBuf) {
-        let _ = self.tx.send(FsCommand::ComputeHash { path });
+        self.hash_queue.send(path);
     }
 
     pub fn request_icon_req(&self, req: IconRequest) {

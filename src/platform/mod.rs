@@ -36,7 +36,7 @@ use windows::Win32::System::Registry::{
     RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW,
     RegSetValueExW,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -310,6 +310,7 @@ impl Window {
 
     pub fn destroy(&self) {
         unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -1033,13 +1034,11 @@ fn run_window<H: WindowHandler + 'static>(
         }
 
         MAIN_HWND.store(0, Ordering::Relaxed);
-        if _drop_target.is_some() {
-            let _ = RevokeDragDrop(hwnd);
-        }
         drop(_drop_target);
         if let Some(h) = _spotlight_mutex {
             let _ = CloseHandle(h);
         }
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
         if ole_init_ok {
             OleUninitialize();
         }
