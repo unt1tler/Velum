@@ -803,6 +803,7 @@ pub enum HitAction {
     ToggleDateGroup { pane_id: usize, group: DateGroup },
     HomeItem { pane_id: usize, path: PathBuf },
     FileRow { pane_id: usize, idx: usize },
+    MillerColBg { pane_id: usize, col_idx: usize },
     MillerRow { pane_id: usize, col_idx: usize, row_idx: usize },
     ScrollbarDrag {
         target: ScrollTarget,
@@ -997,6 +998,7 @@ pub enum HitAction {
     GitCreateBranchSubmit,
     TransferTogglePause,
     TransferCancel,
+    TransferToggleExpand,
     TransferConflictToggleApplyAll,
     TransferConflictDecision(crate::fs::transfer::ConflictChoice),
     TransferConflictCancel,
@@ -1322,6 +1324,7 @@ pub struct ExternalDragState {
     pub x: f32,
     pub y: f32,
     pub ctrl_held: bool,
+    pub shift_held: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1335,6 +1338,7 @@ pub struct FileDragState {
     pub cur_x: f32,
     pub cur_y: f32,
     pub ctrl_held: bool,
+    pub shift_held: bool,
     pub active: bool,
 }
 

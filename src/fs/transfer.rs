@@ -86,6 +86,8 @@ pub struct TransferProgressSnapshot {
     pub job_id: u64,
     pub kind: TransferKind,
     pub label: String,
+    pub source_label: String,
+    pub dest_label: String,
     pub current_item: String,
     pub completed_items: u64,
     pub total_items: u64,
@@ -910,6 +912,8 @@ fn spawn_progress_ticker(
     job_id: u64,
     kind: TransferKind,
     label: String,
+    source_label: String,
+    dest_label: String,
     shared: Arc<JobShared>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     evt_tx: Sender<super::FsEvent>,
@@ -973,6 +977,8 @@ fn spawn_progress_ticker(
                 job_id,
                 kind,
                 label: label.clone(),
+                source_label: source_label.clone(),
+                dest_label: dest_label.clone(),
                 current_item: cur_item,
                 completed_items: shared.completed_items.load(Ordering::Relaxed),
                 total_items: shared.total_items.load(Ordering::Relaxed),
@@ -2370,8 +2376,8 @@ fn execute_streaming_copy(
                     }
 
                     shared.set_current_now(&src_name_str);
-                    shared.total_items.store(1, Ordering::Relaxed);
-                    shared.total_bytes.store(sz, Ordering::Relaxed);
+                    shared.total_items.fetch_add(1, Ordering::Relaxed);
+                    shared.total_bytes.fetch_add(sz, Ordering::Relaxed);
                     match copy_one_item_smart(job_id, src, &final_dst, sz, ft, src_attrs, replace, policy, &shared) {
                         Ok(()) => {
                             shared.succeeded.fetch_add(1, Ordering::Relaxed);
@@ -2381,7 +2387,7 @@ fn execute_streaming_copy(
                         Err(e) if e == "Cancelled" => {}
                         Err(e) => shared.push_error(e),
                     }
-                    shared.completed_items.store(1, Ordering::Relaxed);
+                    shared.completed_items.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
             }
@@ -3008,6 +3014,10 @@ fn execute_same_volume_move_recursive(
         enumerate_dir_entries_win32(src, |name, _, _, _| {
             children.push(name);
         });
+        if children.len() > 1 {
+            shared.total_items.fetch_add((children.len() - 1) as u64, Ordering::Relaxed);
+        }
+        let had_children = !children.is_empty();
         for name in children {
             let c_src = src.join(&name);
             let c_dst = dst.join(&name);
@@ -3032,7 +3042,10 @@ fn execute_same_volume_move_recursive(
             any_left = true;
         });
         if !any_left {
-            let _ = fast_remove_empty_dir_win32(src);
+            if fast_remove_empty_dir_win32(src).is_ok() && !had_children {
+                shared.succeeded.fetch_add(1, Ordering::Relaxed);
+                shared.completed_items.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if top_level && primary_select.is_none() {
             *primary_select = Some(dst.to_path_buf());
@@ -3126,6 +3139,7 @@ fn execute_same_volume_moves_fast(
         match fast_move_same_vol_win32(&src, &dst) {
             Ok(()) => {
                 shared.succeeded.fetch_add(1, Ordering::Relaxed);
+                shared.completed_items.fetch_add(1, Ordering::Relaxed);
                 if moved_pairs.len() < 50_000 {
                     moved_pairs.push((src, dst));
                 }
@@ -3134,10 +3148,10 @@ fn execute_same_volume_moves_fast(
                 fallback_conflicts.push((src, dst));
             }
             Err(code) => {
+                shared.completed_items.fetch_add(1, Ordering::Relaxed);
                 shared.push_error(format!("Move failed (Win32 {code}): {}", src.display()));
             }
         }
-        shared.completed_items.fetch_add(1, Ordering::Relaxed);
     }
     fallback_conflicts
 }
@@ -3504,12 +3518,35 @@ fn execute_transfer_job(
     } else {
         format!("{} {} item(s)", kind.verb_ing(), sources.len())
     };
+    let source_label = sources
+        .first()
+        .and_then(|s| s.parent())
+        .map(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    let dest_label = dest_dir
+        .as_ref()
+        .map(|d| {
+            d.file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| d.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
 
     let _ = evt_tx.send(super::FsEvent::TransferProgress {
         snapshot: TransferProgressSnapshot {
             job_id,
             kind,
             label: label.clone(),
+            source_label: source_label.clone(),
+            dest_label: dest_label.clone(),
             current_item: String::new(),
             completed_items: 0,
             total_items: sources.len() as u64,
@@ -3527,6 +3564,8 @@ fn execute_transfer_job(
         job_id,
         kind,
         label,
+        source_label,
+        dest_label,
         Arc::clone(&shared),
         Arc::clone(&stop_signal),
         evt_tx.clone(),
@@ -3752,6 +3791,8 @@ fn execute_move_pairs_undo(
         job_id,
         TransferKind::Move,
         format!("Undoing move of {} item(s)", pairs.len()),
+        String::new(),
+        String::new(),
         Arc::clone(&shared),
         Arc::clone(&stop_signal),
         evt_tx.clone(),
@@ -4111,6 +4152,54 @@ mod tests {
         assert_eq!(std::fs::metadata(dst_dir.join("mixed_src/big_0.bin")).unwrap().len(), big_sz as u64);
         assert_eq!(std::fs::metadata(dst_dir.join("mixed_src/sub/big_1.bin")).unwrap().len(), big_sz as u64);
         assert_eq!(std::fs::read_to_string(dst_dir.join("mixed_src/sub/small_149.txt")).unwrap(), "tiny-149");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn move_merging_folder_emits_consistent_progress_counts() {
+        let base = std::env::temp_dir().join(format!("velum_move_merge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_parent = base.join("src");
+        let dst_parent = base.join("dst");
+        let src_folder = src_parent.join("pack");
+        let dst_folder = dst_parent.join("pack");
+        std::fs::create_dir_all(&src_folder).unwrap();
+        std::fs::create_dir_all(&dst_folder).unwrap();
+        std::fs::write(src_folder.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src_folder.join("b.txt"), b"beta").unwrap();
+        std::fs::write(dst_folder.join("existing.txt"), b"keep").unwrap();
+
+        let (tx, rx) = unbounded::<super::super::FsEvent>();
+        fn noop_wake() {}
+        let (ctrl, c_rx) = create_control(31, TransferKind::Move);
+        let res = execute_transfer_job(
+            31,
+            TransferKind::Move,
+            vec![src_folder.clone()],
+            Some(dst_parent.clone()),
+            false,
+            ctrl,
+            c_rx,
+            &tx,
+            noop_wake,
+        );
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+        assert_eq!(res.succeeded, 2);
+        assert!(!src_folder.exists());
+        assert!(dst_folder.join("a.txt").exists());
+        assert!(dst_folder.join("b.txt").exists());
+        assert!(dst_folder.join("existing.txt").exists());
+
+        while let Ok(evt) = rx.try_recv() {
+            if let super::super::FsEvent::TransferProgress { snapshot } = evt {
+                assert!(
+                    snapshot.completed_items <= snapshot.total_items,
+                    "completed {} > total {}",
+                    snapshot.completed_items,
+                    snapshot.total_items
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

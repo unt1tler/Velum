@@ -18,6 +18,10 @@ pub fn render_app(app: &mut VelumApp, gfx: &mut Renderer, layout: &ShellLayout) 
     app.diff_line_hits.clear();
     app.ctx_menu_parent_rect = Default::default();
     app.ctx_menu_sub_rect = Default::default();
+    app.refresh_clipboard_cache();
+    if app.transfer_active.is_none() {
+        app.transfer_hud_rect = Default::default();
+    }
     let pal = app.palette;
 
     gfx.begin_draw(theme::TRANSPARENT);
@@ -130,7 +134,30 @@ fn rect_pressed(app: &VelumApp, rect: Rect) -> bool {
 fn ui_hovered(app: &VelumApp, rect: Rect) -> bool {
     app.active_menu.is_none()
         && app.active_modal.is_none()
+        && !(app.transfer_active.is_some() && app.transfer_hud_rect.contains(app.mouse_x, app.mouse_y))
         && rect.contains(app.mouse_x, app.mouse_y)
+}
+
+#[inline]
+fn hud_hovered(app: &VelumApp, rect: Rect) -> bool {
+    app.active_menu.is_none()
+        && app.active_modal.is_none()
+        && rect.contains(app.mouse_x, app.mouse_y)
+}
+
+#[inline]
+fn hud_pressed(app: &VelumApp, rect: Rect) -> bool {
+    app.active_menu.is_none() && app.active_modal.is_none() && rect_pressed(app, rect)
+}
+
+#[inline]
+fn entry_cut_alpha(app: &VelumApp, path: &std::path::Path) -> f32 {
+    if app.is_path_cut(path) { 0.48 } else { 1.0 }
+}
+
+#[inline]
+fn dim_entry_color(col: Color, alpha: f32) -> Color {
+    if alpha < 0.99 { col.with_alpha(col.a * alpha) } else { col }
 }
 
 #[inline]
@@ -170,7 +197,7 @@ fn is_drag_drop_target(app: &VelumApp, r: Rect, path: &std::path::Path, is_dir: 
         return false;
     }
     if is_dir {
-        return !crate::app::is_drag_target_forbidden(paths, path);
+        return app.cached_is_dir(path) && !crate::app::is_drag_target_forbidden(paths, path);
     }
     let eq = paths.iter().any(|s| {
         s.to_string_lossy()
@@ -640,7 +667,8 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
                     None,
                 );
             }
-            if !collapsed && hovered && item.id.starts_with("drive-") && row.w > 48.0 && hy1 > hy0 {
+            let drag_active = active_drag_info(app).is_some();
+            if !drag_active && !collapsed && hovered && item.id.starts_with("drive-") && row.w > 48.0 && hy1 > hy0 {
                 if let SidebarTarget::Path(ref p) = item.target {
                     if app.places.drives.iter().any(|d| d.is_ejectable && d.path == *p) {
                         let ej_r = Rect::new(row.x + row.w - 22.0, row.y + (row.h - 18.0) * 0.5, 18.0, 18.0);
@@ -1729,11 +1757,13 @@ fn draw_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pa
     let (outer, content_rect, show_close) = if app.dual_pane {
         let outer = rect.inset(5.0, 4.0);
         let is_active = app.active_pane_idx == pane_idx;
-        let is_drag_dest = app
-            .file_drag
-            .as_ref()
-            .filter(|d| d.active && d.src_pane != pane_idx)
-            .is_some_and(|d| {
+        let is_drag_dest = active_drag_info(app)
+            .filter(|_| {
+                app.file_drag
+                    .as_ref()
+                    .is_none_or(|d| !d.active || d.src_pane != pane_idx)
+            })
+            .is_some_and(|(paths, _, _)| {
                 let p = &app.panes[pane_idx];
                 outer.contains(app.mouse_x, app.mouse_y)
                     && !p.is_home_view
@@ -1743,7 +1773,8 @@ fn draw_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pa
                     && !p.is_search_mode
                     && p.ftp.is_none()
                     && p.archive.is_none()
-                    && !crate::app::is_drag_target_forbidden(&d.paths, &p.dir)
+                    && p.active_tag_view.is_none()
+                    && !crate::app::is_drag_target_forbidden(paths, &p.dir)
             });
 
         if is_active {
@@ -2041,7 +2072,33 @@ fn draw_drag_overlays(app: &VelumApp, gfx: &Renderer, layout: &ShellLayout, pal:
             }
         }
     } else if let Some(ref ed) = app.external_drag {
-        let drop = app.resolve_drop_target_for_paths(&ed.paths, None, ed.x, ed.y, ed.ctrl_held);
+        let drop = app
+            .resolve_drop_target_for_paths_with(&ed.paths, None, ed.x, ed.y, ed.ctrl_held, ed.shift_held, false)
+            .or_else(|| {
+                let pane_idx = app.ole_fallback_pane_idx(ed.x, ed.y)?;
+                let p = app.panes.get(pane_idx)?;
+                if !p.is_home_view
+                    && !p.is_recycle_view
+                    && !p.is_network_view
+                    && !p.is_cloud_view
+                    && !p.is_search_mode
+                    && p.ftp.is_none()
+                    && p.archive.is_none()
+                    && p.active_tag_view.is_none()
+                    && p.dir.is_dir()
+                    && !crate::app::is_drag_target_forbidden(&ed.paths, &p.dir)
+                {
+                    let same_vol = ed.paths.iter().all(|s| crate::fs::transfer::same_volume(s, &p.dir));
+                    Some(DropTarget::Dir {
+                        pane_id: Some(pane_idx),
+                        dir: p.dir.clone(),
+                        label: super::dir_title(&p.dir),
+                        is_copy: ed.ctrl_held || (!ed.shift_held && !same_vol),
+                    })
+                } else {
+                    None
+                }
+            });
         let accent = app.settings.selection_accent.swatch_color(pal.is_dark);
         if let Some((ref atxt, acol, akind)) = action_pill_spec(&drop, accent) {
             let pw = (gfx.measure_text(atxt, FontKey::Ui115) + 30.0).clamp(96.0, 268.0);
@@ -2319,6 +2376,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             1.0,
         );
 
+        let cut_a = entry_cut_alpha(app, &entry.path);
         let mut cx = body.x + x_pad;
         let icon_r = Rect::new(cx, row_r.y, list_icon_side + 2.0, row_r.h);
         draw_entry_icon(app, gfx, entry, icon_r, list_icon_side, pal);
@@ -2345,6 +2403,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         } else {
             let label = display_entry_name(entry, app.show_extensions, false);
             let search_q = app.search_input.text.trim();
+            let name_col = dim_entry_color(if is_sel { pal.text_primary } else { pal.text_body }, cut_a);
             if is_search && !search_q.is_empty() {
                 draw_text_highlighted(
                     gfx,
@@ -2352,7 +2411,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                     search_q,
                     name_r,
                     FontKey::Ui13,
-                    if is_sel { pal.text_primary } else { pal.text_body },
+                    name_col,
                     TextAlign::Left,
                     app.settings.selection_accent.swatch_color(pal.is_dark),
                     pal.is_dark,
@@ -2362,7 +2421,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                     label,
                     name_r,
                     FontKey::Ui13,
-                    if is_sel { pal.text_primary } else { pal.text_body },
+                    name_col,
                     TextAlign::Left,
                 );
             }
@@ -2376,7 +2435,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             if git_mode && ui_hovered(app, pill) {
                 gfx.fill_rounded_rect(pill, 4.0, pal.bg_hover);
             }
-            gfx.draw_text(st.short_badge(), br, FontKey::Mono11, badge_col, TextAlign::Center);
+            gfx.draw_text(st.short_badge(), br, FontKey::Mono11, dim_entry_color(badge_col, cut_a), TextAlign::Center);
             if git_mode {
                 git_badge_hit = Some((pill, entry.path.clone(), badge_tip));
             }
@@ -2387,8 +2446,8 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             if let Some(tag) = entry.tag {
                 let tag_r = Rect::new(cx, row_r.y, w_tag - 8.0, row_r.h);
                 let dot_r = Rect::new(cx, row_r.y + (row_r.h - 8.0) * 0.5, 8.0, 8.0);
-                gfx.fill_rounded_rect(dot_r, 4.0, tag.color());
-                gfx.draw_text(tag.name(), Rect::new(cx + 14.0, row_r.y, tag_r.w - 14.0, row_r.h), FontKey::Ui115, pal.text_secondary, TextAlign::Left);
+                gfx.fill_rounded_rect(dot_r, 4.0, dim_entry_color(tag.color(), cut_a));
+                gfx.draw_text(tag.name(), Rect::new(cx + 14.0, row_r.y, tag_r.w - 14.0, row_r.h), FontKey::Ui115, dim_entry_color(pal.text_secondary, cut_a), TextAlign::Left);
             }
             cx += w_tag;
         }
@@ -2399,7 +2458,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                     &meta.message,
                     Rect::new(cx, row_r.y, (w_commit - 12.0).max(20.0), row_r.h),
                     FontKey::Ui12,
-                    pal.text_body,
+                    dim_entry_color(pal.text_body, cut_a),
                     TextAlign::Left,
                 );
                 if w_author > 0.0 {
@@ -2407,7 +2466,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                         &meta.author,
                         Rect::new(cx + w_commit, row_r.y, (w_author - 10.0).max(20.0), row_r.h),
                         FontKey::Ui12,
-                        pal.text_muted,
+                        dim_entry_color(pal.text_muted, cut_a),
                         TextAlign::Left,
                     );
                 }
@@ -2416,7 +2475,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                         &meta.sha,
                         Rect::new(cx + w_commit + w_author, row_r.y, (w_sha - 8.0).max(20.0), row_r.h),
                         FontKey::Mono11,
-                        pal.text_muted,
+                        dim_entry_color(pal.text_muted, cut_a),
                         TextAlign::Left,
                     );
                 }
@@ -2437,18 +2496,18 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                     &loc_cow,
                     Rect::new(cx, row_r.y, (w_commit - 8.0).max(20.0), row_r.h),
                     FontKey::Ui12,
-                    pal.text_muted,
+                    dim_entry_color(pal.text_muted, cut_a),
                     TextAlign::Left,
                 );
             } else if let Some(meta) = app.panes[pane_idx].git.as_ref().and_then(|g| g.commits.get(&entry.path)) {
                 let sha_r = Rect::new(cx, row_r.y, 58.0, row_r.h);
-                gfx.draw_text(&meta.sha, sha_r, FontKey::Mono11, pal.text_muted, TextAlign::Left);
+                gfx.draw_text(&meta.sha, sha_r, FontKey::Mono11, dim_entry_color(pal.text_muted, cut_a), TextAlign::Left);
                 let msg_r = Rect::new(cx + 60.0, row_r.y, (w_commit - 68.0).max(20.0), row_r.h);
                 gfx.draw_text(
                     &format!("{} · {}", meta.message, meta.author),
                     msg_r,
                     FontKey::Ui115,
-                    pal.text_muted,
+                    dim_entry_color(pal.text_muted, cut_a),
                     TextAlign::Left,
                 );
             }
@@ -2457,13 +2516,13 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
         if w_mod > 0.0 {
             let mod_lbl = display_modified_label(entry, app.settings.date_format);
-            gfx.draw_text(&mod_lbl, Rect::new(cx, row_r.y, w_mod - 8.0, row_r.h), FontKey::Ui12, pal.text_muted, TextAlign::Left);
+            gfx.draw_text(&mod_lbl, Rect::new(cx, row_r.y, w_mod - 8.0, row_r.h), FontKey::Ui12, dim_entry_color(pal.text_muted, cut_a), TextAlign::Left);
             cx += w_mod;
         }
 
         if w_type > 0.0 {
             let kind_lbl = if entry.is_dir { "Folder" } else if !entry.ext.is_empty() { &entry.ext } else { entry.kind.label() };
-            gfx.draw_text(kind_lbl, Rect::new(cx, row_r.y, w_type - 8.0, row_r.h), FontKey::Ui12, pal.text_muted, TextAlign::Left);
+            gfx.draw_text(kind_lbl, Rect::new(cx, row_r.y, w_type - 8.0, row_r.h), FontKey::Ui12, dim_entry_color(pal.text_muted, cut_a), TextAlign::Left);
             cx += w_type;
         }
 
@@ -2471,13 +2530,13 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             let sr = Rect::new(cx, row_r.y, w_cloud, row_r.h);
             match entry.cloud_state {
                 crate::fs::CloudSyncState::OnlineOnly => {
-                    gfx.draw_text(theme::icons::CLOUD, sr, FontKey::Icon12, pal.text_muted, TextAlign::Center);
+                    gfx.draw_text(theme::icons::CLOUD, sr, FontKey::Icon12, dim_entry_color(pal.text_muted, cut_a), TextAlign::Center);
                 }
                 crate::fs::CloudSyncState::AlwaysLocal => {
-                    gfx.draw_text(theme::icons::CHECK, sr, FontKey::Icon12, theme::ACCENT_GREEN, TextAlign::Center);
+                    gfx.draw_text(theme::icons::CHECK, sr, FontKey::Icon12, dim_entry_color(theme::ACCENT_GREEN, cut_a), TextAlign::Center);
                 }
                 crate::fs::CloudSyncState::LocallyAvailable => {
-                    gfx.draw_text(theme::icons::CHECK, sr, FontKey::Icon12, pal.text_dim, TextAlign::Center);
+                    gfx.draw_text(theme::icons::CHECK, sr, FontKey::Icon12, dim_entry_color(pal.text_dim, cut_a), TextAlign::Center);
                 }
                 crate::fs::CloudSyncState::None => {}
             }
@@ -2507,7 +2566,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             } else {
                 entry.size_label.clone()
             };
-            gfx.draw_text(&size_str, Rect::new(cx, row_r.y, w_size, row_r.h), FontKey::Ui12, pal.text_muted, TextAlign::Right);
+            gfx.draw_text(&size_str, Rect::new(cx, row_r.y, w_size, row_r.h), FontKey::Ui12, dim_entry_color(pal.text_muted, cut_a), TextAlign::Right);
         }
 
         let push_row_clipped = row_r.y + row_r.h > body.y && row_r.y < body.y + body.h;
@@ -2517,16 +2576,18 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             let clipped_r = Rect::new(row_r.x, cy0, row_r.w, (cy1 - cy0).max(0.0));
             push_hit(app, clipped_r, HitAction::FileRow { pane_id: pane_idx, idx }, CursorKind::Pointer, None);
             if let Some((pill_r, bp, tip)) = git_badge_hit {
-                let by0 = pill_r.y.max(body.y);
-                let by1 = (pill_r.y + pill_r.h).min(body.y + body.h);
-                if by1 > by0 {
-                    push_hit(
-                        app,
-                        Rect::new(pill_r.x, by0, pill_r.w, by1 - by0),
-                        HitAction::GitToggleStagePath(bp),
-                        CursorKind::Pointer,
-                        Some(tip),
-                    );
+                if !drag_active {
+                    let by0 = pill_r.y.max(body.y);
+                    let by1 = (pill_r.y + pill_r.h).min(body.y + body.h);
+                    if by1 > by0 {
+                        push_hit(
+                            app,
+                            Rect::new(pill_r.x, by0, pill_r.w, by1 - by0),
+                            HitAction::GitToggleStagePath(bp),
+                            CursorKind::Pointer,
+                            Some(tip),
+                        );
+                    }
                 }
             }
         }
@@ -2535,7 +2596,9 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
     app.inline_rename = inline_rename;
     gfx.pop_clip();
 
-    draw_scrollbar_interactive(app, gfx, body, content_h, scroll_y, Some(ScrollTarget::PaneVertical(pane_idx)), pal);
+    if active_drag_info(app).is_none() {
+        draw_scrollbar_interactive(app, gfx, body, content_h, scroll_y, Some(ScrollTarget::PaneVertical(pane_idx)), pal);
+    }
 }
 
 fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pal: &Palette) {
@@ -2747,6 +2810,8 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             entry.size_label.clone()
         };
 
+        let cut_a = entry_cut_alpha(app, &entry.path);
+        let name_col = dim_entry_color(if is_sel { pal.text_primary } else { pal.text_body }, cut_a);
         let renaming_here = inline_rename
             .as_ref()
             .map(|ir| ir.pane_id == pane_idx && ir.path == entry.path)
@@ -2773,7 +2838,7 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                         search_q,
                         name_r,
                         FontKey::Ui125,
-                        if is_sel { pal.text_primary } else { pal.text_body },
+                        name_col,
                         TextAlign::Left,
                         app.settings.selection_accent.swatch_color(pal.is_dark),
                         pal.is_dark,
@@ -2783,7 +2848,7 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                         label,
                         name_r,
                         FontKey::Ui125,
-                        if is_sel { pal.text_primary } else { pal.text_body },
+                        name_col,
                         TextAlign::Left,
                     );
                 }
@@ -2811,16 +2876,16 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                         search_q,
                         name_r,
                         FontKey::Ui125,
-                        if is_sel { pal.text_primary } else { pal.text_body },
+                        name_col,
                         TextAlign::Left,
                         app.settings.selection_accent.swatch_color(pal.is_dark),
                         pal.is_dark,
                     );
                 } else {
-                    gfx.draw_text(label, name_r, FontKey::Ui125, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Left);
+                    gfx.draw_text(label, name_r, FontKey::Ui125, name_col, TextAlign::Left);
                 }
             }
-            gfx.draw_text(&sub, Rect::new(tx, card.y + 33.0, tw, 16.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
+            gfx.draw_text(&sub, Rect::new(tx, card.y + 33.0, tw, 16.0), FontKey::Ui11, dim_entry_color(pal.text_muted, cut_a), TextAlign::Left);
         } else {
             let box_side = (icon_side + 6.0).min(card.w - 16.0);
             let icon_box = Rect::new(card.x + (card.w - box_side) * 0.5, card.y + 12.0, box_side, box_side);
@@ -2828,11 +2893,11 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             match entry.cloud_state {
                 crate::fs::CloudSyncState::OnlineOnly => {
                     let br = Rect::new(card.x + card.w - 22.0, card.y + 6.0, 14.0, 14.0);
-                    gfx.draw_text(theme::icons::CLOUD, br, FontKey::Icon10, pal.text_muted, TextAlign::Center);
+                    gfx.draw_text(theme::icons::CLOUD, br, FontKey::Icon10, dim_entry_color(pal.text_muted, cut_a), TextAlign::Center);
                 }
                 crate::fs::CloudSyncState::AlwaysLocal => {
                     let br = Rect::new(card.x + card.w - 22.0, card.y + 6.0, 14.0, 14.0);
-                    gfx.draw_text(theme::icons::CHECK, br, FontKey::Icon10, theme::ACCENT_GREEN, TextAlign::Center);
+                    gfx.draw_text(theme::icons::CHECK, br, FontKey::Icon10, dim_entry_color(theme::ACCENT_GREEN, cut_a), TextAlign::Center);
                 }
                 _ => {}
             }
@@ -2855,18 +2920,18 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                         search_q,
                         name_r,
                         FontKey::Ui125,
-                        if is_sel { pal.text_primary } else { pal.text_body },
+                        name_col,
                         TextAlign::Center,
                         app.settings.selection_accent.swatch_color(pal.is_dark),
                         pal.is_dark,
                     );
                 } else {
-                    gfx.draw_text(label, name_r, FontKey::Ui125, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Center);
+                    gfx.draw_text(label, name_r, FontKey::Ui125, name_col, TextAlign::Center);
                 }
             }
 
             let sub_r = Rect::new(card.x + 8.0, text_y + 19.0, card.w - 16.0, 16.0);
-            gfx.draw_text(&sub, sub_r, FontKey::Ui11, pal.text_dim, TextAlign::Center);
+            gfx.draw_text(&sub, sub_r, FontKey::Ui11, dim_entry_color(pal.text_dim, cut_a), TextAlign::Center);
         }
 
         if card.y + card.h > rect.y && card.y < rect.y + rect.h {
@@ -2880,7 +2945,9 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
     app.inline_rename = inline_rename;
     gfx.pop_clip();
 
-    draw_scrollbar_interactive(app, gfx, rect, content_h, scroll_y, Some(ScrollTarget::PaneVertical(pane_idx)), pal);
+    if active_drag_info(app).is_none() {
+        draw_scrollbar_interactive(app, gfx, rect, content_h, scroll_y, Some(ScrollTarget::PaneVertical(pane_idx)), pal);
+    }
 }
 
 fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pal: &Palette) {
@@ -3018,6 +3085,7 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
         }
         gfx.draw_line(row_r.x + 8.0, y + row_h - 0.5, row_r.x + row_r.w - 8.0, y + row_h - 0.5, pal.border_row, 1.0);
 
+        let cut_a = entry_cut_alpha(app, &entry.path);
         let c_side = (34.0 * app.settings.icon_size.scale()).clamp(26.0, 42.0);
         let icon_box = Rect::new(row_r.x + 10.0, row_r.y + (row_r.h - c_side) * 0.5, c_side, c_side);
         draw_entry_icon_px(app, gfx, entry, icon_box, c_side, 64, pal);
@@ -3031,6 +3099,7 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
             .as_ref()
             .map(|ir| ir.pane_id == pane_idx && ir.path == entry.path)
             .unwrap_or(false);
+        let name_col = dim_entry_color(if is_sel { pal.text_primary } else { pal.text_body }, cut_a);
         if renaming_here {
             let box_r = Rect::new(name_r.x - 4.0, name_r.y - 2.0, name_r.w + 8.0, 22.0);
             if let Some(ref mut ir) = inline_rename {
@@ -3047,13 +3116,13 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
                     search_q,
                     name_r,
                     FontKey::Ui13,
-                    if is_sel { pal.text_primary } else { pal.text_body },
+                    name_col,
                     TextAlign::Left,
                     app.settings.selection_accent.swatch_color(pal.is_dark),
                     pal.is_dark,
                 );
             } else {
-                gfx.draw_text(label, name_r, FontKey::Ui13, if is_sel { pal.text_primary } else { pal.text_body }, TextAlign::Left);
+                gfx.draw_text(label, name_r, FontKey::Ui13, name_col, TextAlign::Left);
             }
         }
         let kind_str = if is_search {
@@ -3067,12 +3136,12 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
         } else {
             entry.kind.label().to_string()
         };
-        gfx.draw_text(&kind_str, Rect::new(left_x, row_r.y + 26.0, left_w, 16.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
+        gfx.draw_text(&kind_str, Rect::new(left_x, row_r.y + 26.0, left_w, 16.0), FontKey::Ui11, dim_entry_color(pal.text_muted, cut_a), TextAlign::Left);
 
         let right_x = row_r.x + row_r.w - right_w - 12.0;
         if right_w > 0.0 {
             let mod_lbl = display_modified_label(entry, app.settings.date_format);
-            gfx.draw_text(&mod_lbl, Rect::new(right_x, row_r.y + 6.0, right_w, 18.0), FontKey::Ui115, pal.text_muted, TextAlign::Right);
+            gfx.draw_text(&mod_lbl, Rect::new(right_x, row_r.y + 6.0, right_w, 18.0), FontKey::Ui115, dim_entry_color(pal.text_muted, cut_a), TextAlign::Right);
         }
         let sz_txt = if !app.show_file_sizes {
             String::new()
@@ -3092,7 +3161,7 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
             entry.size_label.clone()
         };
         if right_w > 0.0 {
-            gfx.draw_text(&sz_txt, Rect::new(right_x, row_r.y + 26.0, right_w, 16.0), FontKey::Ui11, pal.text_dim, TextAlign::Right);
+            gfx.draw_text(&sz_txt, Rect::new(right_x, row_r.y + 26.0, right_w, 16.0), FontKey::Ui11, dim_entry_color(pal.text_dim, cut_a), TextAlign::Right);
         }
 
         let hy0 = row_r.y.max(rect.y);
@@ -3104,7 +3173,9 @@ fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
     app.panes[pane_idx].visible_entries = entries;
     app.inline_rename = inline_rename;
     gfx.pop_clip();
-    draw_scrollbar_interactive(app, gfx, rect, content_h, scroll_y, Some(ScrollTarget::PaneVertical(pane_idx)), pal);
+    if active_drag_info(app).is_none() {
+        draw_scrollbar_interactive(app, gfx, rect, content_h, scroll_y, Some(ScrollTarget::PaneVertical(pane_idx)), pal);
+    }
 }
 
 fn draw_home_section_header(
@@ -3841,6 +3912,7 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                     1.0,
                 );
 
+                let cut_a = entry_cut_alpha(app, &entry.path);
                 let hx = rect.x + x_pad;
                 let icon_r = Rect::new(hx, row_r.y, 20.0, row_r.h);
                 draw_entry_icon(app, gfx, entry, icon_r, 18.0, pal);
@@ -3849,14 +3921,14 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                     recent_label,
                     Rect::new(hx + 28.0, row_r.y, (w_name - 36.0).max(40.0), row_r.h),
                     FontKey::Ui13,
-                    if is_sel { pal.text_primary } else { pal.text_body },
+                    dim_entry_color(if is_sel { pal.text_primary } else { pal.text_body }, cut_a),
                     TextAlign::Left,
                 );
                 gfx.draw_text(
                     &entry.display_rel,
                     Rect::new(hx + w_name, row_r.y, (w_loc - 8.0).max(30.0), row_r.h),
                     FontKey::Ui12,
-                    pal.text_muted,
+                    dim_entry_color(pal.text_muted, cut_a),
                     TextAlign::Left,
                 );
                 let mod_lbl = display_modified_label(entry, app.settings.date_format);
@@ -3864,7 +3936,7 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                     &mod_lbl,
                     Rect::new(hx + w_name + w_loc, row_r.y, (w_mod - 8.0).max(30.0), row_r.h),
                     FontKey::Ui12,
-                    pal.text_muted,
+                    dim_entry_color(pal.text_muted, cut_a),
                     TextAlign::Left,
                 );
                 if w_size > 0.0 {
@@ -3872,7 +3944,7 @@ fn draw_home_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
                         &entry.size_label,
                         Rect::new(hx + w_name + w_loc + w_mod, row_r.y, w_size, row_r.h),
                         FontKey::Ui12,
-                        pal.text_muted,
+                        dim_entry_color(pal.text_muted, cut_a),
                         TextAlign::Right,
                     );
                 }
@@ -3912,6 +3984,12 @@ fn draw_miller_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: us
             continue;
         }
         let col_rect = Rect::new(cx, rect.y, col_w, col_view_h);
+        let col_dir = app.panes[pane_idx].miller_cols[col_idx].dir.clone();
+        let col_drop = is_drag_drop_dir(app, col_rect, &col_dir);
+        if col_drop {
+            gfx.fill_rounded_rect(col_rect.inset(2.0, 2.0), 6.0, pal.selection_fill.with_alpha(pal.selection_fill.a * 0.45));
+            gfx.stroke_rounded_rect(col_rect.inset(2.0, 2.0), 6.0, pal.border_focus, 1.2);
+        }
         gfx.draw_line(
             col_rect.x + col_rect.w - 0.5,
             col_rect.y,
@@ -3920,6 +3998,17 @@ fn draw_miller_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: us
             pal.border_subtle,
             1.0,
         );
+        let col_vx0 = col_rect.x.max(rect.x);
+        let col_vx1 = (col_rect.x + col_rect.w).min(rect.x + rect.w);
+        if col_vx1 > col_vx0 {
+            push_hit(
+                app,
+                Rect::new(col_vx0, col_rect.y, col_vx1 - col_vx0, col_rect.h),
+                HitAction::MillerColBg { pane_id: pane_idx, col_idx },
+                CursorKind::Arrow,
+                None,
+            );
+        }
 
         let count = app.panes[pane_idx].miller_cols[col_idx].entries.len();
         let use_miller_groups = col_idx + 1 == num_cols
@@ -4013,17 +4102,23 @@ fn draw_miller_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: us
             let entry = &entries[row_idx];
             ensure_icon_for_entry(app, entry, false);
             let row_r = Rect::new(col_rect.x + 6.0, ry, col_rect.w - 12.0, row_h - 2.0);
-            let is_sel = sel_idx == Some(row_idx);
+            let is_sel = sel_idx == Some(row_idx) || app.panes[pane_idx].selected.contains(&entry.path);
             let is_hov = ui_hovered(app, row_r);
             let is_press = ui_pressed(app, row_r);
-            if is_sel {
+            let drag_active = active_drag_info(app).is_some();
+            let is_drop_dir = is_drag_drop_target(app, row_r, &entry.path, entry.is_dir);
+            if is_drop_dir {
+                gfx.fill_rounded_rect(row_r, 6.0, pal.selection_fill);
+                gfx.stroke_rounded_rect(row_r, 6.0, pal.border_focus, 1.2);
+            } else if is_sel {
                 gfx.fill_rounded_rect(row_r, 6.0, pal.bg_selected);
-            } else if is_press {
+            } else if is_press && !drag_active {
                 gfx.fill_rounded_rect(row_r, 6.0, pal.bg_pressed);
-            } else if is_hov {
+            } else if is_hov && !drag_active {
                 gfx.fill_rounded_rect(row_r, 6.0, pal.bg_hover);
             }
 
+            let cut_a = entry_cut_alpha(app, &entry.path);
             let icon_r = Rect::new(row_r.x + 6.0, row_r.y, 16.0, row_r.h);
             draw_entry_icon(app, gfx, entry, icon_r, 16.0, pal);
 
@@ -4047,7 +4142,7 @@ fn draw_miller_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: us
                     miller_label,
                     name_r,
                     FontKey::Ui125,
-                    if is_sel { pal.text_primary } else { pal.text_body },
+                    dim_entry_color(if is_sel { pal.text_primary } else { pal.text_body }, cut_a),
                     TextAlign::Left,
                 );
             }
@@ -4056,16 +4151,18 @@ fn draw_miller_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: us
                     theme::icons::CHEVRON_RIGHT,
                     Rect::new(row_r.x + row_r.w - 18.0 - sb_pad, row_r.y, 14.0, row_r.h),
                     FontKey::Icon10,
-                    if is_sel { pal.text_body } else { pal.text_dim },
+                    dim_entry_color(if is_sel { pal.text_body } else { pal.text_dim }, cut_a),
                     TextAlign::Center,
                 );
             }
             let hy0 = row_r.y.max(col_rect.y);
             let hy1 = (row_r.y + row_r.h).min(col_rect.y + col_rect.h);
-            if hy1 > hy0 {
+            let hx0 = row_r.x.max(rect.x);
+            let hx1 = (row_r.x + row_r.w).min(rect.x + rect.w);
+            if hy1 > hy0 && hx1 > hx0 {
                 push_hit(
                     app,
-                    Rect::new(row_r.x, hy0, row_r.w, hy1 - hy0),
+                    Rect::new(hx0, hy0, hx1 - hx0, hy1 - hy0),
                     HitAction::MillerRow {
                         pane_id: pane_idx,
                         col_idx,
@@ -4079,7 +4176,9 @@ fn draw_miller_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: us
         app.panes[pane_idx].miller_cols[col_idx].entries = entries;
         app.inline_rename = inline_rename;
         gfx.pop_clip();
-        draw_scrollbar_interactive(app, gfx, col_rect, col_content_h, scroll_y, Some(ScrollTarget::MillerCol(pane_idx, col_idx)), pal);
+        if active_drag_info(app).is_none() {
+            draw_scrollbar_interactive(app, gfx, col_rect, col_content_h, scroll_y, Some(ScrollTarget::MillerCol(pane_idx, col_idx)), pal);
+        }
     }
     if max_sx > 1.0 {
         draw_hscrollbar_interactive(app, gfx, rect, total_w, sx, ScrollTarget::MillerHoriz(pane_idx), pal);
@@ -9617,6 +9716,40 @@ fn wrap_toast_lines(gfx: &Renderer, msg: &str, max_w: f32, max_lines: usize) -> 
     (lines, truncated)
 }
 
+fn draw_transfer_pause_glyph(gfx: &Renderer, r: Rect, paused: bool, col: Color) {
+    let cx = r.x + r.w * 0.5;
+    let cy = r.y + r.h * 0.5;
+    if paused {
+        let pts = [
+            (cx - 3.2, cy - 4.4),
+            (cx + 4.4, cy),
+            (cx - 3.2, cy + 4.4),
+        ];
+        gfx.fill_polygon(&pts, col);
+    } else {
+        let bar_w = 2.0;
+        let bar_h = 9.0;
+        let gap = 2.6;
+        let y = (cy - bar_h * 0.5).round();
+        gfx.fill_rounded_rect(Rect::new((cx - gap * 0.5 - bar_w).round(), y, bar_w, bar_h), 0.9, col);
+        gfx.fill_rounded_rect(Rect::new((cx + gap * 0.5).round(), y, bar_w, bar_h), 0.9, col);
+    }
+}
+
+fn fmt_transfer_speed(bps: f64) -> String {
+    if bps >= 1_073_741_824.0 {
+        format!("{:.2} GB/s", bps / 1_073_741_824.0)
+    } else if bps >= 1_048_576.0 {
+        format!("{:.1} MB/s", bps / 1_048_576.0)
+    } else if bps >= 1024.0 {
+        format!("{:.0} KB/s", bps / 1024.0)
+    } else if bps > 0.0 {
+        format!("{:.0} B/s", bps)
+    } else {
+        "0 KB/s".into()
+    }
+}
+
 fn draw_transfer_hud(
     app: &mut VelumApp,
     gfx: &Renderer,
@@ -9625,25 +9758,47 @@ fn draw_transfer_hud(
     pal: &Palette,
 ) {
     let Some(snap) = app.transfer_active.clone() else {
+        app.transfer_hud_rect = Default::default();
         return;
     };
-    let card_w = 368.0f32.min((workspace.w - 32.0).max(220.0));
-    let card_h = 68.0;
+    let u = app.transfer_hud_expand_t.clamp(0.0, 1.0);
+    let ease = u * u * (3.0 - 2.0 * u);
+
+    let compact_w = 368.0f32.min((workspace.w - 32.0).max(220.0));
+    let compact_h = 68.0;
+    let expanded_w = 408.0f32.min((workspace.w - 32.0).max(250.0));
     let bottom_margin = if app.settings.show_status_bar { 40.0 } else { 14.0 };
+    let expanded_h = 248.0f32.min((win.h - bottom_margin - 52.0).max(168.0));
+
+    let card_w = compact_w + (expanded_w - compact_w) * ease;
+    let card_h = compact_h + (expanded_h - compact_h) * ease;
     let cx = (workspace.x + workspace.w - card_w - 16.0).max(12.0);
     let cy = (win.h - bottom_margin - card_h).max(48.0);
     let card = Rect::new(cx, cy, card_w, card_h);
+    app.transfer_hud_rect = card;
 
+    gfx.fill_rounded_rect(
+        Rect::new(card.x, card.y + 3.0, card.w, card.h),
+        10.0,
+        pal.shadow.with_alpha(if pal.is_dark { 0.38 } else { 0.14 }),
+    );
     gfx.fill_rounded_rect(card, 10.0, pal.bg_menu);
     gfx.stroke_rounded_rect(card, 10.0, pal.border_menu, 1.0);
-    push_hit(app, card, HitAction::Noop, CursorKind::Arrow, None);
+    push_hit(
+        app,
+        card,
+        HitAction::TransferToggleExpand,
+        CursorKind::Pointer,
+        Some(if app.transfer_hud_expanded { "Fewer details" } else { "More details" }),
+    );
 
     let btn_sz = 22.0;
     let cancel_r = Rect::new(card.x + card.w - 10.0 - btn_sz, card.y + 8.0, btn_sz, btn_sz);
     let pause_r = Rect::new(cancel_r.x - 4.0 - btn_sz, card.y + 8.0, btn_sz, btn_sz);
+    let expand_r = Rect::new(pause_r.x - 4.0 - btn_sz, card.y + 8.0, btn_sz, btn_sz);
 
-    let c_hov = ui_hovered(app, cancel_r);
-    let c_press = ui_pressed(app, cancel_r);
+    let c_hov = hud_hovered(app, cancel_r);
+    let c_press = hud_pressed(app, cancel_r);
     if let Some(bg) = interactive_bg(c_hov, c_press, false, true, pal) {
         gfx.fill_rounded_rect(cancel_r, 5.0, bg);
     }
@@ -9656,17 +9811,16 @@ fn draw_transfer_hud(
     );
     push_hit(app, cancel_r, HitAction::TransferCancel, CursorKind::Pointer, Some("Cancel transfer"));
 
-    let p_hov = ui_hovered(app, pause_r);
-    let p_press = ui_pressed(app, pause_r);
+    let p_hov = hud_hovered(app, pause_r);
+    let p_press = hud_pressed(app, pause_r);
     if let Some(bg) = interactive_bg(p_hov, p_press, snap.paused, false, pal) {
         gfx.fill_rounded_rect(pause_r, 5.0, bg);
     }
-    gfx.draw_text(
-        if snap.paused { theme::icons::CHEVRON_RIGHT } else { "⏸" },
+    draw_transfer_pause_glyph(
+        gfx,
         pause_r,
-        FontKey::Ui11,
+        snap.paused,
         if snap.paused || p_hov { pal.text_primary } else { pal.text_secondary },
-        TextAlign::Center,
     );
     push_hit(
         app,
@@ -9676,65 +9830,31 @@ fn draw_transfer_hud(
         Some(if snap.paused { "Resume transfer" } else { "Pause transfer" }),
     );
 
-    let title_w = (pause_r.x - card.x - 16.0).max(80.0);
-    let title = if app.transfer_queued > 0 {
-        format!("{} (+{} queued)", snap.label, app.transfer_queued)
-    } else {
-        snap.label.clone()
-    };
-    gfx.draw_text(&title, Rect::new(card.x + 12.0, card.y + 8.0, title_w, 18.0), FontKey::Ui12Medium, pal.text_primary, TextAlign::Left);
+    let e_hov = hud_hovered(app, expand_r);
+    let e_press = hud_pressed(app, expand_r);
+    if let Some(bg) = interactive_bg(e_hov, e_press, app.transfer_hud_expanded, false, pal) {
+        gfx.fill_rounded_rect(expand_r, 5.0, bg);
+    }
+    gfx.draw_text(
+        if app.transfer_hud_expanded { theme::icons::CHEVRON_DOWN } else { theme::icons::CHEVRON_UP },
+        expand_r,
+        FontKey::Icon10,
+        if e_hov || app.transfer_hud_expanded { pal.text_primary } else { pal.text_muted },
+        TextAlign::Center,
+    );
+    push_hit(
+        app,
+        expand_r,
+        HitAction::TransferToggleExpand,
+        CursorKind::Pointer,
+        Some(if app.transfer_hud_expanded { "Fewer details" } else { "More details" }),
+    );
 
-    let sub = {
-        let count_txt = if snap.total_bytes > 0 {
-            if snap.total_items <= 1 {
-                format!("{} / {}", format_size(snap.completed_bytes), format_size(snap.total_bytes))
-            } else {
-                format!(
-                    "{} / {} ({}/{})",
-                    format_size(snap.completed_bytes),
-                    format_size(snap.total_bytes),
-                    snap.completed_items,
-                    snap.total_items
-                )
-            }
-        } else if snap.total_items > 0 {
-            let unit = if snap.total_items == 1 { "item" } else { "items" };
-            format!("{} / {} {unit}", snap.completed_items, snap.total_items)
-        } else {
-            let unit = if snap.completed_items == 1 { "item" } else { "items" };
-            format!("{} {unit}", snap.completed_items)
-        };
-        if snap.paused {
-            format!("Paused · {count_txt}")
-        } else {
-            let speed_txt = if snap.bytes_per_sec >= 1_073_741_824.0 {
-                format!("{:.2} GB/s", snap.bytes_per_sec / 1_073_741_824.0)
-            } else if snap.bytes_per_sec >= 1_048_576.0 {
-                format!("{:.0} MB/s", snap.bytes_per_sec / 1_048_576.0)
-            } else if snap.bytes_per_sec >= 1024.0 {
-                format!("{:.0} KB/s", snap.bytes_per_sec / 1024.0)
-            } else {
-                String::new()
-            };
-            let eta_txt = snap
-                .eta_secs
-                .map(|s| format!("{} left", crate::fs::format_eta_secs(s)))
-                .unwrap_or_default();
-            let mut parts = vec![count_txt];
-            if !speed_txt.is_empty() {
-                parts.push(speed_txt);
-            }
-            if !eta_txt.is_empty() {
-                parts.push(eta_txt);
-            }
-            if !snap.current_item.is_empty() && parts.len() < 4 {
-                parts.push(snap.current_item.clone());
-            }
-            parts.join(" · ")
-        }
+    let kind_icon = match snap.kind {
+        crate::fs::transfer::TransferKind::Copy | crate::fs::transfer::TransferKind::Duplicate => theme::icons::COPY,
+        crate::fs::transfer::TransferKind::Move => theme::icons::CUT,
+        crate::fs::transfer::TransferKind::DeleteRecycle | crate::fs::transfer::TransferKind::DeletePermanent => theme::icons::TRASH,
     };
-    gfx.draw_text(&sub, Rect::new(card.x + 12.0, card.y + 28.0, card.w - 24.0, 15.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
-
     let ratio = if snap.total_bytes > 0 {
         (snap.completed_bytes as f64 / snap.total_bytes as f64).clamp(0.0, 1.0) as f32
     } else if snap.total_items > 0 {
@@ -9742,18 +9862,261 @@ fn draw_transfer_hud(
     } else {
         0.0
     };
-    let bar_r = Rect::new(card.x + 12.0, card.y + card.h - 14.0, card.w - 24.0, 4.0);
+    let accent = if snap.paused { theme::ACCENT_AMBER } else { theme::ACCENT_CYAN };
+
+    let title_x = card.x + 12.0;
+    let title_w = (expand_r.x - title_x - 8.0).max(80.0);
+    let title = if app.transfer_queued > 0 {
+        format!("{} (+{} queued)", snap.label, app.transfer_queued)
+    } else {
+        snap.label.clone()
+    };
+
+    gfx.push_clip(card);
+    if ease < 0.25 {
+        gfx.draw_text(&title, Rect::new(title_x, card.y + 8.0, title_w, 18.0), FontKey::Ui12Medium, pal.text_primary, TextAlign::Left);
+        let sub = {
+            let count_txt = if snap.total_bytes > 0 {
+                if snap.total_items <= 1 {
+                    format!("{} / {}", format_size(snap.completed_bytes), format_size(snap.total_bytes))
+                } else {
+                    format!(
+                        "{} / {} ({}/{})",
+                        format_size(snap.completed_bytes),
+                        format_size(snap.total_bytes),
+                        snap.completed_items,
+                        snap.total_items
+                    )
+                }
+            } else if snap.total_items > 0 {
+                let unit = if snap.total_items == 1 { "item" } else { "items" };
+                format!("{} / {} {unit}", snap.completed_items, snap.total_items)
+            } else {
+                let unit = if snap.completed_items == 1 { "item" } else { "items" };
+                format!("{} {unit}", snap.completed_items)
+            };
+            if snap.paused {
+                format!("Paused · {count_txt}")
+            } else {
+                let speed_txt = if snap.bytes_per_sec >= 1024.0 {
+                    fmt_transfer_speed(snap.bytes_per_sec)
+                } else {
+                    String::new()
+                };
+                let eta_txt = snap
+                    .eta_secs
+                    .map(|s| format!("{} left", crate::fs::format_eta_secs(s)))
+                    .unwrap_or_default();
+                let mut parts = vec![count_txt];
+                if !speed_txt.is_empty() {
+                    parts.push(speed_txt);
+                }
+                if !eta_txt.is_empty() {
+                    parts.push(eta_txt);
+                }
+                if !snap.current_item.is_empty() && parts.len() < 4 {
+                    parts.push(snap.current_item.clone());
+                }
+                parts.join(" · ")
+            }
+        };
+        gfx.draw_text(&sub, Rect::new(title_x, card.y + 28.0, card.w - 24.0, 15.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
+    } else {
+        let da = ((ease - 0.15) / 0.85).clamp(0.0, 1.0);
+        gfx.draw_text(
+            kind_icon,
+            Rect::new(title_x, card.y + 10.0, 16.0, 18.0),
+            FontKey::Icon12,
+            accent.with_alpha(da),
+            TextAlign::Left,
+        );
+        gfx.draw_text(
+            &title,
+            Rect::new(title_x + 20.0, card.y + 9.0, (title_w - 20.0).max(60.0), 20.0),
+            FontKey::Ui125Semi,
+            pal.text_primary.with_alpha(da),
+            TextAlign::Left,
+        );
+
+        let pct_txt = format!("{}% complete", (ratio * 100.0).round() as u32);
+        let route_txt = if !snap.source_label.is_empty() && !snap.dest_label.is_empty() {
+            format!("From {} to {}", snap.source_label, snap.dest_label)
+        } else if !snap.source_label.is_empty() {
+            format!("In {}", snap.source_label)
+        } else {
+            String::new()
+        };
+        let route_w = (card.w - 124.0).max(80.0);
+        gfx.draw_text(
+            &route_txt,
+            Rect::new(title_x, card.y + 30.0, route_w, 16.0),
+            FontKey::Ui11,
+            pal.text_muted.with_alpha(da),
+            TextAlign::Left,
+        );
+        gfx.draw_text(
+            &pct_txt,
+            Rect::new(card.x + card.w - 108.0, card.y + 30.0, 96.0, 16.0),
+            FontKey::Ui115,
+            accent.with_alpha(da),
+            TextAlign::Right,
+        );
+
+        let graph_h = (card.h - 128.0).clamp(48.0, 114.0);
+        let graph_r = Rect::new(title_x, card.y + 52.0, card.w - 24.0, graph_h);
+        let graph_bg = if pal.is_dark {
+            Color::rgba(255, 255, 255, 0.032 * da)
+        } else {
+            Color::rgba(0, 0, 0, 0.025 * da)
+        };
+        gfx.fill_rounded_rect(graph_r, 6.0, graph_bg);
+        gfx.stroke_rounded_rect(graph_r, 6.0, pal.border_subtle.with_alpha(pal.border_subtle.a * da), 1.0);
+
+        let grid_col = pal.border_row.with_alpha(pal.border_row.a * da);
+        for frac in [0.25_f32, 0.5, 0.75] {
+            let gy = graph_r.y + graph_r.h * frac;
+            gfx.draw_line(graph_r.x + 1.0, gy, graph_r.x + graph_r.w - 1.0, gy, grid_col, 1.0);
+            let gx = graph_r.x + graph_r.w * frac;
+            gfx.draw_line(gx, graph_r.y + 1.0, gx, graph_r.y + graph_r.h - 1.0, grid_col, 1.0);
+        }
+
+        let plot = Rect::new(graph_r.x + 2.0, graph_r.y + 18.0, (graph_r.w - 4.0).max(20.0), (graph_r.h - 22.0).max(16.0));
+        gfx.push_clip(graph_r.inset(1.0, 1.0));
+        if snap.total_bytes > 0 && app.transfer_speed_history.len() >= 2 {
+            let scale_top = app.transfer_peak_bps.max(65_536.0) * 1.15;
+            let hist_len = app.transfer_speed_history.len();
+            let slots = 60usize;
+            let start_slot = slots.saturating_sub(hist_len);
+            let mut raw_pts = Vec::with_capacity(hist_len);
+            for (i, &bps) in app.transfer_speed_history.iter().enumerate() {
+                let x = plot.x + ((start_slot + i) as f32 / (slots - 1) as f32) * plot.w;
+                let frac = (bps / scale_top).clamp(0.0, 1.0) as f32;
+                let y = plot.y + plot.h - frac * plot.h;
+                raw_pts.push((x, y));
+            }
+            let mut smooth_pts = Vec::with_capacity(raw_pts.len() * 3);
+            for w in raw_pts.windows(2) {
+                let (x0, y0) = w[0];
+                let (x1, y1) = w[1];
+                for s in 0..3 {
+                    let t = s as f32 / 3.0;
+                    let mu = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+                    smooth_pts.push((x0 + (x1 - x0) * t, y0 + (y1 - y0) * mu));
+                }
+            }
+            if let Some(&last) = raw_pts.last() {
+                smooth_pts.push(last);
+            }
+            let mut area_pts = Vec::with_capacity(smooth_pts.len() + 2);
+            area_pts.extend_from_slice(&smooth_pts);
+            let base_y = graph_r.y + graph_r.h - 1.0;
+            area_pts.push((smooth_pts.last().unwrap().0, base_y));
+            area_pts.push((smooth_pts.first().unwrap().0, base_y));
+            gfx.fill_polygon(&area_pts, accent.with_alpha(0.18 * da));
+            gfx.stroke_polyline(&smooth_pts, accent.with_alpha(0.94 * da), 1.8);
+        } else if ratio > 0.0 {
+            let base_y = graph_r.y + graph_r.h - 1.0;
+            let bar_x1 = plot.x + plot.w * ratio;
+            let wave_pts = [
+                (plot.x, plot.y + plot.h * 0.65),
+                (plot.x + plot.w * ratio * 0.5, plot.y + plot.h * 0.35),
+                (bar_x1, plot.y + plot.h * 0.35),
+            ];
+            let area_pts = [
+                (plot.x, plot.y + plot.h * 0.65),
+                (plot.x + plot.w * ratio * 0.5, plot.y + plot.h * 0.35),
+                (bar_x1, plot.y + plot.h * 0.35),
+                (bar_x1, base_y),
+                (plot.x, base_y),
+            ];
+            gfx.fill_polygon(&area_pts, accent.with_alpha(0.16 * da));
+            gfx.stroke_polyline(&wave_pts, accent.with_alpha(0.88 * da), 1.6);
+        }
+        gfx.pop_clip();
+
+        let speed_lbl = if snap.paused {
+            "Paused".to_string()
+        } else if snap.total_bytes > 0 {
+            format!("Speed: {}", fmt_transfer_speed(snap.bytes_per_sec))
+        } else {
+            format!("Items: {} / {}", snap.completed_items, snap.total_items.max(snap.completed_items))
+        };
+        gfx.draw_text(
+            &speed_lbl,
+            Rect::new(graph_r.x + 8.0, graph_r.y + 4.0, graph_r.w * 0.6, 15.0),
+            FontKey::Ui11,
+            pal.text_primary.with_alpha(da),
+            TextAlign::Left,
+        );
+        if snap.total_bytes > 0 && app.transfer_peak_bps > 0.0 {
+            gfx.draw_text(
+                &format!("Peak: {}", fmt_transfer_speed(app.transfer_peak_bps)),
+                Rect::new(graph_r.x + 8.0, graph_r.y + 4.0, graph_r.w - 16.0, 15.0),
+                FontKey::Ui105Semi,
+                pal.text_dim.with_alpha(da),
+                TextAlign::Right,
+            );
+        }
+
+        let det_y = graph_r.y + graph_r.h + 8.0;
+        let name_txt = if snap.current_item.is_empty() {
+            "Name: Preparing...".to_string()
+        } else {
+            format!("Name: {}", snap.current_item)
+        };
+        gfx.draw_text(
+            &name_txt,
+            Rect::new(title_x, det_y, card.w - 24.0, 16.0),
+            FontKey::Ui115,
+            pal.text_secondary.with_alpha(da),
+            TextAlign::Left,
+        );
+
+        let rem_items = snap.total_items.saturating_sub(snap.completed_items);
+        let rem_bytes = snap.total_bytes.saturating_sub(snap.completed_bytes);
+        let time_left = if snap.paused {
+            "Time remaining: Paused".to_string()
+        } else if let Some(eta) = snap.eta_secs {
+            format!("Time remaining: About {}", crate::fs::format_eta_secs(eta))
+        } else if snap.total_bytes > 0 {
+            "Time remaining: Calculating...".to_string()
+        } else {
+            format!("Processed: {}/{}", snap.completed_items, snap.total_items.max(snap.completed_items))
+        };
+        let items_left = if snap.total_bytes > 0 {
+            format!("{rem_items} item(s) ({})", format_size(rem_bytes))
+        } else {
+            format!("{rem_items} remaining")
+        };
+        gfx.draw_text(
+            &time_left,
+            Rect::new(title_x, det_y + 18.0, (card.w * 0.56).max(100.0), 15.0),
+            FontKey::Ui11,
+            pal.text_muted.with_alpha(da),
+            TextAlign::Left,
+        );
+        gfx.draw_text(
+            &items_left,
+            Rect::new(card.x + card.w * 0.56, det_y + 18.0, card.w * 0.44 - 12.0, 15.0),
+            FontKey::Ui11,
+            pal.text_muted.with_alpha(da),
+            TextAlign::Right,
+        );
+    }
+
+    let bar_h = 4.0 + 1.0 * ease;
+    let bar_r = Rect::new(card.x + 12.0, card.y + card.h - 14.0, card.w - 24.0, bar_h);
     let track_col = if pal.is_dark {
         Color::rgba(255, 255, 255, 0.12)
     } else {
         Color::rgba(0, 0, 0, 0.10)
     };
-    gfx.fill_rounded_rect(bar_r, 2.0, track_col);
+    gfx.fill_rounded_rect(bar_r, bar_h * 0.5, track_col);
     let fill_w = (bar_r.w * ratio).max(if ratio > 0.0 { 4.0 } else { 0.0 });
     if fill_w > 0.0 {
-        let accent = if snap.paused { theme::ACCENT_AMBER } else { theme::ACCENT_CYAN };
-        gfx.fill_rounded_rect(Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h), 2.0, accent);
+        gfx.fill_rounded_rect(Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h), bar_h * 0.5, accent);
     }
+    gfx.pop_clip();
 }
 
 fn draw_toasts(app: &mut VelumApp, gfx: &Renderer, workspace: Rect, win: Rect, pal: &Palette) {
@@ -9781,6 +10144,9 @@ fn draw_toasts(app: &mut VelumApp, gfx: &Renderer, workspace: Rect, win: Rect, p
     let err_gap_1 = 9.0;
     let err_gap_2 = 10.0;
     let mut cur_bottom = win.h - 38.0;
+    if app.transfer_active.is_some() && app.transfer_hud_rect.h > 0.0 {
+        cur_bottom = cur_bottom.min((app.transfer_hud_rect.y - 8.0).max(48.0));
+    }
 
     let mut toasts = std::mem::take(&mut app.toasts);
     for t in toasts.iter_mut().rev() {
@@ -10252,7 +10618,13 @@ fn draw_entry_icon_px(app: &VelumApp, gfx: &Renderer, entry: &FileEntry, rect: R
     } else {
         false
     };
-    let item_opacity = if entry.is_hidden { 0.58 } else { 1.0 };
+    let item_opacity = if app.is_path_cut(&entry.path) {
+        0.45
+    } else if entry.is_hidden {
+        0.58
+    } else {
+        1.0
+    };
 
     if app.settings.icon_style == crate::theme::IconStyle::Windows {
         use std::fmt::Write;

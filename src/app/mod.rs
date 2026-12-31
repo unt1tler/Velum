@@ -140,6 +140,9 @@ pub struct VelumApp {
     pending_post_first_frame: bool,
     last_clip_seq: u32,
     last_has_clip_files: bool,
+    cut_paths: HashSet<String>,
+    cut_probe_buf: std::cell::RefCell<String>,
+    cut_paste_seq: Option<u32>,
     pub batch_previews: HashMap<PathBuf, render::BatchPreview>,
     pub batch_rename_dirty: bool,
     pub dir_non_empty: HashMap<PathBuf, bool>,
@@ -156,10 +159,17 @@ pub struct VelumApp {
     pub external_drag: Option<ExternalDragState>,
     pub lnk_target_cache: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
     pub pending_reselect: Option<(usize, usize)>,
+    pub pending_miller_open: Option<(usize, usize, usize)>,
     pub pending_select_paths: [Option<PathBuf>; 2],
     pub transfer_active: Option<crate::fs::transfer::TransferProgressSnapshot>,
     pub transfer_controls: HashMap<u64, crate::fs::transfer::TransferControl>,
     pub transfer_queued: usize,
+    pub transfer_hud_expanded: bool,
+    pub transfer_hud_expand_t: f32,
+    pub transfer_hud_rect: crate::gfx::Rect,
+    pub transfer_speed_history: VecDeque<f64>,
+    pub transfer_peak_bps: f64,
+    transfer_history_job_id: u64,
     last_transfer_refresh_at: Instant,
     closing_after_transfer: Option<Instant>,
     pub conflict_load_gen: u64,
@@ -420,6 +430,9 @@ impl VelumApp {
             pending_post_first_frame: true,
             last_clip_seq: u32::MAX,
             last_has_clip_files: false,
+            cut_paths: HashSet::new(),
+            cut_probe_buf: std::cell::RefCell::new(String::with_capacity(128)),
+            cut_paste_seq: None,
             batch_previews: HashMap::new(),
             batch_rename_dirty: false,
             dir_non_empty: HashMap::new(),
@@ -436,6 +449,7 @@ impl VelumApp {
             external_drag: None,
             lnk_target_cache: Mutex::new(HashMap::new()),
             pending_reselect: None,
+            pending_miller_open: None,
             pending_select_paths: [None, None],
             conflict_load_gen: 0,
             pending_conflict_modal_repo: None,
@@ -482,6 +496,12 @@ impl VelumApp {
             transfer_active: None,
             transfer_controls: HashMap::new(),
             transfer_queued: 0,
+            transfer_hud_expanded: false,
+            transfer_hud_expand_t: 0.0,
+            transfer_hud_rect: crate::gfx::Rect::default(),
+            transfer_speed_history: VecDeque::with_capacity(64),
+            transfer_peak_bps: 0.0,
+            transfer_history_job_id: 0,
             last_transfer_refresh_at: Instant::now(),
             closing_after_transfer: None,
         };
@@ -844,13 +864,40 @@ impl VelumApp {
         }
     }
 
-    pub(crate) fn cached_has_clipboard_files(&mut self) -> bool {
+    pub(crate) fn refresh_clipboard_cache(&mut self) {
         let seq = platform::clipboard_sequence_number();
         if seq != self.last_clip_seq {
             self.last_clip_seq = seq;
             self.last_has_clip_files = platform::has_clipboard_files();
+            self.cut_paths.clear();
+            if self.last_has_clip_files {
+                if let Some((paths, is_cut)) = platform::get_clipboard_files() {
+                    if is_cut {
+                        for p in &paths {
+                            let mut key = String::with_capacity(p.as_os_str().len());
+                            normalize_cut_key_into(p, &mut key);
+                            if !key.is_empty() {
+                                self.cut_paths.insert(key);
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    pub(crate) fn cached_has_clipboard_files(&mut self) -> bool {
+        self.refresh_clipboard_cache();
         self.last_has_clip_files
+    }
+
+    pub(crate) fn is_path_cut(&self, path: &Path) -> bool {
+        if self.cut_paths.is_empty() {
+            return false;
+        }
+        let mut buf = self.cut_probe_buf.borrow_mut();
+        normalize_cut_key_into(path, &mut buf);
+        self.cut_paths.contains(buf.as_str())
     }
 
     pub(crate) fn palette_filtered(&mut self, query: &str) -> Vec<usize> {
@@ -1080,6 +1127,12 @@ impl VelumApp {
             }
         }
         let n = sources.len();
+        let source_label = sources
+            .first()
+            .and_then(|s| s.parent())
+            .map(dir_title)
+            .unwrap_or_default();
+        let dest_label = dest_dir.as_ref().map(|d| dir_title(d)).unwrap_or_default();
         let (job_id, ctrl) = self.fs.start_transfer(kind, sources, dest_dir.clone(), is_undo);
         self.transfer_controls.insert(job_id, ctrl);
         if self.transfer_active.is_none() {
@@ -1088,10 +1141,16 @@ impl VelumApp {
             } else {
                 format!("{} {n} item(s)", kind.verb_ing())
             };
+            self.transfer_history_job_id = job_id;
+            self.transfer_speed_history.clear();
+            self.transfer_peak_bps = 0.0;
+            self.transfer_hud_expand_t = if self.transfer_hud_expanded { 1.0 } else { 0.0 };
             self.transfer_active = Some(crate::fs::transfer::TransferProgressSnapshot {
                 job_id,
                 kind,
                 label,
+                source_label,
+                dest_label,
                 current_item: String::new(),
                 completed_items: 0,
                 total_items: n as u64,
@@ -1115,10 +1174,16 @@ impl VelumApp {
         let (job_id, ctrl) = self.fs.undo_move_transfer(pairs);
         self.transfer_controls.insert(job_id, ctrl);
         if self.transfer_active.is_none() {
+            self.transfer_history_job_id = job_id;
+            self.transfer_speed_history.clear();
+            self.transfer_peak_bps = 0.0;
+            self.transfer_hud_expand_t = if self.transfer_hud_expanded { 1.0 } else { 0.0 };
             self.transfer_active = Some(crate::fs::transfer::TransferProgressSnapshot {
                 job_id,
                 kind: crate::fs::transfer::TransferKind::Move,
                 label: format!("Restoring {n} moved item(s)"),
+                source_label: String::new(),
+                dest_label: String::new(),
                 current_item: String::new(),
                 completed_items: 0,
                 total_items: n as u64,
@@ -1968,7 +2033,7 @@ impl VelumApp {
             x,
             y,
             copy_mod,
-            false,
+            drag.shift_held,
             drag.archive_source.is_some(),
         )
     }
@@ -1984,7 +2049,7 @@ impl VelumApp {
         self.resolve_drop_target_for_paths_with(paths, src_pane, x, y, copy_mod, false, false)
     }
 
-    fn resolve_drop_target_for_paths_with(
+    pub(crate) fn resolve_drop_target_for_paths_with(
         &self,
         paths: &[PathBuf],
         src_pane: Option<usize>,
@@ -2004,10 +2069,7 @@ impl VelumApp {
         };
         let is_forbidden_dir = |dir: &Path| is_drag_target_forbidden(paths, dir);
         let make_dir = |pane_id: Option<usize>, dir: PathBuf, label: String| {
-            let same_vol = paths
-                .first()
-                .map(|s| crate::fs::transfer::same_volume(s, &dir))
-                .unwrap_or(false);
+            let same_vol = paths.iter().all(|s| crate::fs::transfer::same_volume(s, &dir));
             DropTarget::Dir {
                 pane_id,
                 dir,
@@ -2047,10 +2109,68 @@ impl VelumApp {
                     && !pane.is_search_mode
                     && pane.ftp.is_none()
                     && pane.archive.is_none()
+                    && pane.active_tag_view.is_none()
                     && !paths.iter().any(|s| eq_path(s, &entry.path))
                     && !is_forbidden_dir(&pane.dir)
                 {
                     return Some(make_dir(Some(*pane_id), pane.dir.clone(), dir_title(&pane.dir)));
+                }
+                None
+            }
+            HitAction::MillerRow { pane_id, col_idx, row_idx } => {
+                let pane = &self.panes[*pane_id];
+                let col = pane.miller_cols.get(*col_idx)?;
+                let entry = col.entries.get(*row_idx)?;
+                if entry.is_dir && pane.archive.is_none() && self.cached_is_dir(&entry.path) {
+                    if !is_forbidden_dir(&entry.path) {
+                        return Some(make_dir(Some(*pane_id), entry.path.clone(), entry.name.clone()));
+                    }
+                    return None;
+                }
+                if entry.ext.eq_ignore_ascii_case("lnk") {
+                    if let Some(target_dir) = self.cached_lnk_target(&entry.path).filter(|t| self.cached_is_dir(t)) {
+                        if !is_forbidden_dir(&target_dir) {
+                            return Some(make_dir(Some(*pane_id), target_dir, dir_title(&entry.path)));
+                        }
+                        return None;
+                    }
+                }
+                if !paths.iter().any(|s| eq_path(s, &entry.path)) {
+                    if let Some((app_path, label)) = self.open_with_app_for_entry(&entry.path, entry.is_dir) {
+                        return Some(DropTarget::OpenWith { app_path, label });
+                    }
+                }
+                if !pane.is_home_view
+                    && !pane.is_recycle_view
+                    && !pane.is_network_view
+                    && !pane.is_cloud_view
+                    && !pane.is_search_mode
+                    && pane.ftp.is_none()
+                    && pane.archive.is_none()
+                    && pane.active_tag_view.is_none()
+                    && self.cached_is_dir(&col.dir)
+                    && !paths.iter().any(|s| eq_path(s, &entry.path))
+                    && !is_forbidden_dir(&col.dir)
+                {
+                    return Some(make_dir(Some(*pane_id), col.dir.clone(), dir_title(&col.dir)));
+                }
+                None
+            }
+            HitAction::MillerColBg { pane_id, col_idx } => {
+                let pane = &self.panes[*pane_id];
+                let col = pane.miller_cols.get(*col_idx)?;
+                if !pane.is_home_view
+                    && !pane.is_recycle_view
+                    && !pane.is_network_view
+                    && !pane.is_cloud_view
+                    && !pane.is_search_mode
+                    && pane.ftp.is_none()
+                    && pane.archive.is_none()
+                    && pane.active_tag_view.is_none()
+                    && self.cached_is_dir(&col.dir)
+                    && !is_forbidden_dir(&col.dir)
+                {
+                    return Some(make_dir(Some(*pane_id), col.dir.clone(), dir_title(&col.dir)));
                 }
                 None
             }
@@ -2064,6 +2184,7 @@ impl VelumApp {
                     && !pane.is_search_mode
                     && pane.ftp.is_none()
                     && pane.archive.is_none()
+                    && pane.active_tag_view.is_none()
                     && !is_forbidden_dir(&pane.dir)
                 {
                     return Some(make_dir(Some(*pane_id), pane.dir.clone(), dir_title(&pane.dir)));
@@ -2101,6 +2222,7 @@ impl VelumApp {
                     || pane.is_recycle_view
                     || pane.is_cloud_view
                     || pane.is_network_view
+                    || pane.is_search_mode
                     || pane.ftp.is_some()
                     || pane.active_tag_view.is_some()
                 {
@@ -2638,6 +2760,7 @@ impl VelumApp {
         self.sidebar_pill = self.sidebar_pill_target;
         self.git_mode_pill = self.git_mode_target;
         self.hover_fade_t = 1.0;
+        self.transfer_hud_expand_t = if self.transfer_hud_expanded { 1.0 } else { 0.0 };
         let mut close_settings = false;
         match self.active_modal {
             Some(ActiveModal::Settings {
@@ -4269,6 +4392,7 @@ impl VelumApp {
             return;
         }
         platform::set_clipboard_files(&paths, is_cut);
+        self.refresh_clipboard_cache();
         let verb = if is_cut { "Cut" } else { "Copied" };
         self.show_toast(format!("{verb} {} item(s)", paths.len()));
     }
@@ -4307,8 +4431,10 @@ impl VelumApp {
             return;
         }
         let kind = if is_cut {
+            self.cut_paste_seq = Some(platform::clipboard_sequence_number());
             crate::fs::transfer::TransferKind::Move
         } else {
+            self.cut_paste_seq = None;
             crate::fs::transfer::TransferKind::Copy
         };
         self.enqueue_transfer(kind, sources, Some(dest), false);
@@ -5981,9 +6107,7 @@ impl VelumApp {
                     } else {
                         self.pending_reselect = Some((pane_id, idx));
                     }
-                    if !mods.ctrl
-                        && !mods.shift
-                        && !self.panes[pane_id].is_home_view
+                    if (!self.panes[pane_id].is_home_view || self.panes[pane_id].is_search_mode)
                         && !self.panes[pane_id].is_cloud_view
                         && !self.panes[pane_id].is_recycle_view
                         && !self.panes[pane_id].is_network_view
@@ -6028,13 +6152,57 @@ impl VelumApp {
                                 cur_x: self.mouse_x,
                                 cur_y: self.mouse_y,
                                 ctrl_held: mods.ctrl,
+                                shift_held: mods.shift,
                                 active: false,
                             });
                         }
                     }
                 }
             }
+            HitAction::MillerColBg { pane_id, col_idx } => {
+                self.set_active_pane(pane_id);
+                self.focus = FocusField::Pane(pane_id);
+                self.panes[pane_id].miller_active_col = col_idx;
+                if button == MouseButton::Right {
+                    self.active_menu = Some(ActiveMenu::Context {
+                        x: self.mouse_x,
+                        y: self.mouse_y,
+                        pane_id,
+                        show_more: false,
+                        show_new_sub: false,
+                        show_extract_sub: false,
+                    });
+                } else if button == MouseButton::Left {
+                    if !mods.ctrl && !mods.shift {
+                        self.panes[pane_id].selected.clear();
+                        self.panes[pane_id].primary_selected = None;
+                        if let Some(col) = self.panes[pane_id].miller_cols.get_mut(col_idx) {
+                            col.selected = None;
+                        }
+                    }
+                    self.marquee = Some(MarqueeState {
+                        pane_id,
+                        start_x: self.mouse_x,
+                        start_y: self.mouse_y,
+                        cur_x: self.mouse_x,
+                        cur_y: self.mouse_y,
+                        active: false,
+                    });
+                }
+            }
             HitAction::MillerRow { pane_id, col_idx, row_idx } => {
+                if button == MouseButton::Middle {
+                    if let Some(p) = self.panes[pane_id]
+                        .miller_cols
+                        .get(col_idx)
+                        .and_then(|c| c.entries.get(row_idx))
+                        .filter(|e| e.is_dir)
+                        .map(|e| e.path.clone())
+                    {
+                        self.open_path_in_new_tab(p);
+                    }
+                    return;
+                }
                 self.set_active_pane(pane_id);
                 self.focus = FocusField::Pane(pane_id);
                 if let Some(entry) = self.panes[pane_id]
@@ -6043,16 +6211,82 @@ impl VelumApp {
                     .and_then(|c| c.entries.get(row_idx))
                     .cloned()
                 {
+                    if button == MouseButton::Right {
+                        self.panes[pane_id].miller_cols[col_idx].selected = Some(row_idx);
+                        self.panes[pane_id].miller_active_col = col_idx;
+                        if !self.panes[pane_id].selected.contains(&entry.path) {
+                            self.panes[pane_id].selected.clear();
+                            self.panes[pane_id].selected.insert(entry.path.clone());
+                            self.panes[pane_id].primary_selected = Some(entry.path.clone());
+                        }
+                        if mods.shift {
+                            if let Some(p) = self.panes[pane_id].primary_selected.clone() {
+                                let pt = client_to_screen(self.hwnd, self.mouse_x * win.scale(), self.mouse_y * win.scale());
+                                ops::show_native_context_menu(self.hwnd, &p, pt);
+                            }
+                        } else {
+                            self.active_menu = Some(ActiveMenu::Context {
+                                x: self.mouse_x,
+                                y: self.mouse_y,
+                                pane_id,
+                                show_more: false,
+                                show_new_sub: false,
+                                show_extract_sub: false,
+                            });
+                        }
+                        return;
+                    }
                     self.panes[pane_id].miller_cols[col_idx].selected = Some(row_idx);
                     self.panes[pane_id].miller_active_col = col_idx;
-                    self.panes[pane_id].selected.clear();
-                    self.panes[pane_id].selected.insert(entry.path.clone());
-                    self.panes[pane_id].primary_selected = Some(entry.path.clone());
-                    if entry.is_dir {
-                        self.navigate_to(pane_id, entry.path, true);
+                    let clicked_selected = self.panes[pane_id].selected.contains(&entry.path);
+                    if mods.ctrl {
+                        if !self.panes[pane_id].selected.remove(&entry.path) {
+                            self.panes[pane_id].selected.insert(entry.path.clone());
+                        }
+                        self.panes[pane_id].primary_selected = Some(entry.path.clone());
+                        self.pending_miller_open = None;
+                    } else if !clicked_selected || mods.shift {
+                        self.panes[pane_id].selected.clear();
+                        self.panes[pane_id].selected.insert(entry.path.clone());
+                        self.panes[pane_id].primary_selected = Some(entry.path.clone());
+                        self.pending_miller_open = if !mods.shift { Some((pane_id, col_idx, row_idx)) } else { None };
                     } else {
-                        self.panes[pane_id].miller_cols.truncate(col_idx + 1);
-                        self.trigger_preview_for_selection();
+                        self.pending_miller_open = Some((pane_id, col_idx, row_idx));
+                    }
+                    if (!self.panes[pane_id].is_home_view || self.panes[pane_id].is_search_mode)
+                        && !self.panes[pane_id].is_cloud_view
+                        && !self.panes[pane_id].is_recycle_view
+                        && !self.panes[pane_id].is_network_view
+                        && self.panes[pane_id].ftp.is_none()
+                    {
+                        let paths = self.selected_paths();
+                        if !paths.is_empty() {
+                            let mut items = Vec::with_capacity(3);
+                            items.push(entry.clone());
+                            if let Some(col) = self.panes[pane_id].miller_cols.get(col_idx) {
+                                for e in &col.entries {
+                                    if items.len() >= 3 {
+                                        break;
+                                    }
+                                    if self.panes[pane_id].selected.contains(&e.path) && e.path != entry.path {
+                                        items.push(e.clone());
+                                    }
+                                }
+                            }
+                            self.file_drag = Some(FileDragState {
+                                src_pane: pane_id,
+                                paths,
+                                items,
+                                archive_source: None,
+                                start_x: self.mouse_x,
+                                start_y: self.mouse_y,
+                                cur_x: self.mouse_x,
+                                cur_y: self.mouse_y,
+                                ctrl_held: mods.ctrl,
+                                shift_held: mods.shift,
+                                active: false,
+                            });
+                        }
                     }
                 }
             }
@@ -8131,6 +8365,14 @@ impl VelumApp {
                     }
                 }
             }
+            HitAction::TransferToggleExpand => {
+                if button == MouseButton::Left && self.transfer_active.is_some() {
+                    self.transfer_hud_expanded = !self.transfer_hud_expanded;
+                    if !self.animations_enabled() {
+                        self.transfer_hud_expand_t = if self.transfer_hud_expanded { 1.0 } else { 0.0 };
+                    }
+                }
+            }
             HitAction::TransferConflictToggleApplyAll => {
                 if let Some(ActiveModal::TransferConflict { ref mut apply_to_all, .. }) = self.active_modal {
                     *apply_to_all = !*apply_to_all;
@@ -8784,6 +9026,20 @@ impl VelumApp {
                     }
                 }
                 FsEvent::TransferProgress { snapshot } => {
+                    if self.transfer_history_job_id != snapshot.job_id {
+                        self.transfer_history_job_id = snapshot.job_id;
+                        self.transfer_speed_history.clear();
+                        self.transfer_peak_bps = 0.0;
+                    }
+                    if !snapshot.paused {
+                        if self.transfer_speed_history.len() >= 60 {
+                            self.transfer_speed_history.pop_front();
+                        }
+                        self.transfer_speed_history.push_back(snapshot.bytes_per_sec);
+                        if snapshot.bytes_per_sec > self.transfer_peak_bps {
+                            self.transfer_peak_bps = snapshot.bytes_per_sec;
+                        }
+                    }
                     self.transfer_active = Some(snapshot);
                 }
                 FsEvent::TransferConflict { conflict } => {
@@ -8800,6 +9056,20 @@ impl VelumApp {
                     self.transfer_controls.remove(&result.job_id);
                     if self.transfer_active.as_ref().is_some_and(|s| s.job_id == result.job_id) {
                         self.transfer_active = None;
+                        self.transfer_hud_rect = crate::gfx::Rect::default();
+                        self.transfer_speed_history.clear();
+                        self.transfer_peak_bps = 0.0;
+                        self.transfer_history_job_id = 0;
+                    }
+                    if matches!(result.kind, crate::fs::transfer::TransferKind::Move)
+                        && !result.is_undo
+                        && !result.cancelled
+                        && !result.moved_pairs.is_empty()
+                    {
+                        if let Some(seq) = self.cut_paste_seq.take() {
+                            platform::clear_clipboard_if_seq(seq);
+                        }
+                        self.refresh_clipboard_cache();
                     }
                     self.transfer_queued = self.transfer_queued.saturating_sub(1);
                     if let Some(ActiveModal::TransferConflict { ref conflict, .. }) = self.active_modal {
@@ -9468,6 +9738,7 @@ impl VelumApp {
             self.hover_fade_t += (1.0 - self.hover_fade_t) * k_hover;
             if self.hover_fade_t >= 0.995 {
                 self.hover_fade_t = 1.0;
+        self.transfer_hud_expand_t = if self.transfer_hud_expanded { 1.0 } else { 0.0 };
             }
         }
 
@@ -9596,6 +9867,18 @@ impl VelumApp {
             }
         }
         self.toasts.retain(|t| t.hovered || now < t.expires_at);
+
+        if self.transfer_active.is_some() {
+            let hud_target = if self.transfer_hud_expanded { 1.0 } else { 0.0 };
+            if (self.transfer_hud_expand_t - hud_target).abs() > 0.004 {
+                let k_hud = 1.0 - (-24.0 * dt).exp();
+                self.transfer_hud_expand_t += (hud_target - self.transfer_hud_expand_t) * k_hud;
+            } else {
+                self.transfer_hud_expand_t = hud_target;
+            }
+        } else {
+            self.transfer_hud_expand_t = if self.transfer_hud_expanded { 1.0 } else { 0.0 };
+        }
 
         if layout_dirty {
             self.relayout(win);
@@ -10010,44 +10293,16 @@ impl WindowHandler for VelumApp {
             .unwrap_or(CursorKind::Arrow)
     }
 
-    fn ole_drag_hover(&mut self, _win: &Window, x: f32, y: f32, paths: &[PathBuf], mods: Modifiers) -> u32 {
+    fn ole_drag_hover(&mut self, _win: &Window, x: f32, y: f32, paths: &[PathBuf], mods: Modifiers, allowed: u32) -> u32 {
         self.mouse_x = x;
         self.mouse_y = y;
-        let resolved = self
-            .resolve_drop_target_for_paths_with(paths, None, x, y, mods.ctrl, mods.shift, false)
-            .or_else(|| {
-                let p = self.active_pane();
-                let in_ws = self.layout.pane_primary.contains(x, y)
-                    || self.layout.pane_secondary.is_some_and(|r| r.contains(x, y));
-                if in_ws
-                    && !p.is_home_view
-                    && !p.is_recycle_view
-                    && !p.is_network_view
-                    && !p.is_cloud_view
-                    && !p.is_search_mode
-                    && p.ftp.is_none()
-                    && p.dir.is_dir()
-                    && !is_drag_target_forbidden(paths, &p.dir)
-                {
-                    let same_vol = paths
-                        .first()
-                        .map(|s| crate::fs::transfer::same_volume(s, &p.dir))
-                        .unwrap_or(false);
-                    Some(DropTarget::Dir {
-                        pane_id: Some(self.active_pane_idx),
-                        dir: p.dir.clone(),
-                        label: dir_title(&p.dir),
-                        is_copy: mods.ctrl || (!mods.shift && !same_vol),
-                    })
-                } else {
-                    None
-                }
-            });
+        let resolved = self.resolve_ole_drop_target(x, y, paths, mods, allowed);
         self.external_drag = Some(ExternalDragState {
             paths: paths.to_vec(),
             x,
             y,
             ctrl_held: mods.ctrl,
+            shift_held: mods.shift,
         });
         self.render_frame();
         match resolved {
@@ -10059,40 +10314,16 @@ impl WindowHandler for VelumApp {
 
     fn ole_drag_leave(&mut self, win: &Window) {
         self.external_drag = None;
+        self.mouse_x = -1.0;
+        self.mouse_y = -1.0;
         win.request_paint();
     }
 
-    fn ole_drag_drop(&mut self, win: &Window, x: f32, y: f32, paths: &[PathBuf], mods: Modifiers) -> u32 {
+    fn ole_drag_drop(&mut self, win: &Window, x: f32, y: f32, paths: &[PathBuf], mods: Modifiers, allowed: u32) -> u32 {
         self.external_drag = None;
         self.mouse_x = x;
         self.mouse_y = y;
-        let resolved = self
-            .resolve_drop_target_for_paths_with(paths, None, x, y, mods.ctrl, mods.shift, false)
-            .or_else(|| {
-                let p = self.active_pane();
-                if !p.is_home_view
-                    && !p.is_recycle_view
-                    && !p.is_network_view
-                    && !p.is_cloud_view
-                    && !p.is_search_mode
-                    && p.ftp.is_none()
-                    && p.dir.is_dir()
-                    && !is_drag_target_forbidden(paths, &p.dir)
-                {
-                    let same_vol = paths
-                        .first()
-                        .map(|s| crate::fs::transfer::same_volume(s, &p.dir))
-                        .unwrap_or(false);
-                    Some(DropTarget::Dir {
-                        pane_id: Some(self.active_pane_idx),
-                        dir: p.dir.clone(),
-                        label: dir_title(&p.dir),
-                        is_copy: mods.ctrl || (!mods.shift && !same_vol),
-                    })
-                } else {
-                    None
-                }
-            });
+        let resolved = self.resolve_ole_drop_target(x, y, paths, mods, allowed);
         let eff = match &resolved {
             Some(DropTarget::Dir { is_copy: false, .. }) | Some(DropTarget::RecycleBin) => 2,
             Some(DropTarget::Dir { is_copy: true, .. }) | Some(DropTarget::OpenWith { .. }) => 1,
@@ -10167,7 +10398,9 @@ impl WindowHandler for VelumApp {
                     .zip(self.git_mode_target)
                     .is_some_and(|((pi, gx, gw), (ti, tx, tw))| pi == ti && ((gx - tx).abs() > 0.25 || (gw - tw).abs() > 0.25));
             let hover_anim = self.hover_fade_t < 0.995;
-            if sb || pv || st || sc || diff_anim || menu_anim || pill_anim || hover_anim {
+            let hud_target = if self.transfer_hud_expanded { 1.0 } else { 0.0 };
+            let hud_anim = self.transfer_active.is_some() && (self.transfer_hud_expand_t - hud_target).abs() > 0.004;
+            if sb || pv || st || sc || diff_anim || menu_anim || pill_anim || hover_anim || hud_anim {
                 return Some(16);
             }
         }
@@ -10582,6 +10815,7 @@ impl WindowHandler for VelumApp {
                     fd.cur_x = x;
                     fd.cur_y = y;
                     fd.ctrl_held = mods.ctrl;
+                    fd.shift_held = mods.shift;
                     if (fd.cur_x - fd.start_x).hypot(fd.cur_y - fd.start_y) > 7.0 {
                         if !fd.active {
                             fd.active = true;
@@ -10597,6 +10831,8 @@ impl WindowHandler for VelumApp {
                 if let Some((paths, archive_src)) = ole_handoff {
                     self.file_drag = None;
                     self.marquee = None;
+                    self.pending_reselect = None;
+                    self.pending_miller_open = None;
                     win.release_capture();
                     self.render_frame();
                     if let Some((arc_path, rels)) = archive_src {
@@ -10642,16 +10878,23 @@ impl WindowHandler for VelumApp {
                         let x1 = mq.start_x.max(mq.cur_x);
                         let y1 = mq.start_y.max(mq.cur_y);
                         let mut sel_indices = Vec::new();
+                        let mut sel_miller: Vec<(usize, usize)> = Vec::new();
                         for h in &self.hits {
-                            if let HitAction::FileRow { pane_id, idx } = h.action {
-                                if pane_id == pane_idx
-                                    && h.rect.x + h.rect.w >= x0
-                                    && h.rect.x <= x1
-                                    && h.rect.y + h.rect.h >= y0
-                                    && h.rect.y <= y1
-                                {
+                            if !(h.rect.x + h.rect.w >= x0
+                                && h.rect.x <= x1
+                                && h.rect.y + h.rect.h >= y0
+                                && h.rect.y <= y1)
+                            {
+                                continue;
+                            }
+                            match h.action {
+                                HitAction::FileRow { pane_id, idx } if pane_id == pane_idx => {
                                     sel_indices.push(idx);
                                 }
+                                HitAction::MillerRow { pane_id, col_idx, row_idx } if pane_id == pane_idx => {
+                                    sel_miller.push((col_idx, row_idx));
+                                }
+                                _ => {}
                             }
                         }
                         let fsizes = &self.folder_sizes;
@@ -10659,6 +10902,12 @@ impl WindowHandler for VelumApp {
                         pane.selected.clear();
                         for idx in sel_indices {
                             if let Some(e) = pane.visible_entries.get(idx) {
+                                pane.selected.insert(e.path.clone());
+                                pane.primary_selected = Some(e.path.clone());
+                            }
+                        }
+                        for (c_idx, r_idx) in sel_miller {
+                            if let Some(e) = pane.miller_cols.get(c_idx).and_then(|c| c.entries.get(r_idx)) {
                                 pane.selected.insert(e.path.clone());
                                 pane.primary_selected = Some(e.path.clone());
                             }
@@ -10718,6 +10967,7 @@ impl WindowHandler for VelumApp {
                 self.file_drag = None;
                 self.tab_drag = None;
                 self.marquee = None;
+                self.pending_miller_open = None;
                 self.diff_sel.dragging = false;
                 self.resizing_split = false;
                 let mut picker_was_dragging = false;
@@ -10747,6 +10997,7 @@ impl WindowHandler for VelumApp {
                 self.file_drag = None;
                 self.tab_drag = None;
                 self.marquee = None;
+                self.pending_miller_open = None;
                 self.diff_sel.dragging = false;
                 self.resizing_split = false;
                 let mut picker_was_dragging = false;
@@ -11179,10 +11430,14 @@ impl WindowHandler for VelumApp {
                 for p in &mut self.panes {
                     p.git_tree.drag_resize = None;
                 }
+                let finished_file_drag = self.file_drag.take();
+                let finished_tab_drag = self.tab_drag.take();
+                let pending_reselect = self.pending_reselect.take();
+                let pending_miller_open = self.pending_miller_open.take();
                 win.release_capture();
 
                 let mut drag_was_active = false;
-                if let Some(drag) = self.file_drag.take() {
+                if let Some(drag) = finished_file_drag {
                     drag_was_active = drag.active;
                     if drag.active {
                         let from_archive = drag.archive_source.is_some();
@@ -11223,9 +11478,30 @@ impl WindowHandler for VelumApp {
                     }
                 }
 
-                if let Some((pane_id, idx)) = self.pending_reselect.take() {
+                if let Some((pane_id, idx)) = pending_reselect {
                     if !drag_was_active && !mods.ctrl && !mods.shift {
                         self.select_index(pane_id, idx, Modifiers::default());
+                    }
+                }
+                if let Some((pane_id, col_idx, row_idx)) = pending_miller_open {
+                    if !drag_was_active && !marquee_was_active && button == MouseButton::Left && !mods.ctrl && !mods.shift {
+                        if let Some(entry) = self.panes.get(pane_id)
+                            .and_then(|p| p.miller_cols.get(col_idx))
+                            .and_then(|c| c.entries.get(row_idx))
+                            .cloned()
+                        {
+                            self.panes[pane_id].miller_cols[col_idx].selected = Some(row_idx);
+                            self.panes[pane_id].miller_active_col = col_idx;
+                            self.panes[pane_id].selected.clear();
+                            self.panes[pane_id].selected.insert(entry.path.clone());
+                            self.panes[pane_id].primary_selected = Some(entry.path.clone());
+                            if entry.is_dir {
+                                self.navigate_to(pane_id, entry.path, true);
+                            } else {
+                                self.panes[pane_id].miller_cols.truncate(col_idx + 1);
+                                self.trigger_preview_for_selection();
+                            }
+                        }
                     }
                 }
                 let suppress_single = self.suppress_next_single_click;
@@ -11250,7 +11526,7 @@ impl WindowHandler for VelumApp {
                     }
                 }
 
-                if let Some(td) = self.tab_drag.take() {
+                if let Some(td) = finished_tab_drag {
                     if td.active {
                         if let Some(side) = self.tab_drop_zone(x, y) {
                             if let Some(dragged_tab) = self.tabs.iter().find(|t| t.id == td.tab_id).cloned() {
@@ -11373,6 +11649,9 @@ impl WindowHandler for VelumApp {
                 if self.active_menu.is_some() {
                     return;
                 }
+                if self.transfer_active.is_some() && self.transfer_hud_rect.contains(x, y) {
+                    return;
+                }
                 self.scroll_active_at = Some(Instant::now());
                 if self.layout.sidebar.contains(x, y) && self.layout.sidebar.w > 1.0 {
                     self.sidebar_target_scroll_y = (self.sidebar_target_scroll_y - delta_y * 84.0 * wheel_mul)
@@ -11471,6 +11750,7 @@ impl WindowHandler for VelumApp {
             PlatformEvent::KeyDown { vk, mods } => {
                 if let Some(ref mut fd) = self.file_drag {
                     fd.ctrl_held = mods.ctrl;
+                    fd.shift_held = mods.shift;
                 }
                 self.on_key_down(vk, mods, win);
                 win.request_paint();
@@ -11478,6 +11758,7 @@ impl WindowHandler for VelumApp {
             PlatformEvent::KeyUp { mods, .. } => {
                 if let Some(ref mut fd) = self.file_drag {
                     fd.ctrl_held = mods.ctrl;
+                    fd.shift_held = mods.shift;
                     win.request_paint();
                 }
             }
@@ -11599,9 +11880,95 @@ impl WindowHandler for VelumApp {
             }
             PlatformEvent::SpotlightToggle
             | PlatformEvent::SpotlightShow
-            | PlatformEvent::WindowDeactivated
-            | PlatformEvent::ClipboardChanged => {}
+            | PlatformEvent::WindowDeactivated => {}
+            PlatformEvent::ClipboardChanged => {
+                self.refresh_clipboard_cache();
+                win.request_paint();
+            }
         }
+    }
+}
+
+impl VelumApp {
+    pub(crate) fn ole_fallback_pane_idx(&self, x: f32, y: f32) -> Option<usize> {
+        if let Some(sec) = self.layout.pane_secondary {
+            if sec.contains(x, y) {
+                return Some(1);
+            }
+        }
+        if self.layout.pane_primary.contains(x, y) {
+            return Some(0);
+        }
+        None
+    }
+
+    pub(crate) fn clamp_drop_target_to_allowed(target: Option<DropTarget>, allowed: u32) -> Option<DropTarget> {
+        match target? {
+            DropTarget::Dir { pane_id, dir, label, is_copy } => {
+                let can_move = (allowed & 2) != 0;
+                let can_copy = (allowed & 1) != 0;
+                if is_copy {
+                    if can_copy {
+                        Some(DropTarget::Dir { pane_id, dir, label, is_copy: true })
+                    } else if can_move {
+                        Some(DropTarget::Dir { pane_id, dir, label, is_copy: false })
+                    } else {
+                        None
+                    }
+                } else if can_move {
+                    Some(DropTarget::Dir { pane_id, dir, label, is_copy: false })
+                } else if can_copy {
+                    Some(DropTarget::Dir { pane_id, dir, label, is_copy: true })
+                } else {
+                    None
+                }
+            }
+            DropTarget::RecycleBin => {
+                if (allowed & 2) != 0 {
+                    Some(DropTarget::RecycleBin)
+                } else {
+                    None
+                }
+            }
+            DropTarget::OpenWith { app_path, label } => {
+                if (allowed & (1 | 2)) != 0 {
+                    Some(DropTarget::OpenWith { app_path, label })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolve_ole_drop_target(&self, x: f32, y: f32, paths: &[PathBuf], mods: Modifiers, allowed: u32) -> Option<DropTarget> {
+        let raw = self
+            .resolve_drop_target_for_paths_with(paths, None, x, y, mods.ctrl, mods.shift, false)
+            .or_else(|| {
+                let pane_idx = self.ole_fallback_pane_idx(x, y)?;
+                let p = self.panes.get(pane_idx)?;
+                if !p.is_home_view
+                    && !p.is_recycle_view
+                    && !p.is_network_view
+                    && !p.is_cloud_view
+                    && !p.is_search_mode
+                    && p.ftp.is_none()
+                    && p.archive.is_none()
+                    && p.active_tag_view.is_none()
+                    && p.dir.is_dir()
+                    && !is_drag_target_forbidden(paths, &p.dir)
+                {
+                    let same_vol = paths.iter().all(|s| crate::fs::transfer::same_volume(s, &p.dir));
+                    Some(DropTarget::Dir {
+                        pane_id: Some(pane_idx),
+                        dir: p.dir.clone(),
+                        label: dir_title(&p.dir),
+                        is_copy: mods.ctrl || (!mods.shift && !same_vol),
+                    })
+                } else {
+                    None
+                }
+            });
+        Self::clamp_drop_target_to_allowed(raw, allowed)
     }
 }
 
@@ -13025,6 +13392,14 @@ fn path_starts_with_dir_ci(child: &str, parent: &str) -> bool {
         && cb[..pb.len()].eq_ignore_ascii_case(pb)
 }
 
+pub(crate) fn normalize_cut_key_into(path: &Path, out: &mut String) {
+    out.clear();
+    let cow = path.to_string_lossy();
+    let trimmed = path_trim_slash(cow.as_ref());
+    out.push_str(trimmed);
+    out.make_ascii_lowercase();
+}
+
 pub(crate) fn is_drag_target_forbidden(drag_paths: &[PathBuf], dest_dir: &Path) -> bool {
     let dest_cow = dest_dir.to_string_lossy();
     let dest_t = path_trim_slash(dest_cow.as_ref());
@@ -13199,5 +13574,39 @@ mod tests {
         sort_entries_configured(&mut items, SortBy::Name, true, GroupBy::None, false, true, &empty);
         let mixed: Vec<&str> = items.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(mixed, vec!["a_folder", "file2.txt", "file10.txt", "z_folder"]);
+    }
+
+    #[test]
+    fn cut_key_normalization_is_case_and_slash_insensitive() {
+        let mut a = String::new();
+        let mut b = String::new();
+        normalize_cut_key_into(Path::new("C:\\Users\\Alice\\Docs\\"), &mut a);
+        normalize_cut_key_into(Path::new("c:\\users\\alice\\docs"), &mut b);
+        assert_eq!(a, b);
+        assert_eq!(a, "c:\\users\\alice\\docs");
+    }
+
+    #[test]
+    fn ole_drop_effect_respects_source_allowed_mask() {
+        let move_tgt = Some(DropTarget::Dir {
+            pane_id: Some(0),
+            dir: PathBuf::from("C:\\Target"),
+            label: "Target".into(),
+            is_copy: false,
+        });
+        assert!(matches!(
+            VelumApp::clamp_drop_target_to_allowed(move_tgt.clone(), 1),
+            Some(DropTarget::Dir { is_copy: true, .. })
+        ));
+        assert!(matches!(
+            VelumApp::clamp_drop_target_to_allowed(move_tgt.clone(), 2 | 1),
+            Some(DropTarget::Dir { is_copy: false, .. })
+        ));
+        assert!(VelumApp::clamp_drop_target_to_allowed(move_tgt, 4).is_none());
+        assert!(VelumApp::clamp_drop_target_to_allowed(Some(DropTarget::RecycleBin), 1).is_none());
+        assert!(matches!(
+            VelumApp::clamp_drop_target_to_allowed(Some(DropTarget::RecycleBin), 2 | 1),
+            Some(DropTarget::RecycleBin)
+        ));
     }
 }

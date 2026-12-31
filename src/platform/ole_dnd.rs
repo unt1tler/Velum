@@ -402,9 +402,9 @@ pub fn start_ole_file_drag(hwnd: HWND, paths: &[PathBuf]) -> bool {
 }
 
 pub trait OleDropCallback {
-    fn on_drag_hover(&self, x: i32, y: i32, paths: &[PathBuf], key_flags: u32) -> u32;
+    fn on_drag_hover(&self, x: i32, y: i32, paths: &[PathBuf], key_flags: u32, allowed: u32) -> u32;
     fn on_drag_leave(&self);
-    fn on_drop(&self, x: i32, y: i32, paths: &[PathBuf], key_flags: u32) -> u32;
+    fn on_drop(&self, x: i32, y: i32, paths: &[PathBuf], key_flags: u32, allowed: u32) -> u32;
 }
 
 #[implement(IDropTarget)]
@@ -461,11 +461,16 @@ impl IDropTarget_Impl for VelumDropTarget_Impl {
             .as_ref()
             .map(|d| unsafe { extract_hdrop_paths(d) })
             .unwrap_or_default();
-        let eff = self.callback.on_drag_hover(pt.x, pt.y, &paths, grfkeystate.0);
+        let allowed = if !pdweffect.is_null() {
+            unsafe { (*pdweffect).0 }
+        } else {
+            DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0
+        };
+        let eff = self.callback.on_drag_hover(pt.x, pt.y, &paths, grfkeystate.0, allowed);
         *self.cached_paths.lock() = paths;
         if !pdweffect.is_null() {
             unsafe {
-                (*pdweffect).0 = pick_drop_effect((*pdweffect).0, eff);
+                (*pdweffect).0 = pick_drop_effect(allowed, eff);
             }
         }
         Ok(())
@@ -477,13 +482,18 @@ impl IDropTarget_Impl for VelumDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows_core::Result<()> {
+        let allowed = if !pdweffect.is_null() {
+            unsafe { (*pdweffect).0 }
+        } else {
+            DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0
+        };
         let eff = {
             let guard = self.cached_paths.lock();
-            self.callback.on_drag_hover(pt.x, pt.y, &guard, grfkeystate.0)
+            self.callback.on_drag_hover(pt.x, pt.y, &guard, grfkeystate.0, allowed)
         };
         if !pdweffect.is_null() {
             unsafe {
-                (*pdweffect).0 = pick_drop_effect((*pdweffect).0, eff);
+                (*pdweffect).0 = pick_drop_effect(allowed, eff);
             }
         }
         Ok(())
@@ -510,10 +520,15 @@ impl IDropTarget_Impl for VelumDropTarget_Impl {
             paths = self.cached_paths.lock().clone();
         }
         self.cached_paths.lock().clear();
-        let eff = self.callback.on_drop(pt.x, pt.y, &paths, grfkeystate.0);
+        let allowed = if !pdweffect.is_null() {
+            unsafe { (*pdweffect).0 }
+        } else {
+            DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0
+        };
+        let eff = self.callback.on_drop(pt.x, pt.y, &paths, grfkeystate.0, allowed);
         if !pdweffect.is_null() {
             unsafe {
-                (*pdweffect).0 = pick_drop_effect((*pdweffect).0, eff);
+                (*pdweffect).0 = pick_drop_effect(allowed, eff);
             }
         }
         Ok(())

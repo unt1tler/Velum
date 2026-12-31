@@ -249,11 +249,11 @@ pub trait WindowHandler {
     fn has_waitable_frame(&self) -> bool {
         false
     }
-    fn ole_drag_hover(&mut self, _win: &Window, _x: f32, _y: f32, _paths: &[PathBuf], _mods: Modifiers) -> u32 {
+    fn ole_drag_hover(&mut self, _win: &Window, _x: f32, _y: f32, _paths: &[PathBuf], _mods: Modifiers, _allowed: u32) -> u32 {
         0
     }
     fn ole_drag_leave(&mut self, _win: &Window) {}
-    fn ole_drag_drop(&mut self, _win: &Window, _x: f32, _y: f32, _paths: &[PathBuf], _mods: Modifiers) -> u32 {
+    fn ole_drag_drop(&mut self, _win: &Window, _x: f32, _y: f32, _paths: &[PathBuf], _mods: Modifiers, _allowed: u32) -> u32 {
         0
     }
 }
@@ -864,13 +864,13 @@ fn run_window<H: WindowHandler + 'static>(
             );
         }
 
+        let _ = AddClipboardFormatListener(hwnd);
         let mut startup_hotkey_err: Option<String> = None;
         if is_spotlight {
             let (lbl, ok) = register_configured_spotlight_hotkey(hwnd);
             if !ok {
                 startup_hotkey_err = Some(lbl);
             }
-            let _ = AddClipboardFormatListener(hwnd);
             SPOTLIGHT_TRAY_HICON.store(icon_sm.0 as isize, Ordering::Relaxed);
             TASKBAR_CREATED_MSG.store(
                 windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(w!("TaskbarCreated")),
@@ -1080,7 +1080,7 @@ impl<H> WindowDropCallback<H> {
 }
 
 impl<H: WindowHandler + 'static> ole_dnd::OleDropCallback for WindowDropCallback<H> {
-    fn on_drag_hover(&self, x: i32, y: i32, paths: &[PathBuf], key_flags: u32) -> u32 {
+    fn on_drag_hover(&self, x: i32, y: i32, paths: &[PathBuf], key_flags: u32, allowed: u32) -> u32 {
         unsafe {
             let hwnd = HWND(self.hwnd_raw as *mut _);
             let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
@@ -1092,7 +1092,7 @@ impl<H: WindowHandler + 'static> ole_dnd::OleDropCallback for WindowDropCallback
             let scale = dpi / 96.0;
             let (dx, dy) = self.client_pos(x, y, scale);
             let win = Window { hwnd, dpi };
-            let eff = (*ptr).handler.ole_drag_hover(&win, dx, dy, paths, Self::mods_from_flags(key_flags));
+            let eff = (*ptr).handler.ole_drag_hover(&win, dx, dy, paths, Self::mods_from_flags(key_flags), allowed);
             let ptr2 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                 as *mut WindowState<H>;
             if !ptr2.is_null() {
@@ -1120,7 +1120,7 @@ impl<H: WindowHandler + 'static> ole_dnd::OleDropCallback for WindowDropCallback
         }
     }
 
-    fn on_drop(&self, x: i32, y: i32, paths: &[PathBuf], key_flags: u32) -> u32 {
+    fn on_drop(&self, x: i32, y: i32, paths: &[PathBuf], key_flags: u32, allowed: u32) -> u32 {
         unsafe {
             let hwnd = HWND(self.hwnd_raw as *mut _);
             let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
@@ -1132,7 +1132,7 @@ impl<H: WindowHandler + 'static> ole_dnd::OleDropCallback for WindowDropCallback
             let scale = dpi / 96.0;
             let (dx, dy) = self.client_pos(x, y, scale);
             let win = Window { hwnd, dpi };
-            let eff = (*ptr).handler.ole_drag_drop(&win, dx, dy, paths, Self::mods_from_flags(key_flags));
+            let eff = (*ptr).handler.ole_drag_drop(&win, dx, dy, paths, Self::mods_from_flags(key_flags), allowed);
             let ptr2 = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                 as *mut WindowState<H>;
             if !ptr2.is_null() {
@@ -1486,10 +1486,8 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 return LRESULT(0);
             }
             WM_CLIPBOARDUPDATE => {
-                if is_spotlight_win {
-                    dispatch(PlatformEvent::ClipboardChanged);
-                    resync_timer();
-                }
+                dispatch(PlatformEvent::ClipboardChanged);
+                resync_timer();
                 return LRESULT(0);
             }
             WM_VELUM_TRAY_ICON => {
@@ -1726,9 +1724,9 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                let _ = RemoveClipboardFormatListener(hwnd);
                 if is_spotlight_win {
                     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SPOTLIGHT_ID);
-                    let _ = RemoveClipboardFormatListener(hwnd);
                     remove_tray_icon(hwnd);
                 } else {
                     let _ = RevokeDragDrop(hwnd);
@@ -1854,6 +1852,24 @@ pub fn set_clipboard_files(paths: &[PathBuf], is_cut: bool) {
 
 pub fn has_clipboard_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP_U32).is_ok() }
+}
+
+pub fn clear_clipboard_if_seq(expected_seq: u32) -> bool {
+    unsafe {
+        if GetClipboardSequenceNumber() != expected_seq {
+            return false;
+        }
+        if OpenClipboard(clipboard_owner()).is_err() {
+            return false;
+        }
+        let ok = if GetClipboardSequenceNumber() == expected_seq {
+            EmptyClipboard().is_ok()
+        } else {
+            false
+        };
+        let _ = CloseClipboard();
+        ok
+    }
 }
 
 pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {

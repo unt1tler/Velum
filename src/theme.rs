@@ -1137,6 +1137,8 @@ pub mod icons {
     pub const CHEVRON_RIGHT: &str = "\u{E76C}";
     pub const CHEVRON_DOWN: &str = "\u{E70D}";
     pub const CHEVRON_UP: &str = "\u{E70E}";
+    pub const PLAY: &str = "\u{E768}";
+    pub const PAUSE: &str = "\u{E769}";
     pub const COPY: &str = "\u{E8C8}";
     pub const CUT: &str = "\u{E8C6}";
     pub const PASTE: &str = "\u{E77F}";
