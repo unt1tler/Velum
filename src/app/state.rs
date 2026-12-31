@@ -713,6 +713,7 @@ pub enum ConfirmAction {
         new_name: String,
     },
     CloseMultipleTabs,
+    CancelTransfersAndClose,
     PermanentDeleteRecycle(Vec<PathBuf>),
     EmptyRecycleBin,
 }

@@ -1,6 +1,6 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -14,16 +14,22 @@ use windows::Win32::Foundation::{
     INVALID_HANDLE_VALUE, MAX_PATH,
 };
 use windows::Win32::Storage::FileSystem::{
-    COPYFILE_FLAGS, CREATE_ALWAYS, CopyFileExW, CreateDirectoryW, CreateFileW, DeleteFileW,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
-    FILE_END_OF_FILE_INFO, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_NONE,
+    COPYFILE_FLAGS, CREATE_ALWAYS, CopyFileExW, CreateDirectoryW,
+    CreateFileW, DeleteFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SPARSE_FILE, FILE_END_OF_FILE_INFO, FILE_FLAG_NO_BUFFERING,
+    FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_NONE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FileEndOfFileInfo, FindClose,
-    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesW,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW,
+    GetDiskFreeSpaceW, GetDriveTypeW, GetFileAttributesW, GetVolumeInformationW,
     GetVolumePathNameW, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED, MOVE_FILE_FLAGS,
     MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, ReadFile, RemoveDirectoryW,
     SetFileAttributesW, SetFileInformationByHandle, SetFileTime, WIN32_FIND_DATAW, WriteFile,
 };
+use windows::Win32::System::IO::{
+    CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetQueuedCompletionStatus, OVERLAPPED,
+};
+use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 use windows::core::PCWSTR;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +92,7 @@ pub struct TransferProgressSnapshot {
     pub completed_bytes: u64,
     pub total_bytes: u64,
     pub bytes_per_sec: f64,
+    pub eta_secs: Option<u64>,
     pub paused: bool,
 }
 
@@ -188,7 +195,6 @@ thread_local! {
     static WIDE_A: RefCell<Vec<u16>> = RefCell::new(Vec::with_capacity(512));
     static WIDE_B: RefCell<Vec<u16>> = RefCell::new(Vec::with_capacity(512));
     static COPY_BUF_SMALL: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 2 * 1024 * 1024]);
-    static COPY_BUF_LARGE: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 4 * 1024 * 1024]);
 }
 
 #[inline]
@@ -400,6 +406,281 @@ fn unique_keep_both_name_in_set(
     format!("{stem} ({})", std::process::id())
 }
 
+#[derive(Clone, Debug)]
+struct VolumeCaps {
+    root_lower: String,
+    is_refs: bool,
+    is_fat32: bool,
+    is_read_only: bool,
+    is_remote: bool,
+    is_hdd: bool,
+    is_nvme: bool,
+    is_usb_sd: bool,
+    disk_number: Option<u32>,
+    sector_align: u64,
+    cluster_size: u64,
+    free_bytes: Option<u64>,
+}
+
+impl Default for VolumeCaps {
+    fn default() -> Self {
+        Self {
+            root_lower: String::new(),
+            is_refs: false,
+            is_fat32: false,
+            is_read_only: false,
+            is_remote: false,
+            is_hdd: false,
+            is_nvme: false,
+            is_usb_sd: false,
+            disk_number: None,
+            sector_align: 4096,
+            cluster_size: 4096,
+            free_bytes: None,
+        }
+    }
+}
+
+fn probe_volume_caps(path: &Path) -> VolumeCaps {
+    let mut caps = VolumeCaps::default();
+    let Some(root_str) = volume_root_for(path) else {
+        caps.is_remote = path.to_string_lossy().starts_with("\\\\");
+        return caps;
+    };
+    caps.root_lower = root_str.clone();
+    let mut root_w: Vec<u16> = OsString::from(&root_str).encode_wide().collect();
+    if !root_w.ends_with(&[b'\\' as u16]) {
+        root_w.push(b'\\' as u16);
+    }
+    root_w.push(0);
+
+    unsafe {
+        let dtype = GetDriveTypeW(PCWSTR(root_w.as_ptr()));
+        caps.is_remote = dtype == 4 || path.to_string_lossy().starts_with("\\\\");
+
+        let mut free_avail = 0u64;
+        if GetDiskFreeSpaceExW(PCWSTR(root_w.as_ptr()), Some(&mut free_avail), None, None).is_ok() {
+            caps.free_bytes = Some(free_avail);
+        }
+
+        let mut fs_flags = 0u32;
+        let mut fs_name = [0u16; 64];
+        if GetVolumeInformationW(
+            PCWSTR(root_w.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut fs_flags),
+            Some(&mut fs_name),
+        )
+        .is_ok()
+        {
+            let flen = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+            let fs_str = OsString::from_wide(&fs_name[..flen]).to_string_lossy().to_ascii_uppercase();
+            caps.is_refs = fs_str == "REFS";
+            caps.is_fat32 = fs_str == "FAT32";
+            caps.is_read_only = (fs_flags & 0x0008_0000) != 0;
+        }
+
+        let mut spc = 0u32;
+        let mut bps = 0u32;
+        if GetDiskFreeSpaceW(PCWSTR(root_w.as_ptr()), Some(&mut spc), Some(&mut bps), None, None).is_ok() {
+            let cs = (spc as u64).saturating_mul(bps as u64);
+            if cs >= 512 && cs <= 64 * 1024 * 1024 {
+                caps.cluster_size = cs;
+            }
+            if bps >= 512 && bps <= 65536 {
+                caps.sector_align = (bps as u64).max(4096);
+            }
+        }
+    }
+
+    if !caps.is_remote {
+        let trimmed = root_str.trim_end_matches(['\\', '/']);
+        if trimmed.len() == 2 && trimmed.ends_with(':') {
+            let dev = format!("\\\\.\\{trimmed}");
+            let wide: Vec<u16> = OsString::from(dev).encode_wide().chain(std::iter::once(0)).collect();
+            unsafe {
+                if let Ok(h) = CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    Default::default(),
+                    None,
+                ) {
+                    if !h.is_invalid() {
+                        #[repr(C)]
+                        struct StoragePropertyQuery {
+                            property_id: u32,
+                            query_type: u32,
+                            additional: [u8; 1],
+                        }
+                        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+                        const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+
+                        let mut out = [0u8; 256];
+                        let mut bytes_ret = 0u32;
+
+                        let q_dev = StoragePropertyQuery {
+                            property_id: 0,
+                            query_type: 0,
+                            additional: [0],
+                        };
+                        if DeviceIoControl(
+                            h,
+                            IOCTL_STORAGE_QUERY_PROPERTY,
+                            Some(&q_dev as *const _ as *const _),
+                            std::mem::size_of::<StoragePropertyQuery>() as u32,
+                            Some(out.as_mut_ptr() as *mut _),
+                            out.len() as u32,
+                            Some(&mut bytes_ret),
+                            None,
+                        )
+                        .is_ok()
+                            && bytes_ret >= 32
+                        {
+                            let bus_type = u32::from_le_bytes([out[28], out[29], out[30], out[31]]);
+                            let removable = out[10] != 0;
+                            caps.is_nvme = bus_type == 17;
+                            caps.is_usb_sd = removable || matches!(bus_type, 7 | 12 | 13);
+                        }
+
+                        let q_seek = StoragePropertyQuery {
+                            property_id: 7,
+                            query_type: 0,
+                            additional: [0],
+                        };
+                        bytes_ret = 0;
+                        if DeviceIoControl(
+                            h,
+                            IOCTL_STORAGE_QUERY_PROPERTY,
+                            Some(&q_seek as *const _ as *const _),
+                            std::mem::size_of::<StoragePropertyQuery>() as u32,
+                            Some(out.as_mut_ptr() as *mut _),
+                            out.len() as u32,
+                            Some(&mut bytes_ret),
+                            None,
+                        )
+                        .is_ok()
+                            && bytes_ret >= 12
+                        {
+                            caps.is_hdd = out[8] != 0;
+                        }
+
+                        let q_align = StoragePropertyQuery {
+                            property_id: 6,
+                            query_type: 0,
+                            additional: [0],
+                        };
+                        bytes_ret = 0;
+                        if DeviceIoControl(
+                            h,
+                            IOCTL_STORAGE_QUERY_PROPERTY,
+                            Some(&q_align as *const _ as *const _),
+                            std::mem::size_of::<StoragePropertyQuery>() as u32,
+                            Some(out.as_mut_ptr() as *mut _),
+                            out.len() as u32,
+                            Some(&mut bytes_ret),
+                            None,
+                        )
+                        .is_ok()
+                            && bytes_ret >= 24
+                        {
+                            let logical = u32::from_le_bytes([out[16], out[17], out[18], out[19]]) as u64;
+                            let physical = u32::from_le_bytes([out[20], out[21], out[22], out[23]]) as u64;
+                            let s = logical.max(physical);
+                            if s.is_power_of_two() && (512..=65536).contains(&s) {
+                                caps.sector_align = s.max(4096);
+                            }
+                        }
+
+                        bytes_ret = 0;
+                        if DeviceIoControl(
+                            h,
+                            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                            None,
+                            0,
+                            Some(out.as_mut_ptr() as *mut _),
+                            out.len() as u32,
+                            Some(&mut bytes_ret),
+                            None,
+                        )
+                        .is_ok()
+                            && bytes_ret >= 16
+                        {
+                            let n_ext = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+                            if n_ext >= 1 {
+                                caps.disk_number = Some(u32::from_le_bytes([out[8], out[9], out[10], out[11]]));
+                            }
+                        }
+
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        }
+    }
+
+    caps
+}
+
+#[derive(Clone, Debug)]
+struct CopyPolicy {
+    src_same_vol_refs: bool,
+    same_physical_disk: bool,
+    src_remote: bool,
+    dst_caps: VolumeCaps,
+    worker_count: usize,
+    large_threshold: u64,
+    large_chunk_bytes: usize,
+    large_qd: usize,
+}
+
+impl CopyPolicy {
+    fn determine(src_example: Option<&Path>, dst_dir: &Path) -> Self {
+        let dst_caps = probe_volume_caps(dst_dir);
+        let src_caps = src_example.map(probe_volume_caps).unwrap_or_default();
+        let same_vol = !dst_caps.root_lower.is_empty() && src_caps.root_lower == dst_caps.root_lower;
+        let same_disk = same_vol
+            || (src_caps.disk_number.is_some() && src_caps.disk_number == dst_caps.disk_number);
+        let any_hdd = src_caps.is_hdd || dst_caps.is_hdd;
+        let any_usb = src_caps.is_usb_sd || dst_caps.is_usb_sd;
+        let any_remote = src_caps.is_remote || dst_caps.is_remote;
+        let hw_threads = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+
+        let worker_count = if any_hdd || any_usb {
+            if same_disk { 1 } else { 2 }
+        } else if same_disk {
+            hw_threads.clamp(2, 4)
+        } else if any_remote {
+            hw_threads.clamp(2, 4)
+        } else {
+            hw_threads.clamp(4, 10)
+        };
+
+        let (large_chunk_bytes, large_qd) = if any_hdd || any_usb {
+            (8 * 1024 * 1024, 2)
+        } else if dst_caps.is_nvme || src_caps.is_nvme {
+            (8 * 1024 * 1024, 6)
+        } else {
+            (4 * 1024 * 1024, 4)
+        };
+
+        Self {
+            src_same_vol_refs: same_vol && dst_caps.is_refs && !dst_caps.is_remote,
+            same_physical_disk: same_disk,
+            src_remote: src_caps.is_remote,
+            dst_caps,
+            worker_count,
+            large_threshold: 16 * 1024 * 1024,
+            large_chunk_bytes,
+            large_qd,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct DirPair {
     src_dir: PathBuf,
@@ -414,6 +695,7 @@ struct CompactFileWork {
     attrs: u32,
     dst_override: Option<OsString>,
     replace_existing: bool,
+    top_idx: Option<usize>,
 }
 
 struct DeleteDirNode {
@@ -603,15 +885,29 @@ fn spawn_progress_ticker(
 
             let now = Instant::now();
             let cur_bytes = shared.completed_bytes.load(Ordering::Relaxed);
-            let dt = (now - prev_t).as_secs_f64().max(0.01);
-            let inst_bps = cur_bytes.saturating_sub(prev_bytes) as f64 / dt;
-            smooth_bps = if smooth_bps <= 0.1 {
-                inst_bps
+            let total_bytes = shared.total_bytes.load(Ordering::Relaxed);
+            let is_paused = shared.paused.load(Ordering::Relaxed);
+            if is_paused {
+                prev_bytes = cur_bytes;
+                prev_t = now;
             } else {
-                smooth_bps * 0.65 + inst_bps * 0.35
+                let dt = (now - prev_t).as_secs_f64().max(0.01);
+                let inst_bps = cur_bytes.saturating_sub(prev_bytes) as f64 / dt;
+                smooth_bps = if smooth_bps <= 0.1 {
+                    inst_bps
+                } else {
+                    smooth_bps * 0.65 + inst_bps * 0.35
+                };
+                prev_bytes = cur_bytes;
+                prev_t = now;
+            }
+
+            let eta_secs = if !is_paused && smooth_bps >= 1024.0 && total_bytes > cur_bytes {
+                Some(((total_bytes - cur_bytes) as f64 / smooth_bps).ceil() as u64)
+            } else {
+                None
             };
-            prev_bytes = cur_bytes;
-            prev_t = now;
+
             let cur_item = shared
                 .current_item
                 .lock()
@@ -625,9 +921,10 @@ fn spawn_progress_ticker(
                 completed_items: shared.completed_items.load(Ordering::Relaxed),
                 total_items: shared.total_items.load(Ordering::Relaxed),
                 completed_bytes: cur_bytes,
-                total_bytes: shared.total_bytes.load(Ordering::Relaxed),
+                total_bytes,
                 bytes_per_sec: smooth_bps,
-                paused: shared.paused.load(Ordering::Relaxed),
+                eta_secs,
+                paused: is_paused,
             };
             let _ = evt_tx.send(super::FsEvent::TransferProgress { snapshot: snap });
             post_wake();
@@ -700,25 +997,11 @@ fn prompt_conflict(
     res
 }
 
-fn ensure_dir_win32(path: &Path) -> bool {
+fn ensure_dir_win32(path: &Path) -> Result<(), String> {
     if path_attrs(path).is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY.0) != 0) {
-        return true;
+        return Ok(());
     }
-    let mut missing = Vec::new();
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        if path_attrs(p).is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY.0) != 0) {
-            break;
-        }
-        missing.push(p.to_path_buf());
-        cur = p.parent();
-    }
-    for dir in missing.into_iter().rev() {
-        with_wide(&dir, |w| unsafe {
-            let _ = CreateDirectoryW(w, None);
-        });
-    }
-    path_attrs(path).is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY.0) != 0)
+    std::fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn fast_create_dir_direct(dir: &Path, is_brand_new_tree: bool) -> Result<(), String> {
@@ -869,16 +1152,16 @@ fn fast_remove_empty_dir_win32(path: &Path) -> Result<(), String> {
     removed.map_err(|code| format!("Remove folder failed (Win32 {code}): {}", path.display()))
 }
 
-fn create_dst_file_fast(dst: &Path, replace_existing: bool) -> Result<HANDLE, u32> {
+fn create_dst_file_flags(dst: &Path, replace_existing: bool, flags: u32) -> Result<HANDLE, u32> {
     let open_once = || {
         with_wide(dst, |wd| unsafe {
             CreateFileW(
                 wd,
-                GENERIC_WRITE.0,
+                GENERIC_WRITE.0 | GENERIC_READ.0,
                 FILE_SHARE_NONE,
                 None,
                 CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(flags),
                 None,
             )
         })
@@ -903,7 +1186,761 @@ fn create_dst_file_fast(dst: &Path, replace_existing: bool) -> Result<HANDLE, u3
     Err(code)
 }
 
-fn copy_file_fast(
+#[inline]
+fn round_up_align(val: u64, align: u64) -> u64 {
+    let mask = align.saturating_sub(1);
+    (val + mask) & !mask
+}
+
+#[inline]
+fn round_down_align(val: u64, align: u64) -> u64 {
+    val & !align.saturating_sub(1)
+}
+
+fn temp_stage_path(dst: &Path, job_id: u64) -> PathBuf {
+    let file_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("item");
+    let pid = std::process::id();
+    let tid = format!("{:?}", thread::current().id());
+    let tid_num: String = tid.chars().filter(|c| c.is_ascii_digit()).collect();
+    let parent = dst.parent().unwrap_or_else(|| Path::new(""));
+    parent.join(format!(".{file_name}.velum_tmp_{job_id}_{pid}_{tid_num}"))
+}
+
+struct HandleGuard(HANDLE);
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct VirtualBufGuard(*mut u8);
+impl Drop for VirtualBufGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE);
+            }
+        }
+    }
+}
+
+fn query_sparse_allocated_ranges(sh: HANDLE, file_size: u64, sector_align: u64) -> Option<Vec<(u64, u64)>> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileAllocatedRangeBuffer {
+        file_offset: i64,
+        length: i64,
+    }
+    const FSCTL_QUERY_ALLOCATED_RANGES: u32 = 0x0009_40CF;
+
+    let mut raw_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut cursor = 0i64;
+    let total_i64 = i64::try_from(file_size).ok()?;
+    let mut out_buf = vec![FileAllocatedRangeBuffer::default(); 256];
+
+    while cursor < total_i64 {
+        let query = FileAllocatedRangeBuffer {
+            file_offset: cursor,
+            length: total_i64 - cursor,
+        };
+        let mut bytes_ret = 0u32;
+        let res = unsafe {
+            DeviceIoControl(
+                sh,
+                FSCTL_QUERY_ALLOCATED_RANGES,
+                Some(&query as *const _ as *const _),
+                std::mem::size_of::<FileAllocatedRangeBuffer>() as u32,
+                Some(out_buf.as_mut_ptr() as *mut _),
+                (out_buf.len() * std::mem::size_of::<FileAllocatedRangeBuffer>()) as u32,
+                Some(&mut bytes_ret),
+                None,
+            )
+        };
+        let count = bytes_ret as usize / std::mem::size_of::<FileAllocatedRangeBuffer>();
+        let more = if res.is_err() {
+            unsafe { GetLastError().0 == 234 }
+        } else {
+            false
+        };
+        if res.is_err() && !more {
+            return None;
+        }
+        if count == 0 {
+            break;
+        }
+        for r in &out_buf[..count] {
+            let s = (r.file_offset.max(0)) as u64;
+            let len = (r.length.max(0)) as u64;
+            if len > 0 && s < file_size {
+                let end = (s + len).min(file_size);
+                raw_ranges.push((s, end));
+            }
+        }
+        let last = &out_buf[count - 1];
+        let next_cursor = last.file_offset.saturating_add(last.length);
+        if next_cursor <= cursor {
+            break;
+        }
+        cursor = next_cursor;
+        if !more {
+            break;
+        }
+    }
+
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw_ranges.len());
+    for (s, e) in raw_ranges {
+        let as_ = round_down_align(s, sector_align);
+        let ae = round_up_align(e, sector_align).min(file_size);
+        if let Some(last) = merged.last_mut() {
+            if as_ <= last.1 {
+                if ae > last.1 {
+                    last.1 = ae;
+                }
+                continue;
+            }
+        }
+        merged.push((as_, ae));
+    }
+    Some(merged)
+}
+
+fn try_refs_block_clone(
+    src: &Path,
+    dst: &Path,
+    size: u64,
+    mtime: FILETIME,
+    attrs: u32,
+    cluster_size: u64,
+    shared: &JobShared,
+) -> Option<Result<(), String>> {
+    let sh = with_wide(src, |ws| unsafe {
+        CreateFileW(
+            ws,
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+    })
+    .ok()
+    .filter(|&h| h != INVALID_HANDLE_VALUE)?;
+    let _sg = HandleGuard(sh);
+
+    let dh = create_dst_file_flags(dst, true, FILE_ATTRIBUTE_NORMAL.0).ok()?;
+    let _dg = HandleGuard(dh);
+
+    if (attrs & FILE_ATTRIBUTE_SPARSE_FILE.0) != 0 {
+        #[repr(C)]
+        struct SetSparseBuf {
+            set_sparse: u8,
+        }
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+        let ss = SetSparseBuf { set_sparse: 1 };
+        let mut br = 0u32;
+        unsafe {
+            let _ = DeviceIoControl(
+                dh,
+                FSCTL_SET_SPARSE,
+                Some(&ss as *const _ as *const _),
+                std::mem::size_of::<SetSparseBuf>() as u32,
+                None,
+                0,
+                Some(&mut br),
+                None,
+            );
+        }
+    }
+
+    let eof = FILE_END_OF_FILE_INFO {
+        EndOfFile: size as i64,
+    };
+    if unsafe {
+        SetFileInformationByHandle(
+            dh,
+            FileEndOfFileInfo,
+            &eof as *const _ as *const _,
+            std::mem::size_of::<FILE_END_OF_FILE_INFO>() as u32,
+        )
+    }
+    .is_err()
+    {
+        drop(_dg);
+        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+        return None;
+    }
+
+    #[repr(C)]
+    struct DuplicateExtentsData {
+        file_handle: HANDLE,
+        source_file_offset: i64,
+        target_file_offset: i64,
+        byte_count: i64,
+    }
+    const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+    let csize = cluster_size.max(4096);
+    let max_chunk = round_down_align(1024 * 1024 * 1024, csize).max(csize);
+    let mut off = 0u64;
+    while off < size {
+        if !shared.wait_if_paused() {
+            drop(_dg);
+            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+            return Some(Err("Cancelled".to_string()));
+        }
+        let rem = size - off;
+        let step_raw = rem.min(max_chunk);
+        let byte_count = round_up_align(step_raw, csize);
+        let ded = DuplicateExtentsData {
+            file_handle: sh,
+            source_file_offset: off as i64,
+            target_file_offset: off as i64,
+            byte_count: byte_count as i64,
+        };
+        let mut br = 0u32;
+        if unsafe {
+            DeviceIoControl(
+                dh,
+                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                Some(&ded as *const _ as *const _),
+                std::mem::size_of::<DuplicateExtentsData>() as u32,
+                None,
+                0,
+                Some(&mut br),
+                None,
+            )
+        }
+        .is_err()
+        {
+            drop(_dg);
+            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+            return None;
+        }
+        off += step_raw;
+        shared.completed_bytes.fetch_add(step_raw, Ordering::Relaxed);
+    }
+
+    if mtime.dwHighDateTime != 0 || mtime.dwLowDateTime != 0 {
+        unsafe {
+            let _ = SetFileTime(dh, None, None, Some(&mtime));
+        }
+    }
+    Some(Ok(()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotPhase {
+    Free,
+    Reading,
+    Writing,
+}
+
+#[repr(C)]
+struct IoSlot {
+    ov: OVERLAPPED,
+    idx: usize,
+    buf_ptr: *mut u8,
+    buf_cap: usize,
+    offset: u64,
+    valid_bytes: usize,
+    padded_bytes: usize,
+    phase: SlotPhase,
+}
+
+struct SpanCursor {
+    spans: Vec<(u64, u64)>,
+    span_idx: usize,
+    offset_in_span: u64,
+}
+
+impl SpanCursor {
+    fn new(spans: Vec<(u64, u64)>) -> Self {
+        Self {
+            spans,
+            span_idx: 0,
+            offset_in_span: 0,
+        }
+    }
+
+    fn next_chunk(&mut self, max_bytes: usize) -> Option<(u64, usize)> {
+        while self.span_idx < self.spans.len() {
+            let (s, e) = self.spans[self.span_idx];
+            let cur = s + self.offset_in_span;
+            if cur < e {
+                let take = (e - cur).min(max_bytes as u64) as usize;
+                self.offset_in_span += take as u64;
+                if s + self.offset_in_span >= e {
+                    self.span_idx += 1;
+                    self.offset_in_span = 0;
+                }
+                return Some((cur, take));
+            }
+            self.span_idx += 1;
+            self.offset_in_span = 0;
+        }
+        None
+    }
+}
+
+fn set_overlapped_offset(ov: &mut OVERLAPPED, offset: u64) {
+    *ov = OVERLAPPED::default();
+    ov.Anonymous.Anonymous.Offset = (offset & 0xFFFF_FFFF) as u32;
+    ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+}
+
+fn copy_file_overlapped_nobuf(
+    src: &Path,
+    dst: &Path,
+    size: u64,
+    mtime: FILETIME,
+    attrs: u32,
+    sector_align: u64,
+    chunk_bytes: usize,
+    qd: usize,
+    shared: &JobShared,
+) -> Result<(), String> {
+    if !shared.wait_if_paused() {
+        return Err("Cancelled".to_string());
+    }
+
+    let sh = match with_wide(src, |ws| unsafe {
+        CreateFileW(
+            ws,
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+            None,
+        )
+    }) {
+        Ok(h) if h != INVALID_HANDLE_VALUE => h,
+        _ => return copy_file_ex_with_progress(src, dst, size, shared),
+    };
+    let _sg = HandleGuard(sh);
+
+    let dh = match create_dst_file_flags(
+        dst,
+        true,
+        FILE_ATTRIBUTE_NORMAL.0 | FILE_FLAG_OVERLAPPED.0 | FILE_FLAG_NO_BUFFERING.0,
+    ) {
+        Ok(h) => h,
+        Err(_) => {
+            drop(_sg);
+            return copy_file_ex_with_progress(src, dst, size, shared);
+        }
+    };
+    let _dg = HandleGuard(dh);
+
+    let is_sparse = (attrs & FILE_ATTRIBUTE_SPARSE_FILE.0) != 0;
+    if is_sparse {
+        #[repr(C)]
+        struct SetSparseBuf {
+            set_sparse: u8,
+        }
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+        let ss = SetSparseBuf { set_sparse: 1 };
+        let mut br = 0u32;
+        unsafe {
+            let _ = DeviceIoControl(
+                dh,
+                FSCTL_SET_SPARSE,
+                Some(&ss as *const _ as *const _),
+                std::mem::size_of::<SetSparseBuf>() as u32,
+                None,
+                0,
+                Some(&mut br),
+                None,
+            );
+        }
+    }
+
+    let eof = FILE_END_OF_FILE_INFO {
+        EndOfFile: size as i64,
+    };
+    if unsafe {
+        SetFileInformationByHandle(
+            dh,
+            FileEndOfFileInfo,
+            &eof as *const _ as *const _,
+            std::mem::size_of::<FILE_END_OF_FILE_INFO>() as u32,
+        )
+    }
+    .is_err()
+    {
+        let code = unsafe { GetLastError().0 };
+        drop(_dg);
+        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+        return Err(format!("Preallocation failed (Win32 {code}): {}", dst.display()));
+    }
+
+    let spans = if is_sparse {
+        match query_sparse_allocated_ranges(sh, size, sector_align) {
+            Some(ranges) => {
+                let data_bytes: u64 = ranges.iter().map(|(s, e)| e - s).sum();
+                let skipped_hole = size.saturating_sub(data_bytes);
+                if skipped_hole > 0 {
+                    shared.completed_bytes.fetch_add(skipped_hole, Ordering::Relaxed);
+                }
+                ranges
+            }
+            None => vec![(0, size)],
+        }
+    } else {
+        vec![(0, size)]
+    };
+
+    if spans.is_empty() {
+        if mtime.dwHighDateTime != 0 || mtime.dwLowDateTime != 0 {
+            unsafe {
+                let _ = SetFileTime(dh, None, None, Some(&mtime));
+            }
+        }
+        return Ok(());
+    }
+
+    let iocp = match unsafe { CreateIoCompletionPort(sh, None, 0, 1) } {
+        Ok(p) if !p.is_invalid() => p,
+        _ => {
+            drop(_dg);
+            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+            return copy_file_ex_with_progress(src, dst, size, shared);
+        }
+    };
+    let _ig = HandleGuard(iocp);
+    if unsafe { CreateIoCompletionPort(dh, Some(iocp), 1, 1) }.is_err() {
+        drop(_ig);
+        drop(_dg);
+        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+        return copy_file_ex_with_progress(src, dst, size, shared);
+    }
+
+    let align = sector_align.max(4096);
+    let slot_cap = round_up_align(chunk_bytes as u64, align) as usize;
+    let ring_count = qd.clamp(2, 8);
+    let total_alloc = slot_cap * ring_count;
+    let raw_ptr = unsafe { VirtualAlloc(None, total_alloc, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+    if raw_ptr.is_null() {
+        drop(_ig);
+        drop(_dg);
+        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+        return copy_file_ex_with_progress(src, dst, size, shared);
+    }
+    let _vbuf = VirtualBufGuard(raw_ptr);
+
+    let mut slots: Vec<Box<IoSlot>> = (0..ring_count)
+        .map(|idx| {
+            Box::new(IoSlot {
+                ov: OVERLAPPED::default(),
+                idx,
+                buf_ptr: unsafe { raw_ptr.add(idx * slot_cap) },
+                buf_cap: slot_cap,
+                offset: 0,
+                valid_bytes: 0,
+                padded_bytes: 0,
+                phase: SlotPhase::Free,
+            })
+        })
+        .collect();
+
+    let mut free_slots: Vec<usize> = (0..ring_count).rev().collect();
+    let mut read_cursor = SpanCursor::new(spans.clone());
+    let mut write_cursor = SpanCursor::new(spans);
+    let mut next_write_expected = write_cursor.next_chunk(slot_cap);
+    let mut ready_by_offset: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+    let mut reads_in_flight = 0usize;
+    let mut write_in_flight = false;
+    let mut unaligned_eof = false;
+    let mut io_err: Option<String> = None;
+
+    let mut submit_reads = |slots: &mut [Box<IoSlot>],
+                            free_slots: &mut Vec<usize>,
+                            reads_in_flight: &mut usize,
+                            write_in_flight: bool|
+     -> Result<(), String> {
+        while *reads_in_flight + usize::from(write_in_flight) < ring_count {
+            let Some(idx) = free_slots.last().copied() else {
+                break;
+            };
+            let Some((off, raw_len)) = read_cursor.next_chunk(slot_cap) else {
+                break;
+            };
+            free_slots.pop();
+            let padded = round_up_align(raw_len as u64, align) as usize;
+            let slot = &mut slots[idx];
+            slot.offset = off;
+            slot.valid_bytes = raw_len;
+            slot.padded_bytes = padded;
+            slot.phase = SlotPhase::Reading;
+            set_overlapped_offset(&mut slot.ov, off);
+            let slice = unsafe { std::slice::from_raw_parts_mut(slot.buf_ptr, padded) };
+            let ov_ptr: *mut OVERLAPPED = &mut slot.ov;
+            let res = unsafe { ReadFile(sh, Some(slice), None, Some(ov_ptr)) };
+            if let Err(e) = res {
+                let code = e.code().0 as u32 & 0xFFFF;
+                if code != 997 {
+                    slot.phase = SlotPhase::Free;
+                    free_slots.push(idx);
+                    return Err(format!("Async read error (Win32 {code}): {}", src.display()));
+                }
+            }
+            *reads_in_flight += 1;
+        }
+        Ok(())
+    };
+
+    let try_start_write = |slots: &mut [Box<IoSlot>],
+                           ready_by_offset: &mut BTreeMap<u64, (usize, usize)>,
+                           write_in_flight: &mut bool,
+                           unaligned_eof: &mut bool,
+                           next_write_expected: Option<(u64, usize)>|
+     -> Result<(), String> {
+        if *write_in_flight {
+            return Ok(());
+        }
+        let Some((expected_off, expected_len)) = next_write_expected else {
+            return Ok(());
+        };
+        let Some((slot_idx, actual_read)) = ready_by_offset.remove(&expected_off) else {
+            return Ok(());
+        };
+        let valid = actual_read.min(expected_len);
+        let padded = round_up_align(valid as u64, align) as usize;
+        if padded > valid {
+            *unaligned_eof = true;
+            unsafe {
+                std::ptr::write_bytes(slots[slot_idx].buf_ptr.add(valid), 0, padded - valid);
+            }
+        }
+        let slot = &mut slots[slot_idx];
+        slot.valid_bytes = valid;
+        slot.padded_bytes = padded;
+        slot.phase = SlotPhase::Writing;
+        set_overlapped_offset(&mut slot.ov, expected_off);
+        let slice = unsafe { std::slice::from_raw_parts(slot.buf_ptr, padded) };
+        let ov_ptr: *mut OVERLAPPED = &mut slot.ov;
+        let res = unsafe { WriteFile(dh, Some(slice), None, Some(ov_ptr)) };
+        if let Err(e) = res {
+            let code = e.code().0 as u32 & 0xFFFF;
+            if code != 997 {
+                slot.phase = SlotPhase::Free;
+                return Err(format!("Async write error (Win32 {code}): {}", dst.display()));
+            }
+        }
+        *write_in_flight = true;
+        Ok(())
+    };
+
+    if let Err(e) = submit_reads(&mut slots, &mut free_slots, &mut reads_in_flight, write_in_flight) {
+        io_err = Some(e);
+    }
+
+    while io_err.is_none() && (reads_in_flight > 0 || write_in_flight) {
+        if !shared.wait_if_paused() {
+            io_err = Some("Cancelled".to_string());
+            break;
+        }
+        let mut transferred = 0u32;
+        let mut key = 0usize;
+        let mut ov_ptr: *mut OVERLAPPED = std::ptr::null_mut();
+        let gq = unsafe { GetQueuedCompletionStatus(iocp, &mut transferred, &mut key, &mut ov_ptr, 250) };
+        if ov_ptr.is_null() {
+            continue;
+        }
+        let slot = unsafe { &mut *(ov_ptr as *mut IoSlot) };
+        let slot_idx = slot.idx;
+        let phase = slot.phase;
+        let slot_off = slot.offset;
+        let valid_bytes = slot.valid_bytes;
+        slot.phase = SlotPhase::Free;
+
+        match phase {
+            SlotPhase::Reading => reads_in_flight = reads_in_flight.saturating_sub(1),
+            SlotPhase::Writing => write_in_flight = false,
+            SlotPhase::Free => {}
+        }
+
+        if let Err(e) = gq {
+            let code = e.code().0 as u32 & 0xFFFF;
+            free_slots.push(slot_idx);
+            io_err = Some(format!("Async I/O completion failed (Win32 {code}): {}", dst.display()));
+            break;
+        }
+
+        match phase {
+            SlotPhase::Reading => {
+                let got = (transferred as usize).min(valid_bytes);
+                ready_by_offset.insert(slot_off, (slot_idx, got));
+            }
+            SlotPhase::Writing => {
+                shared.completed_bytes.fetch_add(valid_bytes as u64, Ordering::Relaxed);
+                next_write_expected = write_cursor.next_chunk(slot_cap);
+                free_slots.push(slot_idx);
+            }
+            SlotPhase::Free => {
+                free_slots.push(slot_idx);
+            }
+        }
+
+        if let Err(e) = try_start_write(
+            &mut slots,
+            &mut ready_by_offset,
+            &mut write_in_flight,
+            &mut unaligned_eof,
+            next_write_expected,
+        ) {
+            io_err = Some(e);
+            break;
+        }
+        if let Err(e) = submit_reads(&mut slots, &mut free_slots, &mut reads_in_flight, write_in_flight) {
+            io_err = Some(e);
+            break;
+        }
+    }
+
+    if reads_in_flight > 0 || write_in_flight {
+        unsafe {
+            let _ = CancelIoEx(sh, None);
+            let _ = CancelIoEx(dh, None);
+        }
+        while reads_in_flight > 0 || write_in_flight {
+            let mut transferred = 0u32;
+            let mut key = 0usize;
+            let mut ov_ptr: *mut OVERLAPPED = std::ptr::null_mut();
+            let _ = unsafe { GetQueuedCompletionStatus(iocp, &mut transferred, &mut key, &mut ov_ptr, 1000) };
+            if ov_ptr.is_null() {
+                break;
+            }
+            let slot = unsafe { &mut *(ov_ptr as *mut IoSlot) };
+            match slot.phase {
+                SlotPhase::Reading => reads_in_flight = reads_in_flight.saturating_sub(1),
+                SlotPhase::Writing => write_in_flight = false,
+                SlotPhase::Free => {}
+            }
+            slot.phase = SlotPhase::Free;
+        }
+    }
+
+    if let Some(e) = io_err {
+        drop(_ig);
+        drop(_dg);
+        drop(_vbuf);
+        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+        return Err(e);
+    }
+
+    if unaligned_eof {
+        let exact_eof = FILE_END_OF_FILE_INFO {
+            EndOfFile: size as i64,
+        };
+        if unsafe {
+            SetFileInformationByHandle(
+                dh,
+                FileEndOfFileInfo,
+                &exact_eof as *const _ as *const _,
+                std::mem::size_of::<FILE_END_OF_FILE_INFO>() as u32,
+            )
+        }
+        .is_err()
+        {
+            let code = unsafe { GetLastError().0 };
+            drop(_ig);
+            drop(_dg);
+            drop(_vbuf);
+            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+            return Err(format!("EOF truncate failed (Win32 {code}): {}", dst.display()));
+        }
+    }
+
+    if mtime.dwHighDateTime != 0 || mtime.dwLowDateTime != 0 {
+        unsafe {
+            let _ = SetFileTime(dh, None, None, Some(&mtime));
+        }
+    }
+    Ok(())
+}
+
+struct CopyExCtx<'a> {
+    shared: &'a JobShared,
+    prev_reported: AtomicU64,
+}
+
+unsafe extern "system" fn copy_ex_progress_cb(
+    _total_size: i64,
+    total_transferred: i64,
+    _stream_size: i64,
+    _stream_transferred: i64,
+    _stream_number: u32,
+    _reason: windows::Win32::Storage::FileSystem::LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    _h_src: HANDLE,
+    _h_dst: HANDLE,
+    lp_data: *const c_void,
+) -> windows::Win32::Storage::FileSystem::COPYPROGRESSROUTINE_PROGRESS {
+    if lp_data.is_null() {
+        return windows::Win32::Storage::FileSystem::COPYPROGRESSROUTINE_PROGRESS(0);
+    }
+    let ctx = unsafe { &*(lp_data as *const CopyExCtx<'_>) };
+    let cur = total_transferred.max(0) as u64;
+    let prev = ctx.prev_reported.swap(cur, Ordering::Relaxed);
+    if cur > prev {
+        ctx.shared.completed_bytes.fetch_add(cur - prev, Ordering::Relaxed);
+    }
+    if !ctx.shared.wait_if_paused() {
+        return windows::Win32::Storage::FileSystem::COPYPROGRESSROUTINE_PROGRESS(1);
+    }
+    windows::Win32::Storage::FileSystem::COPYPROGRESSROUTINE_PROGRESS(0)
+}
+
+fn copy_file_ex_with_progress(
+    src: &Path,
+    dst: &Path,
+    size: u64,
+    shared: &JobShared,
+) -> Result<(), String> {
+    if !shared.wait_if_paused() {
+        return Err("Cancelled".to_string());
+    }
+    let ctx = CopyExCtx {
+        shared,
+        prev_reported: AtomicU64::new(0),
+    };
+    let mut cancel = BOOL(0);
+    let flags = if size >= 32 * 1024 * 1024 {
+        COPYFILE_FLAGS(0x0000_1000)
+    } else {
+        COPYFILE_FLAGS(0)
+    };
+    let ok = with_two_wide(src, dst, |ws, wd| unsafe {
+        CopyFileExW(
+            ws,
+            wd,
+            Some(Some(copy_ex_progress_cb)),
+            Some(&ctx as *const _ as *const c_void),
+            Some(&mut cancel),
+            flags,
+        )
+        .is_ok()
+    });
+    if ok {
+        let reported = ctx.prev_reported.load(Ordering::Relaxed);
+        if size > reported {
+            shared.completed_bytes.fetch_add(size - reported, Ordering::Relaxed);
+        }
+        Ok(())
+    } else if shared.cancelled.load(Ordering::Relaxed) {
+        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+        Err("Cancelled".to_string())
+    } else {
+        let code = unsafe { GetLastError().0 };
+        Err(format!("Copy failed (Win32 {code}): {}", src.display()))
+    }
+}
+
+fn copy_file_small_cached(
     src: &Path,
     dst: &Path,
     size: u64,
@@ -921,7 +1958,7 @@ fn copy_file_fast(
             | FILE_ATTRIBUTE_REPARSE_POINT.0))
         != 0;
     if special {
-        return copy_file_ex_fallback(src, dst, size, shared);
+        return copy_file_ex_with_progress(src, dst, size, shared);
     }
 
     let sh = match with_wide(src, |ws| unsafe {
@@ -936,24 +1973,19 @@ fn copy_file_fast(
         )
     }) {
         Ok(h) if h != INVALID_HANDLE_VALUE => h,
-        _ => return copy_file_ex_fallback(src, dst, size, shared),
+        _ => return copy_file_ex_with_progress(src, dst, size, shared),
     };
-
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
     let _sg = HandleGuard(sh);
 
-    let dh = match create_dst_file_fast(dst, replace_existing) {
+    let dh = match create_dst_file_flags(
+        dst,
+        replace_existing,
+        FILE_ATTRIBUTE_NORMAL.0 | FILE_FLAG_SEQUENTIAL_SCAN.0,
+    ) {
         Ok(h) => h,
         Err(_) => {
             drop(_sg);
-            return copy_file_ex_fallback(src, dst, size, shared);
+            return copy_file_ex_with_progress(src, dst, size, shared);
         }
     };
     let _dg = HandleGuard(dh);
@@ -964,17 +1996,25 @@ fn copy_file_fast(
             let eof = FILE_END_OF_FILE_INFO {
                 EndOfFile: size as i64,
             };
-            unsafe {
-                let _ = SetFileInformationByHandle(
+            if unsafe {
+                SetFileInformationByHandle(
                     dh,
                     FileEndOfFileInfo,
                     &eof as *const _ as *const _,
                     std::mem::size_of::<FILE_END_OF_FILE_INFO>() as u32,
-                );
+                )
+            }
+            .is_err()
+            {
+                let code = unsafe { GetLastError().0 };
+                drop(_dg);
+                let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+                return Err(format!("Preallocation failed (Win32 {code}): {}", dst.display()));
             }
         }
 
-        let mut stream_fn = |buf: &mut Vec<u8>| -> Result<(), String> {
+        let stream_res = COPY_BUF_SMALL.with(|cell| {
+            let mut buf = cell.borrow_mut();
             let cap = buf.len().min(u32::MAX as usize);
             let mut local_bytes = 0u64;
             loop {
@@ -1018,19 +2058,7 @@ fn copy_file_fast(
                 shared.completed_bytes.fetch_add(local_bytes, Ordering::Relaxed);
             }
             Ok(())
-        };
-
-        let stream_res = if size >= 32 * 1024 * 1024 {
-            COPY_BUF_LARGE.with(|cell| {
-                let mut buf = cell.borrow_mut();
-                stream_fn(&mut buf)
-            })
-        } else {
-            COPY_BUF_SMALL.with(|cell| {
-                let mut buf = cell.borrow_mut();
-                stream_fn(&mut buf)
-            })
-        };
+        });
 
         if let Err(e) = stream_res {
             drop(_dg);
@@ -1052,22 +2080,91 @@ fn copy_file_fast(
     Ok(())
 }
 
-fn copy_file_ex_fallback(
+fn copy_one_item_smart(
+    job_id: u64,
     src: &Path,
     dst: &Path,
     size: u64,
+    mtime: FILETIME,
+    attrs: u32,
+    replace_existing: bool,
+    policy: &CopyPolicy,
     shared: &JobShared,
 ) -> Result<(), String> {
-    let mut cancel = BOOL(0);
-    let ok = with_two_wide(src, dst, |ws, wd| unsafe {
-        CopyFileExW(ws, wd, None, None, Some(&mut cancel), COPYFILE_FLAGS(0)).is_ok()
-    });
-    if ok {
-        shared.completed_bytes.fetch_add(size, Ordering::Relaxed);
-        Ok(())
+    if policy.dst_caps.is_fat32 && size > 0xFFFF_FFFF {
+        return Err(format!(
+            "FAT32 destination cannot store files >= 4 GB ({})",
+            src.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+        ));
+    }
+
+    if size < policy.large_threshold {
+        return copy_file_small_cached(src, dst, size, mtime, attrs, replace_existing, shared);
+    }
+
+    let safe_replace_tmp = replace_existing && size >= policy.large_threshold;
+    let write_target = if safe_replace_tmp {
+        temp_stage_path(dst, job_id)
     } else {
-        let code = unsafe { GetLastError().0 };
-        Err(format!("Copy failed (Win32 {code}): {}", src.display()))
+        dst.to_path_buf()
+    };
+
+    let special_encrypted_or_reparse = (attrs
+        & (FILE_ATTRIBUTE_ENCRYPTED.0 | FILE_ATTRIBUTE_REPARSE_POINT.0))
+        != 0;
+
+    let copy_res = if policy.src_same_vol_refs && !special_encrypted_or_reparse {
+        match try_refs_block_clone(
+            src,
+            &write_target,
+            size,
+            mtime,
+            attrs,
+            policy.dst_caps.cluster_size,
+            shared,
+        ) {
+            Some(r) => r,
+            None => copy_file_overlapped_nobuf(
+                src,
+                &write_target,
+                size,
+                mtime,
+                attrs,
+                policy.dst_caps.sector_align,
+                policy.large_chunk_bytes,
+                policy.large_qd,
+                shared,
+            ),
+        }
+    } else if policy.src_remote || policy.dst_caps.is_remote || special_encrypted_or_reparse {
+        copy_file_ex_with_progress(src, &write_target, size, shared)
+    } else {
+        copy_file_overlapped_nobuf(
+            src,
+            &write_target,
+            size,
+            mtime,
+            attrs,
+            policy.dst_caps.sector_align,
+            policy.large_chunk_bytes,
+            policy.large_qd,
+            shared,
+        )
+    };
+
+    match copy_res {
+        Ok(()) => {
+            if safe_replace_tmp {
+                fast_move_win32(&write_target, dst, true)?;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if safe_replace_tmp {
+                let _ = fast_delete_file_win32(&write_target, FILE_ATTRIBUTE_NORMAL.0);
+            }
+            Err(e)
+        }
     }
 }
 
@@ -1136,23 +2233,110 @@ fn execute_streaming_copy(
     job_id: u64,
     sources: &[PathBuf],
     dest_dir: &Path,
+    policy: &CopyPolicy,
     shared: Arc<JobShared>,
     evt_tx: &Sender<super::FsEvent>,
     post_wake: fn(),
     conflict_rx: &Receiver<Option<ConflictDecision>>,
     top_created: &mut Vec<PathBuf>,
+    top_results: &mut Vec<Option<(PathBuf, PathBuf)>>,
     cached_decision: &mut Option<ConflictDecision>,
 ) {
-    let _ = ensure_dir_win32(dest_dir);
+    if policy.dst_caps.is_read_only {
+        shared.push_error("Destination volume is write-protected".to_string());
+        return;
+    }
+    if let Err(e) = ensure_dir_win32(dest_dir) {
+        shared.push_error(e);
+        return;
+    }
 
-    let worker_threads = thread::available_parallelism()
-        .map(|n| n.get().clamp(4, 10))
-        .unwrap_or(4);
+    if sources.len() == 1 {
+        let src = &sources[0];
+        if let Some(src_attrs) = path_attrs(src) {
+            if (src_attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+                let (sz, ft) = stat_size_and_filetime(src);
+                if sz >= policy.large_threshold {
+                    if !policy.src_same_vol_refs {
+                        if let Some(free) = policy.dst_caps.free_bytes {
+                            if free < sz {
+                                shared.push_error(format!(
+                                    "Not enough free space on destination (need {}, free {})",
+                                    super::format_size(sz),
+                                    super::format_size(free)
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                    let src_name_os = src.file_name().map(|s| s.to_os_string()).unwrap_or_else(|| OsString::from("Item"));
+                    let src_name_str = src_name_os.to_string_lossy().into_owned();
+                    let needs_unique = kind == TransferKind::Duplicate || src.parent().is_some_and(|p| p == dest_dir);
+                    let target = if needs_unique {
+                        unique_copy_path(dest_dir, src)
+                    } else {
+                        dest_dir.join(&src_name_os)
+                    };
+                    let mut replace = false;
+                    let final_dst = if !needs_unique && path_attrs(&target).is_some() {
+                        match prompt_conflict(
+                            job_id,
+                            kind,
+                            src,
+                            &target,
+                            0,
+                            &shared,
+                            cached_decision,
+                            evt_tx,
+                            post_wake,
+                            conflict_rx,
+                        ) {
+                            Some(ConflictChoice::Replace) => {
+                                replace = true;
+                                target
+                            }
+                            Some(ConflictChoice::Skip) => {
+                                shared.skipped.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
+                            Some(ConflictChoice::KeepBoth) => unique_keep_both_path(dest_dir, &src_name_str, false),
+                            None => return,
+                        }
+                    } else {
+                        target
+                    };
+
+                    shared.set_current_now(&src_name_str);
+                    shared.total_items.store(1, Ordering::Relaxed);
+                    shared.total_bytes.store(sz, Ordering::Relaxed);
+                    match copy_one_item_smart(job_id, src, &final_dst, sz, ft, src_attrs, replace, policy, &shared) {
+                        Ok(()) => {
+                            shared.succeeded.fetch_add(1, Ordering::Relaxed);
+                            top_created.push(final_dst.clone());
+                            *top_results = vec![Some((src.clone(), final_dst))];
+                        }
+                        Err(e) if e == "Cancelled" => {}
+                        Err(e) => shared.push_error(e),
+                    }
+                    shared.completed_items.store(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    }
+
+    let top_failed: Arc<Vec<AtomicBool>> = Arc::new((0..sources.len()).map(|_| AtomicBool::new(false)).collect());
+    let mut planned_top: Vec<Option<(PathBuf, PathBuf)>> = vec![None; sources.len()];
+    let mut created_dirs_rollback: Vec<PathBuf> = Vec::new();
+
     let (batch_tx, batch_rx) = bounded::<Vec<CompactFileWork>>(256);
-    let mut handles = Vec::with_capacity(worker_threads);
-    for _ in 0..worker_threads {
+    let policy_arc = Arc::new(policy.clone());
+    let mut handles = Vec::with_capacity(policy.worker_count);
+    for _ in 0..policy.worker_count {
         let rx = batch_rx.clone();
         let sh = Arc::clone(&shared);
+        let pol = Arc::clone(&policy_arc);
+        let tf = Arc::clone(&top_failed);
         handles.push(thread::spawn(move || {
             while let Ok(batch) = rx.recv() {
                 for item in batch {
@@ -1167,20 +2351,29 @@ fn execute_streaming_copy(
                     if let Some(s_name) = src.file_name().and_then(|s| s.to_str()) {
                         sh.set_current_throttled(s_name);
                     }
-                    match copy_file_fast(
+                    match copy_one_item_smart(
+                        job_id,
                         &src,
                         &dst,
                         item.size,
                         item.mtime,
                         item.attrs,
                         item.replace_existing,
+                        &pol,
                         &sh,
                     ) {
                         Ok(()) => {
                             sh.succeeded.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(e) if e == "Cancelled" => return,
-                        Err(e) => sh.push_error(e),
+                        Err(e) => {
+                            if let Some(ti) = item.top_idx {
+                                tf[ti].store(true, Ordering::Relaxed);
+                            }
+                            if e == "Cancelled" {
+                                return;
+                            }
+                            sh.push_error(e);
+                        }
                     }
                     sh.completed_items.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1210,10 +2403,12 @@ fn execute_streaming_copy(
         HashMap::new()
     };
     let mut top_dir_pairs: HashMap<PathBuf, Arc<DirPair>> = HashMap::new();
+    let mut known_sum_bytes = 0u64;
+    let mut disk_space_failed = false;
 
     let total_top = sources.len();
     for (top_idx, src) in sources.iter().enumerate() {
-        if shared.cancelled.load(Ordering::Relaxed) {
+        if shared.cancelled.load(Ordering::Relaxed) || disk_space_failed {
             break;
         }
         let src_name_os = src
@@ -1234,6 +2429,7 @@ fn execute_streaming_copy(
             None => match path_attrs(src) {
                 Some(a) => (a, None, None),
                 None => {
+                    top_failed[top_idx].store(true, Ordering::Relaxed);
                     shared.push_error(format!("Missing source: {}", src.display()));
                     continue;
                 }
@@ -1242,6 +2438,7 @@ fn execute_streaming_copy(
         let is_dir = (src_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
 
         if is_dir && is_subpath_ci(dest_dir, src) && kind != TransferKind::Duplicate {
+            top_failed[top_idx].store(true, Ordering::Relaxed);
             shared.push_error(format!("Cannot copy/move '{}' into itself", src_name_str));
             continue;
         }
@@ -1272,7 +2469,7 @@ fn execute_streaming_copy(
                 false
             };
 
-            if dst_exists {
+            let final_top_dst = if dst_exists {
                 let remaining = total_top.saturating_sub(top_idx + 1);
                 match prompt_conflict(
                     job_id,
@@ -1286,56 +2483,48 @@ fn execute_streaming_copy(
                     post_wake,
                     conflict_rx,
                 ) {
-                    Some(ConflictChoice::Replace) => replace = true,
+                    Some(ConflictChoice::Replace) => {
+                        replace = true;
+                        target_top
+                    }
                     Some(ConflictChoice::Skip) => {
                         shared.skipped.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     Some(ConflictChoice::KeepBoth) => {
-                        let keep = if let Some(ref mut set) = dst_lower {
+                        if let Some(ref mut set) = dst_lower {
                             let kn = unique_keep_both_name_in_set(set, &src_name_str, false);
                             dest_dir.join(kn)
                         } else {
                             unique_keep_both_path(dest_dir, &src_name_str, false)
-                        };
-                        let pair = top_dir_pairs
-                            .entry(src_parent.to_path_buf())
-                            .or_insert_with(|| {
-                                Arc::new(DirPair {
-                                    src_dir: src_parent.to_path_buf(),
-                                    dst_dir: dest_dir.to_path_buf(),
-                                })
-                            })
-                            .clone();
-                        let (sz, ft) = match (known_sz, known_ft) {
-                            (Some(s), Some(t)) => (s, t),
-                            _ => stat_size_and_filetime(src),
-                        };
-                        let dst_name = keep.file_name().map(|s| s.to_os_string());
-                        if top_created.len() < 4096 {
-                            top_created.push(keep);
                         }
-                        shared.total_items.fetch_add(1, Ordering::Relaxed);
-                        shared.total_bytes.fetch_add(sz, Ordering::Relaxed);
-                        cur_batch.push(CompactFileWork {
-                            dir: pair,
-                            name: src_name_os,
-                            size: sz,
-                            mtime: ft,
-                            attrs: src_attrs,
-                            dst_override: dst_name,
-                            replace_existing: false,
-                        });
-                        if cur_batch.len() >= 64 && !flush_batch(&mut cur_batch, &batch_tx) {
-                            break;
-                        }
-                        continue;
                     }
                     None => break,
                 }
-            } else if let Some(ref mut set) = dst_lower {
-                if !needs_unique_name {
-                    set.insert(src_name_lower);
+            } else {
+                if let Some(ref mut set) = dst_lower {
+                    if !needs_unique_name {
+                        set.insert(src_name_lower);
+                    }
+                }
+                target_top
+            };
+
+            let (sz, ft) = match (known_sz, known_ft) {
+                (Some(s), Some(t)) => (s, t),
+                _ => stat_size_and_filetime(src),
+            };
+            if !policy.src_same_vol_refs {
+                if let Some(free) = policy.dst_caps.free_bytes {
+                    known_sum_bytes = known_sum_bytes.saturating_add(sz);
+                    if known_sum_bytes > free {
+                        shared.push_error(format!(
+                            "Not enough free space on destination (free {})",
+                            super::format_size(free)
+                        ));
+                        top_failed[top_idx].store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
 
@@ -1348,16 +2537,10 @@ fn execute_streaming_copy(
                     })
                 })
                 .clone();
-            let (sz, ft) = match (known_sz, known_ft) {
-                (Some(s), Some(t)) => (s, t),
-                _ => stat_size_and_filetime(src),
-            };
-            let dst_override = (target_top.file_name() != Some(src_name_os.as_os_str()))
-                .then(|| target_top.file_name().map(|s| s.to_os_string()))
+            let dst_override = (final_top_dst.file_name() != Some(src_name_os.as_os_str()))
+                .then(|| final_top_dst.file_name().map(|s| s.to_os_string()))
                 .flatten();
-            if top_created.len() < 4096 {
-                top_created.push(target_top);
-            }
+            planned_top[top_idx] = Some((src.clone(), final_top_dst));
             shared.total_items.fetch_add(1, Ordering::Relaxed);
             shared.total_bytes.fetch_add(sz, Ordering::Relaxed);
             cur_batch.push(CompactFileWork {
@@ -1368,6 +2551,7 @@ fn execute_streaming_copy(
                 attrs: src_attrs,
                 dst_override,
                 replace_existing: replace,
+                top_idx: Some(top_idx),
             });
             if cur_batch.len() >= 64 && !flush_batch(&mut cur_batch, &batch_tx) {
                 break;
@@ -1425,29 +2609,32 @@ fn execute_streaming_copy(
             (target_top, true)
         };
 
-        if top_created.len() < 4096 {
-            top_created.push(top_dst.clone());
-        }
+        planned_top[top_idx] = Some((src.clone(), top_dst.clone()));
+        let mut skipped_any_in_tree = false;
 
         let mut stack: Vec<(PathBuf, PathBuf, bool)> = vec![(src.clone(), top_dst, top_is_brand_new)];
         while let Some((cur_src_dir, cur_dst_dir, brand_new)) = stack.pop() {
-            if shared.cancelled.load(Ordering::Relaxed) {
+            if shared.cancelled.load(Ordering::Relaxed) || disk_space_failed {
                 break;
             }
             let dir_already_existed = if brand_new {
                 if let Err(e) = fast_create_dir_direct(&cur_dst_dir, true) {
+                    top_failed[top_idx].store(true, Ordering::Relaxed);
                     shared.push_error(e);
                     continue;
                 }
+                created_dirs_rollback.push(cur_dst_dir.clone());
                 false
             } else {
                 let existed = path_attrs(&cur_dst_dir)
                     .is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY.0) != 0);
                 if !existed {
                     if let Err(e) = fast_create_dir_direct(&cur_dst_dir, false) {
+                        top_failed[top_idx].store(true, Ordering::Relaxed);
                         shared.push_error(e);
                         continue;
                     }
+                    created_dirs_rollback.push(cur_dst_dir.clone());
                 }
                 existed
             };
@@ -1465,7 +2652,7 @@ fn execute_streaming_copy(
 
             let mut subdir_batch: Vec<(OsString, bool)> = Vec::new();
             enumerate_dir_entries_win32(&cur_src_dir, |name, attrs, size, mtime| {
-                if shared.cancelled.load(Ordering::Relaxed) {
+                if shared.cancelled.load(Ordering::Relaxed) || disk_space_failed {
                     return;
                 }
                 if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
@@ -1475,6 +2662,21 @@ fn execute_streaming_copy(
                     };
                     subdir_batch.push((name, sub_brand_new));
                     return;
+                }
+
+                if !policy.src_same_vol_refs {
+                    if let Some(free) = policy.dst_caps.free_bytes {
+                        known_sum_bytes = known_sum_bytes.saturating_add(size);
+                        if known_sum_bytes > free {
+                            shared.push_error(format!(
+                                "Not enough free space on destination (free {})",
+                                super::format_size(free)
+                            ));
+                            disk_space_failed = true;
+                            top_failed[top_idx].store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
                 }
 
                 let mut replace = false;
@@ -1501,6 +2703,7 @@ fn execute_streaming_copy(
                         Some(ConflictChoice::Replace) => replace = true,
                         Some(ConflictChoice::Skip) => {
                             shared.skipped.fetch_add(1, Ordering::Relaxed);
+                            skipped_any_in_tree = true;
                             return;
                         }
                         Some(ConflictChoice::KeepBoth) => {
@@ -1530,6 +2733,7 @@ fn execute_streaming_copy(
                     attrs,
                     dst_override,
                     replace_existing: replace,
+                    top_idx: Some(top_idx),
                 });
                 if cur_batch.len() >= 64 {
                     let _ = flush_batch(&mut cur_batch, &batch_tx);
@@ -1539,6 +2743,13 @@ fn execute_streaming_copy(
             for (sub_name, sub_bn) in subdir_batch.into_iter().rev() {
                 stack.push((cur_src_dir.join(&sub_name), cur_dst_dir.join(&sub_name), sub_bn));
             }
+            if disk_space_failed {
+                break;
+            }
+        }
+
+        if skipped_any_in_tree {
+            top_failed[top_idx].store(true, Ordering::Relaxed);
         }
     }
 
@@ -1546,6 +2757,30 @@ fn execute_streaming_copy(
     drop(batch_tx);
     for h in handles {
         let _ = h.join();
+    }
+
+    let cancelled = shared.cancelled.load(Ordering::Relaxed);
+    if cancelled {
+        for d in created_dirs_rollback.into_iter().rev() {
+            let _ = fast_remove_empty_dir_win32(&d);
+        }
+    }
+
+    top_results.clear();
+    for (ti, opt) in planned_top.into_iter().enumerate() {
+        let failed = cancelled || top_failed[ti].load(Ordering::Relaxed);
+        if let Some((s, d)) = opt {
+            if !failed && path_attrs(&d).is_some() {
+                if top_created.len() < 4096 {
+                    top_created.push(d.clone());
+                }
+                top_results.push(Some((s, d)));
+            } else {
+                top_results.push(None);
+            }
+        } else {
+            top_results.push(None);
+        }
     }
 }
 
@@ -1779,10 +3014,44 @@ fn remove_tree_fast_sync(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn execute_parallel_permanent_delete(sources: &[PathBuf], shared: Arc<JobShared>) {
-    let n_workers = thread::available_parallelism()
-        .map(|n| n.get().clamp(4, 12))
-        .unwrap_or(6);
+fn execute_parallel_permanent_delete(
+    sources: &[PathBuf],
+    shared: Arc<JobShared>,
+    track_bytes: bool,
+) {
+    let n_workers = if sources.len() == 1 && path_attrs(&sources[0]).is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY.0) == 0) {
+        let s = &sources[0];
+        if let Some(a) = path_attrs(s) {
+            if let Some(name) = s.file_name().and_then(|x| x.to_str()) {
+                shared.set_current_now(name);
+            }
+            if track_bytes {
+                let sz = stat_size_and_filetime(s).0;
+                shared.total_items.store(1, Ordering::Relaxed);
+                shared.total_bytes.store(sz, Ordering::Relaxed);
+                match fast_delete_file_win32(s, a) {
+                    Ok(()) => {
+                        shared.succeeded.fetch_add(1, Ordering::Relaxed);
+                        shared.completed_bytes.fetch_add(sz, Ordering::Relaxed);
+                    }
+                    Err(e) => shared.push_error(e),
+                }
+            } else {
+                match fast_delete_file_win32(s, a) {
+                    Ok(()) => {}
+                    Err(e) => shared.push_error(e),
+                }
+            }
+            if track_bytes {
+                shared.completed_items.store(1, Ordering::Relaxed);
+            }
+        }
+        return;
+    } else {
+        thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 12))
+            .unwrap_or(6)
+    };
 
     let (batch_tx, batch_rx) = bounded::<Vec<CompactDeleteFile>>(256);
     let mut handles = Vec::with_capacity(n_workers);
@@ -1801,12 +3070,16 @@ fn execute_parallel_permanent_delete(sources: &[PathBuf], shared: Arc<JobShared>
                     }
                     match fast_delete_file_win32(&fp, item.attrs) {
                         Ok(()) => {
-                            sh.succeeded.fetch_add(1, Ordering::Relaxed);
-                            sh.completed_bytes.fetch_add(item.size, Ordering::Relaxed);
+                            if track_bytes {
+                                sh.succeeded.fetch_add(1, Ordering::Relaxed);
+                                sh.completed_bytes.fetch_add(item.size, Ordering::Relaxed);
+                            }
                         }
                         Err(e) => sh.push_error(e),
                     }
-                    sh.completed_items.fetch_add(1, Ordering::Relaxed);
+                    if track_bytes {
+                        sh.completed_items.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }));
@@ -1865,21 +3138,29 @@ fn execute_parallel_permanent_delete(sources: &[PathBuf], shared: Arc<JobShared>
         if !is_dir || is_reparse {
             if is_dir {
                 record_dir(&mut dirs_by_depth, 0, src.clone());
-                shared.total_items.fetch_add(1, Ordering::Relaxed);
+                if track_bytes {
+                    shared.total_items.fetch_add(1, Ordering::Relaxed);
+                }
             } else if !src_name_os.is_empty() {
-                let sz = size_hint.unwrap_or_else(|| {
-                    if sources.len() > 16 {
-                        0
-                    } else {
-                        stat_size_and_filetime(src).0
-                    }
-                });
+                let sz = if track_bytes {
+                    size_hint.unwrap_or_else(|| {
+                        if sources.len() > 16 {
+                            0
+                        } else {
+                            stat_size_and_filetime(src).0
+                        }
+                    })
+                } else {
+                    0
+                };
                 let dir_arc = flat_parent_arcs
                     .entry(src_parent.to_path_buf())
                     .or_insert_with(|| Arc::new(src_parent.to_path_buf()))
                     .clone();
-                shared.total_items.fetch_add(1, Ordering::Relaxed);
-                shared.total_bytes.fetch_add(sz, Ordering::Relaxed);
+                if track_bytes {
+                    shared.total_items.fetch_add(1, Ordering::Relaxed);
+                    shared.total_bytes.fetch_add(sz, Ordering::Relaxed);
+                }
                 cur_batch.push(CompactDeleteFile {
                     dir: dir_arc,
                     name: src_name_os,
@@ -1904,15 +3185,19 @@ fn execute_parallel_permanent_delete(sources: &[PathBuf], shared: Arc<JobShared>
             let dir_arc = Arc::new(node.path.clone());
             let cur_depth = node.depth as usize;
             record_dir(&mut dirs_by_depth, cur_depth, node.path);
-            shared.total_items.fetch_add(1, Ordering::Relaxed);
+            if track_bytes {
+                shared.total_items.fetch_add(1, Ordering::Relaxed);
+            }
 
             let mut subdirs = Vec::new();
             enumerate_dir_entries_win32(&dir_arc, |name, cattrs, size, _| {
                 if (cattrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
                     subdirs.push(name);
                 } else {
-                    shared.total_items.fetch_add(1, Ordering::Relaxed);
-                    shared.total_bytes.fetch_add(size, Ordering::Relaxed);
+                    if track_bytes {
+                        shared.total_items.fetch_add(1, Ordering::Relaxed);
+                        shared.total_bytes.fetch_add(size, Ordering::Relaxed);
+                    }
                     cur_batch.push(CompactDeleteFile {
                         dir: Arc::clone(&dir_arc),
                         name,
@@ -1950,10 +3235,12 @@ fn execute_parallel_permanent_delete(sources: &[PathBuf], shared: Arc<JobShared>
                 }
                 if let Err(e) = fast_remove_empty_dir_win32(&d) {
                     shared.push_error(e);
-                } else {
+                } else if track_bytes {
                     shared.succeeded.fetch_add(1, Ordering::Relaxed);
                 }
-                shared.completed_items.fetch_add(1, Ordering::Relaxed);
+                if track_bytes {
+                    shared.completed_items.fetch_add(1, Ordering::Relaxed);
+                }
             }
         } else {
             let level_arc = Arc::new(level);
@@ -1977,10 +3264,12 @@ fn execute_parallel_permanent_delete(sources: &[PathBuf], shared: Arc<JobShared>
                     for d in &lv[start..end] {
                         if let Err(e) = fast_remove_empty_dir_win32(d) {
                             sh.push_error(e);
-                        } else {
+                        } else if track_bytes {
                             sh.succeeded.fetch_add(1, Ordering::Relaxed);
                         }
-                        sh.completed_items.fetch_add(1, Ordering::Relaxed);
+                        if track_bytes {
+                            sh.completed_items.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }));
             }
@@ -2055,6 +3344,7 @@ fn execute_transfer_job(
             completed_bytes: 0,
             total_bytes: 0,
             bytes_per_sec: 0.0,
+            eta_secs: None,
             paused: false,
         },
     });
@@ -2078,23 +3368,27 @@ fn execute_transfer_job(
 
     match kind {
         TransferKind::DeletePermanent => {
-            execute_parallel_permanent_delete(&sources, Arc::clone(&shared));
+            execute_parallel_permanent_delete(&sources, Arc::clone(&shared), true);
         }
         TransferKind::DeleteRecycle => {
             execute_recycle_bin_delete(&sources, Arc::clone(&shared));
         }
         TransferKind::Copy | TransferKind::Duplicate => {
             if let Some(ref dst) = dest_dir {
+                let policy = CopyPolicy::determine(sources.first().map(|p| p.as_path()), dst);
+                let mut top_res = Vec::new();
                 execute_streaming_copy(
                     kind,
                     job_id,
                     &sources,
                     dst,
+                    &policy,
                     Arc::clone(&shared),
                     evt_tx,
                     post_wake,
                     &conflict_rx,
                     &mut created_paths,
+                    &mut top_res,
                     &mut cached_decision,
                 );
                 primary_select = created_paths.first().cloned();
@@ -2102,89 +3396,54 @@ fn execute_transfer_job(
         }
         TransferKind::Move => {
             if let Some(ref dst) = dest_dir {
-                let _ = ensure_dir_win32(dst);
-                let dst_vol = volume_root_for(dst);
-                let mut parent_vol_same: HashMap<PathBuf, bool> = HashMap::new();
-                let mut same_vol_sources = Vec::new();
-                let mut cross_vol_sources = Vec::new();
+                if let Err(e) = ensure_dir_win32(dst) {
+                    shared.push_error(e);
+                } else {
+                    let dst_vol = volume_root_for(dst);
+                    let mut parent_vol_same: HashMap<PathBuf, bool> = HashMap::new();
+                    let mut same_vol_sources = Vec::new();
+                    let mut cross_vol_sources = Vec::new();
 
-                for s in &sources {
-                    if is_subpath_ci(dst, s) {
-                        let nm = s.file_name().and_then(|x| x.to_str()).unwrap_or("folder");
-                        shared.push_error(format!("Cannot move '{nm}' into itself"));
-                        continue;
-                    }
-                    let is_same = if let Some(ref dv) = dst_vol {
-                        if let Some(parent) = s.parent() {
-                            if let Some(&cached) = parent_vol_same.get(parent) {
-                                cached
+                    for s in &sources {
+                        if is_subpath_ci(dst, s) {
+                            let nm = s.file_name().and_then(|x| x.to_str()).unwrap_or("folder");
+                            shared.push_error(format!("Cannot move '{nm}' into itself"));
+                            continue;
+                        }
+                        let is_same = if let Some(ref dv) = dst_vol {
+                            if let Some(parent) = s.parent() {
+                                if let Some(&cached) = parent_vol_same.get(parent) {
+                                    cached
+                                } else {
+                                    let res = volume_root_for(parent)
+                                        .map(|pv| pv == *dv)
+                                        .unwrap_or_else(|| same_volume(s, dst));
+                                    parent_vol_same.insert(parent.to_path_buf(), res);
+                                    res
+                                }
                             } else {
-                                let res = volume_root_for(parent)
-                                    .map(|pv| pv == *dv)
-                                    .unwrap_or_else(|| same_volume(s, dst));
-                                parent_vol_same.insert(parent.to_path_buf(), res);
-                                res
+                                volume_root_for(s)
+                                    .map(|sv| sv == *dv)
+                                    .unwrap_or_else(|| same_volume(s, dst))
                             }
                         } else {
-                            volume_root_for(s)
-                                .map(|sv| sv == *dv)
-                                .unwrap_or_else(|| same_volume(s, dst))
-                        }
-                    } else {
-                        same_volume(s, dst)
-                    };
-                    if is_same {
-                        same_vol_sources.push(s.clone());
-                    } else {
-                        cross_vol_sources.push(s.clone());
-                    }
-                }
-
-                shared.total_items.store(same_vol_sources.len() as u64, Ordering::Relaxed);
-                if same_vol_sources.len() == 1 {
-                    let s = &same_vol_sources[0];
-                    let nm = s.file_name().unwrap_or_default();
-                    let target = dst.join(nm);
-                    let _ = execute_same_volume_move_recursive(
-                        job_id,
-                        s,
-                        &target,
-                        &shared,
-                        evt_tx,
-                        post_wake,
-                        &conflict_rx,
-                        &mut cached_decision,
-                        &mut moved_pairs,
-                        true,
-                        &mut primary_select,
-                    );
-                } else if !same_vol_sources.is_empty() {
-                    let dst_lower = enumerate_lower_names(dst);
-                    let mut fast_moves = Vec::with_capacity(same_vol_sources.len());
-                    let mut conflict_moves = Vec::new();
-                    for s in same_vol_sources {
-                        let nm = s.file_name().unwrap_or_default();
-                        let lower = nm.to_string_lossy().to_ascii_lowercase();
-                        let target = dst.join(nm);
-                        if dst_lower.contains(&lower) {
-                            conflict_moves.push((s, target));
+                            same_volume(s, dst)
+                        };
+                        if is_same {
+                            same_vol_sources.push(s.clone());
                         } else {
-                            fast_moves.push((s, target));
+                            cross_vol_sources.push(s.clone());
                         }
                     }
-                    let extra_conflicts = execute_same_volume_moves_fast(
-                        fast_moves,
-                        &shared,
-                        &mut moved_pairs,
-                        &mut primary_select,
-                    );
-                    for (s, target) in conflict_moves.into_iter().chain(extra_conflicts) {
-                        if shared.cancelled.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if !execute_same_volume_move_recursive(
+
+                    shared.total_items.store(same_vol_sources.len() as u64, Ordering::Relaxed);
+                    if same_vol_sources.len() == 1 {
+                        let s = &same_vol_sources[0];
+                        let nm = s.file_name().unwrap_or_default();
+                        let target = dst.join(nm);
+                        let _ = execute_same_volume_move_recursive(
                             job_id,
-                            &s,
+                            s,
                             &target,
                             &shared,
                             evt_tx,
@@ -2194,54 +3453,85 @@ fn execute_transfer_job(
                             &mut moved_pairs,
                             true,
                             &mut primary_select,
-                        ) {
-                            break;
+                        );
+                    } else if !same_vol_sources.is_empty() {
+                        let dst_lower = enumerate_lower_names(dst);
+                        let mut fast_moves = Vec::with_capacity(same_vol_sources.len());
+                        let mut conflict_moves = Vec::new();
+                        for s in same_vol_sources {
+                            let nm = s.file_name().unwrap_or_default();
+                            let lower = nm.to_string_lossy().to_ascii_lowercase();
+                            let target = dst.join(nm);
+                            if dst_lower.contains(&lower) {
+                                conflict_moves.push((s, target));
+                            } else {
+                                fast_moves.push((s, target));
+                            }
+                        }
+                        let extra_conflicts = execute_same_volume_moves_fast(
+                            fast_moves,
+                            &shared,
+                            &mut moved_pairs,
+                            &mut primary_select,
+                        );
+                        for (s, target) in conflict_moves.into_iter().chain(extra_conflicts) {
+                            if shared.cancelled.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if !execute_same_volume_move_recursive(
+                                job_id,
+                                &s,
+                                &target,
+                                &shared,
+                                evt_tx,
+                                post_wake,
+                                &conflict_rx,
+                                &mut cached_decision,
+                                &mut moved_pairs,
+                                true,
+                                &mut primary_select,
+                            ) {
+                                break;
+                            }
                         }
                     }
-                }
 
-                if !cross_vol_sources.is_empty() && !shared.cancelled.load(Ordering::Relaxed) {
-                    let mut cross_created = Vec::new();
-                    let errs_before = shared.errors.lock().map(|g| g.len()).unwrap_or(0);
-                    execute_streaming_copy(
-                        TransferKind::Move,
-                        job_id,
-                        &cross_vol_sources,
-                        dst,
-                        Arc::clone(&shared),
-                        evt_tx,
-                        post_wake,
-                        &conflict_rx,
-                        &mut cross_created,
-                        &mut cached_decision,
-                    );
-                    if primary_select.is_none() {
-                        primary_select = cross_created.first().cloned();
-                    }
-                    let errs_after = shared.errors.lock().map(|g| g.len()).unwrap_or(0);
-                    if !shared.cancelled.load(Ordering::Relaxed) && errs_after == errs_before {
-                        let to_delete: Vec<PathBuf> = cross_vol_sources
-                            .into_iter()
-                            .filter(|s| {
-                                let nm = s.file_name().unwrap_or_default();
-                                let candidate = dst.join(nm);
-                                let dest_written = cross_created
-                                    .iter()
-                                    .find(|p| p.parent() == Some(dst.as_path()))
-                                    .cloned()
-                                    .unwrap_or(candidate);
-                                if dest_written.exists() {
-                                    if moved_pairs.len() < 50_000 {
-                                        moved_pairs.push((s.clone(), dest_written));
+                    if !cross_vol_sources.is_empty() && !shared.cancelled.load(Ordering::Relaxed) {
+                        let policy = CopyPolicy::determine(cross_vol_sources.first().map(|p| p.as_path()), dst);
+                        let mut cross_created = Vec::new();
+                        let mut cross_top_results = Vec::new();
+                        execute_streaming_copy(
+                            TransferKind::Move,
+                            job_id,
+                            &cross_vol_sources,
+                            dst,
+                            &policy,
+                            Arc::clone(&shared),
+                            evt_tx,
+                            post_wake,
+                            &conflict_rx,
+                            &mut cross_created,
+                            &mut cross_top_results,
+                            &mut cached_decision,
+                        );
+                        if primary_select.is_none() {
+                            primary_select = cross_created.first().cloned();
+                        }
+                        if !shared.cancelled.load(Ordering::Relaxed) {
+                            let mut to_delete = Vec::new();
+                            let mut candidate_pairs = Vec::new();
+                            for (src_p, dst_p) in cross_top_results.into_iter().flatten() {
+                                to_delete.push(src_p.clone());
+                                candidate_pairs.push((src_p, dst_p));
+                            }
+                            if !to_delete.is_empty() {
+                                execute_parallel_permanent_delete(&to_delete, Arc::clone(&shared), false);
+                                for (src_p, dst_p) in candidate_pairs {
+                                    if path_attrs(&src_p).is_none() && moved_pairs.len() < 50_000 {
+                                        moved_pairs.push((src_p, dst_p));
                                     }
-                                    true
-                                } else {
-                                    false
                                 }
-                            })
-                            .collect();
-                        if !to_delete.is_empty() {
-                            execute_parallel_permanent_delete(&to_delete, Arc::clone(&shared));
+                            }
                         }
                     }
                 }
@@ -2284,6 +3574,18 @@ fn execute_move_pairs_undo(
     let start = Instant::now();
     let shared = JobShared::new(&control);
     shared.total_items.store(pairs.len() as u64, Ordering::Relaxed);
+
+    let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let ticker = spawn_progress_ticker(
+        job_id,
+        TransferKind::Move,
+        format!("Undoing move of {} item(s)", pairs.len()),
+        Arc::clone(&shared),
+        Arc::clone(&stop_signal),
+        evt_tx.clone(),
+        post_wake,
+    );
+
     let mut affected_set = HashSet::new();
     let mut cached_decision: Option<ConflictDecision> = None;
     let mut dummy_pairs = Vec::new();
@@ -2299,7 +3601,7 @@ fn execute_move_pairs_undo(
         if let Some(p) = moved_dst.parent() {
             affected_set.insert(p.to_path_buf());
         }
-        if !moved_dst.exists() {
+        if path_attrs(&moved_dst).is_none() {
             continue;
         }
         if let Some(orig_parent) = orig_src.parent() {
@@ -2321,26 +3623,37 @@ fn execute_move_pairs_undo(
             );
         } else {
             let dest_parent = orig_src.parent().unwrap_or_else(|| Path::new(""));
+            let policy = CopyPolicy::determine(Some(&moved_dst), dest_parent);
             let mut cross_created = Vec::new();
-            let errs_before = shared.errors.lock().map(|g| g.len()).unwrap_or(0);
+            let mut cross_res = Vec::new();
             execute_streaming_copy(
                 TransferKind::Move,
                 job_id,
                 std::slice::from_ref(&moved_dst),
                 dest_parent,
+                &policy,
                 Arc::clone(&shared),
                 evt_tx,
                 post_wake,
                 &conflict_rx,
                 &mut cross_created,
+                &mut cross_res,
                 &mut cached_decision,
             );
-            let errs_after = shared.errors.lock().map(|g| g.len()).unwrap_or(0);
-            if !shared.cancelled.load(Ordering::Relaxed) && errs_after == errs_before && orig_src.exists() {
+            if !shared.cancelled.load(Ordering::Relaxed)
+                && cross_res.first().is_some_and(|o| o.is_some())
+                && path_attrs(&orig_src).is_some()
+            {
                 let _ = remove_tree_fast_sync(&moved_dst);
             }
         }
     }
+
+    if let Ok(mut g) = stop_signal.0.lock() {
+        *g = true;
+        stop_signal.1.notify_all();
+    }
+    let _ = ticker.join();
 
     let errors = shared.errors.lock().map(|g| g.clone()).unwrap_or_default();
     TransferResult {
@@ -2494,6 +3807,45 @@ mod tests {
         );
         assert!(res.errors.is_empty());
         assert!(base.join("notes - Copy.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn large_overlapped_unaligned_and_sparse_copy_work_cleanly() {
+        let base = std::env::temp_dir().join(format!("velum_large_xfer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("large_unaligned.bin");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let sz = 18 * 1024 * 1024 + 137;
+        let mut data = Vec::with_capacity(sz);
+        for i in 0..sz {
+            data.push(((i * 31 + 7) & 0xFF) as u8);
+        }
+        std::fs::write(&src, &data).unwrap();
+
+        let (tx, _rx) = unbounded::<super::super::FsEvent>();
+        fn noop_wake() {}
+        let (ctrl, c_rx) = create_control(20, TransferKind::Copy);
+        let res = execute_transfer_job(
+            20,
+            TransferKind::Copy,
+            vec![src.clone()],
+            Some(dst_dir.clone()),
+            false,
+            ctrl,
+            c_rx,
+            &tx,
+            noop_wake,
+        );
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+        let dst_file = dst_dir.join("large_unaligned.bin");
+        assert_eq!(std::fs::metadata(&dst_file).unwrap().len(), sz as u64);
+        assert_eq!(std::fs::read(&dst_file).unwrap(), data);
+
+        std::fs::write(&src, b"small-override").unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

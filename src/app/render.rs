@@ -9631,7 +9631,7 @@ fn draw_transfer_hud(
     let Some(snap) = app.transfer_active.clone() else {
         return;
     };
-    let card_w = 324.0f32.min((workspace.w - 32.0).max(200.0));
+    let card_w = 368.0f32.min((workspace.w - 32.0).max(220.0));
     let card_h = 68.0;
     let bottom_margin = if app.settings.show_status_bar { 40.0 } else { 14.0 };
     let cx = (workspace.x + workspace.w - card_w - 16.0).max(12.0);
@@ -9688,28 +9688,53 @@ fn draw_transfer_hud(
     };
     gfx.draw_text(&title, Rect::new(card.x + 12.0, card.y + 8.0, title_w, 18.0), FontKey::Ui12Medium, pal.text_primary, TextAlign::Left);
 
-    let sub = if snap.paused {
-        "Paused".to_string()
-    } else {
-        let speed_txt = if snap.bytes_per_sec >= 1_048_576.0 {
-            format!("{:.0} MB/s", snap.bytes_per_sec / 1_048_576.0)
-        } else if snap.bytes_per_sec >= 1024.0 {
-            format!("{:.0} KB/s", snap.bytes_per_sec / 1024.0)
-        } else {
-            String::new()
-        };
+    let sub = {
         let count_txt = if snap.total_bytes > 0 {
-            format!("{} / {} ({} items)", format_size(snap.completed_bytes), format_size(snap.total_bytes), snap.completed_items)
+            if snap.total_items <= 1 {
+                format!("{} / {}", format_size(snap.completed_bytes), format_size(snap.total_bytes))
+            } else {
+                format!(
+                    "{} / {} ({}/{})",
+                    format_size(snap.completed_bytes),
+                    format_size(snap.total_bytes),
+                    snap.completed_items,
+                    snap.total_items
+                )
+            }
         } else if snap.total_items > 0 {
-            format!("{} / {} items", snap.completed_items, snap.total_items)
+            let unit = if snap.total_items == 1 { "item" } else { "items" };
+            format!("{} / {} {unit}", snap.completed_items, snap.total_items)
         } else {
-            format!("{} items", snap.completed_items)
+            let unit = if snap.completed_items == 1 { "item" } else { "items" };
+            format!("{} {unit}", snap.completed_items)
         };
-        match (speed_txt.is_empty(), snap.current_item.is_empty()) {
-            (false, false) => format!("{count_txt} · {speed_txt} · {}", snap.current_item),
-            (false, true) => format!("{count_txt} · {speed_txt}"),
-            (true, false) => format!("{count_txt} · {}", snap.current_item),
-            (true, true) => count_txt,
+        if snap.paused {
+            format!("Paused · {count_txt}")
+        } else {
+            let speed_txt = if snap.bytes_per_sec >= 1_073_741_824.0 {
+                format!("{:.2} GB/s", snap.bytes_per_sec / 1_073_741_824.0)
+            } else if snap.bytes_per_sec >= 1_048_576.0 {
+                format!("{:.0} MB/s", snap.bytes_per_sec / 1_048_576.0)
+            } else if snap.bytes_per_sec >= 1024.0 {
+                format!("{:.0} KB/s", snap.bytes_per_sec / 1024.0)
+            } else {
+                String::new()
+            };
+            let eta_txt = snap
+                .eta_secs
+                .map(|s| format!("{} left", crate::fs::format_eta_secs(s)))
+                .unwrap_or_default();
+            let mut parts = vec![count_txt];
+            if !speed_txt.is_empty() {
+                parts.push(speed_txt);
+            }
+            if !eta_txt.is_empty() {
+                parts.push(eta_txt);
+            }
+            if !snap.current_item.is_empty() && parts.len() < 4 {
+                parts.push(snap.current_item.clone());
+            }
+            parts.join(" · ")
         }
     };
     gfx.draw_text(&sub, Rect::new(card.x + 12.0, card.y + 28.0, card.w - 24.0, 15.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);

@@ -550,17 +550,34 @@ pub fn format_size(bytes: u64) -> String {
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
     const TB: f64 = GB * 1024.0;
+    const PB: f64 = TB * 1024.0;
     let b = bytes as f64;
     if bytes < 1024 {
         format!("{bytes} B")
-    } else if b < MB {
+    } else if (b / KB) < 1023.5 {
         format!("{:.0} KB", b / KB)
-    } else if b < GB {
+    } else if (b / MB) < 1023.95 {
         format!("{:.1} MB", b / MB)
-    } else if b < TB {
+    } else if (b / GB) < 1023.995 {
         format!("{:.2} GB", b / GB)
-    } else {
+    } else if (b / TB) < 1023.995 {
         format!("{:.2} TB", b / TB)
+    } else {
+        format!("{:.2} PB", b / PB)
+    }
+}
+
+pub fn format_eta_secs(secs: u64) -> String {
+    if secs >= 3600 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        format!("{h}h {m}m")
+    } else if secs >= 60 {
+        let m = secs / 60;
+        let s = secs % 60;
+        format!("{m}m {s}s")
+    } else {
+        format!("{secs}s")
     }
 }
 

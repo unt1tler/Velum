@@ -157,6 +157,7 @@ pub struct VelumApp {
     pub transfer_controls: HashMap<u64, crate::fs::transfer::TransferControl>,
     pub transfer_queued: usize,
     last_transfer_refresh_at: Instant,
+    closing_after_transfer: Option<Instant>,
     pub conflict_load_gen: u64,
     pub pending_conflict_modal_repo: Option<PathBuf>,
     pub pending_cloud_open: Option<(crate::fs::CloudProvider, Instant, Instant)>,
@@ -474,6 +475,7 @@ impl VelumApp {
             transfer_controls: HashMap::new(),
             transfer_queued: 0,
             last_transfer_refresh_at: Instant::now(),
+            closing_after_transfer: None,
         };
 
         let default_vm = preset_to_view_mode(app.settings.default_view_mode);
@@ -1027,6 +1029,7 @@ impl VelumApp {
                 completed_bytes: 0,
                 total_bytes: 0,
                 bytes_per_sec: 0.0,
+                eta_secs: None,
                 paused: false,
             });
             self.last_transfer_refresh_at = Instant::now();
@@ -1053,6 +1056,7 @@ impl VelumApp {
                 completed_bytes: 0,
                 total_bytes: 0,
                 bytes_per_sec: 0.0,
+                eta_secs: None,
                 paused: false,
             });
             self.last_transfer_refresh_at = Instant::now();
@@ -4415,6 +4419,19 @@ impl VelumApp {
             ConfirmAction::CloseMultipleTabs => {
                 self.persist_window_session(win);
                 win.destroy();
+            }
+            ConfirmAction::CancelTransfersAndClose => {
+                if self.transfer_controls.is_empty() {
+                    self.persist_window_session(win);
+                    win.destroy();
+                } else {
+                    for ctrl in self.transfer_controls.values() {
+                        ctrl.cancel();
+                    }
+                    self.transfer_queued = 0;
+                    self.closing_after_transfer = Some(Instant::now() + std::time::Duration::from_millis(2500));
+                    self.show_toast("Cancelling active transfer before closing…");
+                }
             }
             ConfirmAction::PermanentDeleteRecycle(paths) => {
                 match ops::delete_recycle_items(self.hwnd, &paths) {
@@ -8421,20 +8438,21 @@ impl VelumApp {
                     }
                 }
                 FsEvent::DirChanged { dir } => {
-                    self.fs.invalidate_search_index();
-                    self.dir_exists_cache.borrow_mut().clear();
-                    self.folder_sizes.remove(&dir);
-                    self.folder_sizes.retain(|p, _| p.parent() != Some(dir.as_path()));
-                    self.dir_non_empty.remove(&dir);
-                    self.dir_non_empty.retain(|p, _| p.parent() != Some(dir.as_path()));
-                    self.probed_dirs.remove(&dir);
-                    self.probed_dirs.retain(|p| p.parent() != Some(dir.as_path()));
                     let throttle_xfer = self.transfer_active.is_some()
                         && self.last_transfer_refresh_at.elapsed().as_millis() < 1200;
                     if !throttle_xfer {
                         if self.transfer_active.is_some() {
                             self.last_transfer_refresh_at = Instant::now();
+                        } else {
+                            self.fs.invalidate_search_index();
                         }
+                        self.dir_exists_cache.borrow_mut().clear();
+                        self.folder_sizes.remove(&dir);
+                        self.folder_sizes.retain(|p, _| p.parent() != Some(dir.as_path()));
+                        self.dir_non_empty.remove(&dir);
+                        self.dir_non_empty.retain(|p, _| p.parent() != Some(dir.as_path()));
+                        self.probed_dirs.remove(&dir);
+                        self.probed_dirs.retain(|p| p.parent() != Some(dir.as_path()));
                         for idx in 0..self.panes.len() {
                             let p = &self.panes[idx];
                             if p.dir == dir
@@ -8691,7 +8709,9 @@ impl VelumApp {
                         } else {
                             String::new()
                         };
-                        let time_note = if ms >= 1000 {
+                        let time_note = if ms >= 60_000 {
+                            format!(" ({})", crate::fs::format_eta_secs(ms / 1000))
+                        } else if ms >= 1000 {
                             format!(" ({:.1}s)", ms as f32 / 1000.0)
                         } else {
                             String::new()
@@ -10090,14 +10110,38 @@ impl WindowHandler for VelumApp {
             }
             PlatformEvent::Paint => {
                 self.drain_async_events();
+                if let Some(deadline) = self.closing_after_transfer {
+                    if self.transfer_controls.is_empty() || Instant::now() >= deadline {
+                        self.closing_after_transfer = None;
+                        self.persist_window_session(win);
+                        win.destroy();
+                        return;
+                    }
+                }
                 self.render_frame();
             }
             PlatformEvent::Wake => {
                 self.drain_async_events();
+                if let Some(deadline) = self.closing_after_transfer {
+                    if self.transfer_controls.is_empty() || Instant::now() >= deadline {
+                        self.closing_after_transfer = None;
+                        self.persist_window_session(win);
+                        win.destroy();
+                        return;
+                    }
+                }
                 win.request_paint();
             }
             PlatformEvent::AnimTick => {
                 self.drain_async_events();
+                if let Some(deadline) = self.closing_after_transfer {
+                    if self.transfer_controls.is_empty() || Instant::now() >= deadline {
+                        self.closing_after_transfer = None;
+                        self.persist_window_session(win);
+                        win.destroy();
+                        return;
+                    }
+                }
                 self.step_animations(win);
                 if let Some((provider, expires, last_poll)) = self.pending_cloud_open {
                     let now = Instant::now();
@@ -11333,7 +11377,17 @@ impl WindowHandler for VelumApp {
                 self.suppress_next_single_click = true;
             }
             PlatformEvent::CloseRequested => {
-                if self.settings.confirm_close_multiple_tabs && self.tabs.len() > 1 {
+                if !self.transfer_controls.is_empty() || self.transfer_active.is_some() {
+                    self.active_modal = Some(ActiveModal::Confirm {
+                        title: "Transfer in progress".into(),
+                        message: "A file transfer is still running. Stop it and exit Velum?".into(),
+                        confirm_label: "Stop & Exit",
+                        danger: true,
+                        action: ConfirmAction::CancelTransfersAndClose,
+                    });
+                    self.focus = FocusField::Modal;
+                    win.request_paint();
+                } else if self.settings.confirm_close_multiple_tabs && self.tabs.len() > 1 {
                     let n = self.tabs.len();
                     self.active_modal = Some(ActiveModal::Confirm {
                         title: "Close Velum?".into(),
