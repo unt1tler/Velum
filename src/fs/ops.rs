@@ -42,6 +42,7 @@ pub enum UndoAction {
     BatchRename { pairs: Vec<(PathBuf, PathBuf)> },
     Create { path: PathBuf },
     Move { items: Vec<(PathBuf, PathBuf)> },
+    CopyCreated { paths: Vec<PathBuf> },
 }
 
 fn create_shell_item(path: &Path) -> Result<IShellItem, windows::core::Error> {

@@ -4,6 +4,7 @@ pub mod ops;
 pub mod search;
 pub mod shell_new;
 pub mod shell_verbs;
+pub mod transfer;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1080,6 +1081,15 @@ pub enum FsEvent {
         extracted_path: PathBuf,
         kind: FileKind,
     },
+    TransferProgress {
+        snapshot: transfer::TransferProgressSnapshot,
+    },
+    TransferConflict {
+        conflict: transfer::TransferConflict,
+    },
+    TransferFinished {
+        result: transfer::TransferResult,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1212,6 +1222,8 @@ pub struct FsEngine {
     folder_size_tx: Sender<(u64, Vec<PathBuf>)>,
     pdf_tx: Sender<PdfCommand>,
     search_tx: Sender<SearchRequest>,
+    transfer_tx: Sender<transfer::TransferRequest>,
+    transfer_gen: Arc<AtomicU64>,
     index_dirty: Arc<AtomicBool>,
     index_cancel: Arc<AtomicBool>,
     index_wake_tx: Sender<()>,
@@ -1246,6 +1258,7 @@ impl FsEngine {
         };
         let (pdf_tx, pdf_rx) = unbounded::<PdfCommand>();
         let (search_tx, search_rx) = unbounded::<SearchRequest>();
+        let (transfer_tx, transfer_rx) = unbounded::<transfer::TransferRequest>();
         let (index_wake_tx, index_wake_rx) = bounded::<()>(1);
 
         let tags = TagStore::load();
@@ -1262,6 +1275,7 @@ impl FsEngine {
         let search_gen = Arc::new(AtomicU64::new(0));
         let preview_gen = Arc::new(AtomicU64::new(0));
         let folder_size_gen = Arc::new(AtomicU64::new(0));
+        let transfer_gen = Arc::new(AtomicU64::new(0));
         let pc_index: Arc<RwLock<Option<Arc<search::PcSearchIndex>>>> = Arc::new(RwLock::new(None));
         let index_dirty = Arc::new(AtomicBool::new(false));
         let index_cancel = Arc::new(AtomicBool::new(false));
@@ -1919,6 +1933,11 @@ impl FsEngine {
 
         {
             let evt_tx = evt_tx.clone();
+            thread::spawn(move || transfer::run_coordinator(transfer_rx, evt_tx, post_wake));
+        }
+
+        {
+            let evt_tx = evt_tx.clone();
             let fsize_gen = folder_size_gen.clone();
             thread::spawn(move || {
                 while let Ok((mut batch_gen, mut folders)) = fsize_rx.recv() {
@@ -2077,6 +2096,8 @@ impl FsEngine {
             folder_size_tx: fsize_tx,
             pdf_tx,
             search_tx,
+            transfer_tx,
+            transfer_gen,
             index_dirty,
             index_cancel,
             index_wake_tx,
@@ -2332,6 +2353,42 @@ impl FsEngine {
 
     pub fn request_mount_image(&self, pane_id: usize, path: PathBuf) {
         let _ = self.tx.send(FsCommand::MountImage { pane_id, path });
+    }
+
+    pub fn start_transfer(
+        &self,
+        kind: transfer::TransferKind,
+        sources: Vec<PathBuf>,
+        dest_dir: Option<PathBuf>,
+        is_undo: bool,
+    ) -> (u64, transfer::TransferControl) {
+        let job_id = self.transfer_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let (control, conflict_rx) = transfer::create_control(job_id, kind);
+        let _ = self.transfer_tx.send(transfer::TransferRequest::Start {
+            job_id,
+            kind,
+            sources,
+            dest_dir,
+            is_undo,
+            control: control.clone(),
+            conflict_rx,
+        });
+        (job_id, control)
+    }
+
+    pub fn undo_move_transfer(
+        &self,
+        pairs: Vec<(PathBuf, PathBuf)>,
+    ) -> (u64, transfer::TransferControl) {
+        let job_id = self.transfer_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let (control, conflict_rx) = transfer::create_control(job_id, transfer::TransferKind::Move);
+        let _ = self.transfer_tx.send(transfer::TransferRequest::MovePairsUndo {
+            job_id,
+            pairs,
+            control: control.clone(),
+            conflict_rx,
+        });
+        (job_id, control)
     }
 }
 

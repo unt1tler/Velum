@@ -153,6 +153,12 @@ pub struct VelumApp {
     pub lnk_target_cache: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
     pub pending_reselect: Option<(usize, usize)>,
     pub pending_select_paths: [Option<PathBuf>; 2],
+    pub transfer_active: Option<crate::fs::transfer::TransferProgressSnapshot>,
+    pub transfer_controls: HashMap<u64, crate::fs::transfer::TransferControl>,
+    pub transfer_queued: usize,
+    last_transfer_refresh_at: Instant,
+    pub conflict_load_gen: u64,
+    pub pending_conflict_modal_repo: Option<PathBuf>,
     pub pending_cloud_open: Option<(crate::fs::CloudProvider, Instant, Instant)>,
     pub tab_drag: Option<TabDragState>,
     pub scrollbar_drag: Option<ScrollbarDragState>,
@@ -422,6 +428,8 @@ impl VelumApp {
             lnk_target_cache: Mutex::new(HashMap::new()),
             pending_reselect: None,
             pending_select_paths: [None, None],
+            conflict_load_gen: 0,
+            pending_conflict_modal_repo: None,
             pending_cloud_open: None,
             tab_drag: None,
             scrollbar_drag: None,
@@ -462,6 +470,10 @@ impl VelumApp {
             typeahead_buf: String::new(),
             typeahead_at: Instant::now(),
             last_anim: Instant::now(),
+            transfer_active: None,
+            transfer_controls: HashMap::new(),
+            transfer_queued: 0,
+            last_transfer_refresh_at: Instant::now(),
         };
 
         let default_vm = preset_to_view_mode(app.settings.default_view_mode);
@@ -973,6 +985,82 @@ impl VelumApp {
         }
     }
 
+    fn enqueue_transfer(
+        &mut self,
+        kind: crate::fs::transfer::TransferKind,
+        sources: Vec<PathBuf>,
+        dest_dir: Option<PathBuf>,
+        is_undo: bool,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        if matches!(
+            kind,
+            crate::fs::transfer::TransferKind::Copy
+                | crate::fs::transfer::TransferKind::Move
+                | crate::fs::transfer::TransferKind::Duplicate
+        ) {
+            if let Some(ref d) = dest_dir {
+                if !d.is_dir() {
+                    self.show_toast_kind(ToastKind::Error, "Destination folder does not exist");
+                    return;
+                }
+            }
+        }
+        let n = sources.len();
+        let (job_id, ctrl) = self.fs.start_transfer(kind, sources, dest_dir.clone(), is_undo);
+        self.transfer_controls.insert(job_id, ctrl);
+        if self.transfer_active.is_none() {
+            let label = if let Some(ref d) = dest_dir {
+                format!("{} {n} item(s) to {}", kind.verb_ing(), dir_title(d))
+            } else {
+                format!("{} {n} item(s)", kind.verb_ing())
+            };
+            self.transfer_active = Some(crate::fs::transfer::TransferProgressSnapshot {
+                job_id,
+                kind,
+                label,
+                current_item: String::new(),
+                completed_items: 0,
+                total_items: n as u64,
+                completed_bytes: 0,
+                total_bytes: 0,
+                bytes_per_sec: 0.0,
+                paused: false,
+            });
+            self.last_transfer_refresh_at = Instant::now();
+        } else {
+            self.transfer_queued += 1;
+        }
+    }
+
+    fn enqueue_move_undo(&mut self, pairs: Vec<(PathBuf, PathBuf)>) {
+        if pairs.is_empty() {
+            return;
+        }
+        let n = pairs.len();
+        let (job_id, ctrl) = self.fs.undo_move_transfer(pairs);
+        self.transfer_controls.insert(job_id, ctrl);
+        if self.transfer_active.is_none() {
+            self.transfer_active = Some(crate::fs::transfer::TransferProgressSnapshot {
+                job_id,
+                kind: crate::fs::transfer::TransferKind::Move,
+                label: format!("Restoring {n} moved item(s)"),
+                current_item: String::new(),
+                completed_items: 0,
+                total_items: n as u64,
+                completed_bytes: 0,
+                total_bytes: 0,
+                bytes_per_sec: 0.0,
+                paused: false,
+            });
+            self.last_transfer_refresh_at = Instant::now();
+        } else {
+            self.transfer_queued += 1;
+        }
+    }
+
     fn push_undo(&mut self, action: UndoAction) {
         const MAX_UNDO: usize = 100;
         if self.undo_stack.len() >= MAX_UNDO {
@@ -1214,8 +1302,227 @@ impl VelumApp {
             }
             return;
         }
+        if let Some(ActiveModal::TransferConflict { ref conflict, .. }) = self.active_modal {
+            if let Some(ctrl) = self.transfer_controls.get(&conflict.job_id) {
+                ctrl.resolve_conflict(None);
+            }
+        }
         self.active_modal = None;
         self.focus = FocusField::Pane(self.active_pane_idx);
+    }
+
+    pub(crate) fn open_git_conflict_modal(&mut self, repo_root: PathBuf, path: Option<PathBuf>) {
+        let conflicts = self
+            .active_pane()
+            .git
+            .as_ref()
+            .filter(|g| g.root == repo_root)
+            .map(|g| g.conflict_paths.clone())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.panes
+                    .iter()
+                    .find_map(|p| p.git.as_ref().filter(|g| g.root == repo_root && !g.conflict_paths.is_empty()).map(|g| g.conflict_paths.clone()))
+            })
+            .unwrap_or_default();
+        let active_file = path
+            .or_else(|| conflicts.first().cloned())
+            .unwrap_or_else(|| repo_root.clone());
+        if active_file == repo_root && conflicts.is_empty() {
+            self.show_toast("No conflicted files found");
+            return;
+        }
+        let conflict_paths = if conflicts.is_empty() {
+            vec![active_file.clone()]
+        } else {
+            conflicts
+        };
+        self.conflict_load_gen = self.conflict_load_gen.wrapping_add(1);
+        let gen_id = self.conflict_load_gen;
+        let _ = self.git.tx.send(GitCommand::LoadConflict {
+            gen_id,
+            repo_root: repo_root.clone(),
+            path: active_file.clone(),
+        });
+        self.active_modal = Some(ActiveModal::GitConflict {
+            repo_root,
+            conflict_paths,
+            active_file,
+            data: None,
+            loading: true,
+            scroll_y: 0.0,
+            target_scroll_y: 0.0,
+            max_scroll: 0.0,
+            scroll_track: Default::default(),
+        });
+        self.focus = FocusField::Modal;
+    }
+
+    pub(crate) fn diff_selection_patch_info(
+        &self,
+        card_key: &str,
+    ) -> Option<(PathBuf, PathBuf, bool, usize, Vec<(usize, usize)>)> {
+        let (sel_key, side, (r0, _), (r1, _)) = self.diff_ordered_bounds()?;
+        if sel_key != card_key {
+            return None;
+        }
+
+        let (repo_root, file_path, badge, default_staged, lines): (PathBuf, PathBuf, crate::git::GitFileState, bool, Vec<crate::git::DiffLine>) =
+            if let Some(rel) = card_key.strip_prefix("work:") {
+                let g = self.active_pane().git.as_ref()?;
+                let f = self
+                    .active_pane()
+                    .git_tree
+                    .working_diffs
+                    .iter()
+                    .find(|d| d.rel_path == rel)?;
+                (
+                    g.root.clone(),
+                    f.path.clone(),
+                    f.badge,
+                    f.is_staged && !f.is_unstaged,
+                    f.lines.clone(),
+                )
+            } else if let Some(p_str) = card_key.strip_prefix("preview:") {
+                let g = self.active_pane().git.as_ref()?;
+                let (dp, staged, ls) = self.preview.git_diff.as_ref()?;
+                if dp.to_string_lossy() != p_str {
+                    return None;
+                }
+                let badge = g
+                    .statuses
+                    .get(dp)
+                    .copied()
+                    .unwrap_or(crate::git::GitFileState::Modified);
+                (g.root.clone(), dp.clone(), badge, *staged, ls.clone())
+            } else {
+                return None;
+            };
+
+        if badge == crate::git::GitFileState::Conflict || lines.is_empty() {
+            return None;
+        }
+
+        let mut picked_by_section: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
+        let mut cur_staged = default_staged;
+        let mut hunk_ord_per_sec = [0usize; 2];
+        let mut active_hunk: Option<usize> = None;
+        let mut in_hunk_idx = 0usize;
+
+        if side == DiffSelectionSide::Unified {
+            for (idx, line) in lines.iter().enumerate() {
+                match line.kind {
+                    crate::git::DiffLineKind::Meta => {
+                        if line.text == "Staged changes" {
+                            cur_staged = true;
+                            active_hunk = None;
+                        } else if line.text == "Unstaged changes" {
+                            cur_staged = false;
+                            active_hunk = None;
+                        }
+                    }
+                    crate::git::DiffLineKind::Hunk => {
+                        let s = if cur_staged { 1 } else { 0 };
+                        active_hunk = Some(hunk_ord_per_sec[s]);
+                        hunk_ord_per_sec[s] += 1;
+                        in_hunk_idx = 0;
+                    }
+                    crate::git::DiffLineKind::Context => {
+                        in_hunk_idx += 1;
+                    }
+                    crate::git::DiffLineKind::Add | crate::git::DiffLineKind::Del => {
+                        if idx >= r0 && idx <= r1 {
+                            if let Some(ho) = active_hunk {
+                                let s = if cur_staged { 1 } else { 0 };
+                                picked_by_section[s].push((ho, in_hunk_idx));
+                            }
+                        }
+                        in_hunk_idx += 1;
+                    }
+                }
+            }
+        } else {
+            let mut split_idx = 0usize;
+            let mut i = 0usize;
+            while i < lines.len() {
+                let l = &lines[i];
+                match l.kind {
+                    crate::git::DiffLineKind::Meta => {
+                        if l.text == "Staged changes" {
+                            cur_staged = true;
+                            active_hunk = None;
+                        } else if l.text == "Unstaged changes" {
+                            cur_staged = false;
+                            active_hunk = None;
+                        }
+                        split_idx += 1;
+                        i += 1;
+                    }
+                    crate::git::DiffLineKind::Hunk => {
+                        let s = if cur_staged { 1 } else { 0 };
+                        active_hunk = Some(hunk_ord_per_sec[s]);
+                        hunk_ord_per_sec[s] += 1;
+                        in_hunk_idx = 0;
+                        split_idx += 1;
+                        i += 1;
+                    }
+                    crate::git::DiffLineKind::Context => {
+                        in_hunk_idx += 1;
+                        split_idx += 1;
+                        i += 1;
+                    }
+                    crate::git::DiffLineKind::Del | crate::git::DiffLineKind::Add => {
+                        let s = if cur_staged { 1 } else { 0 };
+                        let ho = active_hunk;
+                        let mut dels = Vec::new();
+                        while i < lines.len() && lines[i].kind == crate::git::DiffLineKind::Del {
+                            dels.push(in_hunk_idx);
+                            in_hunk_idx += 1;
+                            i += 1;
+                        }
+                        let mut adds = Vec::new();
+                        while i < lines.len() && lines[i].kind == crate::git::DiffLineKind::Add {
+                            adds.push(in_hunk_idx);
+                            in_hunk_idx += 1;
+                            i += 1;
+                        }
+                        let n = dels.len().max(adds.len());
+                        for k in 0..n {
+                            let sr = split_idx + k;
+                            if sr >= r0 && sr <= r1 {
+                                if let Some(hord) = ho {
+                                    if side == DiffSelectionSide::Left {
+                                        if let Some(&ih) = dels.get(k) {
+                                            picked_by_section[s].push((hord, ih));
+                                        }
+                                    } else if let Some(&ih) = adds.get(k) {
+                                        picked_by_section[s].push((hord, ih));
+                                    }
+                                }
+                            }
+                        }
+                        split_idx += n;
+                    }
+                }
+            }
+        }
+
+        let (chosen_staged, picked) = if !picked_by_section[0].is_empty() && picked_by_section[1].is_empty() {
+            (false, std::mem::take(&mut picked_by_section[0]))
+        } else if !picked_by_section[1].is_empty() && picked_by_section[0].is_empty() {
+            (true, std::mem::take(&mut picked_by_section[1]))
+        } else if !picked_by_section[0].is_empty() {
+            (false, std::mem::take(&mut picked_by_section[0]))
+        } else {
+            return None;
+        };
+
+        if picked.is_empty() {
+            None
+        } else {
+            let count = picked.len();
+            Some((repo_root, file_path, chosen_staged, count, picked))
+        }
     }
 
     pub(crate) fn toggle_dual_pane(&mut self, win: &Window) {
@@ -1626,15 +1933,7 @@ impl VelumApp {
         let make_dir = |pane_id: Option<usize>, dir: PathBuf, label: String| {
             let same_vol = paths
                 .first()
-                .map(|s| {
-                    s.components()
-                        .next()
-                        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-                        == dir
-                            .components()
-                            .next()
-                            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-                })
+                .map(|s| crate::fs::transfer::same_volume(s, &dir))
                 .unwrap_or(false);
             DropTarget::Dir {
                 pane_id,
@@ -1760,55 +2059,22 @@ impl VelumApp {
                     Err(e) => self.show_toast(e),
                 }
             }
-            DropTarget::RecycleBin => match ops::delete_items(paths, false) {
-                Ok(()) => {
-                    self.show_toast(format!("Moved {} item(s) to Recycle Bin", paths.len()));
-                    self.fs.request_icon_req(IconRequest::RecycleBin { key: "nav:trash".into() });
-                    let pane = &mut self.panes[self.active_pane_idx];
-                    if pane.is_search_mode {
-                        pane.visible_entries.retain(|e| !paths.iter().any(|p| p == &e.path));
-                        pane.selected.retain(|p| !paths.contains(p));
-                        pane.anchor_idx = None;
-                    } else {
-                        self.refresh_active_pane();
-                    }
-                }
-                Err(e) => self.show_toast(format!("Delete failed: {e}")),
-            },
+            DropTarget::RecycleBin => {
+                self.enqueue_transfer(
+                    crate::fs::transfer::TransferKind::DeleteRecycle,
+                    paths.to_vec(),
+                    None,
+                    false,
+                );
+            }
             DropTarget::Dir { dir: dest_dir, is_copy, .. } => {
                 if dest_dir.is_dir() {
-                    let res = if is_copy {
-                        ops::copy_items(paths, &dest_dir)
+                    let kind = if is_copy {
+                        crate::fs::transfer::TransferKind::Copy
                     } else {
-                        ops::move_items(paths, &dest_dir).map(|pairs| {
-                            self.push_undo(UndoAction::Move { items: pairs });
-                        })
+                        crate::fs::transfer::TransferKind::Move
                     };
-                    match res {
-                        Ok(()) => {
-                            let verb = if is_copy { "Copied" } else { "Moved" };
-                            self.show_toast(format!("{verb} {} item(s) to {}", paths.len(), dir_title(&dest_dir)));
-                            self.dir_non_empty.remove(&dest_dir);
-                            self.probed_dirs.remove(&dest_dir);
-                            self.folder_sizes.remove(&dest_dir);
-                            if !is_copy && self.panes[self.active_pane_idx].is_search_mode {
-                                let pane = &mut self.panes[self.active_pane_idx];
-                                pane.visible_entries.retain(|e| !paths.iter().any(|p| p == &e.path));
-                                pane.selected.retain(|p| !paths.contains(p));
-                                pane.anchor_idx = None;
-                            } else {
-                                self.refresh_active_pane();
-                            }
-                            if self.dual_pane {
-                                let other = 1 - self.active_pane_idx;
-                                let od = self.panes[other].dir.clone();
-                                if !self.panes[other].is_home_view && !self.panes[other].is_recycle_view && !self.panes[other].is_network_view && !self.panes[other].is_search_mode {
-                                    self.load_pane_dir(other, od, false);
-                                }
-                            }
-                        }
-                        Err(e) => self.show_toast(format!("Transfer failed: {e}")),
-                    }
+                    self.enqueue_transfer(kind, paths.to_vec(), Some(dest_dir), false);
                 }
             }
         }
@@ -2323,6 +2589,13 @@ impl VelumApp {
                 }
             }
             Some(ActiveModal::ExtractTo {
+                ref mut scroll_y,
+                target_scroll_y,
+                ..
+            }) => {
+                *scroll_y = target_scroll_y;
+            }
+            Some(ActiveModal::GitConflict {
                 ref mut scroll_y,
                 target_scroll_y,
                 ..
@@ -3943,20 +4216,12 @@ impl VelumApp {
             self.show_toast_kind(ToastKind::Error, "Destination folder does not exist");
             return;
         }
-        let res = if is_cut {
-            ops::move_items(&sources, &dest).map(|pairs| {
-                self.push_undo(UndoAction::Move { items: pairs });
-            })
+        let kind = if is_cut {
+            crate::fs::transfer::TransferKind::Move
         } else {
-            ops::copy_items(&sources, &dest)
+            crate::fs::transfer::TransferKind::Copy
         };
-        match res {
-            Ok(()) => {
-                self.show_toast(format!("{} {} item(s)", if is_cut { "Moved" } else { "Pasted" }, sources.len()));
-                self.refresh_active_pane();
-            }
-            Err(e) => self.show_toast(format!("Paste failed: {e}")),
-        }
+        self.enqueue_transfer(kind, sources, Some(dest), false);
     }
 
     fn duplicate_selected(&mut self) {
@@ -3972,13 +4237,12 @@ impl VelumApp {
         let Some(dest) = paths[0].parent().map(|p| p.to_path_buf()) else {
             return;
         };
-        match ops::copy_items(&paths, &dest) {
-            Ok(()) => {
-                self.show_toast_kind(ToastKind::Success, format!("Duplicated {} item(s)", paths.len()));
-                self.refresh_active_pane();
-            }
-            Err(e) => self.show_toast_kind(ToastKind::Error, format!("Duplicate failed: {e}")),
-        }
+        self.enqueue_transfer(
+            crate::fs::transfer::TransferKind::Duplicate,
+            paths,
+            Some(dest),
+            false,
+        );
     }
 
     fn transfer_to_other_pane(&mut self, move_items_flag: bool) {
@@ -3999,28 +4263,12 @@ impl VelumApp {
             self.show_toast_kind(ToastKind::Warning, "Select an item first");
             return;
         }
-        let res = if move_items_flag {
-            ops::move_items(&sources, &dest).map(|pairs| {
-                self.push_undo(UndoAction::Move { items: pairs });
-            })
+        let kind = if move_items_flag {
+            crate::fs::transfer::TransferKind::Move
         } else {
-            ops::copy_items(&sources, &dest)
+            crate::fs::transfer::TransferKind::Copy
         };
-        match res {
-            Ok(()) => {
-                let verb = if move_items_flag { "Moved" } else { "Copied" };
-                self.show_toast_kind(
-                    ToastKind::Success,
-                    format!("{verb} {} item(s) to {}", sources.len(), dir_title(&dest)),
-                );
-                let src_dir = self.panes[src_idx].dir.clone();
-                if move_items_flag {
-                    self.load_pane_dir(src_idx, src_dir, false);
-                }
-                self.load_pane_dir(dst_idx, dest, false);
-            }
-            Err(e) => self.show_toast_kind(ToastKind::Error, format!("Transfer failed: {e}")),
-        }
+        self.enqueue_transfer(kind, sources, Some(dest), false);
     }
 
     fn delete_selected(&mut self, permanent: bool) {
@@ -4083,13 +4331,12 @@ impl VelumApp {
         }
         if permanent {
             if !self.settings.confirm_permanent_delete {
-                match ops::delete_items(&paths, true) {
-                    Ok(()) => {
-                        self.show_toast(format!("Permanently deleted {} item(s)", paths.len()));
-                        self.refresh_active_pane();
-                    }
-                    Err(e) => self.show_toast_kind(ToastKind::Error, format!("Delete failed: {e}")),
-                }
+                self.enqueue_transfer(
+                    crate::fs::transfer::TransferKind::DeletePermanent,
+                    paths,
+                    None,
+                    false,
+                );
                 return;
             }
             let n = paths.len();
@@ -4115,14 +4362,12 @@ impl VelumApp {
             self.focus = FocusField::Modal;
             return;
         }
-        match ops::delete_items(&paths, false) {
-            Ok(()) => {
-                self.show_toast(format!("Moved {} item(s) to Recycle Bin", paths.len()));
-                self.fs.request_icon_req(IconRequest::RecycleBin { key: "nav:trash".into() });
-                self.refresh_active_pane();
-            }
-            Err(e) => self.show_toast_kind(ToastKind::Error, format!("Delete failed: {e}")),
-        }
+        self.enqueue_transfer(
+            crate::fs::transfer::TransferKind::DeleteRecycle,
+            paths,
+            None,
+            false,
+        );
     }
 
     fn request_empty_recycle_bin(&mut self) {
@@ -4139,25 +4384,20 @@ impl VelumApp {
     fn execute_confirm_action(&mut self, action: ConfirmAction, win: &Window) {
         match action {
             ConfirmAction::PermanentDelete(paths) => {
-                let n = paths.len();
-                match ops::delete_items(&paths, true) {
-                    Ok(()) => {
-                        self.show_toast_kind(ToastKind::Success, format!("Permanently deleted {n} item(s)"));
-                        self.refresh_active_pane();
-                    }
-                    Err(e) => self.show_toast_kind(ToastKind::Error, format!("Delete failed: {e}")),
-                }
+                self.enqueue_transfer(
+                    crate::fs::transfer::TransferKind::DeletePermanent,
+                    paths,
+                    None,
+                    false,
+                );
             }
             ConfirmAction::RecycleTrash(paths) => {
-                let n = paths.len();
-                match ops::delete_items(&paths, false) {
-                    Ok(()) => {
-                        self.show_toast(format!("Moved {n} item(s) to Recycle Bin"));
-                        self.fs.request_icon_req(IconRequest::RecycleBin { key: "nav:trash".into() });
-                        self.refresh_active_pane();
-                    }
-                    Err(e) => self.show_toast_kind(ToastKind::Error, format!("Delete failed: {e}")),
-                }
+                self.enqueue_transfer(
+                    crate::fs::transfer::TransferKind::DeleteRecycle,
+                    paths,
+                    None,
+                    false,
+                );
             }
             ConfirmAction::FtpDelete { pane_id, loc, items } => {
                 for (name, is_dir) in items {
@@ -4377,33 +4617,27 @@ impl VelumApp {
                 }
             }
             UndoAction::Create { path } => {
-                match ops::delete_items(&[path], false) {
-                    Ok(()) => {
-                        self.show_toast("Undid create");
-                        self.refresh_active_pane();
-                    }
-                    Err(e) => self.show_toast_kind(ToastKind::Error, format!("Undo failed: {e}")),
-                }
+                self.enqueue_transfer(
+                    crate::fs::transfer::TransferKind::DeleteRecycle,
+                    vec![path],
+                    None,
+                    true,
+                );
             }
             UndoAction::Move { items } => {
-                let mut ok = 0usize;
-                let mut first_err: Option<String> = None;
-                for (orig, moved) in items {
-                    if let Some(parent) = orig.parent() {
-                        match ops::move_items(&[moved], parent) {
-                            Ok(_) => ok += 1,
-                            Err(e) if first_err.is_none() => first_err = Some(e),
-                            Err(_) => {}
-                        }
-                    }
-                }
-                if ok > 0 {
-                    self.show_toast(format!("Undid move ({ok} item(s))"));
-                    self.refresh_active_pane();
-                } else if let Some(err) = first_err {
-                    self.show_toast_kind(ToastKind::Error, format!("Undo failed: {err}"));
+                self.enqueue_move_undo(items);
+            }
+            UndoAction::CopyCreated { paths } => {
+                let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+                if existing.is_empty() {
+                    self.show_toast_kind(ToastKind::Warning, "Copied items no longer exist");
                 } else {
-                    self.show_toast_kind(ToastKind::Warning, "Nothing moved back");
+                    self.enqueue_transfer(
+                        crate::fs::transfer::TransferKind::DeleteRecycle,
+                        existing,
+                        None,
+                        true,
+                    );
                 }
             }
         }
@@ -4906,6 +5140,22 @@ impl VelumApp {
                 self.run_git_on_active(|root| GitCommand::Stage { repo_root: root, paths: vec![PathBuf::from(".")] }, "Staging changes...");
             }
             PaletteCmd::GitCommit => self.open_git_commit_modal(),
+            PaletteCmd::GitResolveConflicts => {
+                if let Some(root) = self.active_pane().git.as_ref().map(|g| g.root.clone()) {
+                    self.open_git_conflict_modal(root, None);
+                } else {
+                    self.show_toast("Open a Git repository first");
+                }
+            }
+            PaletteCmd::GitOperationContinue => {
+                self.run_git_on_active(|root| GitCommand::OperationContinue { repo_root: root }, "Continuing...");
+            }
+            PaletteCmd::GitOperationAbort => {
+                self.run_git_on_active(|root| GitCommand::OperationAbort { repo_root: root }, "Aborting...");
+            }
+            PaletteCmd::GitOperationSkip => {
+                self.run_git_on_active(|root| GitCommand::OperationSkip { repo_root: root }, "Skipping commit...");
+            }
             PaletteCmd::GitClone => {
                 let mut url_input = TextInput::new("https://github.com/user/repo.git");
                 url_input.focus(false);
@@ -5411,6 +5661,10 @@ impl VelumApp {
                         Some(ActiveModal::ExtractTo { scroll_y, .. }) => scroll_y,
                         _ => 0.0,
                     },
+                    ScrollTarget::GitConflictModal => match self.active_modal {
+                        Some(ActiveModal::GitConflict { scroll_y, .. }) => scroll_y,
+                        _ => 0.0,
+                    },
                     ScrollTarget::CommandPalette => match self.active_modal {
                         Some(ActiveModal::CommandPalette { scroll_offset, .. }) => scroll_offset as f32 * 36.0,
                         _ => 0.0,
@@ -5848,6 +6102,131 @@ impl VelumApp {
             HitAction::GitStashPop => {
                 self.active_menu = None;
                 self.run_git_on_active(|r| GitCommand::StashPop { repo_root: r }, "Popping stash...");
+            }
+            HitAction::GitMergeBranch(branch) => {
+                self.active_menu = None;
+                let b = branch.clone();
+                self.run_git_on_active(|r| GitCommand::Merge { repo_root: r, branch: b.clone() }, "Merging...");
+            }
+            HitAction::GitRebaseBranch(branch) => {
+                self.active_menu = None;
+                let b = branch.clone();
+                self.run_git_on_active(|r| GitCommand::Rebase { repo_root: r, branch: b.clone() }, "Rebasing...");
+            }
+            HitAction::GitOperationContinue(root) => {
+                self.active_menu = None;
+                let _ = self.git.tx.send(GitCommand::OperationContinue { repo_root: root.clone() });
+                self.show_toast_keyed(Self::git_toast_key(&root), ToastKind::Info, "Continuing...");
+            }
+            HitAction::GitOperationAbort(root) => {
+                self.active_menu = None;
+                let _ = self.git.tx.send(GitCommand::OperationAbort { repo_root: root.clone() });
+                self.show_toast_keyed(Self::git_toast_key(&root), ToastKind::Info, "Aborting...");
+            }
+            HitAction::GitOperationSkip(root) => {
+                self.active_menu = None;
+                let _ = self.git.tx.send(GitCommand::OperationSkip { repo_root: root.clone() });
+                self.show_toast_keyed(Self::git_toast_key(&root), ToastKind::Info, "Skipping commit...");
+            }
+            HitAction::GitOpenConflictModal { repo_root, path } => {
+                self.active_menu = None;
+                self.open_git_conflict_modal(repo_root, path);
+            }
+            HitAction::GitConflictSelectFile(path) => {
+                if let Some(ActiveModal::GitConflict {
+                    ref repo_root,
+                    ref mut active_file,
+                    ref mut data,
+                    ref mut loading,
+                    ref mut scroll_y,
+                    ref mut target_scroll_y,
+                    ..
+                }) = self.active_modal
+                {
+                    *active_file = path.clone();
+                    *data = None;
+                    *loading = true;
+                    *scroll_y = 0.0;
+                    *target_scroll_y = 0.0;
+                    self.conflict_load_gen = self.conflict_load_gen.wrapping_add(1);
+                    let _ = self.git.tx.send(GitCommand::LoadConflict {
+                        gen_id: self.conflict_load_gen,
+                        repo_root: repo_root.clone(),
+                        path,
+                    });
+                }
+            }
+            HitAction::GitConflictChunkChoice(idx, choice) => {
+                if let Some(ActiveModal::GitConflict { data: Some(ref mut file), .. }) = self.active_modal {
+                    if let Some(ch) = file.chunks.get_mut(idx) {
+                        ch.choice = Some(choice);
+                    }
+                }
+            }
+            HitAction::GitConflictApplyAll(choice) => {
+                if let Some(ActiveModal::GitConflict { data: Some(ref mut file), .. }) = self.active_modal {
+                    for ch in &mut file.chunks {
+                        ch.choice = Some(choice);
+                    }
+                }
+            }
+            HitAction::GitConflictSaveFile => {
+                let payload = if let Some(ActiveModal::GitConflict { ref repo_root, ref active_file, data: Some(ref file), .. }) = self.active_modal {
+                    if file.chunks.is_empty() || file.is_binary {
+                        None
+                    } else {
+                        Some((repo_root.clone(), active_file.clone(), crate::git::build_resolved_conflict_bytes(file)))
+                    }
+                } else {
+                    None
+                };
+                if let Some((repo_root, path, res)) = payload {
+                    match res {
+                        Ok(bytes) => {
+                            let _ = self.git.tx.send(GitCommand::WriteConflictContent {
+                                repo_root: repo_root.clone(),
+                                path,
+                                bytes,
+                            });
+                            self.show_toast_keyed(Self::git_toast_key(&repo_root), ToastKind::Info, "Saving conflict resolution...");
+                        }
+                        Err(e) => {
+                            self.show_toast_kind(ToastKind::Error, e);
+                        }
+                    }
+                }
+            }
+            HitAction::GitResolveFileChoice { repo_root, path, choice } => {
+                self.active_menu = None;
+                let _ = self.git.tx.send(GitCommand::ResolveConflictFile {
+                    repo_root: repo_root.clone(),
+                    path,
+                    choice,
+                });
+                self.show_toast_keyed(Self::git_toast_key(&repo_root), ToastKind::Info, "Resolving conflict...");
+            }
+            HitAction::GitApplyDiffPatch { repo_root, path, action } => {
+                self.active_menu = None;
+                let _ = self.git.tx.send(GitCommand::ApplyDiffPatch {
+                    repo_root: repo_root.clone(),
+                    path,
+                    action,
+                });
+            }
+            HitAction::GitApplySelectedDiffLines { card_key, op } => {
+                self.active_menu = None;
+                if let Some((repo_root, path, from_staged_section, _, lines)) = self.diff_selection_patch_info(&card_key) {
+                    self.diff_sel = DiffSelectionState::default();
+                    let _ = self.git.tx.send(GitCommand::ApplyDiffPatch {
+                        repo_root,
+                        path,
+                        action: crate::git::DiffPatchAction {
+                            op,
+                            from_staged_section,
+                            target: crate::git::DiffPatchTarget::Lines { lines },
+                        },
+                    });
+                }
             }
             HitAction::GitOpenRemote => {
                 self.active_menu = None;
@@ -7624,6 +8003,44 @@ impl VelumApp {
                     }
                 }
             }
+            HitAction::TransferTogglePause => {
+                if let Some(ref mut snap) = self.transfer_active {
+                    if let Some(ctrl) = self.transfer_controls.get(&snap.job_id) {
+                        snap.paused = ctrl.toggle_pause();
+                    }
+                }
+            }
+            HitAction::TransferCancel => {
+                if let Some(ref snap) = self.transfer_active {
+                    if let Some(ctrl) = self.transfer_controls.get(&snap.job_id) {
+                        ctrl.cancel();
+                    }
+                }
+            }
+            HitAction::TransferConflictToggleApplyAll => {
+                if let Some(ActiveModal::TransferConflict { ref mut apply_to_all, .. }) = self.active_modal {
+                    *apply_to_all = !*apply_to_all;
+                }
+            }
+            HitAction::TransferConflictDecision(choice) => {
+                if let Some(ActiveModal::TransferConflict { conflict, apply_to_all }) = self.active_modal.take() {
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                    if let Some(ctrl) = self.transfer_controls.get(&conflict.job_id) {
+                        ctrl.resolve_conflict(Some(crate::fs::transfer::ConflictDecision {
+                            choice,
+                            apply_to_all,
+                        }));
+                    }
+                }
+            }
+            HitAction::TransferConflictCancel => {
+                if let Some(ActiveModal::TransferConflict { conflict, .. }) = self.active_modal.take() {
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                    if let Some(ctrl) = self.transfer_controls.get(&conflict.job_id) {
+                        ctrl.resolve_conflict(None);
+                    }
+                }
+            }
             HitAction::OpenNetworkConnectModal => {
                 self.open_network_connect_modal();
             }
@@ -8012,18 +8429,25 @@ impl VelumApp {
                     self.dir_non_empty.retain(|p, _| p.parent() != Some(dir.as_path()));
                     self.probed_dirs.remove(&dir);
                     self.probed_dirs.retain(|p| p.parent() != Some(dir.as_path()));
-                    for idx in 0..self.panes.len() {
-                        let p = &self.panes[idx];
-                        if p.dir == dir
-                            && !p.is_search_mode
-                            && !p.is_home_view
-                            && !p.is_recycle_view
-                            && !p.is_cloud_view
-                            && !p.is_network_view
-                            && p.ftp.is_none()
-                            && p.active_tag_view.is_none()
-                        {
-                            self.load_pane_dir(idx, dir.clone(), false);
+                    let throttle_xfer = self.transfer_active.is_some()
+                        && self.last_transfer_refresh_at.elapsed().as_millis() < 1200;
+                    if !throttle_xfer {
+                        if self.transfer_active.is_some() {
+                            self.last_transfer_refresh_at = Instant::now();
+                        }
+                        for idx in 0..self.panes.len() {
+                            let p = &self.panes[idx];
+                            if p.dir == dir
+                                && !p.is_search_mode
+                                && !p.is_home_view
+                                && !p.is_recycle_view
+                                && !p.is_cloud_view
+                                && !p.is_network_view
+                                && p.ftp.is_none()
+                                && p.active_tag_view.is_none()
+                            {
+                                self.load_pane_dir(idx, dir.clone(), false);
+                            }
                         }
                     }
                 }
@@ -8179,6 +8603,105 @@ impl VelumApp {
                         self.show_toast_kind(kind, message);
                     }
                 }
+                FsEvent::TransferProgress { snapshot } => {
+                    self.transfer_active = Some(snapshot);
+                }
+                FsEvent::TransferConflict { conflict } => {
+                    if let Some(ref mut snap) = self.transfer_active {
+                        snap.paused = true;
+                    }
+                    self.active_modal = Some(ActiveModal::TransferConflict {
+                        conflict,
+                        apply_to_all: false,
+                    });
+                    self.focus = FocusField::Modal;
+                }
+                FsEvent::TransferFinished { result } => {
+                    self.transfer_controls.remove(&result.job_id);
+                    if self.transfer_active.as_ref().is_some_and(|s| s.job_id == result.job_id) {
+                        self.transfer_active = None;
+                    }
+                    self.transfer_queued = self.transfer_queued.saturating_sub(1);
+                    if let Some(ActiveModal::TransferConflict { ref conflict, .. }) = self.active_modal {
+                        if conflict.job_id == result.job_id {
+                            self.active_modal = None;
+                            self.focus = FocusField::Pane(self.active_pane_idx);
+                        }
+                    }
+                    self.fs.invalidate_search_index();
+                    self.dir_exists_cache.borrow_mut().clear();
+                    for d in &result.affected_dirs {
+                        self.dir_non_empty.remove(d);
+                        self.probed_dirs.remove(d);
+                        self.folder_sizes.remove(d);
+                    }
+                    if result.trashed_any {
+                        self.fs.request_icon_req(IconRequest::RecycleBin { key: "nav:trash".into() });
+                    }
+                    if !result.is_undo && !result.cancelled {
+                        if !result.moved_pairs.is_empty() {
+                            self.push_undo(UndoAction::Move { items: result.moved_pairs.clone() });
+                        } else if matches!(
+                            result.kind,
+                            crate::fs::transfer::TransferKind::Copy | crate::fs::transfer::TransferKind::Duplicate
+                        ) && !result.created_paths.is_empty()
+                        {
+                            self.push_undo(UndoAction::CopyCreated {
+                                paths: result.created_paths.clone(),
+                            });
+                        }
+                    }
+                    if let Some(sel) = result.primary_select.clone() {
+                        self.pending_select_paths[self.active_pane_idx.min(1)] = Some(sel);
+                    }
+                    for i in 0..self.panes.len() {
+                        let p = &self.panes[i];
+                        let matches_dir = result.affected_dirs.iter().any(|d| *d == p.dir);
+                        if !p.is_home_view
+                            && !p.is_network_view
+                            && !p.is_cloud_view
+                            && p.ftp.is_none()
+                            && p.archive.is_none()
+                            && p.active_tag_view.is_none()
+                            && (matches_dir || (result.trashed_any && p.is_recycle_view))
+                        {
+                            let d = p.dir.clone();
+                            self.load_pane_dir(i, d, false);
+                        }
+                    }
+                    if result.cancelled {
+                        self.show_toast_kind(ToastKind::Warning, "Transfer cancelled");
+                    } else if let Some(first_err) = result.errors.first() {
+                        self.show_toast_kind(ToastKind::Error, format!("{} error(s): {first_err}", result.errors.len()));
+                    } else {
+                        let verb = if result.is_undo {
+                            "Undid".to_string()
+                        } else {
+                            match result.kind {
+                                crate::fs::transfer::TransferKind::Copy => "Copied".into(),
+                                crate::fs::transfer::TransferKind::Move => "Moved".into(),
+                                crate::fs::transfer::TransferKind::Duplicate => "Duplicated".into(),
+                                crate::fs::transfer::TransferKind::DeletePermanent => "Deleted".into(),
+                                crate::fs::transfer::TransferKind::DeleteRecycle => "Moved to Recycle Bin".into(),
+                            }
+                        };
+                        let ms = result.elapsed_ms;
+                        let skip_note = if result.skipped > 0 {
+                            format!(" · {} skipped", result.skipped)
+                        } else {
+                            String::new()
+                        };
+                        let time_note = if ms >= 1000 {
+                            format!(" ({:.1}s)", ms as f32 / 1000.0)
+                        } else {
+                            String::new()
+                        };
+                        self.show_toast_kind(
+                            ToastKind::Success,
+                            format!("{verb} {} item(s){skip_note}{time_note}", result.succeeded),
+                        );
+                    }
+                }
                 FsEvent::ArchiveLoaded { pane_id, gen_id, archive_path, result } => {
                     let mut load_err: Option<String> = None;
                     let mut should_pop_back = false;
@@ -8288,16 +8811,71 @@ impl VelumApp {
                 GitEvent::SummaryReady { pane_id, gen_id, summary } => {
                     let mut refresh_changes = false;
                     let mut has_preview_path = None;
+                    let mut auto_open_conflict: Option<(PathBuf, Option<PathBuf>)> = None;
                     if let Some(p) = self.panes.get_mut(pane_id) {
                         let matches_cur_repo = summary
                             .as_ref()
                             .map(|s| !p.is_home_view && !p.is_recycle_view && !p.is_network_view && p.dir.starts_with(&s.root))
                             .unwrap_or(false);
                         if p.git_gen == gen_id || (p.git.is_none() && matches_cur_repo) {
+                            if let Some(ref s) = summary {
+                                if self.pending_conflict_modal_repo.as_ref() == Some(&s.root) && !s.conflict_paths.is_empty() {
+                                    auto_open_conflict = Some((s.root.clone(), s.conflict_paths.first().cloned()));
+                                }
+                            }
                             p.git = summary;
                             refresh_changes = p.git_mode && p.git_changes_only;
                             if pane_id == self.active_pane_idx && self.preview_open {
                                 has_preview_path = self.preview.path.clone();
+                            }
+                        }
+                    }
+                    if let Some((c_root, c_path)) = auto_open_conflict {
+                        self.pending_conflict_modal_repo = None;
+                        if self.active_modal.is_none() {
+                            self.open_git_conflict_modal(c_root, c_path);
+                        }
+                    } else if let Some(ref p_repo) = self.pending_conflict_modal_repo {
+                        let has_conflicts = self
+                            .panes
+                            .iter()
+                            .any(|p| p.git.as_ref().is_some_and(|g| &g.root == p_repo && !g.conflict_paths.is_empty()));
+                        if !has_conflicts {
+                            self.pending_conflict_modal_repo = None;
+                        }
+                    }
+                    if let Some(ActiveModal::GitConflict {
+                        ref repo_root,
+                        ref mut conflict_paths,
+                        ref mut active_file,
+                        ref mut data,
+                        ref mut loading,
+                        ref mut scroll_y,
+                        ref mut target_scroll_y,
+                        ..
+                    }) = self.active_modal
+                    {
+                        if let Some(latest_conflicts) = self
+                            .panes
+                            .iter()
+                            .find_map(|p| p.git.as_ref().filter(|g| &g.root == repo_root).map(|g| g.conflict_paths.clone()))
+                        {
+                            *conflict_paths = latest_conflicts.clone();
+                            if latest_conflicts.is_empty() {
+                                *data = None;
+                                *loading = false;
+                            } else if !latest_conflicts.contains(active_file) {
+                                *active_file = latest_conflicts[0].clone();
+                                *data = None;
+                                *loading = true;
+                                *scroll_y = 0.0;
+                                *target_scroll_y = 0.0;
+                                self.conflict_load_gen = self.conflict_load_gen.wrapping_add(1);
+                                let _ = self.git.tx.send(GitCommand::LoadConflict {
+                                    gen_id: self.conflict_load_gen,
+                                    repo_root: repo_root.clone(),
+                                    path: active_file.clone(),
+                                });
                             }
                         }
                     }
@@ -8451,6 +9029,7 @@ impl VelumApp {
                     }
                 }
                 GitEvent::ActionFinished { repo_root, ok, message, cloned_dir } => {
+                    let hit_conflict = !ok && message.contains("conflict");
                     let tkey = if cloned_dir.is_some() || message.starts_with("Cloned ") || !repo_root.join(".git").exists() {
                         if let Some(pos) = self.toasts.iter().position(|t| t.key.as_deref() == Some("git:clone")) {
                             let _ = pos;
@@ -8469,10 +9048,13 @@ impl VelumApp {
                     if ok && self.pending_commit_draft.as_ref().is_some_and(|(r, _, _, _)| r == &repo_root) {
                         self.pending_commit_draft = None;
                     }
+                    if hit_conflict {
+                        self.pending_conflict_modal_repo = Some(repo_root.clone());
+                    }
                     self.diff_sel = DiffSelectionState::default();
                     if let Some(cd) = cloned_dir {
                         self.navigate_to(self.active_pane_idx, cd, true);
-                    } else if ok {
+                    } else if ok || hit_conflict || self.panes.iter().any(|p| p.git.as_ref().is_some_and(|g| g.root == repo_root)) {
                         let mut refresh_hist = Vec::new();
                         let mut reload_branches = matches!(self.active_menu, Some(ActiveMenu::GitBranch { .. }));
                         for idx in 0..self.panes.len() {
@@ -8491,6 +9073,23 @@ impl VelumApp {
                         }
                         for idx in refresh_hist {
                             self.request_git_history(idx);
+                        }
+                    }
+                }
+                GitEvent::ConflictReady { gen_id, conflict } => {
+                    if self.conflict_load_gen == gen_id {
+                        if let Some(ActiveModal::GitConflict {
+                            ref repo_root,
+                            ref active_file,
+                            ref mut data,
+                            ref mut loading,
+                            ..
+                        }) = self.active_modal
+                        {
+                            if repo_root == &conflict.repo_root && active_file == &conflict.path {
+                                *data = Some(conflict);
+                                *loading = false;
+                            }
                         }
                     }
                 }
@@ -8731,6 +9330,14 @@ impl VelumApp {
                     *scroll_y = target_scroll_y;
                 }
             }
+            Some(ActiveModal::GitConflict { ref mut scroll_y, target_scroll_y, .. }) => {
+                if (*scroll_y - target_scroll_y).abs() > 0.25 {
+                    *scroll_y += (target_scroll_y - *scroll_y) * k_scroll;
+                    self.scroll_active_at = Some(now);
+                } else {
+                    *scroll_y = target_scroll_y;
+                }
+            }
             _ => {}
         }
         if close_settings_done {
@@ -8887,6 +9494,17 @@ impl VelumApp {
             }
             ScrollTarget::ExtractModal => {
                 if let Some(ActiveModal::ExtractTo {
+                    ref mut scroll_y,
+                    ref mut target_scroll_y,
+                    ..
+                }) = self.active_modal
+                {
+                    *scroll_y = next;
+                    *target_scroll_y = next;
+                }
+            }
+            ScrollTarget::GitConflictModal => {
+                if let Some(ActiveModal::GitConflict {
                     ref mut scroll_y,
                     ref mut target_scroll_y,
                     ..
@@ -9229,15 +9847,7 @@ impl WindowHandler for VelumApp {
                 {
                     let same_vol = paths
                         .first()
-                        .map(|s| {
-                            s.components()
-                                .next()
-                                .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-                                == p.dir
-                                    .components()
-                                    .next()
-                                    .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-                        })
+                        .map(|s| crate::fs::transfer::same_volume(s, &p.dir))
                         .unwrap_or(false);
                     Some(DropTarget::Dir {
                         pane_id: Some(self.active_pane_idx),
@@ -9287,15 +9897,7 @@ impl WindowHandler for VelumApp {
                 {
                     let same_vol = paths
                         .first()
-                        .map(|s| {
-                            s.components()
-                                .next()
-                                .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-                                == p.dir
-                                    .components()
-                                    .next()
-                                    .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-                        })
+                        .map(|s| crate::fs::transfer::same_volume(s, &p.dir))
                         .unwrap_or(false);
                     Some(DropTarget::Dir {
                         pane_id: Some(self.active_pane_idx),
@@ -9351,7 +9953,8 @@ impl WindowHandler for VelumApp {
                         || open_progress < 0.999
                         || (0..8).any(|i| seg_anim_x[i].is_some_and(|sx| (sx - seg_target_x[i]).abs() > 0.25))
                 }
-                Some(ActiveModal::ExtractTo { scroll_y, target_scroll_y, .. }) => {
+                Some(ActiveModal::ExtractTo { scroll_y, target_scroll_y, .. })
+                | Some(ActiveModal::GitConflict { scroll_y, target_scroll_y, .. }) => {
                     (scroll_y - target_scroll_y).abs() > 0.25
                 }
                 Some(_) => self.modal_opened_at.elapsed().as_secs_f32() < 0.125,
@@ -9388,6 +9991,9 @@ impl WindowHandler for VelumApp {
 
         if anims_on && self.panes.iter().any(|p| p.is_search_mode && p.loading) {
             consider(33);
+        }
+        if self.transfer_active.is_some() {
+            consider(if anims_on { 50 } else { 100 });
         }
 
         let now = Instant::now();
@@ -10091,6 +10697,8 @@ impl WindowHandler for VelumApp {
                             | HitAction::GitStagePaths(_)
                             | HitAction::GitUnstagePaths(_)
                             | HitAction::GitDiscardPaths(_)
+                            | HitAction::GitApplyDiffPatch { .. }
+                            | HitAction::GitApplySelectedDiffLines { .. }
                             | HitAction::GitStashPush
                             | HitAction::GitStashPop
                             | HitAction::GitOpenRemote
@@ -10113,7 +10721,7 @@ impl WindowHandler for VelumApp {
                         self.search_input.blur();
                         self.focus = FocusField::Pane(self.active_pane_idx);
                     }
-                    if !matches!(hit.action, HitAction::DiffTextRegion) && button == MouseButton::Left {
+                    if !matches!(hit.action, HitAction::DiffTextRegion | HitAction::GitApplySelectedDiffLines { .. }) && button == MouseButton::Left {
                         self.diff_sel = DiffSelectionState::default();
                     }
                     self.handle_hit_action(hit.action, win, mods, button);
@@ -10493,6 +11101,16 @@ impl WindowHandler for VelumApp {
                             self.scroll_active_at = Some(Instant::now());
                             win.request_paint();
                         }
+                        ActiveModal::GitConflict {
+                            target_scroll_y,
+                            max_scroll,
+                            ..
+                        } => {
+                            *target_scroll_y = (*target_scroll_y - delta_y * 92.0 * wheel_mul)
+                                .clamp(0.0, (*max_scroll).max(0.0));
+                            self.scroll_active_at = Some(Instant::now());
+                            win.request_paint();
+                        }
                         ActiveModal::CommandPalette {
                             input,
                             selected_idx: _,
@@ -10667,13 +11285,12 @@ impl WindowHandler for VelumApp {
                             && p.archive.is_none();
                         let dest = p.dir.clone();
                         if allow_fallback && dest.is_dir() {
-                            match ops::copy_items(&paths, &dest) {
-                                Ok(()) => {
-                                    self.show_toast(format!("Copied {} item(s) to {}", paths.len(), dir_title(&dest)));
-                                    self.refresh_active_pane();
-                                }
-                                Err(e) => self.show_toast(format!("Drop failed: {e}")),
-                            }
+                            self.enqueue_transfer(
+                                crate::fs::transfer::TransferKind::Copy,
+                                paths,
+                                Some(dest),
+                                false,
+                            );
                         }
                     }
                     win.request_paint();
@@ -11192,6 +11809,43 @@ impl VelumApp {
                     }
                     return;
                 }
+                Some(ActiveModal::TransferConflict { .. }) => {
+                    match vk {
+                        0x52 => self.handle_hit_action(HitAction::TransferConflictDecision(crate::fs::transfer::ConflictChoice::Replace), win, mods, MouseButton::Left),
+                        0x53 => self.handle_hit_action(HitAction::TransferConflictDecision(crate::fs::transfer::ConflictChoice::Skip), win, mods, MouseButton::Left),
+                        0x4B => self.handle_hit_action(HitAction::TransferConflictDecision(crate::fs::transfer::ConflictChoice::KeepBoth), win, mods, MouseButton::Left),
+                        0x41 => self.handle_hit_action(HitAction::TransferConflictToggleApplyAll, win, mods, MouseButton::Left),
+                        VK_RETURN => self.handle_hit_action(HitAction::TransferConflictDecision(crate::fs::transfer::ConflictChoice::KeepBoth), win, mods, MouseButton::Left),
+                        _ => {}
+                    }
+                    return;
+                }
+                Some(ActiveModal::GitConflict {
+                    ref mut target_scroll_y,
+                    max_scroll,
+                    ..
+                }) => {
+                    match vk {
+                        VK_UP => {
+                            *target_scroll_y = (*target_scroll_y - 48.0).clamp(0.0, max_scroll);
+                            self.scroll_active_at = Some(Instant::now());
+                        }
+                        VK_DOWN => {
+                            *target_scroll_y = (*target_scroll_y + 48.0).clamp(0.0, max_scroll);
+                            self.scroll_active_at = Some(Instant::now());
+                        }
+                        VK_PRIOR => {
+                            *target_scroll_y = (*target_scroll_y - 260.0).clamp(0.0, max_scroll);
+                            self.scroll_active_at = Some(Instant::now());
+                        }
+                        VK_NEXT => {
+                            *target_scroll_y = (*target_scroll_y + 260.0).clamp(0.0, max_scroll);
+                            self.scroll_active_at = Some(Instant::now());
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 Some(ActiveModal::InitialSetup {
                     ref mut spotlight_hotkey,
                     ref mut recording_hotkey,
@@ -11663,6 +12317,8 @@ impl VelumApp {
                     }
                 }
                 Some(ActiveModal::Confirm { .. }) => {}
+                Some(ActiveModal::TransferConflict { .. }) => {}
+                Some(ActiveModal::GitConflict { .. }) => {}
                 Some(ActiveModal::InitialSetup { .. }) => {}
                 None => {}
             },

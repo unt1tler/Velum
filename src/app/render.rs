@@ -74,6 +74,7 @@ pub fn render_app(app: &mut VelumApp, gfx: &mut Renderer, layout: &ShellLayout) 
     }
 
     draw_drag_overlays(app, gfx, layout, &pal);
+    draw_transfer_hud(app, gfx, layout.workspace, layout.window, &pal);
     draw_active_menu(app, gfx, layout.window, &pal);
     draw_active_modal(app, gfx, layout.window, &pal);
     draw_toasts(app, gfx, layout.workspace, layout.window, &pal);
@@ -4340,15 +4341,145 @@ fn draw_preview_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palet
     }
 
     if show_diff_view {
-        let diff_lines = app
+        let diff_info = app
             .preview
             .git_diff
             .as_ref()
             .filter(|(p, _, _)| p == &e.path)
-            .map(|(_, _, lines)| lines.clone());
-        match diff_lines {
-            Some(lines) if !lines.is_empty() => {
+            .map(|(p, st, lines)| (p.clone(), *st, lines.clone()));
+        match diff_info {
+            Some((diff_path, diff_staged, lines)) if !lines.is_empty() => {
                 let extra_hash = if e.is_dir { 0.0 } else { 24.0 };
+                let preview_git_opt = app.active_pane().git.as_ref().map(|g| {
+                    let badge = g
+                        .statuses
+                        .get(&e.path)
+                        .copied()
+                        .unwrap_or(crate::git::GitFileState::Modified);
+                    (g.root.clone(), badge)
+                });
+                let card_key = format!("preview:{}", e.path.to_string_lossy());
+                let sel_patch = app.diff_selection_patch_info(&card_key);
+                let is_conflict = preview_git_opt.as_ref().is_some_and(|(_, b)| *b == crate::git::GitFileState::Conflict);
+                let show_action_bar = is_conflict || sel_patch.is_some();
+                let bar_reserve = if show_action_bar { 28.0 } else { 0.0 };
+
+                if show_action_bar {
+                    if let Some((ref repo_root, _)) = preview_git_opt {
+                        let bar_r = Rect::new(rect.x + pad, y, inner_w, 24.0);
+                        let mut bx = bar_r.x;
+                        let draw_bar_btn = |app: &mut VelumApp, lbl: &str, primary: bool, danger: bool, act: HitAction, x_cur: &mut f32| {
+                            let w = gfx.measure_text(lbl, FontKey::Ui11) + 14.0;
+                            if *x_cur + w > bar_r.x + bar_r.w {
+                                return;
+                            }
+                            let br = Rect::new(*x_cur, bar_r.y, w, 22.0);
+                            let h = ui_hovered(app, br);
+                            let p = ui_pressed(app, br);
+                            if primary {
+                                let (bg, fg) = primary_btn_colors(h, p, pal);
+                                gfx.fill_rounded_rect(br, 5.0, bg);
+                                gfx.draw_text(lbl, br, FontKey::Ui11, fg, TextAlign::Center);
+                            } else {
+                                gfx.fill_rounded_rect(
+                                    br,
+                                    5.0,
+                                    if p { pal.bg_pressed } else if h { pal.bg_selected } else { pal.bg_hover },
+                                );
+                                gfx.stroke_rounded_rect(br, 5.0, pal.border_subtle, 1.0);
+                                let tc = if danger && (h || p) {
+                                    theme::ACCENT_RED
+                                } else if h || p {
+                                    pal.text_primary
+                                } else {
+                                    pal.text_secondary
+                                };
+                                gfx.draw_text(lbl, br, FontKey::Ui11, tc, TextAlign::Center);
+                            }
+                            push_hit(app, br, act, CursorKind::Pointer, None);
+                            *x_cur += w + 5.0;
+                        };
+                        if is_conflict {
+                            draw_bar_btn(
+                                app,
+                                "Resolve…",
+                                true,
+                                false,
+                                HitAction::GitOpenConflictModal {
+                                    repo_root: repo_root.clone(),
+                                    path: Some(e.path.clone()),
+                                },
+                                &mut bx,
+                            );
+                            draw_bar_btn(
+                                app,
+                                "Ours",
+                                false,
+                                false,
+                                HitAction::GitResolveFileChoice {
+                                    repo_root: repo_root.clone(),
+                                    path: e.path.clone(),
+                                    choice: crate::git::ConflictChoice::Ours,
+                                },
+                                &mut bx,
+                            );
+                            draw_bar_btn(
+                                app,
+                                "Theirs",
+                                false,
+                                false,
+                                HitAction::GitResolveFileChoice {
+                                    repo_root: repo_root.clone(),
+                                    path: e.path.clone(),
+                                    choice: crate::git::ConflictChoice::Theirs,
+                                },
+                                &mut bx,
+                            );
+                        } else if let Some((_, _, sel_staged, sel_count, _)) = sel_patch {
+                            if sel_staged {
+                                let lbl = format!("Unstage {sel_count} ln");
+                                draw_bar_btn(
+                                    app,
+                                    &lbl,
+                                    true,
+                                    false,
+                                    HitAction::GitApplySelectedDiffLines {
+                                        card_key: card_key.clone(),
+                                        op: crate::git::DiffPatchOp::Unstage,
+                                    },
+                                    &mut bx,
+                                );
+                            } else {
+                                let sl = format!("Stage {sel_count} ln");
+                                draw_bar_btn(
+                                    app,
+                                    &sl,
+                                    true,
+                                    false,
+                                    HitAction::GitApplySelectedDiffLines {
+                                        card_key: card_key.clone(),
+                                        op: crate::git::DiffPatchOp::Stage,
+                                    },
+                                    &mut bx,
+                                );
+                                let dl = format!("Discard {sel_count} ln");
+                                draw_bar_btn(
+                                    app,
+                                    &dl,
+                                    false,
+                                    true,
+                                    HitAction::GitApplySelectedDiffLines {
+                                        card_key: card_key.clone(),
+                                        op: crate::git::DiffPatchOp::Discard,
+                                    },
+                                    &mut bx,
+                                );
+                            }
+                        }
+                        y += bar_reserve;
+                    }
+                }
+
                 let info_reserve = (if app.show_tags { 142.0 } else { 112.0 }) + extra_hash;
                 let avail_h = (rect.y + rect.h - y - info_reserve).clamp(84.0, 420.0);
                 let total_h = zed_diff_height(&lines, true);
@@ -4359,8 +4490,14 @@ fn draw_preview_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palet
                 app.preview.diff_target_scroll_y = app.preview.diff_target_scroll_y.clamp(0.0, diff_max);
                 let box_r = Rect::new(rect.x + pad, y, inner_w, box_h);
                 gfx.fill_rounded_rect(box_r, 8.0, pal.bg_grid_card);
-                let card_key = format!("preview:{}", e.path.to_string_lossy());
-                draw_zed_diff_rows(app, gfx, box_r, box_r, 7.0, Some(&card_key), &lines, app.preview.diff_scroll_y, true, pal);
+                let p_ctx = preview_git_opt.as_ref().map(|(rr, badge)| DiffPatchCtx {
+                    repo_root: rr,
+                    path: &diff_path,
+                    badge: *badge,
+                    default_staged: diff_staged,
+                    compact_hunk_btns: true,
+                });
+                draw_zed_diff_rows(app, gfx, box_r, box_r, 7.0, Some(&card_key), &lines, app.preview.diff_scroll_y, true, p_ctx, pal);
                 gfx.mask_rounded_corners(box_r, 8.0, pal.bg_main);
                 gfx.stroke_rounded_rect(box_r, 8.0, pal.border_subtle, 1.0);
                 draw_scrollbar_interactive(app, gfx, box_r, total_h, app.preview.diff_scroll_y, Some(ScrollTarget::PreviewDiff), pal);
@@ -6094,13 +6231,29 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
                 row_h - 2.0,
             );
             let show_del = !b.is_head && !b.is_remote;
-            let del_r = Rect::new(rr.x + rr.w - 26.0, rr.y + 3.0, 22.0, rr.h - 6.0);
+            let show_ops = !b.is_head;
+            let mut action_right = rr.x + rr.w - 4.0;
+            let del_r = Rect::new(action_right - 22.0, rr.y + 3.0, 22.0, rr.h - 6.0);
+            if show_del {
+                action_right -= 24.0;
+            }
+            let rebase_w = 44.0;
+            let merge_w = 40.0;
+            let rebase_r = Rect::new(action_right - rebase_w, rr.y + 3.0, rebase_w, rr.h - 6.0);
+            let merge_r = Rect::new(rebase_r.x - 3.0 - merge_w, rr.y + 3.0, merge_w, rr.h - 6.0);
+
             let del_hov = show_del && menu_hovered(app, del_r);
             let del_press = show_del && menu_pressed(app, del_r);
-            let row_hov = !del_hov && menu_hovered(app, rr);
-            let row_press = !del_hov && menu_pressed(app, rr);
+            let rebase_hov = show_ops && menu_hovered(app, rebase_r);
+            let rebase_press = show_ops && menu_pressed(app, rebase_r);
+            let merge_hov = show_ops && menu_hovered(app, merge_r);
+            let merge_press = show_ops && menu_pressed(app, merge_r);
+            let any_act_hov = del_hov || del_press || rebase_hov || rebase_press || merge_hov || merge_press;
+            let row_hov = !any_act_hov && menu_hovered(app, rr);
+            let row_press = !any_act_hov && menu_pressed(app, rr);
+            let show_row_actions = show_ops && (row_hov || any_act_hov);
 
-            if b.is_head || row_hov || row_press {
+            if b.is_head || row_hov || row_press || any_act_hov {
                 gfx.fill_rounded_rect(rr, 5.0, if row_press { pal.bg_pressed } else { pal.bg_hover });
             }
 
@@ -6111,7 +6264,13 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
                 icon_col,
             );
 
-            let right_reserve = if b.is_head || show_del { 32.0 } else { 12.0 };
+            let right_reserve = if b.is_head {
+                32.0
+            } else if show_row_actions {
+                merge_w + rebase_w + if show_del { 34.0 } else { 12.0 }
+            } else {
+                12.0
+            };
             let text_w = (rr.w - 28.0 - right_reserve).max(30.0);
             gfx.draw_text(
                 &b.name,
@@ -6130,18 +6289,44 @@ fn draw_git_branch_flyout(app: &mut VelumApp, gfx: &Renderer, win: Rect, anchor:
                     pal.text_secondary,
                     1.1,
                 );
-            } else if show_del && (row_hov || del_hov || del_press) {
-                if let Some(bg) = interactive_bg(del_hov, del_press, false, true, pal) {
-                    gfx.fill_rounded_rect(del_r, 4.0, bg);
+            } else if show_row_actions {
+                if let Some(bg) = interactive_bg(merge_hov, merge_press, false, false, pal) {
+                    gfx.fill_rounded_rect(merge_r, 4.0, bg);
                 }
                 gfx.draw_text(
-                    theme::icons::TRASH,
-                    del_r,
-                    FontKey::Icon10,
-                    if del_hov || del_press { theme::ACCENT_RED } else { pal.text_dim },
+                    "Merge",
+                    merge_r,
+                    FontKey::Ui105Semi,
+                    if merge_hov || merge_press { theme::ACCENT_CYAN } else { pal.text_secondary },
                     TextAlign::Center,
                 );
-                push_hit(app, del_r, HitAction::MenuDeleteBranch(b.name.clone()), CursorKind::Pointer, Some("Delete branch"));
+                push_hit(app, merge_r, HitAction::GitMergeBranch(b.name.clone()), CursorKind::Pointer, Some("Merge branch into HEAD"));
+
+                if let Some(bg) = interactive_bg(rebase_hov, rebase_press, false, false, pal) {
+                    gfx.fill_rounded_rect(rebase_r, 4.0, bg);
+                }
+                gfx.draw_text(
+                    "Rebase",
+                    rebase_r,
+                    FontKey::Ui105Semi,
+                    if rebase_hov || rebase_press { theme::ACCENT_AMBER } else { pal.text_secondary },
+                    TextAlign::Center,
+                );
+                push_hit(app, rebase_r, HitAction::GitRebaseBranch(b.name.clone()), CursorKind::Pointer, Some("Rebase HEAD onto branch"));
+
+                if show_del {
+                    if let Some(bg) = interactive_bg(del_hov, del_press, false, true, pal) {
+                        gfx.fill_rounded_rect(del_r, 4.0, bg);
+                    }
+                    gfx.draw_text(
+                        theme::icons::TRASH,
+                        del_r,
+                        FontKey::Icon10,
+                        if del_hov || del_press { theme::ACCENT_RED } else { pal.text_dim },
+                        TextAlign::Center,
+                    );
+                    push_hit(app, del_r, HitAction::MenuDeleteBranch(b.name.clone()), CursorKind::Pointer, Some("Delete branch"));
+                }
             }
 
             cy += row_h;
@@ -8353,6 +8538,441 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
             push_hit(app, ok_r, HitAction::ConfirmSubmit, CursorKind::Pointer, None);
         }
+        ActiveModal::TransferConflict { conflict, apply_to_all } => {
+            let mw = 520.0f32.min(win.w - 32.0);
+            let mh = 286.0;
+            let name = conflict
+                .src_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Item");
+            let dest_folder = conflict
+                .dst_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("destination");
+            let title = if conflict.is_dir {
+                "Folder already exists"
+            } else {
+                "File conflict"
+            };
+            let sub = format!("'{name}' already exists in {dest_folder}");
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, title, Some(&sub), pal);
+            let (_, border_dim, _, _, _) = modal_card_colors(pal);
+
+            let fmt_unix = |secs: u64| -> String {
+                if secs == 0 {
+                    "—".into()
+                } else {
+                    crate::fs::format_exact_date(secs, true)
+                }
+            };
+            let newer_src = conflict.src_modified_unix > conflict.dst_modified_unix;
+            let newer_dst = conflict.dst_modified_unix > conflict.src_modified_unix;
+
+            let card_w = ((mw - 52.0) * 0.5).max(160.0);
+            let cards_y = mr.y + 68.0;
+            let card_h = 98.0;
+            let src_card = Rect::new(mr.x + 20.0, cards_y, card_w, card_h);
+            let dst_card = Rect::new(mr.x + 32.0 + card_w, cards_y, card_w, card_h);
+
+            for (card_r, heading, badge, sz, mt, full_p) in [
+                (
+                    src_card,
+                    "Replacing with (Source)",
+                    if newer_src { Some(("Newer", theme::ACCENT_CYAN)) } else { None },
+                    conflict.src_size,
+                    conflict.src_modified_unix,
+                    &conflict.src_path,
+                ),
+                (
+                    dst_card,
+                    "Existing (Destination)",
+                    if newer_dst { Some(("Newer", theme::ACCENT_AMBER)) } else { None },
+                    conflict.dst_size,
+                    conflict.dst_modified_unix,
+                    &conflict.dst_path,
+                ),
+            ] {
+                gfx.fill_rounded_rect(card_r, 8.0, pal.bg_grid_card);
+                gfx.stroke_rounded_rect(card_r, 8.0, border_dim, 1.0);
+                gfx.draw_text(heading, Rect::new(card_r.x + 12.0, card_r.y + 10.0, card_r.w - 70.0, 16.0), FontKey::Ui115, pal.text_secondary, TextAlign::Left);
+                if let Some((bl, bc)) = badge {
+                    let bw = gfx.measure_text(bl, FontKey::Ui105Semi) + 10.0;
+                    let br = Rect::new(card_r.x + card_r.w - 10.0 - bw, card_r.y + 9.0, bw, 17.0);
+                    gfx.fill_rounded_rect(br, 4.0, bc.with_alpha(0.16));
+                    gfx.draw_text(bl, br, FontKey::Ui105Semi, bc, TextAlign::Center);
+                }
+                let sz_lbl = if conflict.is_dir {
+                    "Folder".into()
+                } else {
+                    format_size(sz)
+                };
+                gfx.draw_text(&sz_lbl, Rect::new(card_r.x + 12.0, card_r.y + 34.0, card_r.w - 24.0, 18.0), FontKey::Ui13, pal.text_primary, TextAlign::Left);
+                gfx.draw_text(&format!("Modified: {}", fmt_unix(mt)), Rect::new(card_r.x + 12.0, card_r.y + 54.0, card_r.w - 24.0, 15.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
+                let p_lbl = full_p.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                gfx.draw_text(&p_lbl, Rect::new(card_r.x + 12.0, card_r.y + 72.0, card_r.w - 24.0, 15.0), FontKey::Mono11, pal.text_dim, TextAlign::Left);
+            }
+
+            let cb_y = cards_y + card_h + 14.0;
+            let cb_r = Rect::new(mr.x + 20.0, cb_y, mw - 40.0, 22.0);
+            let cb_hov = modal_hovered(app, cb_r);
+            draw_ui_checkbox(gfx, Rect::new(cb_r.x, cb_r.y + 4.0, 14.0, 14.0), *apply_to_all, cb_hov, pal);
+            gfx.draw_text(
+                "Do this for all remaining conflicts (A)",
+                Rect::new(cb_r.x + 22.0, cb_r.y, cb_r.w - 22.0, cb_r.h),
+                FontKey::Ui12,
+                if cb_hov { pal.text_primary } else { pal.text_body },
+                TextAlign::Left,
+            );
+            push_hit(app, cb_r, HitAction::TransferConflictToggleApplyAll, CursorKind::Pointer, None);
+
+            let fy = mr.y + mh - 46.0;
+            let rep_w = 88.0;
+            let skip_w = 72.0;
+            let keep_w = 98.0;
+            let cancel_w = 70.0;
+            let rep_r = Rect::new(mr.x + mr.w - 20.0 - rep_w, fy, rep_w, 28.0);
+            let keep_r = Rect::new(rep_r.x - 8.0 - keep_w, fy, keep_w, 28.0);
+            let skip_r = Rect::new(keep_r.x - 8.0 - skip_w, fy, skip_w, 28.0);
+            let cancel_r = Rect::new(mr.x + 20.0, fy, cancel_w, 28.0);
+
+            draw_ui_button(app, gfx, cancel_r, "Cancel", UiBtnVariant::Secondary, true, pal);
+            draw_ui_button(app, gfx, skip_r, "Skip (S)", UiBtnVariant::Secondary, true, pal);
+            draw_ui_button(app, gfx, keep_r, "Keep Both (K)", UiBtnVariant::Secondary, true, pal);
+            draw_ui_button(app, gfx, rep_r, "Replace (R)", UiBtnVariant::Danger, true, pal);
+
+            push_hit(app, cancel_r, HitAction::TransferConflictCancel, CursorKind::Pointer, None);
+            push_hit(app, skip_r, HitAction::TransferConflictDecision(crate::fs::transfer::ConflictChoice::Skip), CursorKind::Pointer, None);
+            push_hit(app, keep_r, HitAction::TransferConflictDecision(crate::fs::transfer::ConflictChoice::KeepBoth), CursorKind::Pointer, Some(&conflict.suggested_name).map(|_| "Keep both files"));
+            push_hit(app, rep_r, HitAction::TransferConflictDecision(crate::fs::transfer::ConflictChoice::Replace), CursorKind::Pointer, None);
+        }
+        ActiveModal::GitConflict {
+            repo_root,
+            conflict_paths,
+            active_file,
+            data,
+            loading,
+            scroll_y,
+            target_scroll_y,
+            max_scroll,
+            scroll_track,
+        } => {
+            let repo_root = repo_root.clone();
+            let conflict_paths = conflict_paths.clone();
+            let active_file = active_file.clone();
+            let data = data.clone();
+            let loading = *loading;
+            let mw = 700.0f32.min(win.w - 32.0);
+            let mh = 540.0f32.min(win.h - 32.0);
+            let rel_title = active_file
+                .strip_prefix(&repo_root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| {
+                    active_file
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Conflict")
+                        .to_string()
+                });
+            let op_now = app
+                .active_pane()
+                .git
+                .as_ref()
+                .filter(|g| g.root == repo_root)
+                .and_then(|g| g.operation);
+            let sub = if let Some(op) = op_now {
+                format!("{} in progress • {}", op.label(), rel_title)
+            } else {
+                rel_title.clone()
+            };
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Resolve Merge Conflicts", Some(&sub), pal);
+            let (_, border_dim, _, _, _) = modal_card_colors(pal);
+
+            let mut cy = mr.y + 66.0;
+            if conflict_paths.len() > 1 {
+                let mut px = mr.x + 20.0;
+                for cp in &conflict_paths {
+                    let lbl = cp.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                    let pw = (gfx.measure_text(lbl, FontKey::Ui11) + 16.0).min(170.0);
+                    if px + pw > mr.x + mw - 20.0 {
+                        break;
+                    }
+                    let pr = Rect::new(px, cy, pw, 22.0);
+                    let active = cp == &active_file;
+                    let ph = modal_hovered(app, pr);
+                    gfx.fill_rounded_rect(
+                        pr,
+                        5.0,
+                        if active { pal.bg_selected } else if ph { pal.bg_hover } else { pal.bg_grid_card },
+                    );
+                    gfx.stroke_rounded_rect(pr, 5.0, if active { pal.text_muted } else { border_dim }, 1.0);
+                    gfx.draw_text(
+                        lbl,
+                        pr,
+                        FontKey::Ui11,
+                        if active || ph { pal.text_primary } else { pal.text_secondary },
+                        TextAlign::Center,
+                    );
+                    push_hit(app, pr, HitAction::GitConflictSelectFile(cp.clone()), CursorKind::Pointer, None);
+                    px += pw + 6.0;
+                }
+                cy += 28.0;
+            }
+
+            let toolbar_r = Rect::new(mr.x + 20.0, cy, mw - 40.0, 26.0);
+            let is_rebase = data.as_ref().is_some_and(|d| d.is_rebase);
+            let (ours_lbl, theirs_lbl) = if is_rebase {
+                ("Ours (Upstream)", "Theirs (Rebased)")
+            } else {
+                ("Ours (Current)", "Theirs (Incoming)")
+            };
+            let hint_txt = if conflict_paths.is_empty() {
+                "All files resolved — ready to continue".to_string()
+            } else {
+                format!("{ours_lbl} vs {theirs_lbl}")
+            };
+            gfx.draw_text(&hint_txt, Rect::new(toolbar_r.x, toolbar_r.y, toolbar_r.w - 240.0, 26.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
+
+            if let Some(ref file) = data {
+                if !file.is_binary && !file.chunks.is_empty() {
+                    let mut bx = toolbar_r.x + toolbar_r.w;
+                    for (lbl, ch) in [
+                        ("All Both", crate::git::ConflictChoice::Both),
+                        ("All Theirs", crate::git::ConflictChoice::Theirs),
+                        ("All Ours", crate::git::ConflictChoice::Ours),
+                    ] {
+                        let bw = gfx.measure_text(lbl, FontKey::Ui11) + 14.0;
+                        let br = Rect::new(bx - bw, toolbar_r.y + 1.0, bw, 24.0);
+                        let bh = modal_hovered(app, br);
+                        let bp = modal_pressed(app, br);
+                        gfx.fill_rounded_rect(br, 5.0, if bp { pal.bg_pressed } else if bh { pal.bg_selected } else { pal.bg_hover });
+                        gfx.stroke_rounded_rect(br, 5.0, border_dim, 1.0);
+                        gfx.draw_text(lbl, br, FontKey::Ui11, if bh || bp { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+                        push_hit(app, br, HitAction::GitConflictApplyAll(ch), CursorKind::Pointer, None);
+                        bx -= bw + 6.0;
+                    }
+                }
+            }
+            cy += 32.0;
+
+            let footer_h = 54.0;
+            let body_r = Rect::new(mr.x + 20.0, cy, mw - 40.0, (mr.y + mh - footer_h - cy).max(80.0));
+            gfx.fill_rounded_rect(body_r, 8.0, pal.bg_main);
+            gfx.stroke_rounded_rect(body_r, 8.0, border_dim, 1.0);
+
+            if conflict_paths.is_empty() {
+                *max_scroll = 0.0;
+                *scroll_y = 0.0;
+                *target_scroll_y = 0.0;
+                gfx.draw_text(
+                    "All conflicts are resolved and staged.",
+                    body_r,
+                    FontKey::Ui125,
+                    theme::ACCENT_GREEN,
+                    TextAlign::Center,
+                );
+            } else if loading {
+                *max_scroll = 0.0;
+                gfx.draw_text("Loading conflicted file…", body_r, FontKey::Ui12, pal.text_muted, TextAlign::Center);
+            } else if let Some(ref file) = data {
+                if file.is_binary || file.chunks.is_empty() || file.raw_error.is_some() {
+                    *max_scroll = 0.0;
+                    let msg = if let Some(ref err) = file.raw_error {
+                        format!("Unreadable conflict ({err}) — pick Ours or Theirs")
+                    } else if file.is_binary {
+                        "Binary file conflict — choose which version to keep".to_string()
+                    } else {
+                        "No inline conflict markers (modify/delete conflict) — choose Ours or Theirs".to_string()
+                    };
+                    gfx.draw_text(&msg, Rect::new(body_r.x + 16.0, body_r.y + 34.0, body_r.w - 32.0, 22.0), FontKey::Ui12, pal.text_secondary, TextAlign::Center);
+                    let bw = 132.0;
+                    let b_ours = Rect::new(body_r.x + body_r.w * 0.5 - bw - 8.0, body_r.y + 72.0, bw, 30.0);
+                    let b_theirs = Rect::new(body_r.x + body_r.w * 0.5 + 8.0, body_r.y + 72.0, bw, 30.0);
+                    draw_ui_button(app, gfx, b_ours, "Accept Ours", UiBtnVariant::Secondary, true, pal);
+                    draw_ui_button(app, gfx, b_theirs, "Accept Theirs", UiBtnVariant::Secondary, true, pal);
+                    push_hit(app, b_ours, HitAction::GitResolveFileChoice { repo_root: repo_root.clone(), path: active_file.clone(), choice: crate::git::ConflictChoice::Ours }, CursorKind::Pointer, None);
+                    push_hit(app, b_theirs, HitAction::GitResolveFileChoice { repo_root: repo_root.clone(), path: active_file.clone(), choice: crate::git::ConflictChoice::Theirs }, CursorKind::Pointer, None);
+                } else {
+                    let line_h = 17.0;
+                    let card_hdr_h = 30.0;
+                    let sub_hdr_h = 20.0;
+                    let mut total_h = 12.0;
+                    for ch in &file.chunks {
+                        let o_cnt = ch.ours_lines.len().max(1);
+                        let t_cnt = ch.theirs_lines.len().max(1);
+                        let b_cnt = ch.base_lines.as_ref().map(|b| b.len()).unwrap_or(0);
+                        let ch_h = card_hdr_h
+                            + sub_hdr_h
+                            + o_cnt as f32 * line_h
+                            + if b_cnt > 0 { sub_hdr_h + b_cnt as f32 * line_h } else { 0.0 }
+                            + sub_hdr_h
+                            + t_cnt as f32 * line_h
+                            + 10.0;
+                        total_h += ch_h + 10.0;
+                    }
+                    total_h += 8.0;
+
+                    let mscroll = (total_h - body_r.h).max(0.0);
+                    *max_scroll = mscroll;
+                    *scroll_y = (*scroll_y).clamp(0.0, mscroll);
+                    *target_scroll_y = (*target_scroll_y).clamp(0.0, mscroll);
+                    let cur_sy = *scroll_y;
+                    let inner_w_c = body_r.w - 28.0;
+
+                    gfx.push_clip(body_r.inset(1.0, 1.0));
+                    let mut y_cur = body_r.y + 12.0 - cur_sy;
+                    for ch in &file.chunks {
+                        let o_cnt = ch.ours_lines.len().max(1);
+                        let t_cnt = ch.theirs_lines.len().max(1);
+                        let b_cnt = ch.base_lines.as_ref().map(|b| b.len()).unwrap_or(0);
+                        let card_h = card_hdr_h
+                            + sub_hdr_h
+                            + o_cnt as f32 * line_h
+                            + if b_cnt > 0 { sub_hdr_h + b_cnt as f32 * line_h } else { 0.0 }
+                            + sub_hdr_h
+                            + t_cnt as f32 * line_h
+                            + 10.0;
+
+                        if y_cur + card_h >= body_r.y && y_cur <= body_r.y + body_r.h {
+                            let cr = Rect::new(body_r.x + 10.0, y_cur, inner_w_c, card_h);
+                            gfx.fill_rounded_rect(cr, 7.0, pal.bg_grid_card);
+                            gfx.stroke_rounded_rect(cr, 7.0, border_dim, 1.0);
+
+                            let hdr_lbl = format!("Conflict #{}  •  Line {}", ch.index + 1, ch.start_line);
+                            gfx.draw_text(&hdr_lbl, Rect::new(cr.x + 12.0, cr.y, cr.w - 270.0, card_hdr_h), FontKey::Ui115, pal.text_primary, TextAlign::Left);
+
+                            let mut bx = cr.x + cr.w - 8.0;
+                            for (lbl, choice, col) in [
+                                ("Both", crate::git::ConflictChoice::Both, theme::ACCENT_CYAN),
+                                ("Theirs", crate::git::ConflictChoice::Theirs, theme::ACCENT_AMBER),
+                                ("Ours", crate::git::ConflictChoice::Ours, theme::ACCENT_GREEN),
+                            ] {
+                                let bw = gfx.measure_text(lbl, FontKey::Ui11) + 14.0;
+                                let br = Rect::new(bx - bw, cr.y + 4.0, bw, 22.0);
+                                let selected = ch.choice == Some(choice);
+                                let bh = modal_hovered(app, br);
+                                let bp = modal_pressed(app, br);
+                                gfx.fill_rounded_rect(
+                                    br,
+                                    5.0,
+                                    if selected {
+                                        col.with_alpha(0.22)
+                                    } else if bp {
+                                        pal.bg_pressed
+                                    } else if bh {
+                                        pal.bg_hover
+                                    } else {
+                                        pal.bg_main
+                                    },
+                                );
+                                gfx.stroke_rounded_rect(br, 5.0, if selected { col } else { border_dim }, 1.0);
+                                gfx.draw_text(
+                                    lbl,
+                                    br,
+                                    FontKey::Ui11,
+                                    if selected { col } else if bh { pal.text_primary } else { pal.text_secondary },
+                                    TextAlign::Center,
+                                );
+                                let by0 = br.y.max(body_r.y);
+                                let by1 = (br.y + br.h).min(body_r.y + body_r.h);
+                                if by1 > by0 {
+                                    push_hit(app, Rect::new(br.x, by0, br.w, by1 - by0), HitAction::GitConflictChunkChoice(ch.index, choice), CursorKind::Pointer, None);
+                                }
+                                bx -= bw + 5.0;
+                            }
+
+                            let mut ly = cr.y + card_hdr_h;
+                            gfx.draw_line(cr.x + 1.0, ly, cr.x + cr.w - 1.0, ly, border_dim, 1.0);
+
+                            let ours_sel = matches!(ch.choice, Some(crate::git::ConflictChoice::Ours | crate::git::ConflictChoice::Both));
+                            let ours_tint = if ours_sel { theme::ACCENT_GREEN.with_alpha(0.11) } else { theme::ACCENT_GREEN.with_alpha(0.05) };
+                            gfx.fill_rect(Rect::new(cr.x + 1.0, ly, cr.w - 2.0, sub_hdr_h + o_cnt as f32 * line_h), ours_tint);
+                            let olbl = if ch.ours_label.is_empty() { ours_lbl.to_string() } else { format!("{ours_lbl}: {}", ch.ours_label) };
+                            gfx.draw_text(&olbl, Rect::new(cr.x + 12.0, ly, cr.w - 24.0, sub_hdr_h), FontKey::Ui105Semi, theme::ACCENT_GREEN, TextAlign::Left);
+                            ly += sub_hdr_h;
+                            for i in 0..o_cnt {
+                                let txt = ch.ours_lines.get(i).map(|s| s.as_str()).unwrap_or("");
+                                gfx.draw_text(txt, Rect::new(cr.x + 16.0, ly, cr.w - 28.0, line_h), FontKey::Mono11, pal.text_primary, TextAlign::Left);
+                                ly += line_h;
+                            }
+
+                            if let Some(ref base) = ch.base_lines {
+                                gfx.fill_rect(Rect::new(cr.x + 1.0, ly, cr.w - 2.0, sub_hdr_h + base.len() as f32 * line_h), pal.bg_main.with_alpha(0.35));
+                                gfx.draw_text("Base (Common Ancestor)", Rect::new(cr.x + 12.0, ly, cr.w - 24.0, sub_hdr_h), FontKey::Ui105Semi, pal.text_dim, TextAlign::Left);
+                                ly += sub_hdr_h;
+                                for bl in base {
+                                    gfx.draw_text(bl, Rect::new(cr.x + 16.0, ly, cr.w - 28.0, line_h), FontKey::Mono11, pal.text_muted, TextAlign::Left);
+                                    ly += line_h;
+                                }
+                            }
+
+                            let theirs_sel = matches!(ch.choice, Some(crate::git::ConflictChoice::Theirs | crate::git::ConflictChoice::Both));
+                            let theirs_tint = if theirs_sel { theme::ACCENT_CYAN.with_alpha(0.11) } else { theme::ACCENT_AMBER.with_alpha(0.05) };
+                            let theirs_col = if theirs_sel { theme::ACCENT_CYAN } else { theme::ACCENT_AMBER };
+                            gfx.fill_rect(Rect::new(cr.x + 1.0, ly, cr.w - 2.0, sub_hdr_h + t_cnt as f32 * line_h), theirs_tint);
+                            let tlbl = if ch.theirs_label.is_empty() { theirs_lbl.to_string() } else { format!("{theirs_lbl}: {}", ch.theirs_label) };
+                            gfx.draw_text(&tlbl, Rect::new(cr.x + 12.0, ly, cr.w - 24.0, sub_hdr_h), FontKey::Ui105Semi, theirs_col, TextAlign::Left);
+                            ly += sub_hdr_h;
+                            for i in 0..t_cnt {
+                                let txt = ch.theirs_lines.get(i).map(|s| s.as_str()).unwrap_or("");
+                                gfx.draw_text(txt, Rect::new(cr.x + 16.0, ly, cr.w - 28.0, line_h), FontKey::Mono11, pal.text_primary, TextAlign::Left);
+                                ly += line_h;
+                            }
+                        }
+
+                        y_cur += card_h + 10.0;
+                    }
+                    gfx.pop_clip();
+                    *scroll_track = Rect::new(body_r.x + body_r.w - 10.0, body_r.y + 4.0, 6.0, body_r.h - 8.0);
+                    draw_scrollbar_interactive(app, gfx, body_r, total_h, cur_sy, Some(ScrollTarget::GitConflictModal), pal);
+                }
+            }
+
+            let fy = mr.y + mh - 42.0;
+            let resolved_n = data.as_ref().map(|f| f.chunks.iter().filter(|c| c.choice.is_some()).count()).unwrap_or(0);
+            let total_n = data.as_ref().map(|f| f.chunks.len()).unwrap_or(0);
+            let ready_save = total_n > 0 && resolved_n == total_n;
+
+            let status_s = if conflict_paths.is_empty() {
+                "0 remaining conflicts".to_string()
+            } else if total_n > 0 {
+                format!("{resolved_n} / {total_n} conflicts chosen in file")
+            } else {
+                format!("{} remaining conflicted file(s)", conflict_paths.len())
+            };
+            gfx.draw_text(&status_s, Rect::new(mr.x + 20.0, fy, 240.0, 28.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+
+            let mut fx = mr.x + mr.w - 20.0;
+            if conflict_paths.is_empty() && op_now.is_some() {
+                let cw = 132.0;
+                let cr = Rect::new(fx - cw, fy, cw, 28.0);
+                let clbl = format!("Continue {}", op_now.unwrap().noun());
+                draw_ui_button(app, gfx, cr, &clbl, UiBtnVariant::Primary, true, pal);
+                push_hit(app, cr, HitAction::GitOperationContinue(repo_root.clone()), CursorKind::Pointer, None);
+                fx -= cw + 8.0;
+            } else if ready_save {
+                let sw = 152.0;
+                let sr = Rect::new(fx - sw, fy, sw, 28.0);
+                draw_ui_button(app, gfx, sr, "Mark Resolved & Stage", UiBtnVariant::Primary, true, pal);
+                push_hit(app, sr, HitAction::GitConflictSaveFile, CursorKind::Pointer, None);
+                fx -= sw + 8.0;
+            }
+            if op_now.is_some() {
+                let aw = 104.0;
+                let ar = Rect::new(fx - aw, fy, aw, 28.0);
+                let albl = format!("Abort {}", op_now.unwrap().noun());
+                draw_ui_button(app, gfx, ar, &albl, UiBtnVariant::Danger, true, pal);
+                push_hit(app, ar, HitAction::GitOperationAbort(repo_root.clone()), CursorKind::Pointer, None);
+                fx -= aw + 8.0;
+            }
+            let _ = fx;
+            let close_r = Rect::new(mr.x + 258.0, fy, 68.0, 28.0);
+            draw_ui_button(app, gfx, close_r, "Close", UiBtnVariant::Secondary, true, pal);
+            push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, None);
+        }
         ActiveModal::InitialSetup {
             win_e,
             spotlight,
@@ -8999,6 +9619,120 @@ fn wrap_toast_lines(gfx: &Renderer, msg: &str, max_w: f32, max_lines: usize) -> 
         }
     }
     (lines, truncated)
+}
+
+fn draw_transfer_hud(
+    app: &mut VelumApp,
+    gfx: &Renderer,
+    workspace: Rect,
+    win: Rect,
+    pal: &Palette,
+) {
+    let Some(snap) = app.transfer_active.clone() else {
+        return;
+    };
+    let card_w = 324.0f32.min((workspace.w - 32.0).max(200.0));
+    let card_h = 68.0;
+    let bottom_margin = if app.settings.show_status_bar { 40.0 } else { 14.0 };
+    let cx = (workspace.x + workspace.w - card_w - 16.0).max(12.0);
+    let cy = (win.h - bottom_margin - card_h).max(48.0);
+    let card = Rect::new(cx, cy, card_w, card_h);
+
+    gfx.fill_rounded_rect(card, 10.0, pal.bg_menu);
+    gfx.stroke_rounded_rect(card, 10.0, pal.border_menu, 1.0);
+    push_hit(app, card, HitAction::Noop, CursorKind::Arrow, None);
+
+    let btn_sz = 22.0;
+    let cancel_r = Rect::new(card.x + card.w - 10.0 - btn_sz, card.y + 8.0, btn_sz, btn_sz);
+    let pause_r = Rect::new(cancel_r.x - 4.0 - btn_sz, card.y + 8.0, btn_sz, btn_sz);
+
+    let c_hov = ui_hovered(app, cancel_r);
+    let c_press = ui_pressed(app, cancel_r);
+    if let Some(bg) = interactive_bg(c_hov, c_press, false, true, pal) {
+        gfx.fill_rounded_rect(cancel_r, 5.0, bg);
+    }
+    gfx.draw_text(
+        theme::icons::CLOSE,
+        cancel_r,
+        FontKey::Icon10,
+        if c_hov || c_press { theme::ACCENT_RED } else { pal.text_muted },
+        TextAlign::Center,
+    );
+    push_hit(app, cancel_r, HitAction::TransferCancel, CursorKind::Pointer, Some("Cancel transfer"));
+
+    let p_hov = ui_hovered(app, pause_r);
+    let p_press = ui_pressed(app, pause_r);
+    if let Some(bg) = interactive_bg(p_hov, p_press, snap.paused, false, pal) {
+        gfx.fill_rounded_rect(pause_r, 5.0, bg);
+    }
+    gfx.draw_text(
+        if snap.paused { theme::icons::CHEVRON_RIGHT } else { "⏸" },
+        pause_r,
+        FontKey::Ui11,
+        if snap.paused || p_hov { pal.text_primary } else { pal.text_secondary },
+        TextAlign::Center,
+    );
+    push_hit(
+        app,
+        pause_r,
+        HitAction::TransferTogglePause,
+        CursorKind::Pointer,
+        Some(if snap.paused { "Resume transfer" } else { "Pause transfer" }),
+    );
+
+    let title_w = (pause_r.x - card.x - 16.0).max(80.0);
+    let title = if app.transfer_queued > 0 {
+        format!("{} (+{} queued)", snap.label, app.transfer_queued)
+    } else {
+        snap.label.clone()
+    };
+    gfx.draw_text(&title, Rect::new(card.x + 12.0, card.y + 8.0, title_w, 18.0), FontKey::Ui12Medium, pal.text_primary, TextAlign::Left);
+
+    let sub = if snap.paused {
+        "Paused".to_string()
+    } else {
+        let speed_txt = if snap.bytes_per_sec >= 1_048_576.0 {
+            format!("{:.0} MB/s", snap.bytes_per_sec / 1_048_576.0)
+        } else if snap.bytes_per_sec >= 1024.0 {
+            format!("{:.0} KB/s", snap.bytes_per_sec / 1024.0)
+        } else {
+            String::new()
+        };
+        let count_txt = if snap.total_bytes > 0 {
+            format!("{} / {} ({} items)", format_size(snap.completed_bytes), format_size(snap.total_bytes), snap.completed_items)
+        } else if snap.total_items > 0 {
+            format!("{} / {} items", snap.completed_items, snap.total_items)
+        } else {
+            format!("{} items", snap.completed_items)
+        };
+        match (speed_txt.is_empty(), snap.current_item.is_empty()) {
+            (false, false) => format!("{count_txt} · {speed_txt} · {}", snap.current_item),
+            (false, true) => format!("{count_txt} · {speed_txt}"),
+            (true, false) => format!("{count_txt} · {}", snap.current_item),
+            (true, true) => count_txt,
+        }
+    };
+    gfx.draw_text(&sub, Rect::new(card.x + 12.0, card.y + 28.0, card.w - 24.0, 15.0), FontKey::Ui11, pal.text_muted, TextAlign::Left);
+
+    let ratio = if snap.total_bytes > 0 {
+        (snap.completed_bytes as f64 / snap.total_bytes as f64).clamp(0.0, 1.0) as f32
+    } else if snap.total_items > 0 {
+        (snap.completed_items as f64 / snap.total_items as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let bar_r = Rect::new(card.x + 12.0, card.y + card.h - 14.0, card.w - 24.0, 4.0);
+    let track_col = if pal.is_dark {
+        Color::rgba(255, 255, 255, 0.12)
+    } else {
+        Color::rgba(0, 0, 0, 0.10)
+    };
+    gfx.fill_rounded_rect(bar_r, 2.0, track_col);
+    let fill_w = (bar_r.w * ratio).max(if ratio > 0.0 { 4.0 } else { 0.0 });
+    if fill_w > 0.0 {
+        let accent = if snap.paused { theme::ACCENT_AMBER } else { theme::ACCENT_CYAN };
+        gfx.fill_rounded_rect(Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h), 2.0, accent);
+    }
 }
 
 fn draw_toasts(app: &mut VelumApp, gfx: &Renderer, workspace: Rect, win: Rect, pal: &Palette) {
@@ -9825,6 +10559,21 @@ fn draw_git_mode_bar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
         lx += btn_w + 8.0;
     }
 
+    if !app.panes[pane_idx].git.as_ref().is_some_and(|g| g.conflict_paths.is_empty()) || g.operation.is_some() {
+        let mut op_lbl = g
+            .operation
+            .map(|o| o.label().to_string())
+            .unwrap_or_else(|| "Conflict".to_string());
+        if !g.conflict_paths.is_empty() {
+            op_lbl.push_str(&format!(" ({})", g.conflict_paths.len()));
+        }
+        let ow = gfx.measure_text(&op_lbl, FontKey::Ui11) + 12.0;
+        let or = Rect::new(lx, pill_y + 1.0, ow, pill_h - 2.0);
+        gfx.fill_rounded_rect(or, 5.0, theme::ACCENT_AMBER.with_alpha(0.16));
+        gfx.draw_text(&op_lbl, or, FontKey::Ui11, theme::ACCENT_AMBER, TextAlign::Center);
+        lx += ow + 6.0;
+    }
+
     let mut rx = rect.x + rect.w - if app.dual_pane { 34.0 } else { 12.0 };
     let mut push_right_btn = |lbl: &str, icon: Option<&str>, primary: bool, act: HitAction, tip: Option<&'static str>| {
         let icon_w = if icon.is_some() { 14.0 } else { 0.0 };
@@ -9862,8 +10611,21 @@ fn draw_git_mode_bar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
         rx -= w + 6.0;
     };
 
-    if g.staged_count + g.modified_count + g.untracked_count > 0 {
+    if g.staged_count + g.modified_count + g.untracked_count > 0 && g.conflict_paths.is_empty() {
         push_right_btn("Commit", Some(theme::icons::CHECK), true, HitAction::StatusGitCommitModal, Some("Commit changes"));
+    }
+    if !g.conflict_paths.is_empty() {
+        let lbl = format!("Resolve ({})", g.conflict_paths.len());
+        push_right_btn(&lbl, None, true, HitAction::GitOpenConflictModal { repo_root: g.root.clone(), path: None }, Some("Resolve merge/rebase conflicts"));
+    }
+    if let Some(op) = g.operation {
+        push_right_btn("Abort", None, false, HitAction::GitOperationAbort(g.root.clone()), Some("Abort active merge/rebase"));
+        if !matches!(op, crate::git::GitInProgressOp::Merge) {
+            push_right_btn("Skip", None, false, HitAction::GitOperationSkip(g.root.clone()), Some("Skip current commit"));
+        }
+        if g.conflict_paths.is_empty() {
+            push_right_btn("Continue", Some(theme::icons::CHECK), true, HitAction::GitOperationContinue(g.root.clone()), Some("Continue merge/rebase"));
+        }
     }
     if g.remote_web_url.is_some() || g.upstream.is_some() {
         let push_lbl = if g.ahead > 0 { format!("Push ↑{}", g.ahead) } else { "Push".to_string() };
@@ -10183,6 +10945,15 @@ fn blend_color_over(bg: Color, fg: Color) -> Color {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DiffPatchCtx<'a> {
+    repo_root: &'a PathBuf,
+    path: &'a PathBuf,
+    badge: crate::git::GitFileState,
+    default_staged: bool,
+    compact_hunk_btns: bool,
+}
+
 fn draw_zed_diff_rows(
     app: &mut VelumApp,
     gfx: &Renderer,
@@ -10193,6 +10964,7 @@ fn draw_zed_diff_rows(
     lines: &[DiffLine],
     scroll_y: f32,
     compact: bool,
+    patch_ctx: Option<DiffPatchCtx<'_>>,
     pal: &Palette,
 ) {
     let mask_r = rect.inset(1.0, 1.0);
@@ -10234,8 +11006,27 @@ fn draw_zed_diff_rows(
     let top_pad = if lines.first().is_some_and(|l| l.kind == DiffLineKind::Hunk) { 1.0_f32 } else { 4.0_f32 };
     let mut ry = rect.y + top_pad - scroll_y;
     let mut num_buf = [0u8; 16];
+    let mut cur_staged = patch_ctx.map(|c| c.default_staged).unwrap_or(false);
+    let mut hunk_ords = [0usize; 2];
 
     for (idx, line) in lines.iter().enumerate() {
+        let mut this_hunk_ord = 0usize;
+        match line.kind {
+            DiffLineKind::Meta => {
+                if line.text == "Staged changes" {
+                    cur_staged = true;
+                } else if line.text == "Unstaged changes" {
+                    cur_staged = false;
+                }
+            }
+            DiffLineKind::Hunk => {
+                let s = if cur_staged { 1 } else { 0 };
+                this_hunk_ord = hunk_ords[s];
+                hunk_ords[s] += 1;
+            }
+            _ => {}
+        }
+
         let lh = zed_diff_line_height(line.kind, compact);
         if ry + lh < vis_r.y {
             ry += lh;
@@ -10262,25 +11053,121 @@ fn draw_zed_diff_rows(
                     pal.text_dim,
                     TextAlign::Center,
                 );
+                let show_hunk_btns = patch_ctx
+                    .filter(|c| c.badge != crate::git::GitFileState::Conflict && rect.w >= 170.0 && !line.text.starts_with("@@ Conflict #"));
+                let btn_reserve = if let Some(ctx) = show_hunk_btns {
+                    if cur_staged {
+                        if ctx.compact_hunk_btns { 56.0 } else { 64.0 }
+                    } else if ctx.compact_hunk_btns {
+                        96.0
+                    } else {
+                        108.0
+                    }
+                } else {
+                    0.0
+                };
                 draw_diff_row_selection(
                     app,
                     gfx,
                     card_key,
                     idx,
                     DiffSelectionSide::Unified,
-                    Rect::new(code_x, ry, code_w, lh),
+                    Rect::new(code_x, ry, (code_w - btn_reserve).max(12.0), lh),
                     code_x + 8.0,
-                    code_x + code_w - 2.0,
+                    code_x + (code_w - btn_reserve - 2.0).max(10.0),
                     &line.text,
                     pal,
                 );
                 gfx.draw_text(
                     &line.text,
-                    Rect::new(code_x + 8.0, ry, (code_w - 12.0).max(10.0), lh),
+                    Rect::new(code_x + 8.0, ry, (code_w - 12.0 - btn_reserve).max(10.0), lh),
                     FontKey::Mono11,
                     pal.text_muted,
                     TextAlign::Left,
                 );
+                if let Some(ctx) = show_hunk_btns {
+                    let bh = (lh - 4.0).max(14.0);
+                    let by = ry + (lh - bh) * 0.5;
+                    let hy0 = by.max(vis_r.y);
+                    let hy1 = (by + bh).min(vis_r.y + vis_r.h);
+                    let mut bx = rect.x + rect.w - 6.0;
+                    if cur_staged {
+                        let uw = if ctx.compact_hunk_btns { 50.0 } else { 56.0 };
+                        let ur = Rect::new(bx - uw, by, uw, bh);
+                        let uh = ui_hovered(app, ur);
+                        let up = ui_pressed(app, ur);
+                        gfx.fill_rounded_rect(ur, 4.0, if up { pal.bg_pressed } else if uh { pal.bg_selected } else { pal.bg_main });
+                        gfx.stroke_rounded_rect(ur, 4.0, pal.border_subtle, 1.0);
+                        gfx.draw_text("Unstage", ur, FontKey::Ui105Semi, if uh || up { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+                        if hy1 > hy0 {
+                            push_hit(
+                                app,
+                                Rect::new(ur.x, hy0, ur.w, hy1 - hy0),
+                                HitAction::GitApplyDiffPatch {
+                                    repo_root: ctx.repo_root.clone(),
+                                    path: ctx.path.clone(),
+                                    action: crate::git::DiffPatchAction {
+                                        op: crate::git::DiffPatchOp::Unstage,
+                                        from_staged_section: true,
+                                        target: crate::git::DiffPatchTarget::Hunk { hunk_ordinal: this_hunk_ord },
+                                    },
+                                },
+                                CursorKind::Pointer,
+                                Some("Unstage this hunk"),
+                            );
+                        }
+                    } else {
+                        let dw = if ctx.compact_hunk_btns { 46.0 } else { 52.0 };
+                        let dr = Rect::new(bx - dw, by, dw, bh);
+                        let dh = ui_hovered(app, dr);
+                        let dp = ui_pressed(app, dr);
+                        gfx.fill_rounded_rect(dr, 4.0, if dp { pal.bg_pressed } else if dh { pal.bg_selected } else { pal.bg_main });
+                        gfx.stroke_rounded_rect(dr, 4.0, pal.border_subtle, 1.0);
+                        gfx.draw_text("Discard", dr, FontKey::Ui105Semi, if dh || dp { theme::ACCENT_RED } else { pal.text_dim }, TextAlign::Center);
+                        if hy1 > hy0 {
+                            push_hit(
+                                app,
+                                Rect::new(dr.x, hy0, dr.w, hy1 - hy0),
+                                HitAction::GitApplyDiffPatch {
+                                    repo_root: ctx.repo_root.clone(),
+                                    path: ctx.path.clone(),
+                                    action: crate::git::DiffPatchAction {
+                                        op: crate::git::DiffPatchOp::Discard,
+                                        from_staged_section: false,
+                                        target: crate::git::DiffPatchTarget::Hunk { hunk_ordinal: this_hunk_ord },
+                                    },
+                                },
+                                CursorKind::Pointer,
+                                Some("Discard this hunk"),
+                            );
+                        }
+                        bx -= dw + 4.0;
+                        let sw = if ctx.compact_hunk_btns { 40.0 } else { 44.0 };
+                        let sr = Rect::new(bx - sw, by, sw, bh);
+                        let sh = ui_hovered(app, sr);
+                        let sp = ui_pressed(app, sr);
+                        gfx.fill_rounded_rect(sr, 4.0, if sp { pal.bg_pressed } else if sh { pal.bg_selected } else { pal.bg_main });
+                        gfx.stroke_rounded_rect(sr, 4.0, pal.border_subtle, 1.0);
+                        gfx.draw_text("Stage", sr, FontKey::Ui105Semi, if sh || sp { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+                        if hy1 > hy0 {
+                            push_hit(
+                                app,
+                                Rect::new(sr.x, hy0, sr.w, hy1 - hy0),
+                                HitAction::GitApplyDiffPatch {
+                                    repo_root: ctx.repo_root.clone(),
+                                    path: ctx.path.clone(),
+                                    action: crate::git::DiffPatchAction {
+                                        op: crate::git::DiffPatchOp::Stage,
+                                        from_staged_section: false,
+                                        target: crate::git::DiffPatchTarget::Hunk { hunk_ordinal: this_hunk_ord },
+                                    },
+                                },
+                                CursorKind::Pointer,
+                                Some("Stage this hunk"),
+                            );
+                        }
+                    }
+                }
             }
             DiffLineKind::Add | DiffLineKind::Del | DiffLineKind::Context => {
                 draw_diff_cell_block(
@@ -10399,6 +11286,7 @@ fn draw_zed_split_diff_rows(
     card_key: Option<&str>,
     rows: &[SplitDiffRow],
     scroll_y: f32,
+    patch_ctx: Option<DiffPatchCtx<'_>>,
     pal: &Palette,
 ) {
     let mask_r = rect.inset(1.0, 1.0);
@@ -10446,8 +11334,27 @@ fn draw_zed_split_diff_rows(
     let top_pad = if matches!(rows.first(), Some(SplitDiffRow::Hunk(_))) { 1.0_f32 } else { 4.0_f32 };
     let mut ry = rect.y + top_pad - scroll_y;
     let mut num_buf = [0u8; 16];
+    let mut cur_staged = patch_ctx.map(|c| c.default_staged).unwrap_or(false);
+    let mut hunk_ords = [0usize; 2];
 
     for (idx, row) in rows.iter().enumerate() {
+        let mut this_hunk_ord = 0usize;
+        match row {
+            SplitDiffRow::Meta(m) => {
+                if m == "Staged changes" {
+                    cur_staged = true;
+                } else if m == "Unstaged changes" {
+                    cur_staged = false;
+                }
+            }
+            SplitDiffRow::Hunk(_) => {
+                let s = if cur_staged { 1 } else { 0 };
+                this_hunk_ord = hunk_ords[s];
+                hunk_ords[s] += 1;
+            }
+            SplitDiffRow::Pair { .. } => {}
+        }
+
         let lh = match row {
             SplitDiffRow::Hunk(_) => 22.0,
             SplitDiffRow::Meta(_) | SplitDiffRow::Pair { .. } => 18.0,
@@ -10467,6 +11374,13 @@ fn draw_zed_split_diff_rows(
                     gfx.draw_line(rect.x, ry + 0.5, rect.x + rect.w, ry + 0.5, pal.border_row, 1.0);
                 }
                 gfx.draw_line(rect.x, ry + lh - 0.5, rect.x + rect.w, ry + lh - 0.5, pal.border_row, 1.0);
+                let show_hunk_btns = patch_ctx
+                    .filter(|c| c.badge != crate::git::GitFileState::Conflict && rect.w >= 240.0 && !hunk_text.starts_with("@@ Conflict #"));
+                let btn_reserve = if show_hunk_btns.is_some() {
+                    if cur_staged { 64.0 } else { 108.0 }
+                } else {
+                    0.0
+                };
                 draw_diff_row_selection(
                     app,
                     gfx,
@@ -10485,16 +11399,100 @@ fn draw_zed_split_diff_rows(
                     card_key,
                     idx,
                     DiffSelectionSide::Right,
-                    Rect::new(r_code_x, ry, r_code_w, lh),
+                    Rect::new(r_code_x, ry, (r_code_w - btn_reserve).max(12.0), lh),
                     r_code_x + 8.0,
-                    r_code_x + r_code_w - 2.0,
+                    r_code_x + (r_code_w - btn_reserve - 2.0).max(10.0),
                     hunk_text,
                     pal,
                 );
                 gfx.draw_text("↕", Rect::new(rect.x, ry, gutter_w - 2.0, lh), FontKey::Mono11, pal.text_dim, TextAlign::Center);
                 gfx.draw_text(hunk_text, Rect::new(l_code_x + 8.0, ry, (l_code_w - 10.0).max(10.0), lh), FontKey::Mono11, pal.text_muted, TextAlign::Left);
                 gfx.draw_text("↕", Rect::new(right_x, ry, gutter_w - 2.0, lh), FontKey::Mono11, pal.text_dim, TextAlign::Center);
-                gfx.draw_text(hunk_text, Rect::new(r_code_x + 8.0, ry, (r_code_w - 10.0).max(10.0), lh), FontKey::Mono11, pal.text_muted, TextAlign::Left);
+                gfx.draw_text(hunk_text, Rect::new(r_code_x + 8.0, ry, (r_code_w - 10.0 - btn_reserve).max(10.0), lh), FontKey::Mono11, pal.text_muted, TextAlign::Left);
+
+                if let Some(ctx) = show_hunk_btns {
+                    let bh = (lh - 4.0).max(14.0);
+                    let by = ry + (lh - bh) * 0.5;
+                    let hy0 = by.max(vis_r.y);
+                    let hy1 = (by + bh).min(vis_r.y + vis_r.h);
+                    let mut bx = rect.x + rect.w - 6.0;
+                    if cur_staged {
+                        let uw = 56.0;
+                        let ur = Rect::new(bx - uw, by, uw, bh);
+                        let uh = ui_hovered(app, ur);
+                        let up = ui_pressed(app, ur);
+                        gfx.fill_rounded_rect(ur, 4.0, if up { pal.bg_pressed } else if uh { pal.bg_selected } else { pal.bg_main });
+                        gfx.stroke_rounded_rect(ur, 4.0, pal.border_subtle, 1.0);
+                        gfx.draw_text("Unstage", ur, FontKey::Ui105Semi, if uh || up { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+                        if hy1 > hy0 {
+                            push_hit(
+                                app,
+                                Rect::new(ur.x, hy0, ur.w, hy1 - hy0),
+                                HitAction::GitApplyDiffPatch {
+                                    repo_root: ctx.repo_root.clone(),
+                                    path: ctx.path.clone(),
+                                    action: crate::git::DiffPatchAction {
+                                        op: crate::git::DiffPatchOp::Unstage,
+                                        from_staged_section: true,
+                                        target: crate::git::DiffPatchTarget::Hunk { hunk_ordinal: this_hunk_ord },
+                                    },
+                                },
+                                CursorKind::Pointer,
+                                Some("Unstage this hunk"),
+                            );
+                        }
+                    } else {
+                        let dw = 52.0;
+                        let dr = Rect::new(bx - dw, by, dw, bh);
+                        let dh = ui_hovered(app, dr);
+                        let dp = ui_pressed(app, dr);
+                        gfx.fill_rounded_rect(dr, 4.0, if dp { pal.bg_pressed } else if dh { pal.bg_selected } else { pal.bg_main });
+                        gfx.stroke_rounded_rect(dr, 4.0, pal.border_subtle, 1.0);
+                        gfx.draw_text("Discard", dr, FontKey::Ui105Semi, if dh || dp { theme::ACCENT_RED } else { pal.text_dim }, TextAlign::Center);
+                        if hy1 > hy0 {
+                            push_hit(
+                                app,
+                                Rect::new(dr.x, hy0, dr.w, hy1 - hy0),
+                                HitAction::GitApplyDiffPatch {
+                                    repo_root: ctx.repo_root.clone(),
+                                    path: ctx.path.clone(),
+                                    action: crate::git::DiffPatchAction {
+                                        op: crate::git::DiffPatchOp::Discard,
+                                        from_staged_section: false,
+                                        target: crate::git::DiffPatchTarget::Hunk { hunk_ordinal: this_hunk_ord },
+                                    },
+                                },
+                                CursorKind::Pointer,
+                                Some("Discard this hunk"),
+                            );
+                        }
+                        bx -= dw + 4.0;
+                        let sw = 44.0;
+                        let sr = Rect::new(bx - sw, by, sw, bh);
+                        let sh = ui_hovered(app, sr);
+                        let sp = ui_pressed(app, sr);
+                        gfx.fill_rounded_rect(sr, 4.0, if sp { pal.bg_pressed } else if sh { pal.bg_selected } else { pal.bg_main });
+                        gfx.stroke_rounded_rect(sr, 4.0, pal.border_subtle, 1.0);
+                        gfx.draw_text("Stage", sr, FontKey::Ui105Semi, if sh || sp { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+                        if hy1 > hy0 {
+                            push_hit(
+                                app,
+                                Rect::new(sr.x, hy0, sr.w, hy1 - hy0),
+                                HitAction::GitApplyDiffPatch {
+                                    repo_root: ctx.repo_root.clone(),
+                                    path: ctx.path.clone(),
+                                    action: crate::git::DiffPatchAction {
+                                        op: crate::git::DiffPatchOp::Stage,
+                                        from_staged_section: false,
+                                        target: crate::git::DiffPatchTarget::Hunk { hunk_ordinal: this_hunk_ord },
+                                    },
+                                },
+                                CursorKind::Pointer,
+                                Some("Stage this hunk"),
+                            );
+                        }
+                    }
+                }
             }
             SplitDiffRow::Meta(meta_text) => {
                 draw_diff_row_selection(
@@ -10815,7 +11813,10 @@ fn draw_git_changes_diff(
             TextAlign::Center,
         );
 
+        let repo_root_opt = app.panes[pane_idx].git.as_ref().map(|g| g.root.clone());
         let abs_path = f.path.clone();
+        let ckey = format!("work:{}", f.rel_path);
+        let sel_patch = app.diff_selection_patch_info(&ckey);
         let mut rx = lx + inner_w - 8.0;
 
         let hy0 = hdr_r.y.max(rect.y);
@@ -10830,67 +11831,185 @@ fn draw_git_changes_diff(
             );
         }
 
-        let disc_r = Rect::new(rx - 22.0, y + 6.0, 22.0, 22.0);
-        let disc_hov = ui_hovered(app, disc_r);
-        let disc_press = ui_pressed(app, disc_r);
-        if let Some(bg) = interactive_bg(disc_hov, disc_press, false, true, pal) {
-            gfx.fill_rounded_rect(disc_r, 5.0, bg);
-        }
-        gfx.draw_text(
-            theme::icons::TRASH,
-            disc_r,
-            FontKey::Icon10,
-            if disc_hov || disc_press { theme::ACCENT_RED } else { pal.text_dim },
-            TextAlign::Center,
-        );
-        if hy1 > hy0 {
-            let dy0 = disc_r.y.max(rect.y);
-            let dy1 = (disc_r.y + disc_r.h).min(rect.y + rect.h);
-            if dy1 > dy0 {
-                push_hit(
-                    app,
-                    Rect::new(disc_r.x, dy0, disc_r.w, dy1 - dy0),
-                    HitAction::GitDiscardPaths(vec![abs_path.clone()]),
-                    CursorKind::Pointer,
-                    Some("Discard changes in this file"),
-                );
+        if f.badge == crate::git::GitFileState::Conflict {
+            if let Some(ref rr) = repo_root_opt {
+                for (lbl, ch) in [
+                    ("Theirs", crate::git::ConflictChoice::Theirs),
+                    ("Ours", crate::git::ConflictChoice::Ours),
+                ] {
+                    let bw = gfx.measure_text(lbl, FontKey::Ui11) + 12.0;
+                    let br = Rect::new(rx - bw, y + 6.0, bw, 22.0);
+                    let bh = ui_hovered(app, br);
+                    let bp = ui_pressed(app, br);
+                    gfx.fill_rounded_rect(br, 5.0, if bp { pal.bg_pressed } else if bh { pal.bg_selected } else { pal.bg_hover });
+                    gfx.stroke_rounded_rect(br, 5.0, pal.border_subtle, 1.0);
+                    gfx.draw_text(lbl, br, FontKey::Ui11, if bh || bp { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+                    if hy1 > hy0 {
+                        let by0 = br.y.max(rect.y);
+                        let by1 = (br.y + br.h).min(rect.y + rect.h);
+                        if by1 > by0 {
+                            push_hit(
+                                app,
+                                Rect::new(br.x, by0, br.w, by1 - by0),
+                                HitAction::GitResolveFileChoice {
+                                    repo_root: rr.clone(),
+                                    path: abs_path.clone(),
+                                    choice: ch,
+                                },
+                                CursorKind::Pointer,
+                                None,
+                            );
+                        }
+                    }
+                    rx -= bw + 4.0;
+                }
+                let rw = gfx.measure_text("Resolve…", FontKey::Ui11) + 14.0;
+                let res_r = Rect::new(rx - rw, y + 6.0, rw, 22.0);
+                let rh = ui_hovered(app, res_r);
+                let rp = ui_pressed(app, res_r);
+                let (bg, fg) = primary_btn_colors(rh, rp, pal);
+                gfx.fill_rounded_rect(res_r, 5.0, bg);
+                gfx.draw_text("Resolve…", res_r, FontKey::Ui11, fg, TextAlign::Center);
+                if hy1 > hy0 {
+                    let by0 = res_r.y.max(rect.y);
+                    let by1 = (res_r.y + res_r.h).min(rect.y + rect.h);
+                    if by1 > by0 {
+                        push_hit(
+                            app,
+                            Rect::new(res_r.x, by0, res_r.w, by1 - by0),
+                            HitAction::GitOpenConflictModal {
+                                repo_root: rr.clone(),
+                                path: Some(abs_path.clone()),
+                            },
+                            CursorKind::Pointer,
+                            Some("Open conflict resolver"),
+                        );
+                    }
+                }
+                rx -= rw + 6.0;
             }
-        }
-        rx -= 26.0;
+        } else {
+            let disc_r = Rect::new(rx - 22.0, y + 6.0, 22.0, 22.0);
+            let disc_hov = ui_hovered(app, disc_r);
+            let disc_press = ui_pressed(app, disc_r);
+            if let Some(bg) = interactive_bg(disc_hov, disc_press, false, true, pal) {
+                gfx.fill_rounded_rect(disc_r, 5.0, bg);
+            }
+            gfx.draw_text(
+                theme::icons::TRASH,
+                disc_r,
+                FontKey::Icon10,
+                if disc_hov || disc_press { theme::ACCENT_RED } else { pal.text_dim },
+                TextAlign::Center,
+            );
+            if hy1 > hy0 {
+                let dy0 = disc_r.y.max(rect.y);
+                let dy1 = (disc_r.y + disc_r.h).min(rect.y + rect.h);
+                if dy1 > dy0 {
+                    push_hit(
+                        app,
+                        Rect::new(disc_r.x, dy0, disc_r.w, dy1 - dy0),
+                        HitAction::GitDiscardPaths(vec![abs_path.clone()]),
+                        CursorKind::Pointer,
+                        Some("Discard changes in this file"),
+                    );
+                }
+            }
+            rx -= 26.0;
 
-        if f.is_staged {
-            let uw = gfx.measure_text("Unstage", FontKey::Ui11) + 12.0;
-            let ur = Rect::new(rx - uw, y + 6.0, uw, 22.0);
-            let uh = ui_hovered(app, ur);
-            let up = ui_pressed(app, ur);
-            gfx.fill_rounded_rect(ur, 5.0, if up { pal.bg_pressed } else if uh { pal.bg_selected } else { pal.bg_hover });
-            gfx.stroke_rounded_rect(ur, 5.0, pal.border_subtle, 1.0);
-            gfx.draw_text("Unstage", ur, FontKey::Ui11, if uh || up { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
-            if hy1 > hy0 {
-                let uy0 = ur.y.max(rect.y);
-                let uy1 = (ur.y + ur.h).min(rect.y + rect.h);
-                if uy1 > uy0 {
-                    push_hit(app, Rect::new(ur.x, uy0, ur.w, uy1 - uy0), HitAction::GitUnstagePaths(vec![abs_path.clone()]), CursorKind::Pointer, Some("Unstage this file"));
+            if f.is_staged {
+                let uw = gfx.measure_text("Unstage", FontKey::Ui11) + 12.0;
+                let ur = Rect::new(rx - uw, y + 6.0, uw, 22.0);
+                let uh = ui_hovered(app, ur);
+                let up = ui_pressed(app, ur);
+                gfx.fill_rounded_rect(ur, 5.0, if up { pal.bg_pressed } else if uh { pal.bg_selected } else { pal.bg_hover });
+                gfx.stroke_rounded_rect(ur, 5.0, pal.border_subtle, 1.0);
+                gfx.draw_text("Unstage", ur, FontKey::Ui11, if uh || up { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+                if hy1 > hy0 {
+                    let uy0 = ur.y.max(rect.y);
+                    let uy1 = (ur.y + ur.h).min(rect.y + rect.h);
+                    if uy1 > uy0 {
+                        push_hit(app, Rect::new(ur.x, uy0, ur.w, uy1 - uy0), HitAction::GitUnstagePaths(vec![abs_path.clone()]), CursorKind::Pointer, Some("Unstage this file"));
+                    }
+                }
+                rx -= uw + 4.0;
+            }
+            if f.is_unstaged {
+                let sw = gfx.measure_text("Stage", FontKey::Ui11) + 12.0;
+                let sr = Rect::new(rx - sw, y + 6.0, sw, 22.0);
+                let sh = ui_hovered(app, sr);
+                let sp = ui_pressed(app, sr);
+                gfx.fill_rounded_rect(sr, 5.0, if sp { pal.bg_pressed } else if sh { pal.bg_selected } else { pal.bg_hover });
+                gfx.stroke_rounded_rect(sr, 5.0, pal.border_subtle, 1.0);
+                gfx.draw_text("Stage", sr, FontKey::Ui11, if sh || sp { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+                if hy1 > hy0 {
+                    let sy0 = sr.y.max(rect.y);
+                    let sy1 = (sr.y + sr.h).min(rect.y + rect.h);
+                    if sy1 > sy0 {
+                        push_hit(app, Rect::new(sr.x, sy0, sr.w, sy1 - sy0), HitAction::GitStagePaths(vec![abs_path.clone()]), CursorKind::Pointer, Some("Stage this file"));
+                    }
+                }
+                rx -= sw + 6.0;
+            }
+            if let Some((_, _, sel_staged, sel_count, _)) = sel_patch {
+                let (lbl, op) = if sel_staged {
+                    (format!("Unstage {sel_count} ln"), crate::git::DiffPatchOp::Unstage)
+                } else {
+                    (format!("Stage {sel_count} ln"), crate::git::DiffPatchOp::Stage)
+                };
+                let sw = gfx.measure_text(&lbl, FontKey::Ui11) + 12.0;
+                if rx - sw > lx + 120.0 {
+                    let sr = Rect::new(rx - sw, y + 6.0, sw, 22.0);
+                    let sh = ui_hovered(app, sr);
+                    let sp = ui_pressed(app, sr);
+                    let (bg, fg) = primary_btn_colors(sh, sp, pal);
+                    gfx.fill_rounded_rect(sr, 5.0, bg);
+                    gfx.draw_text(&lbl, sr, FontKey::Ui11, fg, TextAlign::Center);
+                    if hy1 > hy0 {
+                        let sy0 = sr.y.max(rect.y);
+                        let sy1 = (sr.y + sr.h).min(rect.y + rect.h);
+                        if sy1 > sy0 {
+                            push_hit(
+                                app,
+                                Rect::new(sr.x, sy0, sr.w, sy1 - sy0),
+                                HitAction::GitApplySelectedDiffLines { card_key: ckey.clone(), op },
+                                CursorKind::Pointer,
+                                Some("Apply selected diff lines"),
+                            );
+                        }
+                    }
+                    rx -= sw + 6.0;
+                }
+                if !sel_staged {
+                    let dl = format!("Discard {sel_count} ln");
+                    let dw = gfx.measure_text(&dl, FontKey::Ui11) + 12.0;
+                    if rx - dw > lx + 120.0 {
+                        let dr = Rect::new(rx - dw, y + 6.0, dw, 22.0);
+                        let dh = ui_hovered(app, dr);
+                        let dp = ui_pressed(app, dr);
+                        gfx.fill_rounded_rect(dr, 5.0, if dp { pal.bg_pressed } else if dh { pal.bg_selected } else { pal.bg_hover });
+                        gfx.stroke_rounded_rect(dr, 5.0, pal.border_subtle, 1.0);
+                        gfx.draw_text(&dl, dr, FontKey::Ui11, if dh || dp { theme::ACCENT_RED } else { pal.text_secondary }, TextAlign::Center);
+                        if hy1 > hy0 {
+                            let dy0 = dr.y.max(rect.y);
+                            let dy1 = (dr.y + dr.h).min(rect.y + rect.h);
+                            if dy1 > dy0 {
+                                push_hit(
+                                    app,
+                                    Rect::new(dr.x, dy0, dr.w, dy1 - dy0),
+                                    HitAction::GitApplySelectedDiffLines {
+                                        card_key: ckey.clone(),
+                                        op: crate::git::DiffPatchOp::Discard,
+                                    },
+                                    CursorKind::Pointer,
+                                    Some("Discard selected diff lines"),
+                                );
+                            }
+                        }
+                        rx -= dw + 6.0;
+                    }
                 }
             }
-            rx -= uw + 4.0;
-        }
-        if f.is_unstaged {
-            let sw = gfx.measure_text("Stage", FontKey::Ui11) + 12.0;
-            let sr = Rect::new(rx - sw, y + 6.0, sw, 22.0);
-            let sh = ui_hovered(app, sr);
-            let sp = ui_pressed(app, sr);
-            gfx.fill_rounded_rect(sr, 5.0, if sp { pal.bg_pressed } else if sh { pal.bg_selected } else { pal.bg_hover });
-            gfx.stroke_rounded_rect(sr, 5.0, pal.border_subtle, 1.0);
-            gfx.draw_text("Stage", sr, FontKey::Ui11, if sh || sp { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
-            if hy1 > hy0 {
-                let sy0 = sr.y.max(rect.y);
-                let sy1 = (sr.y + sr.h).min(rect.y + rect.h);
-                if sy1 > sy0 {
-                    push_hit(app, Rect::new(sr.x, sy0, sr.w, sy1 - sy0), HitAction::GitStagePaths(vec![abs_path.clone()]), CursorKind::Pointer, Some("Stage this file"));
-                }
-            }
-            rx -= sw + 6.0;
         }
 
         if f.deletions > 0 {
@@ -10928,8 +12047,14 @@ fn draw_git_changes_diff(
         draw_diff_path_label(gfx, path_x, y, path_w, 34.0, &f.rel_path, pal);
 
         if show_body {
-            let ckey = format!("work:{}", f.rel_path);
             let clip_rad = (9.0_f32).min((inner_r.h * 0.5 - 1.0).max(1.0));
+            let p_ctx = repo_root_opt.as_ref().map(|rr| DiffPatchCtx {
+                repo_root: rr,
+                path: &f.path,
+                badge: f.badge,
+                default_staged: f.is_staged && !f.is_unstaged,
+                compact_hunk_btns: false,
+            });
             if f.lines.is_empty() {
                 gfx.draw_text(
                     if f.is_binary { "Binary file changed" } else { "No textual diff" },
@@ -10939,9 +12064,9 @@ fn draw_git_changes_diff(
                     TextAlign::Center,
                 );
             } else if diff_split {
-                draw_zed_split_diff_rows(app, gfx, inner_r, rect, clip_rad, Some(&ckey), &f.split_rows, 0.0, pal);
+                draw_zed_split_diff_rows(app, gfx, inner_r, rect, clip_rad, Some(&ckey), &f.split_rows, 0.0, p_ctx, pal);
             } else {
-                draw_zed_diff_rows(app, gfx, inner_r, rect, clip_rad, Some(&ckey), &f.lines, 0.0, false, pal);
+                draw_zed_diff_rows(app, gfx, inner_r, rect, clip_rad, Some(&ckey), &f.lines, 0.0, false, p_ctx, pal);
             }
             finish_upside_down_diff_card(gfx, card_r, inner_r, false, hdr_hov, pal);
         }
@@ -11697,9 +12822,9 @@ fn draw_git_tree_commit_diff(
                     TextAlign::Center,
                 );
             } else if diff_split {
-                draw_zed_split_diff_rows(app, gfx, body_card_r, body_r, clip_rad, Some(&ckey), &f.split_rows, 0.0, pal);
+                draw_zed_split_diff_rows(app, gfx, body_card_r, body_r, clip_rad, Some(&ckey), &f.split_rows, 0.0, None, pal);
             } else {
-                draw_zed_diff_rows(app, gfx, body_card_r, body_r, clip_rad, Some(&ckey), &f.lines, 0.0, false, pal);
+                draw_zed_diff_rows(app, gfx, body_card_r, body_r, clip_rad, Some(&ckey), &f.lines, 0.0, false, None, pal);
             }
             finish_upside_down_diff_card(gfx, card_r, body_card_r, false, hdr_hov, pal);
         }

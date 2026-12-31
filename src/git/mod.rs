@@ -274,6 +274,99 @@ pub struct GitRepoSummary {
     pub changed_entries: Vec<(PathBuf, GitFileState, bool, bool)>,
     pub commits: HashMap<PathBuf, GitCommitMeta>,
     pub branches: Vec<GitBranchInfo>,
+    pub operation: Option<GitInProgressOp>,
+    pub conflict_paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitInProgressOp {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+impl GitInProgressOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Merge => "Merging",
+            Self::Rebase => "Rebasing",
+            Self::CherryPick => "Cherry-picking",
+            Self::Revert => "Reverting",
+        }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Ours,
+    Theirs,
+    Both,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitConflictChunk {
+    pub index: usize,
+    pub start_line: usize,
+    pub ours_label: String,
+    pub theirs_label: String,
+    pub ours_lines: Vec<String>,
+    pub base_lines: Option<Vec<String>>,
+    pub theirs_lines: Vec<String>,
+    pub choice: Option<ConflictChoice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictPart {
+    Context(Vec<String>),
+    Chunk(usize),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GitConflictFile {
+    pub repo_root: PathBuf,
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub is_rebase: bool,
+    pub is_binary: bool,
+    pub crlf: bool,
+    pub trailing_newline: bool,
+    pub parts: Vec<ConflictPart>,
+    pub chunks: Vec<GitConflictChunk>,
+    pub raw_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffPatchOp {
+    Stage,
+    Unstage,
+    Discard,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffPatchTarget {
+    Hunk {
+        hunk_ordinal: usize,
+    },
+    Lines {
+        lines: Vec<(usize, usize)>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffPatchAction {
+    pub op: DiffPatchOp,
+    pub from_staged_section: bool,
+    pub target: DiffPatchTarget,
 }
 
 pub enum GitCommand {
@@ -358,6 +451,43 @@ pub enum GitCommand {
         url: String,
         dest_dir: PathBuf,
     },
+    Merge {
+        repo_root: PathBuf,
+        branch: String,
+    },
+    Rebase {
+        repo_root: PathBuf,
+        branch: String,
+    },
+    OperationContinue {
+        repo_root: PathBuf,
+    },
+    OperationAbort {
+        repo_root: PathBuf,
+    },
+    OperationSkip {
+        repo_root: PathBuf,
+    },
+    LoadConflict {
+        gen_id: u64,
+        repo_root: PathBuf,
+        path: PathBuf,
+    },
+    ResolveConflictFile {
+        repo_root: PathBuf,
+        path: PathBuf,
+        choice: ConflictChoice,
+    },
+    WriteConflictContent {
+        repo_root: PathBuf,
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+    ApplyDiffPatch {
+        repo_root: PathBuf,
+        path: PathBuf,
+        action: DiffPatchAction,
+    },
 }
 
 pub enum GitEvent {
@@ -407,6 +537,10 @@ pub enum GitEvent {
         ok: bool,
         message: String,
         cloned_dir: Option<PathBuf>,
+    },
+    ConflictReady {
+        gen_id: u64,
+        conflict: GitConflictFile,
     },
 }
 
@@ -850,6 +984,107 @@ impl GitEngine {
                         });
                         post_wake();
                     }
+                    GitCommand::Merge { repo_root, branch } => {
+                        let (ok, msg) = run_git_merge_or_rebase(&repo_root, &branch, false);
+                        let _ = evt_tx.send(GitEvent::ActionFinished {
+                            repo_root,
+                            ok,
+                            message: msg,
+                            cloned_dir: None,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::Rebase { repo_root, branch } => {
+                        let (ok, msg) = run_git_merge_or_rebase(&repo_root, &branch, true);
+                        let _ = evt_tx.send(GitEvent::ActionFinished {
+                            repo_root,
+                            ok,
+                            message: msg,
+                            cloned_dir: None,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::OperationContinue { repo_root } => {
+                        let (ok, msg) = run_git_op_continue(&repo_root);
+                        let _ = evt_tx.send(GitEvent::ActionFinished {
+                            repo_root,
+                            ok,
+                            message: msg,
+                            cloned_dir: None,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::OperationAbort { repo_root } => {
+                        let (ok, msg) = run_git_op_abort(&repo_root);
+                        let _ = evt_tx.send(GitEvent::ActionFinished {
+                            repo_root,
+                            ok,
+                            message: msg,
+                            cloned_dir: None,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::OperationSkip { repo_root } => {
+                        let (ok, msg) = run_git_op_skip(&repo_root);
+                        let _ = evt_tx.send(GitEvent::ActionFinished {
+                            repo_root,
+                            ok,
+                            message: msg,
+                            cloned_dir: None,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::LoadConflict {
+                        gen_id,
+                        repo_root,
+                        path,
+                    } => {
+                        let conflict = load_conflict_file(&repo_root, &path);
+                        let _ = evt_tx.send(GitEvent::ConflictReady { gen_id, conflict });
+                        post_wake();
+                    }
+                    GitCommand::ResolveConflictFile {
+                        repo_root,
+                        path,
+                        choice,
+                    } => {
+                        let (ok, msg) = resolve_conflict_file(&repo_root, &path, choice);
+                        let _ = evt_tx.send(GitEvent::ActionFinished {
+                            repo_root,
+                            ok,
+                            message: msg,
+                            cloned_dir: None,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::WriteConflictContent {
+                        repo_root,
+                        path,
+                        bytes,
+                    } => {
+                        let (ok, msg) = write_conflict_and_stage(&repo_root, &path, &bytes);
+                        let _ = evt_tx.send(GitEvent::ActionFinished {
+                            repo_root,
+                            ok,
+                            message: msg,
+                            cloned_dir: None,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::ApplyDiffPatch {
+                        repo_root,
+                        path,
+                        action,
+                    } => {
+                        let (ok, msg) = apply_diff_patch(&repo_root, &path, &action);
+                        let _ = evt_tx.send(GitEvent::ActionFinished {
+                            repo_root,
+                            ok,
+                            message: msg,
+                            cloned_dir: None,
+                        });
+                        post_wake();
+                    }
                 }
             }
         });
@@ -923,8 +1158,41 @@ fn state_priority(s: GitFileState) -> u8 {
     }
 }
 
+fn resolve_git_dir(root: &Path) -> PathBuf {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return dot_git;
+    }
+    if dot_git.is_file() {
+        if let Ok(content) = std::fs::read_to_string(&dot_git) {
+            for line in content.lines() {
+                if let Some(raw) = line.trim().strip_prefix("gitdir:") {
+                    let p = PathBuf::from(raw.trim());
+                    return if p.is_absolute() { p } else { root.join(p) };
+                }
+            }
+        }
+    }
+    dot_git
+}
+
+fn detect_in_progress_op(root: &Path) -> Option<GitInProgressOp> {
+    let git_dir = resolve_git_dir(root);
+    if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
+        Some(GitInProgressOp::Rebase)
+    } else if git_dir.join("MERGE_HEAD").exists() {
+        Some(GitInProgressOp::Merge)
+    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        Some(GitInProgressOp::CherryPick)
+    } else if git_dir.join("REVERT_HEAD").exists() {
+        Some(GitInProgressOp::Revert)
+    } else {
+        None
+    }
+}
+
 fn read_head_branch_fast(root: &Path) -> String {
-    let head_path = root.join(".git").join("HEAD");
+    let head_path = resolve_git_dir(root).join("HEAD");
     if let Ok(content) = std::fs::read_to_string(head_path) {
         let trimmed = content.trim();
         if let Some(ref_name) = trimmed.strip_prefix("ref: refs/heads/") {
@@ -946,6 +1214,7 @@ fn read_repo_status(root: &Path) -> GitRepoSummary {
         branch: read_head_branch_fast(root),
         remote_web_url: read_remote_web_url(root),
         stash_count: read_stash_count(root),
+        operation: detect_in_progress_op(root),
         ..Default::default()
     };
 
@@ -1012,16 +1281,24 @@ fn read_repo_status(root: &Path) -> GitRepoSummary {
 
             let x = xy.as_bytes().first().copied().unwrap_or(b'.');
             let y = xy.as_bytes().get(1).copied().unwrap_or(b'.');
-            let is_staged = x != b'.';
-            let is_unstaged = y != b'.';
-            if is_staged {
-                summary.staged_count += 1;
-            }
-            if is_unstaged {
+            let (is_staged, is_unstaged) = if is_unmerged {
+                let rel = path_part.replace('/', "\\");
+                summary.conflict_paths.push(root.join(&rel));
                 summary.modified_count += 1;
-            }
+                (false, true)
+            } else {
+                let st = x != b'.';
+                let un = y != b'.';
+                if st {
+                    summary.staged_count += 1;
+                }
+                if un {
+                    summary.modified_count += 1;
+                }
+                (st, un)
+            };
 
-            let state = if s.starts_with("u ") {
+            let state = if is_unmerged {
                 GitFileState::Conflict
             } else if x == b'A' || y == b'A' {
                 GitFileState::Added
@@ -1502,6 +1779,12 @@ fn load_working_tree_diffs(
             let adds = ls.iter().filter(|l| l.kind == DiffLineKind::Add).count();
             let bin = ls.iter().any(|l| l.text.contains("Binary"));
             (ls, sr, adds, 0, bin)
+        } else if *state == GitFileState::Conflict {
+            let ls = read_conflict_preview_lines(root, full_path);
+            let sr = build_split_diff_rows(&ls);
+            let adds = ls.iter().filter(|l| l.kind == DiffLineKind::Add).count();
+            let dels = ls.iter().filter(|l| l.kind == DiffLineKind::Del).count();
+            (ls, sr, adds, dels, false)
         } else {
             match (unstaged_map.get(&rel_path), staged_map.get(&rel_path)) {
                 (Some(u), Some(s)) => {
@@ -1566,6 +1849,14 @@ fn load_diff(root: &Path, path: &Path, staged: bool) -> (bool, Vec<DiffLine>) {
             let st_str = String::from_utf8_lossy(&st_out.stdout);
             if st_str.lines().any(|l| l.starts_with("?? ")) {
                 return (false, read_untracked_diff_lines(path));
+            }
+            if st_str.lines().any(|l| {
+                matches!(
+                    l.get(0..2),
+                    Some("UU" | "AA" | "DD" | "AU" | "UA" | "DU" | "UD")
+                )
+            }) {
+                return (false, read_conflict_preview_lines(root, path));
             }
         }
     }
@@ -2734,5 +3025,1230 @@ mod tests {
         assert_eq!(read_head_branch_fast(&work), "feature-x");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn merge_conflict_resolve_continue_and_abort_work() {
+        let base = std::env::temp_dir().join(format!("velum_git_merge_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(run_git_action(&base, &["init"], "init").0);
+        let _ = run_git_action(&base, &["config", "user.email", "t@example.com"], "email");
+        let _ = run_git_action(&base, &["config", "user.name", "Tester"], "name");
+        let f = base.join("notes.txt");
+        std::fs::write(&f, "header\r\nshared\r\nfooter\r\n").unwrap();
+        assert!(run_git_commit(&base, "base", true, false).0);
+
+        let default_branch = read_head_branch_fast(&base);
+        assert!(run_git_checkout(&base, "feature", true, false).0);
+        std::fs::write(&f, "header\r\nfrom-feature\r\nfooter\r\n").unwrap();
+        assert!(run_git_commit(&base, "feature edit", true, false).0);
+
+        assert!(run_git_checkout(&base, &default_branch, false, false).0);
+        std::fs::write(&f, "header\r\nfrom-main\r\nfooter\r\n").unwrap();
+        assert!(run_git_commit(&base, "main edit", true, false).0);
+
+        let (ok, _msg) = run_git_merge_or_rebase(&base, "feature", false);
+        assert!(!ok);
+        let summary = read_repo_status(&base);
+        assert_eq!(summary.operation, Some(GitInProgressOp::Merge));
+        assert_eq!(summary.conflict_paths.len(), 1);
+
+        let (cont_blocked, _) = run_git_op_continue(&base);
+        assert!(!cont_blocked);
+
+        let mut conflict = load_conflict_file(&base, &f);
+        assert_eq!(conflict.chunks.len(), 1);
+        assert!(conflict.crlf);
+        conflict.chunks[0].choice = Some(ConflictChoice::Both);
+        let resolved_bytes = build_resolved_conflict_bytes(&conflict).unwrap();
+        let (wok, _) = write_conflict_and_stage(&base, &f, &resolved_bytes);
+        assert!(wok);
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            b"header\r\nfrom-main\r\nfrom-feature\r\nfooter\r\n"
+        );
+
+        let (cok, _) = run_git_op_continue(&base);
+        assert!(cok);
+        let after = read_repo_status(&base);
+        assert_eq!(after.operation, None);
+        assert!(after.conflict_paths.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rebase_conflict_abort_and_skip_work() {
+        let base = std::env::temp_dir().join(format!("velum_git_rebase_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(run_git_action(&base, &["init"], "init").0);
+        let _ = run_git_action(&base, &["config", "user.email", "t@example.com"], "email");
+        let _ = run_git_action(&base, &["config", "user.name", "Tester"], "name");
+        let f = base.join("app.txt");
+        std::fs::write(&f, "v0\n").unwrap();
+        assert!(run_git_commit(&base, "base", true, false).0);
+        let default_branch = read_head_branch_fast(&base);
+
+        assert!(run_git_checkout(&base, "topic", true, false).0);
+        std::fs::write(&f, "topic\n").unwrap();
+        assert!(run_git_commit(&base, "topic", true, false).0);
+
+        assert!(run_git_checkout(&base, &default_branch, false, false).0);
+        std::fs::write(&f, "main\n").unwrap();
+        assert!(run_git_commit(&base, "main", true, false).0);
+
+        assert!(run_git_checkout(&base, "topic", false, false).0);
+        let (ok, _) = run_git_merge_or_rebase(&base, &default_branch, true);
+        assert!(!ok);
+        let summary = read_repo_status(&base);
+        assert_eq!(summary.operation, Some(GitInProgressOp::Rebase));
+        assert_eq!(summary.conflict_paths.len(), 1);
+
+        let (aok, _) = run_git_op_abort(&base);
+        assert!(aok);
+        assert_eq!(read_repo_status(&base).operation, None);
+        assert_eq!(std::fs::read_to_string(&f).unwrap().replace("\r\n", "\n"), "topic\n");
+
+        let (ok2, _) = run_git_merge_or_rebase(&base, &default_branch, true);
+        assert!(!ok2);
+        let (sok, _) = run_git_op_skip(&base);
+        assert!(sok);
+        assert_eq!(read_repo_status(&base).operation, None);
+        assert_eq!(std::fs::read_to_string(&f).unwrap().replace("\r\n", "\n"), "main\n");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hunk_and_line_level_stage_unstage_discard_work() {
+        let base = std::env::temp_dir().join(format!("velum_git_hunk_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(run_git_action(&base, &["init"], "init").0);
+        let _ = run_git_action(&base, &["config", "user.email", "t@example.com"], "email");
+        let _ = run_git_action(&base, &["config", "user.name", "Tester"], "name");
+        let f = base.join("code.rs");
+        let orig = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\n";
+        std::fs::write(&f, orig).unwrap();
+        assert!(run_git_commit(&base, "init", true, false).0);
+
+        let edited = "l1_a\nl2_b\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14_end\nl15\n";
+        std::fs::write(&f, edited).unwrap();
+
+        let (st_line, msg_line) = apply_diff_patch(
+            &base,
+            &f,
+            &DiffPatchAction {
+                op: DiffPatchOp::Stage,
+                from_staged_section: false,
+                target: DiffPatchTarget::Lines { lines: vec![(0, 0), (0, 2)] },
+            },
+        );
+        assert!(st_line, "{msg_line}");
+
+        let staged_text = run_git_diff_capped(&base, &["diff", "--staged", "--no-color", "-U3"]).unwrap();
+        assert!(staged_text.contains("-l1\n"));
+        assert!(staged_text.contains("+l1_a\n"));
+        assert!(!staged_text.contains("+l2_b\n"));
+        assert!(!staged_text.contains("+l14_end\n"));
+
+        let (un_line, msg_un) = apply_diff_patch(
+            &base,
+            &f,
+            &DiffPatchAction {
+                op: DiffPatchOp::Unstage,
+                from_staged_section: true,
+                target: DiffPatchTarget::Lines { lines: vec![(0, 0), (0, 2)] },
+            },
+        );
+        assert!(un_line, "{msg_un}");
+        assert_eq!(
+            run_git_diff_capped(&base, &["diff", "--staged", "--no-color", "-U3"]).unwrap_or_default(),
+            ""
+        );
+
+        let (st_hunk, msg_hunk) = apply_diff_patch(
+            &base,
+            &f,
+            &DiffPatchAction {
+                op: DiffPatchOp::Stage,
+                from_staged_section: false,
+                target: DiffPatchTarget::Hunk { hunk_ordinal: 1 },
+            },
+        );
+        assert!(st_hunk, "{msg_hunk}");
+        let staged_after_hunk = run_git_diff_capped(&base, &["diff", "--staged", "--no-color", "-U3"]).unwrap();
+        assert!(staged_after_hunk.contains("+l14_end\n"));
+        assert!(!staged_after_hunk.contains("+l1_a\n"));
+
+        let (disc_hunk, msg_disc) = apply_diff_patch(
+            &base,
+            &f,
+            &DiffPatchAction {
+                op: DiffPatchOp::Discard,
+                from_staged_section: false,
+                target: DiffPatchTarget::Hunk { hunk_ordinal: 0 },
+            },
+        );
+        assert!(disc_hunk, "{msg_disc}");
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap().replace("\r\n", "\n"),
+            "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14_end\nl15\n"
+        );
+
+        let uf = base.join("brand_new.txt");
+        std::fs::write(&uf, "a\nb\nc\n").unwrap();
+        let (st_new, msg_new) = apply_diff_patch(
+            &base,
+            &uf,
+            &DiffPatchAction {
+                op: DiffPatchOp::Stage,
+                from_staged_section: false,
+                target: DiffPatchTarget::Lines { lines: vec![(0, 0), (0, 2)] },
+            },
+        );
+        assert!(st_new, "{msg_new}");
+        let (un_new, msg_un_new) = apply_diff_patch(
+            &base,
+            &uf,
+            &DiffPatchAction {
+                op: DiffPatchOp::Unstage,
+                from_staged_section: true,
+                target: DiffPatchTarget::Lines { lines: vec![(0, 1)] },
+            },
+        );
+        assert!(un_new, "{msg_un_new}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+fn is_valid_branch_arg(branch: &str) -> bool {
+    let b = branch.trim();
+    !b.is_empty() && !b.starts_with('-') && !b.contains('\0')
+}
+
+fn count_unresolved_conflicts(root: &Path) -> usize {
+    let Ok(out) = git_cmd()
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--name-only", "--diff-filter=U"])
+        .creation_flags_no_window()
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count()
+}
+
+fn run_git_noninteractive(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    git_cmd()
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .creation_flags_no_window()
+        .output()
+        .map_err(|e| e.to_string())
+}
+
+fn run_git_merge_or_rebase(root: &Path, branch: &str, rebase: bool) -> (bool, String) {
+    let b = branch.trim();
+    if !is_valid_branch_arg(b) {
+        return (false, "Invalid branch name".to_string());
+    }
+    if rebase && detect_in_progress_op(root).is_some() {
+        return (false, "Finish or abort the active operation first".to_string());
+    }
+    let verb = if rebase { "rebase" } else { "merge" };
+    match run_git_noninteractive(root, &[verb, "--", b]) {
+        Ok(o) if o.status.success() => (
+            true,
+            if rebase {
+                format!("Rebased onto {b}")
+            } else {
+                format!("Merged {b}")
+            },
+        ),
+        Ok(o) => {
+            let conflicts = count_unresolved_conflicts(root);
+            if conflicts > 0 || detect_in_progress_op(root).is_some() {
+                (
+                    false,
+                    if rebase {
+                        format!("Rebase stopped on {conflicts} conflict(s) — resolve to continue")
+                    } else {
+                        format!("Merge paused on {conflicts} conflict(s) — resolve to continue")
+                    },
+                )
+            } else {
+                let err = first_err_line(&o.stderr);
+                if err == "Git command failed" {
+                    (false, first_err_line(&o.stdout))
+                } else {
+                    (false, err)
+                }
+            }
+        }
+        Err(e) => (false, e),
+    }
+}
+
+fn run_git_op_continue(root: &Path) -> (bool, String) {
+    let Some(op) = detect_in_progress_op(root) else {
+        return (false, "No merge or rebase in progress".to_string());
+    };
+    let conflicts = count_unresolved_conflicts(root);
+    if conflicts > 0 {
+        return (
+            false,
+            format!("Resolve {conflicts} conflicted file(s) before continuing"),
+        );
+    }
+    match run_git_noninteractive(root, &[op.noun(), "--continue"]) {
+        Ok(o) if o.status.success() => (true, format!("Completed {}", op.noun())),
+        Ok(o) => {
+            let next_conflicts = count_unresolved_conflicts(root);
+            if next_conflicts > 0 {
+                (
+                    false,
+                    format!("Stopped on {next_conflicts} new conflict(s)"),
+                )
+            } else {
+                (false, first_err_line(&o.stderr))
+            }
+        }
+        Err(e) => (false, e),
+    }
+}
+
+fn run_git_op_abort(root: &Path) -> (bool, String) {
+    let Some(op) = detect_in_progress_op(root) else {
+        return (false, "No merge or rebase in progress".to_string());
+    };
+    match run_git_noninteractive(root, &[op.noun(), "--abort"]) {
+        Ok(o) if o.status.success() => (true, format!("Aborted {}", op.noun())),
+        Ok(o) => (false, first_err_line(&o.stderr)),
+        Err(e) => (false, e),
+    }
+}
+
+fn run_git_op_skip(root: &Path) -> (bool, String) {
+    let Some(op) = detect_in_progress_op(root) else {
+        return (false, "No operation in progress".to_string());
+    };
+    if op == GitInProgressOp::Merge {
+        return (false, "Merge cannot be skipped — resolve or abort".to_string());
+    }
+    match run_git_noninteractive(root, &[op.noun(), "--skip"]) {
+        Ok(o) if o.status.success() => (true, format!("Skipped commit in {}", op.noun())),
+        Ok(o) => {
+            let next_conflicts = count_unresolved_conflicts(root);
+            if next_conflicts > 0 {
+                (false, format!("Next commit has {next_conflicts} conflict(s)"))
+            } else {
+                (false, first_err_line(&o.stderr))
+            }
+        }
+        Err(e) => (false, e),
+    }
+}
+
+fn load_conflict_file(root: &Path, path: &Path) -> GitConflictFile {
+    let rel_path = strip_prefix_ci(path, root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let is_rebase = matches!(detect_in_progress_op(root), Some(GitInProgressOp::Rebase));
+    match std::fs::read(path) {
+        Ok(bytes) => parse_conflict_bytes(root, path, &rel_path, &bytes, is_rebase),
+        Err(e) => GitConflictFile {
+            repo_root: root.to_path_buf(),
+            path: path.to_path_buf(),
+            rel_path,
+            is_rebase,
+            raw_error: Some(e.to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+fn parse_conflict_bytes(
+    root: &Path,
+    path: &Path,
+    rel_path: &str,
+    bytes: &[u8],
+    is_rebase: bool,
+) -> GitConflictFile {
+    let check_len = bytes.len().min(4096);
+    if bytes[..check_len].contains(&0) {
+        return GitConflictFile {
+            repo_root: root.to_path_buf(),
+            path: path.to_path_buf(),
+            rel_path: rel_path.to_string(),
+            is_rebase,
+            is_binary: true,
+            ..Default::default()
+        };
+    }
+
+    let crlf = bytes.windows(2).any(|w| w == b"\r\n");
+    let trailing_newline = bytes.ends_with(b"\n");
+    let text = String::from_utf8_lossy(bytes);
+
+    enum ParseState {
+        Normal,
+        Ours,
+        Base,
+        Theirs,
+    }
+
+    let mut state = ParseState::Normal;
+    let mut parts: Vec<ConflictPart> = Vec::new();
+    let mut chunks: Vec<GitConflictChunk> = Vec::new();
+    let mut ctx_buf: Vec<String> = Vec::new();
+
+    let mut start_line = 1usize;
+    let mut ours_label = String::new();
+    let mut theirs_label = String::new();
+    let mut ours_buf: Vec<String> = Vec::new();
+    let mut base_buf: Option<Vec<String>> = None;
+    let mut theirs_buf: Vec<String> = Vec::new();
+
+    let mut raw_markers_for_fallback: Vec<String> = Vec::new();
+
+    for (idx, raw_line) in text.split_inclusive('\n').enumerate() {
+        let stripped = raw_line
+            .strip_suffix('\n')
+            .unwrap_or(raw_line)
+            .strip_suffix('\r')
+            .unwrap_or_else(|| raw_line.strip_suffix('\n').unwrap_or(raw_line));
+        let line_no = idx + 1;
+
+        match state {
+            ParseState::Normal => {
+                if let Some(rest) = stripped.strip_prefix("<<<<<<<") {
+                    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                        if !ctx_buf.is_empty() {
+                            parts.push(ConflictPart::Context(std::mem::take(&mut ctx_buf)));
+                        }
+                        state = ParseState::Ours;
+                        start_line = line_no;
+                        ours_label = rest.trim().to_string();
+                        theirs_label.clear();
+                        ours_buf.clear();
+                        base_buf = None;
+                        theirs_buf.clear();
+                        raw_markers_for_fallback.clear();
+                        raw_markers_for_fallback.push(stripped.to_string());
+                        continue;
+                    }
+                }
+                ctx_buf.push(stripped.to_string());
+            }
+            ParseState::Ours => {
+                raw_markers_for_fallback.push(stripped.to_string());
+                if let Some(rest) = stripped.strip_prefix("|||||||") {
+                    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                        state = ParseState::Base;
+                        base_buf = Some(Vec::new());
+                        continue;
+                    }
+                }
+                if stripped.starts_with("=======") && stripped.trim_end() == "=======" {
+                    state = ParseState::Theirs;
+                    continue;
+                }
+                ours_buf.push(stripped.to_string());
+            }
+            ParseState::Base => {
+                raw_markers_for_fallback.push(stripped.to_string());
+                if stripped.starts_with("=======") && stripped.trim_end() == "=======" {
+                    state = ParseState::Theirs;
+                    continue;
+                }
+                if let Some(ref mut b) = base_buf {
+                    b.push(stripped.to_string());
+                }
+            }
+            ParseState::Theirs => {
+                raw_markers_for_fallback.push(stripped.to_string());
+                if let Some(rest) = stripped.strip_prefix(">>>>>>>") {
+                    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                        theirs_label = rest.trim().to_string();
+                        let ch_idx = chunks.len();
+                        chunks.push(GitConflictChunk {
+                            index: ch_idx,
+                            start_line,
+                            ours_label: std::mem::take(&mut ours_label),
+                            theirs_label: std::mem::take(&mut theirs_label),
+                            ours_lines: std::mem::take(&mut ours_buf),
+                            base_lines: base_buf.take(),
+                            theirs_lines: std::mem::take(&mut theirs_buf),
+                            choice: None,
+                        });
+                        parts.push(ConflictPart::Chunk(ch_idx));
+                        raw_markers_for_fallback.clear();
+                        state = ParseState::Normal;
+                        continue;
+                    }
+                }
+                theirs_buf.push(stripped.to_string());
+            }
+        }
+    }
+
+    if !matches!(state, ParseState::Normal) {
+        ctx_buf.extend(raw_markers_for_fallback);
+    }
+    if !ctx_buf.is_empty() {
+        parts.push(ConflictPart::Context(ctx_buf));
+    }
+
+    GitConflictFile {
+        repo_root: root.to_path_buf(),
+        path: path.to_path_buf(),
+        rel_path: rel_path.to_string(),
+        is_rebase,
+        is_binary: false,
+        crlf,
+        trailing_newline,
+        parts,
+        chunks,
+        raw_error: None,
+    }
+}
+
+pub fn build_resolved_conflict_bytes(file: &GitConflictFile) -> Result<Vec<u8>, &'static str> {
+    if file.chunks.iter().any(|c| c.choice.is_none()) {
+        return Err("Choose Ours, Theirs, or Both for every conflict");
+    }
+    let sep = if file.crlf { "\r\n" } else { "\n" };
+    let mut lines: Vec<&str> = Vec::new();
+    for part in &file.parts {
+        match part {
+            ConflictPart::Context(ctx) => {
+                for l in ctx {
+                    lines.push(l.as_str());
+                }
+            }
+            ConflictPart::Chunk(idx) => {
+                let Some(ch) = file.chunks.get(*idx) else {
+                    continue;
+                };
+                match ch.choice {
+                    Some(ConflictChoice::Ours) => {
+                        for l in &ch.ours_lines {
+                            lines.push(l.as_str());
+                        }
+                    }
+                    Some(ConflictChoice::Theirs) => {
+                        for l in &ch.theirs_lines {
+                            lines.push(l.as_str());
+                        }
+                    }
+                    Some(ConflictChoice::Both) => {
+                        for l in &ch.ours_lines {
+                            lines.push(l.as_str());
+                        }
+                        for l in &ch.theirs_lines {
+                            lines.push(l.as_str());
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = lines.join(sep);
+    if file.trailing_newline {
+        out.push_str(sep);
+    }
+    Ok(out.into_bytes())
+}
+
+fn read_conflict_preview_lines(root: &Path, path: &Path) -> Vec<DiffLine> {
+    let c = load_conflict_file(root, path);
+    if let Some(err) = c.raw_error {
+        return vec![DiffLine {
+            kind: DiffLineKind::Meta,
+            old_line: None,
+            new_line: None,
+            text: format!("Conflict file unreadable ({err}) — use Ours or Theirs"),
+        }];
+    }
+    if c.is_binary {
+        return vec![DiffLine {
+            kind: DiffLineKind::Meta,
+            old_line: None,
+            new_line: None,
+            text: "Binary conflict — choose Accept Ours or Accept Theirs".to_string(),
+        }];
+    }
+    if c.chunks.is_empty() {
+        return vec![DiffLine {
+            kind: DiffLineKind::Meta,
+            old_line: None,
+            new_line: None,
+            text: "Tree/delete conflict — choose Accept Ours or Accept Theirs".to_string(),
+        }];
+    }
+    let n = c.chunks.len();
+    let mut out = Vec::new();
+    out.push(DiffLine {
+        kind: DiffLineKind::Meta,
+        old_line: None,
+        new_line: None,
+        text: format!(
+            "{n} conflict{} — click Resolve to choose Ours / Theirs / Both",
+            if n == 1 { "" } else { "s" }
+        ),
+    });
+    const MAX_PREVIEW_LINES: usize = 120;
+    for ch in &c.chunks {
+        if out.len() >= MAX_PREVIEW_LINES {
+            break;
+        }
+        out.push(DiffLine {
+            kind: DiffLineKind::Hunk,
+            old_line: None,
+            new_line: None,
+            text: format!("@@ Conflict #{} at line {} @@", ch.index + 1, ch.start_line),
+        });
+        for (i, l) in ch.ours_lines.iter().enumerate() {
+            if out.len() >= MAX_PREVIEW_LINES {
+                break;
+            }
+            out.push(DiffLine {
+                kind: DiffLineKind::Del,
+                old_line: Some((ch.start_line + 1 + i) as u32),
+                new_line: None,
+                text: l.clone(),
+            });
+        }
+        for (i, l) in ch.theirs_lines.iter().enumerate() {
+            if out.len() >= MAX_PREVIEW_LINES {
+                break;
+            }
+            out.push(DiffLine {
+                kind: DiffLineKind::Add,
+                old_line: None,
+                new_line: Some((ch.start_line + 1 + i) as u32),
+                text: l.clone(),
+            });
+        }
+    }
+    out
+}
+
+fn write_conflict_and_stage(root: &Path, path: &Path, bytes: &[u8]) -> (bool, String) {
+    if let Err(e) = std::fs::write(path, bytes) {
+        return (false, format!("Failed to write resolved file: {e}"));
+    }
+    let rel = strip_prefix_ci(path, root).unwrap_or(path);
+    run_git_paths(root, &["add", "--"], &[root.join(rel)], "Marked conflict resolved")
+}
+
+fn stage_exists_in_unmerged(root: &Path, rel: &Path, stage_num: u8) -> bool {
+    let Ok(out) = git_cmd()
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-u", "--"])
+        .arg(rel)
+        .creation_flags_no_window()
+        .output()
+    else {
+        return false;
+    };
+    let needle = format!(" {stage_num}\t");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| l.contains(&needle))
+}
+
+fn resolve_conflict_file(root: &Path, path: &Path, choice: ConflictChoice) -> (bool, String) {
+    let rel = strip_prefix_ci(path, root).unwrap_or(path);
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    match choice {
+        ConflictChoice::Ours | ConflictChoice::Theirs => {
+            let (flag, stage_num, label) = if choice == ConflictChoice::Ours {
+                ("--ours", 2u8, "Ours")
+            } else {
+                ("--theirs", 3u8, "Theirs")
+            };
+            if stage_exists_in_unmerged(root, rel, stage_num) {
+                let Ok(out) = git_cmd()
+                    .arg("-C")
+                    .arg(root)
+                    .args(["checkout", flag, "--"])
+                    .arg(rel)
+                    .creation_flags_no_window()
+                    .output()
+                else {
+                    return (false, format!("Failed to checkout {label}"));
+                };
+                if !out.status.success() {
+                    return (false, first_err_line(&out.stderr));
+                }
+                run_git_paths(
+                    root,
+                    &["add", "--"],
+                    &[root.join(rel)],
+                    &format!("Resolved {rel_str} using {label}"),
+                )
+            } else {
+                run_git_paths(
+                    root,
+                    &["rm", "-f", "--"],
+                    &[root.join(rel)],
+                    &format!("Resolved {rel_str} ({label} deleted file)"),
+                )
+            }
+        }
+        ConflictChoice::Both => {
+            let mut file = load_conflict_file(root, path);
+            if file.is_binary || file.raw_error.is_some() || file.chunks.is_empty() {
+                return (false, "Cannot combine both sides for this file".to_string());
+            }
+            for ch in &mut file.chunks {
+                ch.choice = Some(ConflictChoice::Both);
+            }
+            match build_resolved_conflict_bytes(&file) {
+                Ok(bytes) => write_conflict_and_stage(root, path, &bytes),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawLineKind {
+    Context,
+    Add,
+    Del,
+}
+
+struct RawHunkLine {
+    kind: RawLineKind,
+    text: String,
+    crlf: bool,
+    has_lf: bool,
+    no_newline: Option<(String, bool, bool)>,
+}
+
+struct RawHunk {
+    old_start: u32,
+    new_start: u32,
+    suffix: String,
+    raw_header: String,
+    lines: Vec<RawHunkLine>,
+}
+
+struct RawPatchFile {
+    header_lines: Vec<(String, bool, bool)>,
+    hunks: Vec<RawHunk>,
+    is_new_file: bool,
+}
+
+fn split_line_ending(raw: &str) -> (&str, bool, bool) {
+    let has_lf = raw.ends_with('\n');
+    let no_lf = raw.strip_suffix('\n').unwrap_or(raw);
+    let has_cr = no_lf.ends_with('\r');
+    let core = no_lf.strip_suffix('\r').unwrap_or(no_lf);
+    (core, has_cr, has_lf)
+}
+
+fn parse_raw_patch(text: &str) -> Option<RawPatchFile> {
+    let mut header_lines = Vec::new();
+    let mut hunks: Vec<RawHunk> = Vec::new();
+    let mut in_hunk = false;
+    let mut is_new_file = false;
+
+    for raw in text.split_inclusive('\n') {
+        let (core, has_cr, has_lf) = split_line_ending(raw);
+        if core.starts_with("Binary files ") || core.starts_with("GIT binary patch") {
+            return None;
+        }
+        if !in_hunk {
+            if core.starts_with("@@") {
+                in_hunk = true;
+            } else {
+                if core.starts_with("new file mode ") {
+                    is_new_file = true;
+                }
+                header_lines.push((core.to_string(), has_cr, has_lf));
+                continue;
+            }
+        }
+        if core.starts_with("@@") {
+            let (old_start, new_start) = parse_hunk_header(core)?;
+            let suffix = core
+                .strip_prefix("@@")
+                .and_then(|s| s.find("@@").map(|p| &s[p + 2..]))
+                .unwrap_or("")
+                .to_string();
+            hunks.push(RawHunk {
+                old_start,
+                new_start,
+                suffix,
+                raw_header: raw.to_string(),
+                lines: Vec::new(),
+            });
+            continue;
+        }
+        let Some(cur_hunk) = hunks.last_mut() else {
+            continue;
+        };
+        if core.starts_with('\\') {
+            if let Some(last) = cur_hunk.lines.last_mut() {
+                last.no_newline = Some((core.to_string(), has_cr, has_lf));
+            }
+        } else if let Some(body) = core.strip_prefix('+') {
+            cur_hunk.lines.push(RawHunkLine {
+                kind: RawLineKind::Add,
+                text: body.to_string(),
+                crlf: has_cr,
+                has_lf,
+                no_newline: None,
+            });
+        } else if let Some(body) = core.strip_prefix('-') {
+            cur_hunk.lines.push(RawHunkLine {
+                kind: RawLineKind::Del,
+                text: body.to_string(),
+                crlf: has_cr,
+                has_lf,
+                no_newline: None,
+            });
+        } else {
+            let body = core.strip_prefix(' ').unwrap_or(core);
+            cur_hunk.lines.push(RawHunkLine {
+                kind: RawLineKind::Context,
+                text: body.to_string(),
+                crlf: has_cr,
+                has_lf,
+                no_newline: None,
+            });
+        }
+    }
+
+    if hunks.is_empty() {
+        return None;
+    }
+    Some(RawPatchFile {
+        header_lines,
+        hunks,
+        is_new_file,
+    })
+}
+
+fn push_raw_formatted_line(out: &mut String, prefix: char, body: &str, crlf: bool, has_lf: bool) {
+    out.push(prefix);
+    out.push_str(body);
+    if crlf {
+        out.push('\r');
+    }
+    if has_lf {
+        out.push('\n');
+    }
+}
+
+fn build_filtered_patch(
+    raw: &RawPatchFile,
+    rel_posix: &str,
+    forward_stage: bool,
+    target: &DiffPatchTarget,
+) -> Option<Vec<u8>> {
+    let mut selected_set: HashSet<(usize, usize)> = HashSet::new();
+    match target {
+        DiffPatchTarget::Hunk { hunk_ordinal } => {
+            let hunk = raw.hunks.get(*hunk_ordinal)?;
+            for (li, hl) in hunk.lines.iter().enumerate() {
+                if hl.kind != RawLineKind::Context {
+                    selected_set.insert((*hunk_ordinal, li));
+                }
+            }
+        }
+        DiffPatchTarget::Lines { lines } => {
+            for &(ho, lo) in lines {
+                if let Some(hl) = raw.hunks.get(ho).and_then(|h| h.lines.get(lo)) {
+                    if hl.kind != RawLineKind::Context {
+                        selected_set.insert((ho, lo));
+                    }
+                }
+            }
+        }
+    }
+
+    if selected_set.is_empty() {
+        return None;
+    }
+
+    struct EmittedLine<'a> {
+        prefix: char,
+        text: &'a str,
+        crlf: bool,
+        has_lf: bool,
+        no_newline: Option<&'a (String, bool, bool)>,
+    }
+
+    let mut hunk_blocks: Vec<String> = Vec::new();
+    let mut delta: i64 = 0;
+    let mut partial_new_unstage_needs_mod_header = false;
+
+    for (ho, hunk) in raw.hunks.iter().enumerate() {
+        let hunk_has_selected = hunk
+            .lines
+            .iter()
+            .enumerate()
+            .any(|(li, _)| selected_set.contains(&(ho, li)));
+        if !hunk_has_selected {
+            continue;
+        }
+
+        let all_selected = hunk
+            .lines
+            .iter()
+            .enumerate()
+            .all(|(li, hl)| hl.kind == RawLineKind::Context || selected_set.contains(&(ho, li)));
+
+        if all_selected && matches!(target, DiffPatchTarget::Hunk { .. }) {
+            let mut block = String::new();
+            block.push_str(&hunk.raw_header);
+            for hl in &hunk.lines {
+                let pfx = match hl.kind {
+                    RawLineKind::Context => ' ',
+                    RawLineKind::Add => '+',
+                    RawLineKind::Del => '-',
+                };
+                push_raw_formatted_line(&mut block, pfx, &hl.text, hl.crlf, hl.has_lf);
+                if let Some((ref nn, cr, lf)) = hl.no_newline {
+                    block.push_str(nn);
+                    if cr {
+                        block.push('\r');
+                    }
+                    if lf {
+                        block.push('\n');
+                    }
+                }
+            }
+            hunk_blocks.push(block);
+            continue;
+        }
+
+        let mut emitted: Vec<EmittedLine<'_>> = Vec::with_capacity(hunk.lines.len());
+        let mut old_count: u32 = 0;
+        let mut new_count: u32 = 0;
+
+        for (li, hl) in hunk.lines.iter().enumerate() {
+            let sel = selected_set.contains(&(ho, li));
+            match (forward_stage, hl.kind, sel) {
+                (_, RawLineKind::Context, _) => {
+                    old_count += 1;
+                    new_count += 1;
+                    emitted.push(EmittedLine {
+                        prefix: ' ',
+                        text: &hl.text,
+                        crlf: hl.crlf,
+                        has_lf: hl.has_lf,
+                        no_newline: hl.no_newline.as_ref(),
+                    });
+                }
+                (true, RawLineKind::Del, true) | (false, RawLineKind::Del, true) => {
+                    old_count += 1;
+                    emitted.push(EmittedLine {
+                        prefix: '-',
+                        text: &hl.text,
+                        crlf: hl.crlf,
+                        has_lf: hl.has_lf,
+                        no_newline: hl.no_newline.as_ref(),
+                    });
+                }
+                (true, RawLineKind::Del, false) => {
+                    old_count += 1;
+                    new_count += 1;
+                    emitted.push(EmittedLine {
+                        prefix: ' ',
+                        text: &hl.text,
+                        crlf: hl.crlf,
+                        has_lf: hl.has_lf,
+                        no_newline: hl.no_newline.as_ref(),
+                    });
+                }
+                (false, RawLineKind::Del, false) => {}
+                (true, RawLineKind::Add, true) | (false, RawLineKind::Add, true) => {
+                    new_count += 1;
+                    emitted.push(EmittedLine {
+                        prefix: '+',
+                        text: &hl.text,
+                        crlf: hl.crlf,
+                        has_lf: hl.has_lf,
+                        no_newline: hl.no_newline.as_ref(),
+                    });
+                }
+                (true, RawLineKind::Add, false) => {}
+                (false, RawLineKind::Add, false) => {
+                    old_count += 1;
+                    new_count += 1;
+                    emitted.push(EmittedLine {
+                        prefix: ' ',
+                        text: &hl.text,
+                        crlf: hl.crlf,
+                        has_lf: hl.has_lf,
+                        no_newline: hl.no_newline.as_ref(),
+                    });
+                }
+            }
+        }
+
+        if emitted.is_empty() {
+            continue;
+        }
+        if !forward_stage && raw.is_new_file && old_count > 0 {
+            partial_new_unstage_needs_mod_header = true;
+        }
+
+        let (hdr_old_start, hdr_new_start) = if forward_stage {
+            let ns = if new_count == 0 {
+                0
+            } else if hunk.old_start == 0 {
+                1
+            } else {
+                (hunk.old_start as i64 + delta).max(1) as u32
+            };
+            delta += new_count as i64 - old_count as i64;
+            (hunk.old_start, ns)
+        } else {
+            let os = if old_count == 0 {
+                0
+            } else if hunk.new_start == 0 {
+                1
+            } else {
+                (hunk.new_start as i64 - delta).max(1) as u32
+            };
+            delta += old_count as i64 - new_count as i64;
+            (os, hunk.new_start)
+        };
+
+        let mut block = format!(
+            "@@ -{hdr_old_start},{old_count} +{hdr_new_start},{new_count} @@{}\n",
+            hunk.suffix
+        );
+        for el in emitted {
+            push_raw_formatted_line(&mut block, el.prefix, el.text, el.crlf, el.has_lf);
+            if let Some((nn, cr, lf)) = el.no_newline {
+                block.push_str(nn);
+                if *cr {
+                    block.push('\r');
+                }
+                if *lf {
+                    block.push('\n');
+                }
+            }
+        }
+        hunk_blocks.push(block);
+    }
+
+    if hunk_blocks.is_empty() {
+        return None;
+    }
+
+    let mut patch = String::new();
+    for (hl, cr, lf) in &raw.header_lines {
+        if partial_new_unstage_needs_mod_header {
+            if hl.starts_with("new file mode ") {
+                continue;
+            }
+            if hl == "--- /dev/null" {
+                patch.push_str("--- a/");
+                patch.push_str(rel_posix);
+                if *cr {
+                    patch.push('\r');
+                }
+                if *lf {
+                    patch.push('\n');
+                }
+                continue;
+            }
+        }
+        patch.push_str(hl);
+        if *cr {
+            patch.push('\r');
+        }
+        if *lf {
+            patch.push('\n');
+        }
+    }
+    for block in hunk_blocks {
+        patch.push_str(&block);
+    }
+    Some(patch.into_bytes())
+}
+
+fn apply_patch_bytes(root: &Path, cached: bool, reverse: bool, patch: &[u8]) -> (bool, String) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut cmd = git_cmd();
+    cmd.arg("-C").arg(root).args(["apply", "--whitespace=nowarn"]);
+    if cached {
+        cmd.arg("--cached");
+    }
+    if reverse {
+        cmd.arg("-R");
+    }
+    cmd.arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags_no_window();
+    let Ok(mut child) = cmd.spawn() else {
+        return (false, "Failed to launch git apply".to_string());
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(patch) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (false, format!("Failed to write patch: {e}"));
+        }
+    }
+    match child.wait_with_output() {
+        Ok(o) if o.status.success() => (true, "Applied patch".to_string()),
+        Ok(o) => (false, first_err_line(&o.stderr)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+fn apply_diff_patch(root: &Path, path: &Path, action: &DiffPatchAction) -> (bool, String) {
+    let rel = strip_prefix_ci(path, root).unwrap_or(path);
+    let rel_posix = rel.to_string_lossy().replace('\\', "/");
+
+    let mut added_intent = false;
+    if let Ok(st_out) = git_cmd()
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain", "--"])
+        .arg(rel)
+        .creation_flags_no_window()
+        .output()
+    {
+        let st_str = String::from_utf8_lossy(&st_out.stdout);
+        if st_str.lines().any(|l| {
+            matches!(
+                l.get(0..2),
+                Some("UU" | "AA" | "DD" | "AU" | "UA" | "DU" | "UD")
+            )
+        }) {
+            return (false, "Resolve file conflicts first".to_string());
+        }
+        let is_untracked = st_str.lines().any(|l| l.starts_with("?? "));
+        if is_untracked {
+            match action.op {
+                DiffPatchOp::Stage => {
+                    let ok = git_cmd()
+                        .arg("-C")
+                        .arg(root)
+                        .args(["add", "-N", "--"])
+                        .arg(rel)
+                        .creation_flags_no_window()
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                    if !ok {
+                        return (false, "Failed to track new file for partial staging".to_string());
+                    }
+                    added_intent = true;
+                }
+                DiffPatchOp::Discard => {
+                    return discard_git_paths(root, &[root.join(rel)]);
+                }
+                DiffPatchOp::Unstage => {
+                    return (false, "File is not staged".to_string());
+                }
+            }
+        }
+    }
+
+    let read_staged = matches!(action.op, DiffPatchOp::Unstage) || action.from_staged_section;
+    let mut cmd = git_cmd();
+    cmd.arg("-C")
+        .arg(root)
+        .args(["-c", "core.quotepath=false", "diff", "--no-color", "-U3"]);
+    if read_staged {
+        cmd.arg("--staged");
+    }
+    cmd.arg("--").arg(rel);
+
+    let diff_out = match cmd.creation_flags_no_window().output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) => {
+            if added_intent {
+                let _ = run_git_paths(root, &["reset", "-q", "HEAD", "--"], &[root.join(rel)], "");
+            }
+            return (false, first_err_line(&o.stderr));
+        }
+        Err(e) => {
+            if added_intent {
+                let _ = run_git_paths(root, &["reset", "-q", "HEAD", "--"], &[root.join(rel)], "");
+            }
+            return (false, e.to_string());
+        }
+    };
+
+    let Some(raw_patch) = parse_raw_patch(&diff_out) else {
+        if added_intent {
+            let _ = run_git_paths(root, &["reset", "-q", "HEAD", "--"], &[root.join(rel)], "");
+        }
+        return (false, "No patchable text hunks found".to_string());
+    };
+
+    let forward_stage = action.op == DiffPatchOp::Stage;
+    let Some(patch_bytes) = build_filtered_patch(&raw_patch, &rel_posix, forward_stage, &action.target) else {
+        if added_intent {
+            let _ = run_git_paths(root, &["reset", "-q", "HEAD", "--"], &[root.join(rel)], "");
+        }
+        return (false, "Select added or removed lines to apply".to_string());
+    };
+
+    let (cached, reverse) = match action.op {
+        DiffPatchOp::Stage => (true, false),
+        DiffPatchOp::Unstage => (true, true),
+        DiffPatchOp::Discard => (false, true),
+    };
+    let (ok, msg) = apply_patch_bytes(root, cached, reverse, &patch_bytes);
+    if !ok && added_intent {
+        let _ = run_git_paths(root, &["reset", "-q", "HEAD", "--"], &[root.join(rel)], "");
+    }
+    if ok {
+        let done_msg = match action.op {
+            DiffPatchOp::Stage => match action.target {
+                DiffPatchTarget::Hunk { .. } => "Staged hunk",
+                DiffPatchTarget::Lines { .. } => "Staged selected lines",
+            },
+            DiffPatchOp::Unstage => match action.target {
+                DiffPatchTarget::Hunk { .. } => "Unstaged hunk",
+                DiffPatchTarget::Lines { .. } => "Unstaged selected lines",
+            },
+            DiffPatchOp::Discard => match action.target {
+                DiffPatchTarget::Hunk { .. } => "Discarded hunk",
+                DiffPatchTarget::Lines { .. } => "Discarded selected lines",
+            },
+        };
+        (true, done_msg.to_string())
+    } else {
+        (false, msg)
     }
 }
