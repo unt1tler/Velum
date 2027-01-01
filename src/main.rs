@@ -57,7 +57,8 @@ fn main() {
     } else {
         if !new_window {
             if let Some(ref path) = launch_path {
-                if platform::send_path_to_existing_velum(path) {
+                let s = path.to_string_lossy();
+                if !s.starts_with("velum://") && platform::send_path_to_existing_velum(path) {
                     return;
                 }
             }

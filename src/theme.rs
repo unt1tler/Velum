@@ -201,16 +201,6 @@ pub enum SelectionAccent {
 }
 
 impl SelectionAccent {
-    pub const PRESETS: [(&'static str, SelectionAccent); 7] = [
-        ("White", SelectionAccent::White),
-        ("Silver", SelectionAccent::Silver),
-        ("Blue", SelectionAccent::Blue),
-        ("Cyan", SelectionAccent::Cyan),
-        ("Purple", SelectionAccent::Purple),
-        ("Green", SelectionAccent::Green),
-        ("Amber", SelectionAccent::Amber),
-    ];
-
     pub fn rgb(self) -> (u8, u8, u8) {
         match self {
             Self::White => (255, 255, 255),

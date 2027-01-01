@@ -1080,11 +1080,11 @@ fn draw_toolbar(app: &mut VelumApp, gfx: &Renderer, layout: &ShellLayout, pal: &
                 || p.is_search_mode)
     };
 
-    for (r, icon, enabled, act, hist_fwd, tip) in [
-        (back_r, theme::icons::CHEVRON_LEFT, can_back, HitAction::NavBack, Some(false), Some("Back (Alt+Left)")),
-        (fwd_r, theme::icons::CHEVRON_RIGHT, can_fwd, HitAction::NavForward, Some(true), Some("Forward (Alt+Right)")),
-        (up_r, theme::icons::ARROW_UP, can_up, HitAction::NavUp, None, Some("Up to parent (Alt+Up)")),
-        (ref_r, theme::icons::REFRESH, true, HitAction::NavRefresh, None, Some("Refresh (F5)")),
+    for (r, icon, enabled, act, tip) in [
+        (back_r, theme::icons::CHEVRON_LEFT, can_back, HitAction::NavBack, Some("Back (Alt+Left)")),
+        (fwd_r, theme::icons::CHEVRON_RIGHT, can_fwd, HitAction::NavForward, Some("Forward (Alt+Right)")),
+        (up_r, theme::icons::ARROW_UP, can_up, HitAction::NavUp, Some("Up to parent (Alt+Up)")),
+        (ref_r, theme::icons::REFRESH, true, HitAction::NavRefresh, Some("Refresh (F5)")),
     ] {
         let hov = enabled && ui_hovered(app, r);
         let press = enabled && ui_pressed(app, r);
@@ -1106,20 +1106,6 @@ fn draw_toolbar(app: &mut VelumApp, gfx: &Renderer, layout: &ShellLayout, pal: &
         );
         if enabled {
             push_hit(app, r, act, CursorKind::Pointer, tip);
-            if let Some(fwd) = hist_fwd {
-                let chev_r = Rect::new(r.x + r.w - 8.0, r.y + r.h - 9.0, 8.0, 9.0);
-                let chov = ui_hovered(app, chev_r);
-                if hov || chov {
-                    gfx.draw_text(
-                        theme::icons::CHEVRON_DOWN,
-                        chev_r,
-                        FontKey::Icon10,
-                        if chov { pal.text_primary } else { pal.text_dim },
-                        TextAlign::Center,
-                    );
-                }
-                push_hit(app, chev_r, HitAction::NavHistoryMenu { forward: fwd }, CursorKind::Pointer, Some("History"));
-            }
         }
     }
 
@@ -8307,7 +8293,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             picker_hue_rect,
         } => {
             use crate::app::state::{SettingsCategory, SettingsKbdTarget};
-            use crate::theme::{DateFormat, IconSizePreset, IconStyle, RowDensity, SelectionAccent, ThemeMode};
+            use crate::theme::{DateFormat, IconSizePreset, IconStyle, RowDensity, ThemeMode};
 
             app.settings_kbd_hits.clear();
             let hits_base = app.hits.len();
@@ -8835,37 +8821,20 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                 if matches_q("Selection highlight", "Accent color for selected items, active tabs, and focus borders", "accent hex color highlight picker") {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Selection Highlight", &mut cy);
-                    let stack_picker = pw < 326.0;
-                    let stack_row = pw < 440.0;
-                    let presets = SelectionAccent::PRESETS;
-                    let active_sw = presets
-                        .iter()
-                        .position(|(_, a)| *a == app.settings.selection_accent)
-                        .unwrap_or(0);
-                    let next_sw = presets[(active_sw + 1) % presets.len()].1;
-                    let prev_sw = presets[(active_sw + presets.len() - 1) % presets.len()].1;
+                    let stack_row = pw < 280.0;
                     let cur_swatch = app.settings.selection_accent.swatch_color(pal.is_dark);
                     let cur_hex = app.settings.selection_accent.to_hex();
-                    let custom_trig_w = 104.0_f32;
-                    let sw_step = 26.0_f32;
-                    let sw_strip_w = presets.len() as f32 * sw_step - 6.0;
+                    let custom_trig_w = 108.0_f32;
 
-                    let top_h = if stack_picker {
-                        112.0
-                    } else if stack_row {
-                        82.0
-                    } else {
-                        52.0
-                    };
+                    let top_h = if stack_row { 82.0 } else { 52.0 };
                     let card_r = Rect::new(px, cy, pw, top_h);
                     gfx.fill_rounded_rect(card_r, 8.0, row_card_bg);
                     gfx.stroke_rounded_rect(card_r, 8.0, pal.border_subtle, 1.0);
 
-                    let right_controls_w = sw_strip_w + 10.0 + custom_trig_w;
                     let lbl_w = if stack_row {
                         (pw - 28.0).max(60.0)
                     } else {
-                        (pw - 28.0 - right_controls_w - 14.0).max(60.0)
+                        (pw - 28.0 - custom_trig_w - 14.0).max(60.0)
                     };
                     gfx.draw_text(
                         "Accent color",
@@ -8882,50 +8851,10 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         TextAlign::Left,
                     );
 
-                    let ctrl_x0 = if stack_row {
-                        px + 14.0
+                    let trig_r = if stack_row {
+                        Rect::new(px + 14.0, cy + 48.0, custom_trig_w, 24.0)
                     } else {
-                        px + pw - 14.0 - right_controls_w
-                    };
-                    let ctrl_y = if stack_row { cy + 50.0 } else { cy + 16.0 };
-                    let mut sx = ctrl_x0;
-                    for (label, accent) in presets {
-                        let sw_r = Rect::new(sx, ctrl_y, 20.0, 20.0);
-                        let active = app.settings.selection_accent == accent;
-                        let hov = modal_hovered(app, sw_r);
-                        let col = accent.swatch_color(pal.is_dark);
-                        gfx.fill_rounded_rect(sw_r, 10.0, col);
-                        if active {
-                            draw_ui_checkmark(gfx, sw_r.inset(4.5, 4.5), contrast_fg(col), 1.55);
-                            gfx.stroke_rounded_rect(sw_r.inset(-2.0, -2.0), 12.0, pal.text_primary, 1.5);
-                        } else if hov {
-                            gfx.stroke_rounded_rect(sw_r.inset(-1.5, -1.5), 11.5, pal.border_focus, 1.0);
-                        } else {
-                            gfx.stroke_rounded_rect(sw_r, 10.0, pal.border_subtle, 1.0);
-                        }
-                        push_clipped(
-                            app,
-                            Rect::new(sx - 2.0, ctrl_y - 2.0, 24.0, 24.0),
-                            HitAction::SettingsSelectAccent(accent),
-                            CursorKind::Pointer,
-                            Some(label),
-                        );
-                        sx += sw_step;
-                    }
-                    reg_body_kbd(
-                        app,
-                        Rect::new(ctrl_x0 - 3.0, ctrl_y - 3.0, sw_strip_w + 6.0, 26.0),
-                        13.0,
-                        HitAction::SettingsSelectAccent(next_sw),
-                        Some(HitAction::SettingsSelectAccent(prev_sw)),
-                        Some(HitAction::SettingsSelectAccent(next_sw)),
-                        false,
-                    );
-
-                    let trig_r = if stack_picker {
-                        Rect::new(px + 14.0, ctrl_y + 28.0, custom_trig_w, 24.0)
-                    } else {
-                        Rect::new(ctrl_x0 + sw_strip_w + 10.0, ctrl_y - 2.0, custom_trig_w, 24.0)
+                        Rect::new(px + pw - 14.0 - custom_trig_w, cy + 14.0, custom_trig_w, 24.0)
                     };
                     let trig_hov = modal_hovered(app, trig_r);
                     let trig_press = modal_pressed(app, trig_r);

@@ -35,7 +35,8 @@ use windows::Win32::UI::Shell::{
     SHCNF_IDLIST, SHChangeNotify, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
     SHEmptyRecycleBinW, SHGetKnownFolderItem, SHMultiFileProperties, SHParseDisplayName,
     SHQUERYRBINFO, SHQueryRecycleBinW, SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE, SHELLEXECUTEINFOW,
-    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SLGP_RAWPATH, ShellExecuteExW, ShellLink,
+    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEEDITING, SLGP_RAWPATH,
+    ShellExecuteExW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
@@ -668,12 +669,93 @@ fn normalize_cmp_path(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-pub fn restore_recycled_paths(original_paths: &[PathBuf]) -> Result<usize, String> {
-    if original_paths.is_empty() {
+fn recycle_path_matches_item(
+    target_norm: &str,
+    disk_norm: &str,
+    orig_dir: &str,
+    display_name: &str,
+    editing_name: &str,
+) -> bool {
+    if !disk_norm.is_empty() && target_norm == disk_norm {
+        return true;
+    }
+    if orig_dir.is_empty() {
+        return (!display_name.is_empty() && target_norm == normalize_cmp_path(Path::new(display_name)))
+            || (!editing_name.is_empty() && target_norm == normalize_cmp_path(Path::new(editing_name)));
+    }
+    if !display_name.is_empty()
+        && target_norm == normalize_cmp_path(&Path::new(orig_dir).join(display_name))
+    {
+        return true;
+    }
+    if !editing_name.is_empty()
+        && target_norm == normalize_cmp_path(&Path::new(orig_dir).join(editing_name))
+    {
+        return true;
+    }
+    display_name.is_empty()
+        && editing_name.is_empty()
+        && target_norm == normalize_cmp_path(Path::new(orig_dir))
+}
+
+unsafe fn shell_item_display_name(item: &IShellItem, sigdn: windows::Win32::UI::Shell::SIGDN) -> String {
+    unsafe {
+        item.GetDisplayName(sigdn)
+            .ok()
+            .map(|pw| {
+                let s = pw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pw.0 as *const _));
+                s
+            })
+            .unwrap_or_default()
+    }
+}
+
+unsafe fn invoke_recycle_undelete(items: &[IShellItem]) -> Result<usize, String> {
+    let mut restored = 0usize;
+    unsafe {
+        for item in items {
+            let ctx: IContextMenu = item
+                .BindToHandler(None, &BHID_SFUIObject)
+                .map_err(|e| e.message())?;
+            if let Ok(hmenu) = CreatePopupMenu() {
+                let _ = ctx.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL);
+                let mut ici = CMINVOKECOMMANDINFOEX {
+                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                    fMask: SEE_MASK_UNICODE,
+                    lpVerb: s!("undelete"),
+                    lpVerbW: w!("undelete"),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
+                };
+                let res = ctx.InvokeCommand(&mut ici as *mut _ as *mut _);
+                let _ = DestroyMenu(hmenu);
+                res.map_err(|e| e.message())?;
+                restored += 1;
+            } else {
+                let mut ici = CMINVOKECOMMANDINFOEX {
+                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                    fMask: SEE_MASK_UNICODE,
+                    lpVerb: s!("undelete"),
+                    lpVerbW: w!("undelete"),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
+                };
+                ctx.InvokeCommand(&mut ici as *mut _ as *mut _)
+                    .map_err(|e| e.message())?;
+                restored += 1;
+            }
+        }
+    }
+    Ok(restored)
+}
+
+pub fn restore_recycled_paths(target_paths: &[PathBuf]) -> Result<usize, String> {
+    if target_paths.is_empty() {
         return Ok(0);
     }
     let _com = super::init_sta();
-    let mut remaining: Vec<String> = original_paths
+    let mut remaining: Vec<String> = target_paths
         .iter()
         .map(|p| normalize_cmp_path(p))
         .collect();
@@ -693,15 +775,10 @@ pub fn restore_recycled_paths(original_paths: &[PathBuf]) -> Result<usize, Strin
             let Some(item) = batch[0].take() else {
                 continue;
             };
-            let name = item
-                .GetDisplayName(SIGDN_NORMALDISPLAY)
-                .ok()
-                .map(|pw| {
-                    let s = pw.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(pw.0 as *const _));
-                    s
-                })
-                .unwrap_or_default();
+            let disk_path = shell_item_display_name(&item, SIGDN_FILESYSPATH);
+            let disk_norm = normalize_cmp_path(Path::new(&disk_path));
+            let display_name = shell_item_display_name(&item, SIGDN_NORMALDISPLAY);
+            let editing_name = shell_item_display_name(&item, SIGDN_PARENTRELATIVEEDITING);
             let orig_dir = item
                 .cast::<IShellItem2>()
                 .ok()
@@ -714,21 +791,9 @@ pub fn restore_recycled_paths(original_paths: &[PathBuf]) -> Result<usize, Strin
                 })
                 .unwrap_or_default();
 
-            if name.is_empty() && orig_dir.is_empty() {
-                continue;
-            }
-            let combined = if orig_dir.is_empty() {
-                PathBuf::from(&name)
-            } else {
-                Path::new(&orig_dir).join(&name)
-            };
-            let combined_norm = normalize_cmp_path(&combined);
-            let dir_norm = normalize_cmp_path(Path::new(&orig_dir));
-
-            if let Some(pos) = remaining
-                .iter()
-                .position(|t| *t == combined_norm || (!dir_norm.is_empty() && *t == dir_norm))
-            {
+            if let Some(pos) = remaining.iter().position(|t| {
+                recycle_path_matches_item(t, &disk_norm, &orig_dir, &display_name, &editing_name)
+            }) {
                 remaining.swap_remove(pos);
                 matched.push(item);
                 if remaining.is_empty() {
@@ -737,21 +802,10 @@ pub fn restore_recycled_paths(original_paths: &[PathBuf]) -> Result<usize, Strin
             }
         }
 
-        let mut restored = 0usize;
-        for item in matched {
-            if let Ok(ctx) = item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) {
-                let mut ici = CMINVOKECOMMANDINFOEX {
-                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                    lpVerb: s!("undelete"),
-                    nShow: SW_SHOWNORMAL.0,
-                    ..Default::default()
-                };
-                ctx.InvokeCommand(&mut ici as *mut _ as *mut _)
-                    .map_err(|e| e.message())?;
-                restored += 1;
-            }
+        if matched.is_empty() {
+            return Err("Selected item was not found in Recycle Bin".to_string());
         }
-        Ok(restored)
+        invoke_recycle_undelete(&matched)
     }
 }
 
@@ -774,21 +828,10 @@ pub fn restore_all_recycle_items() -> Result<usize, String> {
             }
         }
 
-        let mut restored = 0usize;
-        for item in items {
-            if let Ok(ctx) = item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) {
-                let mut ici = CMINVOKECOMMANDINFOEX {
-                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                    lpVerb: s!("undelete"),
-                    nShow: SW_SHOWNORMAL.0,
-                    ..Default::default()
-                };
-                ctx.InvokeCommand(&mut ici as *mut _ as *mut _)
-                    .map_err(|e| e.message())?;
-                restored += 1;
-            }
+        if items.is_empty() {
+            return Ok(0);
         }
-        Ok(restored)
+        invoke_recycle_undelete(&items)
     }
 }
 
@@ -1853,5 +1896,31 @@ mod tests {
         assert!(stats.total_bytes >= 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recycle_restore_matcher_handles_disk_and_original_paths() {
+        let disk = normalize_cmp_path(Path::new(r"C:\$Recycle.Bin\S-1-5-21-1\$RABC123.txt"));
+        assert!(recycle_path_matches_item(
+            &normalize_cmp_path(Path::new(r"C:\$Recycle.Bin\S-1-5-21-1\$RABC123.txt")),
+            &disk,
+            r"C:\Users\Demo\Desktop",
+            "notes",
+            "notes.txt",
+        ));
+        assert!(recycle_path_matches_item(
+            &normalize_cmp_path(Path::new(r"C:\Users\Demo\Desktop\notes.txt")),
+            &disk,
+            r"C:\Users\Demo\Desktop",
+            "notes",
+            "notes.txt",
+        ));
+        assert!(!recycle_path_matches_item(
+            &normalize_cmp_path(Path::new(r"C:\Users\Demo\Desktop\other.txt")),
+            &disk,
+            r"C:\Users\Demo\Desktop",
+            "notes",
+            "notes.txt",
+        ));
     }
 }

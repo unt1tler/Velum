@@ -1048,7 +1048,6 @@ pub enum HitAction {
     SettingsOpenIni,
     SettingsResetPins,
     SettingsResetDefaults,
-    SettingsSelectAccent(crate::theme::SelectionAccent),
     SettingsSetIconStyle(crate::theme::IconStyle),
     SettingsSetIconSize(crate::theme::IconSizePreset),
     SettingsSetRowDensity(crate::theme::RowDensity),

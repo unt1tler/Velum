@@ -262,14 +262,20 @@ impl VelumApp {
         let show_initial_setup = !settings.setup_prompted && !actual_win_e;
         let launch_path = platform::take_pending_launch_path().or_else(|| {
             std::env::args_os()
-                .nth(1)
-                .filter(|s| !s.to_string_lossy().starts_with("--"))
+                .skip(1)
+                .find(|s| !s.to_string_lossy().starts_with("--"))
                 .map(PathBuf::from)
         });
-        let (cli_dir, cli_select) = match launch_path {
-            Some(p) if p.is_dir() => (Some(p), None),
-            Some(p) if p.exists() => (p.parent().map(|d| d.to_path_buf()), Some(p)),
-            _ => (None, None),
+        let (cli_virtual, cli_dir, cli_select) = match launch_path {
+            Some(ref p) => match p.to_string_lossy().as_ref() {
+                "velum://home" | "velum://recycle" | "velum://cloud" | "velum://network" => {
+                    (Some(p.to_string_lossy().into_owned()), None, None)
+                }
+                _ if p.is_dir() => (None, Some(p.clone()), None),
+                _ if p.exists() => (None, p.parent().map(|d| d.to_path_buf()), Some(p.clone())),
+                _ => (None, None, None),
+            },
+            None => (None, None, None),
         };
         let saved_loc = settings.last_location.trim().to_string();
         let start_dir = cli_dir.clone().unwrap_or_else(|| {
@@ -640,6 +646,37 @@ impl VelumApp {
                 if cli_select.is_some() {
                     app.pending_select_paths[0] = cli_select;
                 }
+            } else if let Some(ref virt) = cli_virtual {
+                let tid = (built_tabs.len() + 1) as u64;
+                let (title, is_home, is_rec, is_cld, is_net) = match virt.as_str() {
+                    "velum://recycle" => ("Recycle Bin", false, true, false, false),
+                    "velum://cloud" => ("Cloud Drives", false, false, true, false),
+                    "velum://network" => ("Network", false, false, false, true),
+                    _ => ("Home", true, false, false, false),
+                };
+                built_tabs.push(TabState {
+                    id: tid,
+                    title: title.into(),
+                    dir: app.places.home.clone(),
+                    active_tag_view: None,
+                    is_home_view: is_home,
+                    is_recycle_view: is_rec,
+                    is_network_view: is_net,
+                    is_cloud_view: is_cld,
+                    network_container: None,
+                    ftp: None,
+                    archive: None,
+                    view_mode: default_vm,
+                    sort_by: preset_to_sort_by(app.settings.default_sort_by),
+                    sort_asc: app.settings.default_sort_asc,
+                    group_by: GroupBy::None,
+                    git_mode: false,
+                    scroll_y: 0.0,
+                    search_query: String::new(),
+                    back: Vec::new(),
+                    forward: Vec::new(),
+                });
+                restored_active_idx = Some(built_tabs.len() - 1);
             }
             if !built_tabs.is_empty() {
                 app.next_tab_id = built_tabs.len() as u64 + 1;
@@ -671,6 +708,13 @@ impl VelumApp {
                 app.dual_pane = true;
                 app.load_home_view(1, false);
                 app.relayout(win);
+            }
+        } else if let Some(virt) = cli_virtual {
+            match virt.as_str() {
+                "velum://recycle" => app.load_recycle_bin_view(0, false),
+                "velum://cloud" => app.load_cloud_view(0, false),
+                "velum://network" => app.load_network_view(0, None),
+                _ => app.load_home_view(0, false),
             }
         } else if let Some(dir) = cli_dir {
             if cli_select.is_some() {
@@ -1248,6 +1292,26 @@ impl VelumApp {
         }
     }
 
+    fn ensure_shell_new_icons(&mut self) {
+        let items: Vec<(String, String)> = self
+            .shell_new_items
+            .iter()
+            .map(|i| (i.ext.clone(), i.icon_key.clone()))
+            .collect();
+        for (ext, key) in items {
+            if ext == "lnk" {
+                let win_root = std::env::var_os("SystemRoot")
+                    .or_else(|| std::env::var_os("WINDIR"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+                let lnk_spec = format!(r"{}\System32\shell32.dll,-16769", win_root.to_string_lossy());
+                self.request_icon_key(&key, IconRequest::IconResource { key: key.clone(), spec: lnk_spec });
+            } else {
+                self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext, size_px: 256 });
+            }
+        }
+    }
+
     pub(crate) fn request_icon_key(&mut self, key: &str, req: IconRequest) {
         if !self.requested_icons.contains(key) {
             if self.requested_icons.len() >= 4096 {
@@ -1261,6 +1325,56 @@ impl VelumApp {
             }
             self.requested_icons.insert(key.to_string());
             self.fs.request_icon_req(req);
+        }
+    }
+
+    fn toggle_sidebar(&mut self, win: &Window) {
+        self.active_menu = None;
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.sidebar_target_w = if self.sidebar_collapsed {
+            theme::SIDEBAR_WIDTH_COLLAPSED
+        } else {
+            theme::SIDEBAR_WIDTH_OPEN
+        };
+        if !self.animations_enabled() {
+            self.sidebar_w = self.sidebar_target_w;
+            self.relayout(win);
+        }
+    }
+
+    fn open_nav_history_menu(&mut self, forward: bool) {
+        let pane_id = self.active_pane_idx;
+        let items: Vec<(String, usize)> = {
+            let stack = if pane_id == 0 {
+                self.active_tab().map(|t| if forward { &t.forward } else { &t.back })
+            } else {
+                self.panes.get(pane_id).map(|p| if forward { &p.forward } else { &p.back })
+            };
+            stack
+                .map(|s| {
+                    s.iter()
+                        .rev()
+                        .take(14)
+                        .enumerate()
+                        .map(|(idx, p)| (dir_title(p), idx + 1))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if !items.is_empty() {
+            let x = if forward {
+                self.layout.toolbar.x + 48.0
+            } else {
+                self.layout.toolbar.x + 14.0
+            };
+            self.active_menu = Some(ActiveMenu::HistoryDropdown {
+                x,
+                y: self.layout.toolbar.y + self.layout.toolbar.h + 2.0,
+                pane_id,
+                forward,
+                entries: items,
+            });
+            self.menu_opened_at = Instant::now();
         }
     }
 
@@ -5977,14 +6091,7 @@ impl VelumApp {
                 self.trigger_preview_for_selection();
             }
             PaletteCmd::ToggleTheme => self.toggle_mica_theme(win),
-            PaletteCmd::ToggleSidebar => {
-                self.sidebar_collapsed = !self.sidebar_collapsed;
-                self.sidebar_target_w = if self.sidebar_collapsed {
-                    theme::SIDEBAR_WIDTH_COLLAPSED
-                } else {
-                    theme::SIDEBAR_WIDTH_OPEN
-                };
-            }
+            PaletteCmd::ToggleSidebar => self.toggle_sidebar(win),
             PaletteCmd::ToggleFullScreen => self.toggle_fullscreen(win),
             PaletteCmd::ToggleCompactOverlay => self.set_compact_overlay(win, !self.is_compact_overlay),
             PaletteCmd::EnterCompactOverlay => self.set_compact_overlay(win, true),
@@ -6218,8 +6325,8 @@ impl VelumApp {
                 }
             }
             PaletteCmd::NewWindow => {
-                let dir = self.active_pane().dir.clone();
-                let _ = platform::spawn_new_velum_window(dir.is_dir().then_some(dir.as_path()));
+                let target = self.pane_launch_target(self.active_pane_idx);
+                let _ = platform::spawn_new_velum_window(target.as_deref());
             }
             PaletteCmd::RedoAction => self.redo_last(),
             PaletteCmd::ToggleSearchRegex => self.handle_hit_action(HitAction::ToggleSearchRegex, win, Modifiers::default(), MouseButton::Left),
@@ -6390,15 +6497,7 @@ impl VelumApp {
                     self.focus = FocusField::Pane(self.active_pane_idx);
                 }
             }
-            HitAction::SidebarToggle => {
-                self.active_menu = None;
-                self.sidebar_collapsed = !self.sidebar_collapsed;
-                self.sidebar_target_w = if self.sidebar_collapsed {
-                    theme::SIDEBAR_WIDTH_COLLAPSED
-                } else {
-                    theme::SIDEBAR_WIDTH_OPEN
-                };
-            }
+            HitAction::SidebarToggle => self.toggle_sidebar(win),
             HitAction::SidebarSelect(id) => {
                 if button == MouseButton::Right {
                     self.active_menu = Some(ActiveMenu::SidebarContext {
@@ -6543,43 +6642,22 @@ impl VelumApp {
                 self.is_maximized = win.is_maximized();
             }
             HitAction::WinClose => win.close(),
-            HitAction::NavBack => self.navigate_back(),
-            HitAction::NavForward => self.navigate_forward(),
-            HitAction::NavUp => self.execute_palette_cmd(PaletteCmd::GoParentFolder, win),
-            HitAction::NavHistoryMenu { forward } => {
-                let pane_id = self.active_pane_idx;
-                let items: Vec<(String, usize)> = {
-                    let stack = if pane_id == 0 {
-                        self.active_tab().map(|t| if forward { &t.forward } else { &t.back })
-                    } else {
-                        self.panes.get(pane_id).map(|p| if forward { &p.forward } else { &p.back })
-                    };
-                    stack
-                        .map(|s| {
-                            s.iter()
-                                .rev()
-                                .take(14)
-                                .enumerate()
-                                .map(|(idx, p)| (dir_title(p), idx + 1))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                if !items.is_empty() {
-                    let x = if forward {
-                        self.layout.toolbar.x + 48.0
-                    } else {
-                        self.layout.toolbar.x + 14.0
-                    };
-                    self.active_menu = Some(ActiveMenu::HistoryDropdown {
-                        x,
-                        y: self.layout.toolbar.y + self.layout.toolbar.h + 2.0,
-                        pane_id,
-                        forward,
-                        entries: items,
-                    });
+            HitAction::NavBack => {
+                if button == MouseButton::Right {
+                    self.open_nav_history_menu(false);
+                } else {
+                    self.navigate_back();
                 }
             }
+            HitAction::NavForward => {
+                if button == MouseButton::Right {
+                    self.open_nav_history_menu(true);
+                } else {
+                    self.navigate_forward();
+                }
+            }
+            HitAction::NavUp => self.execute_palette_cmd(PaletteCmd::GoParentFolder, win),
+            HitAction::NavHistoryMenu { forward } => self.open_nav_history_menu(forward),
             HitAction::HistoryJump { pane_id, forward, steps } => {
                 self.active_menu = None;
                 for _ in 0..steps {
@@ -6632,13 +6710,13 @@ impl VelumApp {
                 }
             }
             HitAction::NewWindow => {
-                let d = self.active_pane().dir.clone();
-                let _ = platform::spawn_new_velum_window(d.is_dir().then_some(d.as_path()));
+                let target = self.pane_launch_target(self.active_pane_idx);
+                let _ = platform::spawn_new_velum_window(target.as_deref());
             }
             HitAction::TearOffTab(tab_id) => {
-                if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
-                    let dir = self.tabs[pos].dir.clone();
-                    let _ = platform::spawn_new_velum_window(dir.is_dir().then_some(dir.as_path()));
+                if self.tabs.iter().any(|t| t.id == tab_id) {
+                    let target = self.tab_launch_target_by_id(tab_id);
+                    let _ = platform::spawn_new_velum_window(target.as_deref());
                     if self.tabs.len() > 1 {
                         self.handle_hit_action(HitAction::TabClose(tab_id), win, mods, MouseButton::Left);
                     }
@@ -6747,6 +6825,7 @@ impl VelumApp {
                 }
             }
             HitAction::ToolbarNewMenu => {
+                self.ensure_shell_new_icons();
                 let anchor = if self.anchor_new.w > 1.0 { self.anchor_new } else { self.anchor_more };
                 self.active_menu = match self.active_menu {
                     Some(ActiveMenu::New { .. }) => None,
@@ -7944,6 +8023,7 @@ impl VelumApp {
                 }
             }
             HitAction::CtxToggleNewSubmenu => {
+                self.ensure_shell_new_icons();
                 if let Some(ActiveMenu::Context { show_new_sub, show_extract_sub, show_more, .. }) = &mut self.active_menu {
                     *show_new_sub = !*show_new_sub;
                     if *show_new_sub {
@@ -8357,21 +8437,6 @@ impl VelumApp {
                 self.relayout(win);
                 self.refresh_active_pane();
                 self.show_toast("Settings reset to defaults");
-            }
-            HitAction::SettingsSelectAccent(accent) => {
-                self.apply_selection_accent(accent);
-                let (r, g, b) = accent.rgb();
-                if let Some(ActiveModal::Settings {
-                    ref mut custom_hex_input,
-                    ref mut hex_error,
-                    ref mut picker_hsv,
-                    ..
-                }) = self.active_modal
-                {
-                    custom_hex_input.set_text(accent.to_hex(), false);
-                    *picker_hsv = theme::rgb_to_hsv(r, g, b);
-                    *hex_error = None;
-                }
             }
             HitAction::SettingsToggleColorPicker => {
                 if let Some(ActiveModal::Settings {
@@ -10683,19 +10748,27 @@ impl VelumApp {
                 }
                 FsEvent::ShellNewReady { items } => {
                     self.shell_new_items = items;
-                    let exts: Vec<String> = self
-                        .shell_new_items
-                        .iter()
-                        .filter(|i| i.ext != "lnk")
-                        .map(|i| i.ext.clone())
-                        .collect();
-                    for ext in exts {
-                        let key = format!("ext_sm:{ext}");
-                        self.request_icon_key(&key, IconRequest::Ext { key: key.clone(), ext, size_px: 48 });
-                    }
+                    self.ensure_shell_new_icons();
                 }
                 FsEvent::OpToast { message, toast_key, ok, refresh_dir, select_path, open_dir } => {
                     let nav_dir = if ok == Some(true) { open_dir } else { None };
+                    if toast_key.as_deref() == Some("recycle:restore") && ok == Some(true) {
+                        self.fs.request_icon_req(IconRequest::RecycleBin { key: "nav:trash".into() });
+                        for i in 0..self.panes.len() {
+                            if self.panes[i].is_recycle_view {
+                                self.load_recycle_bin_view(i, false);
+                            } else if self.panes[i].archive.is_none()
+                                && self.panes[i].ftp.is_none()
+                                && !self.panes[i].is_home_view
+                                && !self.panes[i].is_network_view
+                                && !self.panes[i].is_cloud_view
+                                && self.panes[i].dir.is_dir()
+                            {
+                                let d = self.panes[i].dir.clone();
+                                self.load_pane_dir(i, d, false);
+                            }
+                        }
+                    }
                     if let Some(rdir) = refresh_dir {
                         if let Some(sel) = select_path {
                             let is_active_dir = self.active_pane().archive.is_none()
@@ -13345,7 +13418,6 @@ impl WindowHandler for VelumApp {
                             | HitAction::SettingsOpenIni
                             | HitAction::SettingsResetPins
                             | HitAction::SettingsResetDefaults
-                            | HitAction::SettingsSelectAccent(_)
                             | HitAction::SettingsToggleColorPicker
                             | HitAction::SettingsColorPickerSvStart
                             | HitAction::SettingsColorPickerHueStart
@@ -13556,13 +13628,9 @@ impl WindowHandler for VelumApp {
 
                 if let Some(td) = finished_tab_drag {
                     if td.tearoff {
-                        if let Some(pos) = self.tabs.iter().position(|t| t.id == td.tab_id) {
-                            let dir = if td.tab_id == self.active_tab_id {
-                                self.active_pane().dir.clone()
-                            } else {
-                                self.tabs[pos].dir.clone()
-                            };
-                            let _ = platform::spawn_new_velum_window(dir.is_dir().then_some(dir.as_path()));
+                        if self.tabs.iter().any(|t| t.id == td.tab_id) {
+                            let target = self.tab_launch_target_by_id(td.tab_id);
+                            let _ = platform::spawn_new_velum_window(target.as_deref());
                             if self.tabs.len() > 1 {
                                 self.handle_hit_action(HitAction::TabClose(td.tab_id), win, mods, MouseButton::Left);
                             }
@@ -13976,6 +14044,31 @@ impl WindowHandler for VelumApp {
 }
 
 impl VelumApp {
+    fn pane_launch_target(&self, pane_idx: usize) -> Option<PathBuf> {
+        let p = self.panes.get(pane_idx)?;
+        launch_target_for_flags(
+            p.is_home_view,
+            p.is_recycle_view,
+            p.is_cloud_view,
+            p.is_network_view,
+            &p.dir,
+        )
+    }
+
+    fn tab_launch_target_by_id(&self, tab_id: u64) -> Option<PathBuf> {
+        if tab_id == self.active_tab_id {
+            return self.pane_launch_target(0);
+        }
+        let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
+        launch_target_for_flags(
+            tab.is_home_view,
+            tab.is_recycle_view,
+            tab.is_cloud_view,
+            tab.is_network_view,
+            &tab.dir,
+        )
+    }
+
     pub(crate) fn ole_fallback_pane_idx(&self, x: f32, y: f32) -> Option<usize> {
         if let Some(sec) = self.layout.pane_secondary {
             if sec.contains(x, y) {
@@ -15736,6 +15829,28 @@ fn preset_to_view_mode(preset: theme::DefaultViewPreset) -> ViewMode {
     }
 }
 
+fn launch_target_for_flags(
+    is_home: bool,
+    is_recycle: bool,
+    is_cloud: bool,
+    is_network: bool,
+    dir: &Path,
+) -> Option<PathBuf> {
+    if is_home {
+        Some(PathBuf::from("velum://home"))
+    } else if is_recycle {
+        Some(PathBuf::from("velum://recycle"))
+    } else if is_cloud {
+        Some(PathBuf::from("velum://cloud"))
+    } else if is_network {
+        Some(PathBuf::from("velum://network"))
+    } else if dir.is_dir() {
+        Some(dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
 fn dir_title(dir: &Path) -> String {
     dir.file_name()
         .and_then(|s| s.to_str())
@@ -16073,5 +16188,31 @@ mod tests {
         let re = parsed.regex_pat.as_ref().unwrap();
         assert!(re.is_match("report_2027.pdf"));
         assert!(!re.is_match("report_abc.pdf"));
+    }
+
+    #[test]
+    fn new_window_launch_target_preserves_virtual_views_and_folders() {
+        let home = PathBuf::from(r"C:\Users\Alice");
+        assert_eq!(
+            launch_target_for_flags(true, false, false, false, &home),
+            Some(PathBuf::from("velum://home"))
+        );
+        assert_eq!(
+            launch_target_for_flags(false, true, false, false, &home),
+            Some(PathBuf::from("velum://recycle"))
+        );
+        assert_eq!(
+            launch_target_for_flags(false, false, true, false, &home),
+            Some(PathBuf::from("velum://cloud"))
+        );
+        assert_eq!(
+            launch_target_for_flags(false, false, false, true, &home),
+            Some(PathBuf::from("velum://network"))
+        );
+        let cwd = std::env::temp_dir();
+        assert_eq!(
+            launch_target_for_flags(false, false, false, false, &cwd),
+            Some(cwd)
+        );
     }
 }
