@@ -39,6 +39,8 @@ pub enum TransferKind {
     Duplicate,
     DeletePermanent,
     DeleteRecycle,
+    Compress,
+    Extract,
 }
 
 impl TransferKind {
@@ -49,6 +51,20 @@ impl TransferKind {
             Self::Duplicate => "Duplicating",
             Self::DeletePermanent => "Deleting",
             Self::DeleteRecycle => "Moving to Recycle Bin",
+            Self::Compress => "Compressing",
+            Self::Extract => "Extracting",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy",
+            Self::Move => "Move",
+            Self::Duplicate => "Duplicate",
+            Self::DeletePermanent => "Delete",
+            Self::DeleteRecycle => "Move to Recycle Bin",
+            Self::Compress => "Compress",
+            Self::Extract => "Extract",
         }
     }
 }
@@ -3584,6 +3600,7 @@ fn execute_transfer_job(
         TransferKind::DeleteRecycle => {
             execute_recycle_bin_delete(&sources, Arc::clone(&shared));
         }
+        TransferKind::Compress | TransferKind::Extract => {}
         TransferKind::Copy | TransferKind::Duplicate => {
             if let Some(ref dst) = dest_dir {
                 let policy = CopyPolicy::determine(sources.first().map(|p| p.as_path()), dst);

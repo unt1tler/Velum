@@ -38,6 +38,17 @@ pub fn render_app(app: &mut VelumApp, gfx: &mut Renderer, layout: &ShellLayout) 
     draw_subtoolbar(app, gfx, layout.subtoolbar, &pal);
 
     gfx.fill_rect(layout.workspace, pal.bg_main);
+    let show_search_chips = app.active_pane().is_search_mode
+        || app.focus == FocusField::SearchInput
+        || !app.search_input.text.trim().is_empty();
+    let chips_h = if show_search_chips && layout.workspace.h > 96.0 { 28.0 } else { 0.0 };
+    if chips_h > 0.0 {
+        let chips_r = Rect::new(layout.workspace.x, layout.workspace.y, layout.workspace.w, chips_h);
+        draw_search_chips_bar(app, gfx, chips_r, &pal);
+    }
+    let trim_top = |r: Rect| -> Rect {
+        Rect::new(r.x, r.y + chips_h, r.w, (r.h - chips_h).max(40.0))
+    };
     if app.batch_rename.is_none() {
         if !app.batch_previews.is_empty() {
             app.batch_previews.clear();
@@ -63,15 +74,15 @@ pub fn render_app(app: &mut VelumApp, gfx: &mut Renderer, layout: &ShellLayout) 
         }
         app.batch_rename_dirty = false;
     }
-    draw_pane(app, gfx, layout.pane_primary, 0, &pal);
+    draw_pane(app, gfx, trim_top(layout.pane_primary), 0, &pal);
     if let Some(div_rect) = layout.split_divider {
-        draw_split_divider(app, gfx, div_rect, app.split_vertical, &pal);
+        draw_split_divider(app, gfx, trim_top(div_rect), app.split_vertical, &pal);
     }
     if let Some(sec_rect) = layout.pane_secondary {
-        draw_pane(app, gfx, sec_rect, 1, &pal);
+        draw_pane(app, gfx, trim_top(sec_rect), 1, &pal);
     }
     if let Some(prev_rect) = layout.preview_pane {
-        draw_preview_pane(app, gfx, prev_rect, &pal);
+        draw_preview_pane(app, gfx, trim_top(prev_rect), &pal);
     }
     if app.settings.show_status_bar {
         draw_status_bar(app, gfx, layout.status_bar, &pal);
@@ -740,12 +751,18 @@ fn draw_tab_bar(
     gfx.push_clip(strip);
     gfx.draw_active_tab_shape(active_rect, 10.0, active_idx == 0, pal.bg_tab_active);
     gfx.draw_active_tab_border(bar, active_rect, 10.0, active_idx == 0, pal.border_subtle, 1.0);
+    let tab_drag_info = app
+        .tab_drag
+        .as_ref()
+        .filter(|td| td.active || td.insert_idx.is_some())
+        .map(|td| (td.tab_id, td.insert_idx, td.tearoff));
     let mut x = strip.x;
     for i in 0..app.tabs.len() {
         if x >= strip.x + strip.w {
             break;
         }
         let tab_id = app.tabs[i].id;
+        let is_dragged_tearoff = tab_drag_info.is_some_and(|(tid, _, tearoff)| tearoff && tid == tab_id);
         let is_home = app.tabs[i].is_home_view;
         let is_recycle = app.tabs[i].is_recycle_view;
         let is_network = app.tabs[i].is_network_view;
@@ -882,7 +899,15 @@ fn draw_tab_bar(
                 &tab_title,
                 title_r,
                 FontKey::Ui12,
-                if is_active { pal.text_primary } else if hovered { pal.text_body } else { pal.text_muted },
+                if is_dragged_tearoff {
+                    pal.text_dim
+                } else if is_active {
+                    pal.text_primary
+                } else if hovered {
+                    pal.text_body
+                } else {
+                    pal.text_muted
+                },
                 TextAlign::Left,
             );
         }
@@ -951,6 +976,28 @@ fn draw_tab_bar(
         );
         push_hit(app, plus_r, HitAction::TabNew, CursorKind::Pointer, Some("New Tab (Ctrl+T)"));
     }
+    if let Some((_, insert_idx, tearoff)) = tab_drag_info {
+        let accent = app.settings.selection_accent.swatch_color(pal.is_dark);
+        if !tearoff {
+            if let Some(ins) = insert_idx {
+                let ix = (strip.x + (ins.min(app.tabs.len()) as f32) * tab_w)
+                    .clamp(strip.x + 2.0, strip.x + strip.w - 4.0);
+                let ind_r = Rect::new(ix - 1.25, bar.y + 7.0, 2.5, (bar.h - 11.0).max(16.0));
+                gfx.fill_rounded_rect(ind_r, 1.25, accent);
+                gfx.fill_ellipse(ix, bar.y + 7.5, 3.0, 3.0, accent);
+            }
+        } else {
+            let pill_lbl = "Open in new window";
+            let pw = (gfx.measure_text(pill_lbl, FontKey::Ui11) + 28.0).min((strip.w - 16.0).max(64.0));
+            if pw >= 80.0 {
+                let pr = Rect::new((strip.x + strip.w - pw - 6.0).max(strip.x + 4.0), bar.y + 8.0, pw, 22.0);
+                gfx.fill_rounded_rect(pr, 6.0, accent.with_alpha(0.18));
+                gfx.stroke_rounded_rect(pr, 6.0, accent.with_alpha(0.60), 1.0);
+                gfx.draw_text(theme::icons::OPEN_NEW_WINDOW, Rect::new(pr.x + 6.0, pr.y, 14.0, pr.h), FontKey::Icon10, accent, TextAlign::Center);
+                gfx.draw_text(pill_lbl, Rect::new(pr.x + 21.0, pr.y, pr.w - 26.0, pr.h), FontKey::Ui11, pal.text_primary, TextAlign::Left);
+            }
+        }
+    }
     gfx.pop_clip();
 
     let btn_w = win_ctrl.w / 3.0;
@@ -1009,9 +1056,10 @@ fn draw_toolbar(app: &mut VelumApp, gfx: &Renderer, layout: &ShellLayout, pal: &
     push_hit(app, tb, HitAction::ToolbarBackground, CursorKind::Arrow, None);
     gfx.draw_line(tb.x, tb.y + tb.h - 0.5, tb.x + tb.w, tb.y + tb.h - 0.5, pal.border_subtle, 1.0);
 
-    let back_r = Rect::new(layout.nav_btns.x, layout.nav_btns.y, 28.0, 28.0);
-    let fwd_r = Rect::new(layout.nav_btns.x + 30.0, layout.nav_btns.y, 28.0, 28.0);
-    let ref_r = Rect::new(layout.nav_btns.x + 60.0, layout.nav_btns.y, 28.0, 28.0);
+    let back_r = Rect::new(layout.nav_btns.x, layout.nav_btns.y, 22.0, 28.0);
+    let fwd_r = Rect::new(layout.nav_btns.x + 22.0, layout.nav_btns.y, 22.0, 28.0);
+    let up_r = Rect::new(layout.nav_btns.x + 44.0, layout.nav_btns.y, 22.0, 28.0);
+    let ref_r = Rect::new(layout.nav_btns.x + 66.0, layout.nav_btns.y, 22.0, 28.0);
     let can_back = if app.active_pane_idx == 0 {
         app.active_tab().map(|t| !t.back.is_empty()).unwrap_or(false)
     } else {
@@ -1022,11 +1070,24 @@ fn draw_toolbar(app: &mut VelumApp, gfx: &Renderer, layout: &ShellLayout, pal: &
     } else {
         !app.active_pane().forward.is_empty()
     };
+    let can_up = {
+        let p = app.active_pane();
+        !p.is_home_view
+            && (p.dir.parent().is_some()
+                || p.archive.is_some()
+                || p.ftp.is_some()
+                || p.is_recycle_view
+                || p.is_cloud_view
+                || p.is_network_view
+                || p.active_tag_view.is_some()
+                || p.is_search_mode)
+    };
 
-    for (r, icon, enabled, act, tip) in [
-        (back_r, theme::icons::CHEVRON_LEFT, can_back, HitAction::NavBack, Some("Back")),
-        (fwd_r, theme::icons::CHEVRON_RIGHT, can_fwd, HitAction::NavForward, Some("Forward")),
-        (ref_r, theme::icons::REFRESH, true, HitAction::NavRefresh, Some("Refresh (F5)")),
+    for (r, icon, enabled, act, hist_fwd, tip) in [
+        (back_r, theme::icons::CHEVRON_LEFT, can_back, HitAction::NavBack, Some(false), Some("Back (Alt+Left)")),
+        (fwd_r, theme::icons::CHEVRON_RIGHT, can_fwd, HitAction::NavForward, Some(true), Some("Forward (Alt+Right)")),
+        (up_r, theme::icons::ARROW_UP, can_up, HitAction::NavUp, None, Some("Up to parent (Alt+Up)")),
+        (ref_r, theme::icons::REFRESH, true, HitAction::NavRefresh, None, Some("Refresh (F5)")),
     ] {
         let hov = enabled && ui_hovered(app, r);
         let press = enabled && ui_pressed(app, r);
@@ -1048,6 +1109,20 @@ fn draw_toolbar(app: &mut VelumApp, gfx: &Renderer, layout: &ShellLayout, pal: &
         );
         if enabled {
             push_hit(app, r, act, CursorKind::Pointer, tip);
+            if let Some(fwd) = hist_fwd {
+                let chev_r = Rect::new(r.x + r.w - 8.0, r.y + r.h - 9.0, 8.0, 9.0);
+                let chov = ui_hovered(app, chev_r);
+                if hov || chov {
+                    gfx.draw_text(
+                        theme::icons::CHEVRON_DOWN,
+                        chev_r,
+                        FontKey::Icon10,
+                        if chov { pal.text_primary } else { pal.text_dim },
+                        TextAlign::Center,
+                    );
+                }
+                push_hit(app, chev_r, HitAction::NavHistoryMenu { forward: fwd }, CursorKind::Pointer, Some("History"));
+            }
         }
     }
 
@@ -1100,16 +1175,22 @@ fn draw_toolbar(app: &mut VelumApp, gfx: &Renderer, layout: &ShellLayout, pal: &
             push_hit(app, seg_r, HitAction::BreadcrumbSegment(i), CursorKind::Pointer, None);
             bx += seg_r.w;
 
-            if !is_last && bx + 14.0 < max_bx {
-                let chev_r = Rect::new(bx, addr.y, 12.0, addr.h);
+            if !is_last && bx + 15.0 < max_bx {
+                let chev_r = Rect::new(bx, addr.y + 3.0, 14.0, addr.h - 6.0);
+                let chov = ui_hovered(app, chev_r);
+                let cpress = ui_pressed(app, chev_r);
+                if let Some(bg) = interactive_bg(chov, cpress, false, false, pal) {
+                    gfx.fill_rounded_rect(chev_r, 4.0, bg);
+                }
                 gfx.draw_text(
                     theme::icons::CHEVRON_RIGHT,
                     chev_r,
                     FontKey::Icon10,
-                    pal.text_dim,
+                    if chov || cpress { pal.text_primary } else { pal.text_dim },
                     TextAlign::Center,
                 );
-                bx += 12.0;
+                push_hit(app, chev_r, HitAction::BreadcrumbChev(i), CursorKind::Pointer, Some("Subfolders"));
+                bx += 14.0;
             }
         }
 
@@ -1216,6 +1297,145 @@ fn draw_toolbar(app: &mut VelumApp, gfx: &Renderer, layout: &ShellLayout, pal: &
     }
 }
 
+fn draw_search_chips_bar(app: &mut VelumApp, gfx: &Renderer, bar: Rect, pal: &Palette) {
+    gfx.fill_rect(bar, pal.bg_subtoolbar);
+    gfx.draw_line(bar.x, bar.y + bar.h - 0.5, bar.x + bar.w, bar.y + bar.h - 0.5, pal.border_subtle, 1.0);
+    push_hit(app, bar, HitAction::ToolbarBackground, CursorKind::Arrow, None);
+    gfx.push_clip(bar);
+
+    let q_text = app.search_input.text.clone();
+    let regex_on = app.active_pane().search_regex_mode;
+    let saved_searches = app.settings.saved_searches.clone();
+    let accent = app.settings.selection_accent.swatch_color(pal.is_dark);
+
+    let has_tok = |tok: &str| -> bool {
+        q_text.split_whitespace().any(|t| t.eq_ignore_ascii_case(tok))
+    };
+
+    let mut cx = bar.x + 14.0;
+    let cy = bar.y + 4.0;
+    let ch = 20.0;
+    let max_x = bar.x + bar.w - 12.0;
+
+    let mut draw_chip = |cx: &mut f32, label: &str, active: bool, act: HitAction, tip: &'static str| -> bool {
+        let w = gfx.measure_text(label, FontKey::Ui11) + 14.0;
+        if *cx + w > max_x {
+            return false;
+        }
+        let r = Rect::new(*cx, cy, w, ch);
+        let hov = ui_hovered(app, r);
+        let press = ui_pressed(app, r);
+        if active {
+            gfx.fill_rounded_rect(r, 5.0, accent.with_alpha(0.18));
+            gfx.stroke_rounded_rect(r, 5.0, accent.with_alpha(0.55), 1.0);
+        } else if let Some(bg) = interactive_bg(hov, press, false, false, pal) {
+            gfx.fill_rounded_rect(r, 5.0, bg);
+        } else {
+            gfx.fill_rounded_rect(r, 5.0, pal.bg_input);
+        }
+        gfx.draw_text(
+            label,
+            r,
+            FontKey::Ui11,
+            if active {
+                pal.text_primary
+            } else if hov || press {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+            TextAlign::Center,
+        );
+        push_hit(app, r, act, CursorKind::Pointer, Some(tip));
+        *cx += w + 5.0;
+        true
+    };
+
+    for (label, tok, tip) in [
+        ("Folders", "kind:folder", "Filter folders"),
+        ("Docs", "kind:doc", "Filter documents"),
+        ("Images", "kind:image", "Filter images"),
+        ("Code", "kind:code", "Filter code files"),
+        (">10MB", "size:>10mb", "Filter files larger than 10 MB"),
+        ("Today", "modified:today", "Filter modified today"),
+    ] {
+        if !draw_chip(&mut cx, label, has_tok(tok), HitAction::ToggleSearchChip(tok), tip) {
+            break;
+        }
+    }
+
+    if cx + 10.0 < max_x {
+        gfx.draw_line(cx, bar.y + 6.0, cx, bar.y + bar.h - 6.0, pal.border_subtle, 1.0);
+        cx += 6.0;
+    }
+
+    let _ = draw_chip(&mut cx, ".*", regex_on, HitAction::ToggleSearchRegex, "Toggle Regex Search");
+
+    if !q_text.trim().is_empty() && cx + 56.0 < max_x {
+        let save_w = 50.0;
+        let sr = Rect::new(cx, cy, save_w, ch);
+        let shov = ui_hovered(app, sr);
+        let spress = ui_pressed(app, sr);
+        if let Some(bg) = interactive_bg(shov, spress, false, false, pal) {
+            gfx.fill_rounded_rect(sr, 5.0, bg);
+        } else {
+            gfx.fill_rounded_rect(sr, 5.0, pal.bg_input);
+        }
+        gfx.draw_text(theme::icons::STAR, Rect::new(sr.x + 5.0, sr.y, 12.0, sr.h), FontKey::Icon10, theme::ACCENT_AMBER, TextAlign::Center);
+        gfx.draw_text("Save", Rect::new(sr.x + 17.0, sr.y, sr.w - 20.0, sr.h), FontKey::Ui11, if shov || spress { pal.text_primary } else { pal.text_secondary }, TextAlign::Left);
+        push_hit(app, sr, HitAction::SaveCurrentSearch, CursorKind::Pointer, Some("Save current search"));
+        cx += save_w + 5.0;
+    }
+
+    for (idx, saved) in saved_searches.iter().enumerate() {
+        let lbl = if saved.name.trim().is_empty() {
+            saved.query.as_str()
+        } else {
+            saved.name.as_str()
+        };
+        let text_w = gfx.measure_text(lbl, FontKey::Ui11).min(120.0);
+        let total_w = text_w + 26.0;
+        if cx + total_w > max_x {
+            break;
+        }
+        let r = Rect::new(cx, cy, total_w, ch);
+        let active = q_text.trim().eq_ignore_ascii_case(saved.query.trim()) && regex_on == saved.regex_mode;
+        let hov = ui_hovered(app, r);
+        if active {
+            gfx.fill_rounded_rect(r, 5.0, accent.with_alpha(0.18));
+            gfx.stroke_rounded_rect(r, 5.0, accent.with_alpha(0.55), 1.0);
+        } else {
+            gfx.fill_rounded_rect(r, 5.0, if hov { pal.bg_hover } else { pal.bg_input });
+            gfx.stroke_rounded_rect(r, 5.0, pal.border_subtle, 0.8);
+        }
+        gfx.draw_text(
+            lbl,
+            Rect::new(r.x + 7.0, r.y, text_w, r.h),
+            FontKey::Ui11,
+            if active || hov { pal.text_primary } else { pal.text_secondary },
+            TextAlign::Left,
+        );
+        push_hit(app, r, HitAction::ApplySavedSearch(idx), CursorKind::Pointer, Some("Apply saved search"));
+
+        let del_r = Rect::new(r.x + r.w - 17.0, r.y + 2.0, 15.0, 16.0);
+        let dhov = ui_hovered(app, del_r);
+        if dhov {
+            gfx.fill_rounded_rect(del_r, 3.0, pal.bg_pressed);
+        }
+        gfx.draw_text(
+            theme::icons::CLOSE,
+            del_r,
+            FontKey::Icon10,
+            if dhov { theme::ACCENT_RED } else { pal.text_dim },
+            TextAlign::Center,
+        );
+        push_hit(app, del_r, HitAction::DeleteSavedSearch(idx), CursorKind::Pointer, Some("Remove saved search"));
+        cx += total_w + 5.0;
+    }
+
+    gfx.pop_clip();
+}
+
 struct SubToolbarFit {
     show_new: bool,
     show_cut: bool,
@@ -1226,17 +1446,20 @@ struct SubToolbarFit {
     show_delete: bool,
     show_extract: bool,
     show_restore: bool,
+    show_restore_all: bool,
+    show_recycle_props: bool,
     show_empty_bin: bool,
     show_connect_share: bool,
     show_connect_ftp: bool,
     show_sort: bool,
     show_view: bool,
+    show_compare: bool,
     show_split: bool,
     show_preview: bool,
 }
 
 impl SubToolbarFit {
-    fn compute(bar_w: f32, is_recycle: bool, is_net: bool) -> Self {
+    fn compute(bar_w: f32, is_recycle: bool, is_net: bool, dual_pane: bool) -> Self {
         let budget = (bar_w - 36.0).max(0.0);
         let mut f = Self {
             show_new: true,
@@ -1248,11 +1471,14 @@ impl SubToolbarFit {
             show_delete: true,
             show_extract: true,
             show_restore: true,
+            show_restore_all: true,
+            show_recycle_props: true,
             show_empty_bin: true,
             show_connect_share: true,
             show_connect_ftp: true,
             show_sort: true,
             show_view: true,
+            show_compare: dual_pane,
             show_split: true,
             show_preview: true,
         };
@@ -1260,6 +1486,9 @@ impl SubToolbarFit {
         let drop_order: &[fn(&mut Self) -> Option<&mut bool>] = if is_recycle {
             &[
                 |s| Some(&mut s.show_preview),
+                |s| Some(&mut s.show_compare),
+                |s| Some(&mut s.show_recycle_props),
+                |s| Some(&mut s.show_restore_all),
                 |s| Some(&mut s.show_empty_bin),
                 |s| Some(&mut s.show_split),
                 |s| Some(&mut s.show_view),
@@ -1269,6 +1498,7 @@ impl SubToolbarFit {
         } else if is_net {
             &[
                 |s| Some(&mut s.show_preview),
+                |s| Some(&mut s.show_compare),
                 |s| Some(&mut s.show_connect_ftp),
                 |s| Some(&mut s.show_split),
                 |s| Some(&mut s.show_view),
@@ -1278,6 +1508,7 @@ impl SubToolbarFit {
         } else {
             &[
                 |s| Some(&mut s.show_preview),
+                |s| Some(&mut s.show_compare),
                 |s| Some(&mut s.show_extract),
                 |s| Some(&mut s.show_split),
                 |s| Some(&mut s.show_view),
@@ -1308,6 +1539,18 @@ impl SubToolbarFit {
         if is_recycle {
             if self.show_restore {
                 left += 78.0;
+            }
+            if self.show_restore_all {
+                if left > 0.0 {
+                    left += 6.0;
+                }
+                left += 94.0;
+            }
+            if self.show_recycle_props {
+                if left > 0.0 {
+                    left += 6.0;
+                }
+                left += 92.0;
             }
             if self.show_empty_bin {
                 if left > 0.0 {
@@ -1358,6 +1601,9 @@ impl SubToolbarFit {
         if self.show_preview {
             right += 86.0;
         }
+        if self.show_compare {
+            right += 88.0;
+        }
         if self.show_split {
             right += 42.0;
         }
@@ -1391,7 +1637,7 @@ fn draw_subtoolbar(app: &mut VelumApp, gfx: &Renderer, bar: Rect, pal: &Palette)
         (has_sel, has_zip, pane.view_mode, pane.is_recycle_view, pane.is_network_view, !pane.visible_entries.is_empty())
     };
     let has_clip = app.cached_has_clipboard_files();
-    let fit = SubToolbarFit::compute(bar.w, is_recycle, is_net);
+    let fit = SubToolbarFit::compute(bar.w, is_recycle, is_net, app.dual_pane);
 
     app.anchor_new = Rect::default();
     app.anchor_extract = Rect::default();
@@ -1424,6 +1670,40 @@ fn draw_subtoolbar(app: &mut VelumApp, gfx: &Renderer, bar: Rect, pal: &Palette)
                 push_hit(app, res_r, HitAction::ToolbarRestoreRecycle, CursorKind::Pointer, Some("Restore Selected"));
             }
             lx += res_r.w + 6.0;
+        }
+        if fit.show_restore_all {
+            let ra_r = Rect::new(lx, by, 94.0, bh);
+            let ra_hov = has_entries && ui_hovered(app, ra_r);
+            let ra_press = has_entries && ui_pressed(app, ra_r);
+            if let Some(bg) = interactive_bg(ra_hov, ra_press, false, false, pal) {
+                gfx.fill_rounded_rect(ra_r, 6.0, bg);
+            }
+            let racol = if !has_entries {
+                pal.text_dim.with_alpha(0.55)
+            } else if ra_hov || ra_press {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            };
+            gfx.draw_text(theme::icons::ARROW_UP, Rect::new(ra_r.x + 8.0, ra_r.y, 16.0, ra_r.h), FontKey::Icon12, racol, TextAlign::Center);
+            gfx.draw_text("Restore all", Rect::new(ra_r.x + 28.0, ra_r.y, 62.0, ra_r.h), FontKey::Ui12, racol, TextAlign::Left);
+            if has_entries {
+                push_hit(app, ra_r, HitAction::ToolbarRestoreAllRecycle, CursorKind::Pointer, Some("Restore all items"));
+            }
+            lx += ra_r.w + 6.0;
+        }
+        if fit.show_recycle_props {
+            let rp_r = Rect::new(lx, by, 92.0, bh);
+            let rp_hov = ui_hovered(app, rp_r);
+            let rp_press = ui_pressed(app, rp_r);
+            if let Some(bg) = interactive_bg(rp_hov, rp_press, false, false, pal) {
+                gfx.fill_rounded_rect(rp_r, 6.0, bg);
+            }
+            let rpcol = if rp_hov || rp_press { pal.text_primary } else { pal.text_secondary };
+            gfx.draw_text(theme::icons::INFO, Rect::new(rp_r.x + 8.0, rp_r.y, 16.0, rp_r.h), FontKey::Icon12, rpcol, TextAlign::Center);
+            gfx.draw_text("Properties", Rect::new(rp_r.x + 28.0, rp_r.y, 60.0, rp_r.h), FontKey::Ui12, rpcol, TextAlign::Left);
+            push_hit(app, rp_r, HitAction::ToolbarRecycleProperties, CursorKind::Pointer, Some("Recycle Bin properties"));
+            lx += rp_r.w + 6.0;
         }
         if fit.show_empty_bin {
             let emp_r = Rect::new(lx, by, 134.0, bh);
@@ -1570,6 +1850,14 @@ fn draw_subtoolbar(app: &mut VelumApp, gfx: &Renderer, bar: Rect, pal: &Palette)
         draw_dual_pane_icon_btn(app, gfx, split_r, app.dual_pane || split_menu_active, app.split_vertical, pal);
         push_hit(app, split_r, HitAction::ToolbarSplitMenu, CursorKind::Pointer, Some("Split Pane (Ctrl+\\)"));
         rx -= 42.0;
+    }
+
+    if fit.show_compare && app.dual_pane {
+        let cmp_active = app.panes.iter().any(|p| p.compare_active);
+        let cmp_r = Rect::new(rx - 84.0, by, 84.0, bh);
+        draw_toolbar_toggle_btn(app, gfx, cmp_r, theme::icons::SWITCH, "Compare", cmp_active, pal);
+        push_hit(app, cmp_r, HitAction::ComparePanesToggle, CursorKind::Pointer, Some("Compare dual panes"));
+        rx -= cmp_r.w + 4.0;
     }
 
     if fit.show_view || fit.show_sort {
@@ -1927,6 +2215,18 @@ fn draw_drag_overlays(app: &VelumApp, gfx: &Renderer, layout: &ShellLayout, pal:
                     DropSplitSide::Top | DropSplitSide::Bottom => "Drop to split horizontally",
                 };
                 gfx.draw_text(lbl, zone, FontKey::Ui125Semi, pal.text_primary, TextAlign::Center);
+            } else if td.tearoff {
+                let lbl = "Open in new window";
+                let pw = gfx.measure_text(lbl, FontKey::Ui115) + 34.0;
+                let px = (td.cur_x + 14.0).clamp(8.0, (layout.window.w - pw - 8.0).max(8.0));
+                let py = (td.cur_y + 14.0).clamp(8.0, (layout.window.h - 36.0).max(8.0));
+                let pr = Rect::new(px, py, pw, 26.0);
+                let accent = app.settings.selection_accent.swatch_color(pal.is_dark);
+                gfx.fill_rounded_rect(Rect::new(pr.x, pr.y + 2.0, pr.w, pr.h), 7.0, pal.shadow.with_alpha(0.32));
+                gfx.fill_rounded_rect(pr, 7.0, pal.bg_menu);
+                gfx.stroke_rounded_rect(pr, 7.0, accent.with_alpha(0.65), 1.0);
+                gfx.draw_text(theme::icons::OPEN_NEW_WINDOW, Rect::new(pr.x + 8.0, pr.y, 14.0, pr.h), FontKey::Icon12, accent, TextAlign::Center);
+                gfx.draw_text(lbl, Rect::new(pr.x + 25.0, pr.y, pr.w - 32.0, pr.h), FontKey::Ui115, pal.text_primary, TextAlign::Left);
             }
         }
     }
@@ -1945,6 +2245,12 @@ fn draw_drag_overlays(app: &VelumApp, gfx: &Renderer, layout: &ShellLayout, pal:
             }
             Some(DropTarget::RecycleBin) => {
                 Some(("Move to Recycle Bin".to_string(), theme::ACCENT_RED, 2))
+            }
+            Some(DropTarget::FtpUpload { loc, .. }) => {
+                Some((format!("Upload to {}", loc.host), theme::ACCENT_CYAN, 1))
+            }
+            Some(DropTarget::FtpDownload { .. }) => {
+                Some(("Download from FTP".to_string(), theme::ACCENT_GREEN, 1))
             }
             None => None,
         }
@@ -2110,6 +2416,11 @@ fn draw_drag_overlays(app: &VelumApp, gfx: &Renderer, layout: &ShellLayout, pal:
 }
 
 fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pal: &Palette) {
+    let pane_view = app.panes[pane_idx].view_mode;
+    if pane_view == ViewMode::List {
+        draw_compact_list_pane(app, gfx, rect, pane_idx, pal);
+        return;
+    }
     let header_h = theme::LIST_HEADER_HEIGHT;
     let row_h = app.settings.row_density.list_row_height();
     let list_icon_side = (18.0 * app.settings.icon_size.scale()).clamp(14.0, (row_h - 6.0).max(16.0));
@@ -2123,17 +2434,23 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         1.0,
     );
 
-    let pane_view = app.panes[pane_idx].view_mode;
     let is_recycle = app.panes[pane_idx].is_recycle_view;
     let is_search = app.panes[pane_idx].is_search_mode;
     let has_git = app.panes[pane_idx].git.is_some();
     let git_mode = app.panes[pane_idx].git_mode && has_git && !is_recycle && !is_search;
     let has_tags = app.show_tags && app.panes[pane_idx].has_any_tags;
+    let compare_active = app.panes[pane_idx].compare_active;
 
     let x_pad = 16.0;
     let dual_close_pad = if app.dual_pane { 24.0 } else { 0.0 };
     let usable = (rect.w - x_pad * 2.0 - 10.0 - dual_close_pad).max(180.0);
-    let (mut w_name, w_tag, w_commit, w_author, w_sha, w_mod, w_type, mut w_size) = if git_mode {
+    let show_cloud_col = !is_recycle
+        && !git_mode
+        && (app.cloud_drive_for_path(&app.panes[pane_idx].dir).is_some()
+            || app.panes[pane_idx].has_any_cloud_state);
+    let w_cloud = if show_cloud_col && usable >= 460.0 { 44.0 } else { 0.0 };
+
+    let (mut w_name, w_tag, w_commit, w_author, w_sha, mut w_mod, w_type, mut w_size) = if git_mode {
         if usable >= 680.0 {
             (usable * 0.24, 0.0, usable * 0.34, usable * 0.15, usable * 0.12, 0.0, 0.0, usable * 0.15)
         } else if usable >= 460.0 {
@@ -2141,37 +2458,26 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         } else {
             (usable * 0.45, 0.0, usable * 0.55, 0.0, 0.0, 0.0, 0.0, 0.0)
         }
-    } else if usable < 260.0 {
-        (usable, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    } else if usable < 360.0 {
-        (usable * 0.72, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, usable * 0.28)
-    } else if is_recycle || is_search {
-        (usable * 0.28, 0.0, usable * 0.30, 0.0, 0.0, usable * 0.16, usable * 0.14, usable * 0.12)
-    } else if has_tags {
-        (usable * 0.34, usable * 0.14, 0.0, 0.0, 0.0, usable * 0.20, usable * 0.16, usable * 0.16)
-    } else if usable < 460.0 {
-        (usable * 0.54, 0.0, 0.0, 0.0, 0.0, usable * 0.26, 0.0, usable * 0.20)
     } else {
-        (usable * 0.44, 0.0, 0.0, 0.0, 0.0, usable * 0.24, usable * 0.16, usable * 0.16)
+        let w_tag_v = if has_tags && usable >= 460.0 { (usable * 0.13).clamp(72.0, 120.0) } else { 0.0 };
+        let w_commit_v = if (is_recycle || is_search) && usable >= 460.0 { (usable * 0.26).clamp(110.0, 260.0) } else { 0.0 };
+        let avail_cols = (usable - w_tag_v - w_commit_v - w_cloud).max(140.0);
+        let (wn, wm, wt, ws) = app.list_effective_col_widths(avail_cols);
+        (wn, w_tag_v, w_commit_v, 0.0, 0.0, wm, wt, ws)
     };
-    let show_cloud_col = !is_recycle
-        && !git_mode
-        && (app.cloud_drive_for_path(&app.panes[pane_idx].dir).is_some()
-            || app.panes[pane_idx].has_any_cloud_state);
-    let w_cloud = if show_cloud_col && usable >= 460.0 { 44.0 } else { 0.0 };
-    if w_cloud > 0.0 && w_name > 120.0 {
-        w_name = (w_name - w_cloud).max(60.0);
-    }
     if !git_mode && !app.show_file_sizes && w_size > 0.0 {
         w_name += w_size;
         w_size = 0.0;
+    }
+    if git_mode && w_cloud > 0.0 && w_name > 120.0 {
+        w_name = (w_name - w_cloud).max(60.0);
     }
 
     let mut hx = rect.x + x_pad;
     let sort_by = app.panes[pane_idx].sort_by;
     let sort_asc = app.panes[pane_idx].sort_asc;
 
-    let draw_hdr = |app: &mut VelumApp, label: &str, w: f32, col_sort: Option<SortBy>, align: TextAlign, x: &mut f32| {
+    let draw_hdr = |app: &mut VelumApp, label: &str, w: f32, col_sort: Option<SortBy>, resize_kind: Option<ListColResizeKind>, align: TextAlign, x: &mut f32| {
         if w <= 0.0 {
             return;
         }
@@ -2189,16 +2495,29 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             push_hit(app, r, HitAction::SortColumnHeader(s), CursorKind::Pointer, None);
         }
         *x += w;
+        if let Some(rk) = resize_kind {
+            let div_r = Rect::new(*x - 4.0, hdr_r.y, 8.0, hdr_r.h);
+            let dhov = ui_hovered(app, div_r);
+            gfx.draw_line(
+                *x,
+                hdr_r.y + 6.0,
+                *x,
+                hdr_r.y + hdr_r.h - 6.0,
+                if dhov { pal.border_focus } else { pal.border_row },
+                if dhov { 1.5 } else { 1.0 },
+            );
+            push_hit(app, div_r, HitAction::ColHeaderResizeStart(rk), CursorKind::ResizeEW, Some("Drag to resize column"));
+        }
     };
 
-    draw_hdr(app, "Name", w_name, Some(SortBy::Name), TextAlign::Left, &mut hx);
+    draw_hdr(app, "Name", w_name, Some(SortBy::Name), if !git_mode { Some(ListColResizeKind::Name) } else { None }, TextAlign::Left, &mut hx);
     if w_tag > 0.0 {
-        draw_hdr(app, "Tag", w_tag, None, TextAlign::Left, &mut hx);
+        draw_hdr(app, "Tag", w_tag, None, None, TextAlign::Left, &mut hx);
     }
     if git_mode {
-        draw_hdr(app, "Message", w_commit, None, TextAlign::Left, &mut hx);
-        draw_hdr(app, "Author", w_author, None, TextAlign::Left, &mut hx);
-        draw_hdr(app, "Commit SHA", w_sha, None, TextAlign::Left, &mut hx);
+        draw_hdr(app, "Message", w_commit, None, None, TextAlign::Left, &mut hx);
+        draw_hdr(app, "Author", w_author, None, None, TextAlign::Left, &mut hx);
+        draw_hdr(app, "Commit SHA", w_sha, None, None, TextAlign::Left, &mut hx);
     } else if w_commit > 0.0 {
         let mid_hdr = if is_recycle {
             "Original location"
@@ -2207,24 +2526,26 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         } else {
             "Last commit"
         };
-        draw_hdr(app, mid_hdr, w_commit, None, TextAlign::Left, &mut hx);
+        draw_hdr(app, mid_hdr, w_commit, None, None, TextAlign::Left, &mut hx);
     }
     if w_mod > 0.0 {
         let mod_hdr = if app.panes[pane_idx].is_recycle_view { "Date deleted" } else { "Date modified" };
-        draw_hdr(app, mod_hdr, w_mod, Some(SortBy::Modified), TextAlign::Left, &mut hx);
+        draw_hdr(app, mod_hdr, w_mod, Some(SortBy::Modified), if !git_mode { Some(ListColResizeKind::Modified) } else { None }, TextAlign::Left, &mut hx);
     }
-    draw_hdr(app, "Type", w_type, Some(SortBy::Type), TextAlign::Left, &mut hx);
+    draw_hdr(app, "Type", w_type, Some(SortBy::Type), if !git_mode && w_type > 0.0 { Some(ListColResizeKind::Type) } else { None }, TextAlign::Left, &mut hx);
     if w_cloud > 0.0 {
-        draw_hdr(app, "Status", w_cloud, None, TextAlign::Center, &mut hx);
+        draw_hdr(app, "Status", w_cloud, None, None, TextAlign::Center, &mut hx);
     }
     draw_hdr(
         app,
         if git_mode { "Updated" } else { "Size" },
         w_size,
         Some(if git_mode { SortBy::Modified } else { SortBy::Size }),
+        if !git_mode && w_size > 0.0 { Some(ListColResizeKind::Size) } else { None },
         TextAlign::Right,
         &mut hx,
     );
+    let _ = &mut w_mod;
 
     let body = Rect::new(rect.x, rect.y + header_h, rect.w, (rect.h - header_h).max(0.0));
     let total_items = app.panes[pane_idx].visible_entries.len();
@@ -2386,8 +2707,17 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
         } else {
             None
         };
+        let compare_mark = if compare_active {
+            app.panes[pane_idx].compare_status.get(&entry.path).copied()
+        } else {
+            None
+        };
+        let cmp_badge_w = match compare_mark {
+            Some(_) => 54.0,
+            None => 0.0,
+        };
         let badge_w = if git_badge.is_some() { 18.0 } else { 0.0 };
-        let name_r = Rect::new(cx + 10.0 + list_icon_side, row_r.y, (w_name - 18.0 - list_icon_side - badge_w).max(30.0), row_r.h);
+        let name_r = Rect::new(cx + 10.0 + list_icon_side, row_r.y, (w_name - 18.0 - list_icon_side - badge_w - cmp_badge_w).max(30.0), row_r.h);
 
         let renaming_here = inline_rename
             .as_ref()
@@ -2427,6 +2757,18 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
             }
         }
 
+        if let Some(mark) = compare_mark {
+            let (mlbl, mcol) = match mark {
+                CompareMark::Unique => ("Unique", theme::ACCENT_CYAN),
+                CompareMark::Newer => ("Newer", theme::ACCENT_GREEN),
+                CompareMark::Older => ("Older", theme::ACCENT_AMBER),
+            };
+            let mw = 48.0;
+            let mx = (cx + w_name - mw - badge_w - 6.0).max(name_r.x + 24.0);
+            let mr = Rect::new(mx, row_r.y + (row_r.h - 17.0) * 0.5, mw, 17.0);
+            gfx.fill_rounded_rect(mr, 4.0, dim_entry_color(mcol.with_alpha(0.16), cut_a));
+            gfx.draw_text(mlbl, mr, FontKey::Ui105Semi, dim_entry_color(mcol, cut_a), TextAlign::Center);
+        }
         let mut git_badge_hit: Option<(Rect, PathBuf, &'static str)> = None;
         if let Some(st) = git_badge {
             let br = Rect::new((cx + w_name - 24.0).max(name_r.x + 24.0), row_r.y, 16.0, row_r.h);
@@ -2598,6 +2940,199 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 
     if active_drag_info(app).is_none() {
         draw_scrollbar_interactive(app, gfx, body, content_h, scroll_y, Some(ScrollTarget::PaneVertical(pane_idx)), pal);
+    }
+}
+
+fn draw_compact_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pal: &Palette) {
+    let total_items = app.panes[pane_idx].visible_entries.len();
+    if total_items == 0 {
+        if app.panes[pane_idx].is_network_view && !app.panes[pane_idx].loading {
+            draw_network_empty_state(app, gfx, rect, pane_idx, pal);
+            return;
+        }
+        let msg = if app.panes[pane_idx].loading {
+            if app.panes[pane_idx].ftp.is_some() {
+                "Connecting to FTP server..."
+            } else if app.panes[pane_idx].is_search_mode {
+                "Searching..."
+            } else {
+                "Loading..."
+            }
+        } else if app.panes[pane_idx].is_recycle_view {
+            "Recycle Bin is empty"
+        } else if app.panes[pane_idx].is_search_mode {
+            "No matching items found"
+        } else {
+            "This folder is empty"
+        };
+        gfx.draw_text(msg, rect, FontKey::Ui13, pal.text_dim, TextAlign::Center);
+        return;
+    }
+
+    let row_h = (app.settings.row_density.list_row_height() - 5.0).clamp(24.0, 32.0);
+    let icon_side = (16.0 * app.settings.icon_size.scale()).clamp(14.0, (row_h - 6.0).max(16.0));
+    let pad_x = 10.0;
+    let pad_y = 6.0;
+    let has_scroll_reserve = 12.0;
+    let avail_h = (rect.h - pad_y * 2.0 - has_scroll_reserve).max(row_h);
+    let rows_per_col = ((avail_h / row_h).floor() as usize).max(1);
+    let col_count = (total_items + rows_per_col - 1) / rows_per_col;
+    let col_w = 232.0_f32.min((rect.w - pad_x * 2.0).max(160.0));
+    let content_w = pad_x * 2.0 + col_count as f32 * col_w;
+    let max_scroll = (content_w - rect.w).max(0.0);
+    app.panes[pane_idx].max_scroll = max_scroll;
+    if app.panes[pane_idx].scroll_y > max_scroll {
+        app.panes[pane_idx].scroll_y = max_scroll;
+        app.panes[pane_idx].target_scroll_y = max_scroll;
+    }
+    let scroll_x = app.panes[pane_idx].scroll_y;
+    let is_search = app.panes[pane_idx].is_search_mode;
+    let compare_active = app.panes[pane_idx].compare_active;
+    let has_git = app.panes[pane_idx].git.is_some();
+    let git_mode = app.panes[pane_idx].git_mode && has_git && !app.panes[pane_idx].is_recycle_view && !is_search;
+
+    gfx.push_clip(rect);
+    let entries = std::mem::take(&mut app.panes[pane_idx].visible_entries);
+    let mut inline_rename = app.inline_rename.take();
+    let first_col = ((scroll_x - pad_x).max(0.0) / col_w).floor() as usize;
+    let vis_cols = ((rect.w / col_w).ceil() as usize) + 2;
+    let last_col = (first_col + vis_cols).min(col_count);
+
+    for col in first_col..last_col {
+        let col_x = rect.x + pad_x + col as f32 * col_w - scroll_x;
+        let start = col * rows_per_col;
+        let end = (start + rows_per_col).min(total_items);
+        if col > 0 {
+            gfx.draw_line(
+                col_x - 3.0,
+                rect.y + pad_y,
+                col_x - 3.0,
+                rect.y + pad_y + rows_per_col as f32 * row_h,
+                pal.border_row,
+                1.0,
+            );
+        }
+        for idx in start..end {
+            let row = idx - start;
+            let ry = rect.y + pad_y + row as f32 * row_h;
+            let item_r = Rect::new(col_x, ry + 1.0, col_w - 8.0, row_h - 2.0);
+            let entry = &entries[idx];
+            ensure_icon_for_entry(app, entry, false);
+
+            let is_sel = app.panes[pane_idx].selected.contains(&entry.path);
+            let is_hov = ui_hovered(app, item_r);
+            let is_press = ui_pressed(app, item_r);
+            let drag_active = active_drag_info(app).is_some();
+            let is_drop_dir = is_drag_drop_target(app, item_r, &entry.path, entry.is_dir);
+
+            if is_drop_dir {
+                gfx.fill_rounded_rect(item_r, 5.0, pal.selection_fill);
+                gfx.stroke_rounded_rect(item_r, 5.0, pal.border_focus, 1.2);
+            } else if is_sel {
+                gfx.fill_rounded_rect(item_r, 5.0, pal.bg_selected);
+            } else if is_press && !drag_active {
+                gfx.fill_rounded_rect(item_r, 5.0, pal.bg_pressed);
+            } else if is_hov && !drag_active {
+                gfx.fill_rounded_rect(item_r, 5.0, pal.bg_hover);
+            }
+
+            let cut_a = entry_cut_alpha(app, &entry.path);
+            let icon_r = Rect::new(item_r.x + 6.0, item_r.y, icon_side + 2.0, item_r.h);
+            draw_entry_icon(app, gfx, entry, icon_r, icon_side, pal);
+
+            let cmp_mark = if compare_active {
+                app.panes[pane_idx].compare_status.get(&entry.path).copied()
+            } else {
+                None
+            };
+            let git_badge = if git_mode {
+                git_state_for_entry(&app.panes[pane_idx], entry)
+            } else {
+                None
+            };
+            let right_reserve = if cmp_mark.is_some() { 14.0 } else { 0.0 } + if git_badge.is_some() { 16.0 } else { 0.0 };
+            let name_r = Rect::new(
+                icon_r.x + icon_side + 6.0,
+                item_r.y,
+                (item_r.w - icon_side - 18.0 - right_reserve).max(24.0),
+                item_r.h,
+            );
+
+            let renaming_here = inline_rename
+                .as_ref()
+                .map(|ir| ir.pane_id == pane_idx && ir.path == entry.path)
+                .unwrap_or(false);
+            if renaming_here {
+                let box_r = Rect::new(name_r.x - 3.0, item_r.y + 2.0, name_r.w + 6.0, item_r.h - 4.0);
+                if let Some(ref mut ir) = inline_rename {
+                    draw_inline_rename_box(gfx, box_r, name_r, FontKey::Ui125, ir, pal);
+                }
+            } else if let Some(prev) = batch_preview_for_path(app, pane_idx, &entry.path) {
+                draw_inline_batch_preview(gfx, name_r, FontKey::Ui125, &prev, false, pal);
+            } else {
+                let label = display_entry_name(entry, app.show_extensions, false);
+                let search_q = app.search_input.text.trim();
+                let name_col = dim_entry_color(if is_sel { pal.text_primary } else { pal.text_body }, cut_a);
+                if is_search && !search_q.is_empty() {
+                    draw_text_highlighted(
+                        gfx,
+                        label,
+                        search_q,
+                        name_r,
+                        FontKey::Ui125,
+                        name_col,
+                        TextAlign::Left,
+                        app.settings.selection_accent.swatch_color(pal.is_dark),
+                        pal.is_dark,
+                    );
+                } else {
+                    gfx.draw_text(label, name_r, FontKey::Ui125, name_col, TextAlign::Left);
+                }
+            }
+
+            if let Some(mark) = cmp_mark {
+                let dot_col = match mark {
+                    CompareMark::Unique => theme::ACCENT_CYAN,
+                    CompareMark::Newer => theme::ACCENT_GREEN,
+                    CompareMark::Older => theme::ACCENT_AMBER,
+                };
+                gfx.fill_rounded_rect(
+                    Rect::new(item_r.x + item_r.w - right_reserve - 2.0, item_r.y + (item_r.h - 7.0) * 0.5, 7.0, 7.0),
+                    3.5,
+                    dim_entry_color(dot_col, cut_a),
+                );
+            }
+            if let Some(st) = git_badge {
+                let (badge_col, _) = git_badge_spec(&app.panes[pane_idx], entry, st);
+                gfx.draw_text(
+                    st.short_badge(),
+                    Rect::new(item_r.x + item_r.w - 18.0, item_r.y, 14.0, item_r.h),
+                    FontKey::Mono11,
+                    dim_entry_color(badge_col, cut_a),
+                    TextAlign::Center,
+                );
+            }
+
+            let cx0 = item_r.x.max(rect.x);
+            let cx1 = (item_r.x + item_r.w).min(rect.x + rect.w);
+            if cx1 > cx0 {
+                push_hit(
+                    app,
+                    Rect::new(cx0, item_r.y, cx1 - cx0, item_r.h),
+                    HitAction::FileRow { pane_id: pane_idx, idx },
+                    CursorKind::Pointer,
+                    None,
+                );
+            }
+        }
+    }
+
+    app.panes[pane_idx].visible_entries = entries;
+    app.inline_rename = inline_rename;
+    gfx.pop_clip();
+
+    if active_drag_info(app).is_none() {
+        draw_hscrollbar_interactive(app, gfx, rect, content_w, scroll_x, ScrollTarget::PaneVertical(pane_idx), pal);
     }
 }
 
@@ -4629,7 +5164,208 @@ fn draw_preview_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palet
         return;
     }
 
+    if !e.is_dir && !show_diff_view {
+        let is_md = e.ext == "md" || e.ext == "markdown";
+        let is_txt_or_hex = matches!(
+            app.preview.data.as_ref(),
+            Some(QuickPreviewData::Text { .. } | QuickPreviewData::Hex { .. })
+        );
+        let has_git_repo = app.active_pane().git.is_some();
+        if is_md || is_txt_or_hex || has_git_repo {
+            let mut px = rect.x + pad;
+            if is_md {
+                let raw_on = app.preview.markdown_raw;
+                let r = Rect::new(px, y, 64.0, 22.0);
+                let hov = ui_hovered(app, r);
+                if raw_on {
+                    gfx.fill_rounded_rect(r, 5.0, pal.bg_selected);
+                } else if hov {
+                    gfx.fill_rounded_rect(r, 5.0, pal.bg_hover);
+                }
+                gfx.draw_text(if raw_on { "Raw" } else { "Markdown" }, r, FontKey::Ui11, if raw_on || hov { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+                push_hit(app, r, HitAction::PreviewToggleMarkdownRaw, CursorKind::Pointer, Some("Toggle Raw / Formatted Markdown"));
+                px += 68.0;
+            }
+            if is_txt_or_hex {
+                let hex_on = app.preview.hex_mode;
+                let r = Rect::new(px, y, 42.0, 22.0);
+                let hov = ui_hovered(app, r);
+                if hex_on {
+                    gfx.fill_rounded_rect(r, 5.0, pal.bg_selected);
+                } else if hov {
+                    gfx.fill_rounded_rect(r, 5.0, pal.bg_hover);
+                }
+                gfx.draw_text("Hex", r, FontKey::Ui11, if hex_on || hov { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+                push_hit(app, r, HitAction::PreviewToggleHex, CursorKind::Pointer, Some("Toggle Hex dump view"));
+                px += 46.0;
+            }
+            if has_git_repo {
+                let bl_on = app.preview.show_blame;
+                let r = Rect::new(px, y, 48.0, 22.0);
+                let hov = ui_hovered(app, r);
+                if bl_on {
+                    gfx.fill_rounded_rect(r, 5.0, pal.bg_selected);
+                } else if hov {
+                    gfx.fill_rounded_rect(r, 5.0, pal.bg_hover);
+                }
+                gfx.draw_text("Blame", r, FontKey::Ui11, if bl_on || hov { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+                push_hit(app, r, HitAction::PreviewToggleBlame, CursorKind::Pointer, Some("Toggle Git Blame"));
+                px += 52.0;
+            }
+            let _ = px;
+            y += 26.0;
+        }
+    }
+
+    if app.preview.show_blame && !e.is_dir && !show_diff_view && app.active_pane().git.is_some() {
+        let box_h = (rect.y + rect.h - y - 130.0).clamp(100.0, 320.0);
+        let box_r = Rect::new(rect.x + pad, y, inner_w, box_h);
+        gfx.fill_rounded_rect(box_r, 8.0, pal.bg_grid_card);
+        if app.preview.blame_loading {
+            gfx.draw_text("Loading blame...", box_r, FontKey::Ui12, pal.text_muted, TextAlign::Center);
+        } else if app.preview.blame_lines.is_empty() {
+            gfx.draw_text("No blame information", box_r, FontKey::Ui12, pal.text_dim, TextAlign::Center);
+        } else {
+            let total_h = app.preview.blame_lines.len() as f32 * 16.0 + 16.0;
+            let max_sc = (total_h - box_h).max(0.0);
+            app.preview.diff_max_scroll = max_sc;
+            app.preview.diff_scroll_y = app.preview.diff_scroll_y.clamp(0.0, max_sc);
+            app.preview.diff_target_scroll_y = app.preview.diff_target_scroll_y.clamp(0.0, max_sc);
+            let sy = app.preview.diff_scroll_y;
+            let clip_r = box_r.inset(8.0, 8.0);
+            gfx.push_clip(clip_r);
+            let mut ly = box_r.y + 8.0 - sy;
+            for bl in &app.preview.blame_lines {
+                if ly + 16.0 >= clip_r.y && ly <= clip_r.y + clip_r.h {
+                    let meta = format!("{} {}", &bl.short_sha, bl.author);
+                    gfx.draw_text(&meta, Rect::new(clip_r.x, ly, 118.0, 15.0), FontKey::Mono11, theme::ACCENT_CYAN, TextAlign::Left);
+                    gfx.draw_text(&bl.text, Rect::new(clip_r.x + 122.0, ly, (clip_r.w - 122.0).max(20.0), 15.0), FontKey::Mono11, pal.text_secondary, TextAlign::Left);
+                }
+                ly += 16.0;
+            }
+            gfx.pop_clip();
+            draw_scrollbar_interactive(app, gfx, box_r, total_h, sy, Some(ScrollTarget::PreviewDiff), pal);
+        }
+        y += box_h + 14.0;
+        draw_preview_info_block(app, gfx, rect, e, pad, inner_w, &mut y, None, pal);
+        gfx.pop_clip();
+        return;
+    }
+
     match app.preview.data.as_ref() {
+        Some(QuickPreviewData::Svg { .. }) => {
+            let box_h = 188.0;
+            let box_r = Rect::new(rect.x + pad, y, inner_w, box_h);
+            if let Some(ref bmp) = app.preview.svg_bitmap {
+                draw_bitmap_fit(gfx, bmp, box_r, 1.0);
+            } else {
+                draw_entry_icon_px(app, gfx, e, box_r, 84.0, 256, pal);
+            }
+            y += box_h + 16.0;
+        }
+        Some(QuickPreviewData::AnimatedGif { width, height, .. }) => {
+            let box_h = 188.0;
+            let box_r = Rect::new(rect.x + pad, y, inner_w, box_h);
+            if let Some((bmp, _)) = app.preview.gif_frames.get(app.preview.gif_frame_idx) {
+                draw_bitmap_fit(gfx, bmp, box_r, 1.0);
+            } else {
+                draw_entry_icon_px(app, gfx, e, box_r, 84.0, 256, pal);
+            }
+            y += box_h + 4.0;
+            let meta = format!("Animated GIF · {}×{} · {} frames", width, height, app.preview.gif_frames.len());
+            gfx.draw_text(&meta, Rect::new(rect.x + pad, y, inner_w, 16.0), FontKey::Ui11, pal.text_dim, TextAlign::Center);
+            y += 20.0;
+        }
+        Some(QuickPreviewData::Font { font_label, .. }) => {
+            let box_h = 144.0;
+            let box_r = Rect::new(rect.x + pad, y, inner_w, box_h);
+            gfx.fill_rounded_rect(box_r, 8.0, pal.bg_grid_card);
+            if let Some(ref bmp) = app.preview.font_bitmap {
+                draw_bitmap_fit(gfx, bmp, box_r.inset(8.0, 8.0), 1.0);
+            }
+            y += box_h + 4.0;
+            gfx.draw_text(font_label, Rect::new(rect.x + pad, y, inner_w, 16.0), FontKey::Ui115, pal.text_muted, TextAlign::Center);
+            y += 20.0;
+        }
+        Some(QuickPreviewData::Hex { bytes, .. }) => {
+            let row_cnt = (bytes.len() + 15) / 16;
+            let total_h = row_cnt.max(1) as f32 * 16.0 + 18.0;
+            let box_h = total_h.min((rect.y + rect.h - y - 140.0).clamp(90.0, 280.0)).max(60.0);
+            let max_sc = (total_h - box_h).max(0.0);
+            app.preview.diff_max_scroll = max_sc;
+            app.preview.diff_scroll_y = app.preview.diff_scroll_y.clamp(0.0, max_sc);
+            app.preview.diff_target_scroll_y = app.preview.diff_target_scroll_y.clamp(0.0, max_sc);
+            let sy = app.preview.diff_scroll_y;
+            let box_r = Rect::new(rect.x + pad, y, inner_w, box_h);
+            gfx.fill_rounded_rect(box_r, 8.0, pal.bg_grid_card);
+            let clip_r = box_r.inset(10.0, 8.0);
+            gfx.push_clip(clip_r);
+            let mut ly = box_r.y + 8.0 - sy;
+            for (row_i, chunk) in bytes.chunks(16).enumerate() {
+                if ly + 16.0 >= clip_r.y && ly <= clip_r.y + clip_r.h {
+                    let mut hex_str = format!("{:04X}  ", row_i * 16);
+                    for (j, b) in chunk.iter().enumerate() {
+                        if j == 8 {
+                            hex_str.push(' ');
+                        }
+                        hex_str.push_str(&format!("{b:02X} "));
+                    }
+                    let ascii: String = chunk.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }).collect();
+                    let line = format!("{hex_str:<42} {ascii}");
+                    gfx.draw_text(&line, Rect::new(clip_r.x, ly, clip_r.w, 15.0), FontKey::Mono11, pal.text_secondary, TextAlign::Left);
+                }
+                ly += 16.0;
+            }
+            gfx.pop_clip();
+            draw_scrollbar_interactive(app, gfx, box_r, total_h, sy, Some(ScrollTarget::PreviewDiff), pal);
+            y += box_h + 16.0;
+        }
+        Some(QuickPreviewData::Media { kind, duration_ms, width, height, bitrate_bps, .. }) => {
+            let dur_v = *duration_ms;
+            let dims = (*width, *height);
+            let br_v = *bitrate_bps;
+            let is_audio = *kind == crate::fs::FileKind::Audio;
+            let box_h = if is_audio { 92.0 } else { 116.0 };
+            let box_r = Rect::new(rect.x + pad, y, inner_w, box_h);
+            gfx.fill_rounded_rect(box_r, 8.0, pal.bg_grid_card);
+            if is_audio {
+                let play_r = Rect::new(box_r.x + 12.0, box_r.y + 14.0, 32.0, 32.0);
+                let hov = ui_hovered(app, play_r);
+                gfx.fill_rounded_rect(play_r, 16.0, if hov { pal.bg_selected } else { pal.bg_hover });
+                draw_transfer_pause_glyph(gfx, play_r, !app.preview.audio_playing, pal.text_primary);
+                push_hit(app, play_r, HitAction::AudioTogglePlayPause, CursorKind::Pointer, Some("Play / Pause audio preview"));
+
+                let tot = app.preview.audio_total_ms.max(dur_v.unwrap_or(0)).max(1);
+                let pos = app.preview.audio_pos_ms.min(tot);
+                let fmt_t = |ms: u64| format!("{}:{:02}", (ms / 1000) / 60, (ms / 1000) % 60);
+                let t_lbl = format!("{} / {}", fmt_t(pos), fmt_t(tot));
+                gfx.draw_text(&t_lbl, Rect::new(play_r.x + 42.0, box_r.y + 12.0, box_r.w - 64.0, 18.0), FontKey::Mono11, pal.text_primary, TextAlign::Left);
+                let track = Rect::new(play_r.x + 42.0, box_r.y + 34.0, (box_r.w - 64.0).max(20.0), 4.0);
+                gfx.fill_rounded_rect(track, 2.0, pal.border_subtle);
+                let fill_w = track.w * (pos as f32 / tot as f32).clamp(0.0, 1.0);
+                if fill_w > 1.0 {
+                    gfx.fill_rounded_rect(Rect::new(track.x, track.y, fill_w, track.h), 2.0, theme::ACCENT_CYAN);
+                }
+                if let Some(br) = br_v {
+                    gfx.draw_text(&format!("{} kbps", br / 1000), Rect::new(box_r.x + 12.0, box_r.y + 60.0, box_r.w - 24.0, 16.0), FontKey::Ui11, pal.text_dim, TextAlign::Left);
+                }
+            } else {
+                draw_entry_icon_px(app, gfx, e, Rect::new(box_r.x, box_r.y + 6.0, box_r.w, 66.0), 56.0, 256, pal);
+                let mut parts = Vec::new();
+                if let (Some(w), Some(h)) = dims {
+                    parts.push(format!("{w}×{h}"));
+                }
+                if let Some(ms) = dur_v {
+                    parts.push(format!("{}:{:02}", (ms / 1000) / 60, (ms / 1000) % 60));
+                }
+                if let Some(br) = br_v {
+                    parts.push(format!("{} kbps", br / 1000));
+                }
+                let lbl = if parts.is_empty() { "Media file".into() } else { parts.join(" · ") };
+                gfx.draw_text(&lbl, Rect::new(box_r.x + 10.0, box_r.y + 82.0, box_r.w - 20.0, 18.0), FontKey::Ui115, pal.text_muted, TextAlign::Center);
+            }
+            y += box_h + 16.0;
+        }
         Some(QuickPreviewData::Image { path, .. }) => {
             let box_h = 188.0;
             let box_r = Rect::new(rect.x + pad, y, inner_w, box_h);
@@ -4670,13 +5406,27 @@ fn draw_preview_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palet
             gfx.push_clip(clip_r);
             let mut ly = box_r.y + 10.0 - sy;
             if let Some(QuickPreviewData::Text { ref lines, .. }) = app.preview.data {
+                let render_md = !app.preview.markdown_raw && (e.ext == "md" || e.ext == "markdown");
                 for line in lines.iter() {
                     if ly + 15.5 >= clip_r.y && ly <= clip_r.y + clip_r.h {
+                        let (fk, col, indent) = if render_md {
+                            if line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### ") {
+                                (FontKey::Ui125Semi, pal.text_primary, 0.0)
+                            } else if line.starts_with("- ") || line.starts_with("* ") {
+                                (FontKey::Ui12, theme::ACCENT_CYAN, 6.0)
+                            } else if line.starts_with("```") {
+                                (FontKey::Mono11, pal.text_dim, 0.0)
+                            } else {
+                                (FontKey::Ui115, pal.text_secondary, 0.0)
+                            }
+                        } else {
+                            (FontKey::Mono11, pal.text_secondary, 0.0)
+                        };
                         gfx.draw_text(
                             line,
-                            Rect::new(box_r.x + 12.0, ly, box_r.w - 24.0, 15.0),
-                            FontKey::Mono11,
-                            pal.text_secondary,
+                            Rect::new(box_r.x + 12.0 + indent, ly, (box_r.w - 24.0 - indent).max(16.0), 15.0),
+                            fk,
+                            col,
                             TextAlign::Left,
                         );
                     }
@@ -4872,6 +5622,24 @@ fn draw_preview_info_block(
         *y += 28.0;
     } else {
         *y += 8.0;
+    }
+    if let Some(digest) = app.preview.multi_hashes.get(&e.path).cloned() {
+        let algo = app.preview.hash_algo;
+        let (lbl, val) = match algo {
+            crate::app::state::PreviewHashAlgo::Sha256 => ("SHA-256", digest.sha256),
+            crate::app::state::PreviewHashAlgo::Sha512 => ("SHA-512", digest.sha512),
+            crate::app::state::PreviewHashAlgo::Sha1 => ("SHA-1", digest.sha1),
+            crate::app::state::PreviewHashAlgo::Md5 => ("MD5", digest.md5),
+            crate::app::state::PreviewHashAlgo::Crc32 => ("CRC32", digest.crc32),
+        };
+        let row_r = Rect::new(rect.x + pad, *y, inner_w, 22.0);
+        let pill_r = Rect::new(row_r.x, row_r.y + 1.0, 58.0, 20.0);
+        let hov = ui_hovered(app, pill_r);
+        gfx.fill_rounded_rect(pill_r, 4.0, if hov { pal.bg_hover } else { pal.bg_grid_card });
+        gfx.draw_text(lbl, pill_r, FontKey::Ui11, if hov { pal.text_primary } else { pal.text_muted }, TextAlign::Center);
+        push_hit(app, pill_r, HitAction::PreviewCycleHashAlgo, CursorKind::Pointer, Some("Cycle checksum algorithm"));
+        gfx.draw_text(&val, Rect::new(row_r.x + 64.0, row_r.y, (row_r.w - 64.0).max(24.0), 22.0), FontKey::Mono11, pal.text_secondary, TextAlign::Right);
+        *y += 24.0;
     }
 }
 
@@ -5242,16 +6010,16 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
             (anchor.x + anchor.w - 236.0, anchor.y + anchor.h + 5.0, 236.0, false)
         }
         ActiveMenu::More { anchor } => {
-            let (has_sel, has_zip, is_recycle, is_net) = {
+            let (has_sel, has_zip, is_recycle, is_net, sel_paths) = {
                 let pane = app.active_pane();
                 let has_zip = pane.archive.is_some()
                     || pane
                         .primary_selected
                         .as_ref()
                         .is_some_and(|p| crate::fs::archive::is_extractable_archive(p));
-                (!pane.selected.is_empty(), has_zip, pane.is_recycle_view, pane.is_network_view)
+                (!pane.selected.is_empty(), has_zip, pane.is_recycle_view, pane.is_network_view, pane.selected.iter().cloned().collect::<Vec<_>>())
             };
-            let fit = SubToolbarFit::compute(app.layout.subtoolbar.w, is_recycle, is_net);
+            let fit = SubToolbarFit::compute(app.layout.subtoolbar.w, is_recycle, is_net, app.dual_pane);
 
             let mut pushed_top = false;
             if !fit.show_view {
@@ -5362,15 +6130,84 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
             }
 
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SELECT_ALL), None, "Select all", "Ctrl+A", HitAction::MenuSelectAll)));
+            items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::FILTER), None, "Select by pattern...", "Ctrl+Shift+S", HitAction::SelectPatternOpen)));
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::CLEAR_SELECTION), None, "Select none", "Esc", HitAction::MenuClearSelection)));
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SYNC), None, "Invert selection", "", HitAction::MenuInvertSelection)));
+            if !app.undo_stack.is_empty() || !app.redo_stack.is_empty() {
+                items.push(MenuEntry::Sep);
+                if !app.undo_stack.is_empty() {
+                    items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SYNC), None, "Undo", "Ctrl+Z", HitAction::UndoAction)));
+                }
+                if !app.redo_stack.is_empty() {
+                    items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SYNC), None, "Redo", "Ctrl+Y", HitAction::RedoAction)));
+                }
+            }
+            if has_sel && !sel_paths.is_empty() {
+                items.push(MenuEntry::Sep);
+                items.push(MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Compress to archive...", "", HitAction::CompressOpenModal(sel_paths))));
+            }
+            if app.dual_pane {
+                let cmp_on = app.panes.iter().any(|p| p.compare_active);
+                items.push(MenuEntry::Row(MenuRow { dot: Some(cmp_on), icon: Some(theme::icons::SWITCH), icon_bmp: None, icon_color: None, label: "Compare panes".into(), right: "", action: HitAction::ComparePanesToggle, danger: false }));
+            }
             items.push(MenuEntry::Sep);
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::RENAME), None, "Batch Rename...", "", HitAction::MenuBatchRename)));
+            items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::OPEN_NEW_WINDOW), None, "New Window", "Ctrl+N", HitAction::NewWindow)));
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::GIT_BRANCH), None, "Clone Git Repo...", "", HitAction::MenuGitCloneModal)));
             items.push(MenuEntry::Row(term_row("Open Terminal Here", "Ctrl+`", HitAction::MenuOpenTerminal)));
             items.push(MenuEntry::Sep);
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::GEAR), None, "Settings...", "Ctrl+,", HitAction::OpenSettingsModal)));
-            (anchor.x + anchor.w - 228.0, anchor.y + anchor.h + 5.0, 228.0, false)
+            (anchor.x + anchor.w - 236.0, anchor.y + anchor.h + 5.0, 236.0, false)
+        }
+        ActiveMenu::BreadcrumbSiblings { x, y, siblings, .. } => {
+            for (name, path) in siblings.iter().take(16) {
+                items.push(MenuEntry::Row(MenuRow::bmp(folder_key, Some(theme::icons::FOLDER), Some(theme::ACCENT_AMBER), name.clone(), "", HitAction::CtxOpenInNewPane(path.clone()))));
+            }
+            if items.is_empty() {
+                items.push(MenuEntry::Row(MenuRow::simple(None, None, "No subfolders", "", HitAction::MenuDismiss)));
+            }
+            (*x, *y, 224.0, false)
+        }
+        ActiveMenu::HistoryDropdown { x, y, pane_id, forward, entries } => {
+            for (label, steps) in entries.iter().take(16) {
+                items.push(MenuEntry::Row(MenuRow::simple(
+                    Some(theme::icons::FOLDER),
+                    Some(theme::ACCENT_AMBER),
+                    label.clone(),
+                    "",
+                    HitAction::HistoryJump { pane_id: *pane_id, forward: *forward, steps: *steps },
+                )));
+            }
+            if items.is_empty() {
+                items.push(MenuEntry::Row(MenuRow::simple(None, None, "Empty history", "", HitAction::MenuDismiss)));
+            }
+            (*x, *y, 246.0, false)
+        }
+        ActiveMenu::AddressAutocomplete { x, y, w, suggestions, selected } => {
+            for (i, (label, _)) in suggestions.iter().take(10).enumerate() {
+                items.push(MenuEntry::Row(MenuRow {
+                    dot: Some(i == *selected),
+                    icon: Some(theme::icons::FOLDER),
+                    icon_bmp: None,
+                    icon_color: Some(theme::ACCENT_AMBER),
+                    label: label.clone(),
+                    right: if i == *selected { "Tab" } else { "" },
+                    action: HitAction::AddressSuggestionClick(i),
+                    danger: false,
+                }));
+            }
+            (*x, *y, w.clamp(220.0, 480.0), false)
+        }
+        ActiveMenu::ListColumnMenu { x, y } => {
+            items = vec![
+                MenuEntry::Row(MenuRow { dot: Some(true), icon: None, icon_bmp: None, icon_color: None, label: "Name".into(), right: "", action: HitAction::Noop, danger: false }),
+                MenuEntry::Row(MenuRow { dot: Some(app.settings.list_show_modified), icon: None, icon_bmp: None, icon_color: None, label: "Date modified".into(), right: "", action: HitAction::ToggleListCol(ListColResizeKind::Modified), danger: false }),
+                MenuEntry::Row(MenuRow { dot: Some(app.settings.list_show_type), icon: None, icon_bmp: None, icon_color: None, label: "Type".into(), right: "", action: HitAction::ToggleListCol(ListColResizeKind::Type), danger: false }),
+                MenuEntry::Row(MenuRow { dot: Some(app.settings.list_show_size), icon: None, icon_bmp: None, icon_color: None, label: "Size".into(), right: "", action: HitAction::ToggleListCol(ListColResizeKind::Size), danger: false }),
+                MenuEntry::Sep,
+                MenuEntry::Row(MenuRow::simple(Some(theme::icons::REFRESH), None, "Reset column widths", "", HitAction::ColHeaderResetWidths)),
+            ];
+            (*x, *y, 204.0, true)
         }
         ActiveMenu::GitBranch { .. } | ActiveMenu::GitRefsPopup { .. } => unreachable!(),
         ActiveMenu::Context { x, y, pane_id, show_more, show_new_sub, show_extract_sub } => {
@@ -5468,11 +6305,15 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                             items.push(MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Extract", "›", HitAction::CtxToggleExtractSubmenu)));
                         } else if !sel_paths.is_empty() {
                             items.push(MenuEntry::Row(MenuRow::bmp("ext_lg:zip", Some(theme::icons::ARCHIVE), None, "Compress to ZIP", "", HitAction::CtxCompressZip(sel_paths.clone()))));
+                            items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::ARCHIVE), None, "Compress to archive...", "", HitAction::CompressOpenModal(sel_paths.clone()))));
                         }
                     }
                 }
                 items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::LINK), None, "Copy as path", "Ctrl+Shift+C", HitAction::CtxCopyPath)));
                 if !is_ftp {
+                    if let Some(ref p) = primary_sel {
+                        items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::LOCK), None, "Permissions...", "", HitAction::CtxPermissions(p.clone()))));
+                    }
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::INFO), None, "Properties", "Alt+Enter", HitAction::CtxProperties)));
                 }
                 let in_cloud = !is_ftp
@@ -5885,6 +6726,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
             let tid = *tab_id;
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::PLUS), None, "New Tab", "Ctrl+T", HitAction::TabNew)));
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::COPY), None, "Duplicate Tab", "", HitAction::CtxTabDuplicate(tid))));
+            items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::OPEN_NEW_WINDOW), None, "Tear off to new window", "", HitAction::TearOffTab(tid))));
             if app.tabs.len() > 1 {
                 items.push(MenuEntry::Sep);
                 items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::CLOSE), None, "Close Tab", "Ctrl+W", HitAction::TabClose(tid))));
@@ -7451,6 +8293,11 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             target_scroll_y,
             max_scroll,
             recording_hotkey,
+            recording_shortcut,
+            bang_trigger_input,
+            bang_name_input,
+            bang_url_input,
+            bang_focus,
             open_progress,
             closing,
             seg_anim_x,
@@ -8341,6 +9188,61 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, sp_rows);
                 }
 
+                if matches_q("Custom web bangs", "Add !bang web search shortcuts to Spotlight", "spotlight bang search shortcut url") {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Custom Web Bangs", &mut cy);
+                    let list_cnt = app.settings.custom_bangs.len();
+                    let form_h = 84.0_f32;
+                    let card_h = form_h + list_cnt as f32 * 34.0;
+                    let card_r = Rect::new(px, cy, pw, card_h);
+                    gfx.fill_rounded_rect(card_r, 8.0, row_card_bg);
+                    gfx.stroke_rounded_rect(card_r, 8.0, pal.border_subtle, 1.0);
+
+                    let trig_w = 72.0_f32;
+                    let name_w = 110.0_f32.min((pw - 180.0).max(60.0));
+                    let add_w = 64.0_f32;
+                    let url_w = (pw - 28.0 - add_w - 8.0).max(80.0);
+
+                    let r_trig = Rect::new(px + 12.0, cy + 10.0, trig_w, 28.0);
+                    let r_name = Rect::new(r_trig.x + trig_w + 8.0, cy + 10.0, name_w, 28.0);
+                    let r_url = Rect::new(px + 12.0, cy + 46.0, url_w, 28.0);
+                    let r_add = Rect::new(px + pw - 12.0 - add_w, cy + 46.0, add_w, 28.0);
+
+                    for (fi, (bx_r, inp, fk)) in [
+                        (r_trig, &mut *bang_trigger_input, FontKey::Mono115),
+                        (r_name, &mut *bang_name_input, FontKey::Ui12),
+                        (r_url, &mut *bang_url_input, FontKey::Mono11),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let foc = !*focus_search && !custom_hex_input.focused && *bang_focus == fi && inp.focused;
+                        gfx.fill_rounded_rect(bx_r, 5.0, if foc { pal.bg_input_focus } else { inp_bg });
+                        gfx.stroke_rounded_rect(bx_r, 5.0, if foc { pal.border_focus } else { pal.border_subtle }, 1.0);
+                        inp.draw(gfx, bx_r.inset(8.0, 0.0), fk, pal);
+                        push_clipped(app, bx_r, HitAction::SettingsBangField(fi), CursorKind::Text, None);
+                    }
+                    draw_ui_button(app, gfx, r_add, "Add", UiBtnVariant::Primary, true, pal);
+                    push_clipped(app, r_add, HitAction::AddCustomBang, CursorKind::Pointer, Some("Add custom bang"));
+
+                    let mut by_row = cy + form_h;
+                    let bangs = app.settings.custom_bangs.clone();
+                    for (bi, b) in bangs.iter().enumerate() {
+                        gfx.draw_line(px + 1.0, by_row, px + pw - 1.0, by_row, pal.border_subtle, 1.0);
+                        let row_lbl = format!("!{}  ·  {}  —  {}", b.trigger, b.name, b.url_template);
+                        gfx.draw_text(&row_lbl, Rect::new(px + 14.0, by_row, (pw - 56.0).max(40.0), 34.0), FontKey::Mono11, pal.text_secondary, TextAlign::Left);
+                        let del_r = Rect::new(px + pw - 34.0, by_row + 5.0, 24.0, 24.0);
+                        let dhov = modal_hovered(app, del_r);
+                        if dhov {
+                            gfx.fill_rounded_rect(del_r, 5.0, pal.bg_hover);
+                        }
+                        gfx.draw_text(theme::icons::CLOSE, del_r, FontKey::Icon10, if dhov { theme::ACCENT_RED } else { pal.text_muted }, TextAlign::Center);
+                        push_clipped(app, del_r, HitAction::RemoveCustomBang(bi), CursorKind::Pointer, Some("Remove custom bang"));
+                        by_row += 34.0;
+                    }
+                    cy += card_h + 18.0;
+                }
+
                 let mut app_rows = Vec::new();
                 if matches_q("Terminal application", "Choose which shell opens when launching Terminal here", "terminal powershell wt cmd shell console") {
                     app_rows.push(("Terminal application", "Preferred shell for 'Open Terminal here' and Ctrl+`", RowControl::Cycle(app.settings.terminal_app.label(), HitAction::SettingsCycleTerminalApp)));
@@ -8372,25 +9274,54 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             }
 
             if show_about {
-                let mut sc_rows = Vec::new();
-                let shortcuts = [
-                    ("Command Palette", "Open quick actions and commands", "Ctrl+K"),
-                    ("Focus Search", "Search files in the current scope", "Ctrl+F"),
-                    ("Focus Address Bar", "Edit or paste a folder path", "Ctrl+L"),
-                    ("New Tab / Close Tab", "Create or close the active browser tab", "Ctrl+T / W"),
-                    ("Split Dual Pane", "Toggle side-by-side dual pane view", "Ctrl+\\"),
-                    ("Quick Preview", "Toggle file & code preview pane", "Space"),
-                    ("Rename / Batch Rename", "Rename one item or batch rename selection", "F2"),
-                ];
-                for (t, d, k) in shortcuts {
-                    if matches_q(t, d, k) {
-                        sc_rows.push((t, d, RowControl::Shortcut(k)));
+                let mut custom_sc_entries: Vec<(&'static str, String)> = Vec::new();
+                for pe in crate::app::state::PALETTE_COMMANDS {
+                    let cur_sc = app.resolved_shortcut_label(pe.action);
+                    if !cur_sc.is_empty() || app.settings.custom_shortcuts.contains_key(pe.label) {
+                        if matches_q(pe.label, "Customize keyboard shortcut", &cur_sc) {
+                            custom_sc_entries.push((pe.label, cur_sc));
+                        }
                     }
                 }
-                if !sc_rows.is_empty() {
+                if !custom_sc_entries.is_empty() {
                     rendered_any = true;
                     draw_section_hdr(gfx, "Keyboard Shortcuts", &mut cy);
-                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, sc_rows);
+                    let sc_rh = 40.0_f32;
+                    let card_r = Rect::new(px, cy, pw, custom_sc_entries.len() as f32 * sc_rh);
+                    gfx.fill_rounded_rect(card_r, 8.0, row_card_bg);
+                    gfx.stroke_rounded_rect(card_r, 8.0, pal.border_subtle, 1.0);
+                    let mut ry = cy;
+                    for (idx, (lbl, keys)) in custom_sc_entries.iter().enumerate() {
+                        if idx > 0 {
+                            gfx.draw_line(px + 1.0, ry, px + pw - 1.0, ry, pal.border_subtle, 1.0);
+                        }
+                        let is_rec = recording_shortcut.as_deref() == Some(*lbl);
+                        let is_custom = app.settings.custom_shortcuts.contains_key(*lbl);
+                        let rst_w = if is_custom { 24.0 } else { 0.0 };
+                        let pill_txt = if is_rec { "Press keys..." } else if keys.is_empty() { "Unbound" } else { keys.as_str() };
+                        let pill_w = (gfx.measure_text(pill_txt, FontKey::Mono11) + 18.0).clamp(64.0, 148.0);
+                        gfx.draw_text(
+                            lbl,
+                            Rect::new(px + 14.0, ry, (pw - 32.0 - pill_w - rst_w).max(40.0), sc_rh),
+                            FontKey::Ui12,
+                            pal.text_primary,
+                            TextAlign::Left,
+                        );
+                        let kr = Rect::new(px + pw - 14.0 - rst_w - pill_w, ry + (sc_rh - 24.0) * 0.5, pill_w, 24.0);
+                        let khov = modal_hovered(app, kr);
+                        gfx.fill_rounded_rect(kr, 5.0, if is_rec { theme::ACCENT_CYAN.with_alpha(0.18) } else if khov { pal.bg_hover } else { inp_bg });
+                        gfx.stroke_rounded_rect(kr, 5.0, if is_rec { theme::ACCENT_CYAN } else { pal.border_subtle }, 1.0);
+                        gfx.draw_text(pill_txt, kr, FontKey::Mono11, if is_rec { theme::ACCENT_CYAN } else { pal.text_primary }, TextAlign::Center);
+                        push_clipped(app, kr, HitAction::StartShortcutRecord((*lbl).to_string()), CursorKind::Pointer, Some("Click and press new shortcut"));
+                        if is_custom {
+                            let rr = Rect::new(kr.x + kr.w + 4.0, ry + (sc_rh - 22.0) * 0.5, 22.0, 22.0);
+                            let rhov = modal_hovered(app, rr);
+                            gfx.draw_text(theme::icons::REFRESH, rr, FontKey::Icon10, if rhov { pal.text_primary } else { pal.text_muted }, TextAlign::Center);
+                            push_clipped(app, rr, HitAction::ClearShortcut((*lbl).to_string()), CursorKind::Pointer, Some("Reset shortcut to default"));
+                        }
+                        ry += sc_rh;
+                    }
+                    cy += custom_sc_entries.len() as f32 * sc_rh + 18.0;
                 }
 
                 if matches_q("Velum File Manager", "Native Rust + Direct2D file manager", "about version build") {
@@ -9146,6 +10077,286 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             push_hit(app, skip_r, HitAction::InitialSetupDecision(false), CursorKind::Pointer, None);
             push_hit(app, ok_r, HitAction::InitialSetupDecision(true), CursorKind::Pointer, None);
         }
+        ActiveModal::SmbAuth { unc, user_input, pass_input, focus_field, error, .. } => {
+            let mw = 420.0f32.min(win.w - 32.0);
+            let mh = if error.is_some() { 268.0 } else { 244.0 };
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Network Credentials", Some(unc.as_str()), pal);
+            let mut y = mr.y + 72.0;
+            let u_r = Rect::new(mr.x + 20.0, y, mw - 40.0, 32.0);
+            gfx.fill_rounded_rect(u_r, 6.0, if *focus_field == 0 { pal.bg_input_focus } else { pal.bg_input });
+            gfx.stroke_rounded_rect(u_r, 6.0, if *focus_field == 0 { pal.border_focus } else { pal.border_subtle }, 1.0);
+            user_input.draw(gfx, u_r.inset(10.0, 0.0), FontKey::Mono12, pal);
+            push_hit(app, u_r, HitAction::SmbAuthField(0), CursorKind::Text, None);
+            y += 42.0;
+
+            let p_r = Rect::new(mr.x + 20.0, y, mw - 40.0, 32.0);
+            gfx.fill_rounded_rect(p_r, 6.0, if *focus_field == 1 { pal.bg_input_focus } else { pal.bg_input });
+            gfx.stroke_rounded_rect(p_r, 6.0, if *focus_field == 1 { pal.border_focus } else { pal.border_subtle }, 1.0);
+            pass_input.draw(gfx, p_r.inset(10.0, 0.0), FontKey::Mono12, pal);
+            push_hit(app, p_r, HitAction::SmbAuthField(1), CursorKind::Text, None);
+            y += 42.0;
+
+            if let Some(err) = error {
+                gfx.draw_text(err, Rect::new(mr.x + 20.0, y, mw - 40.0, 18.0), FontKey::Ui115, theme::ACCENT_RED, TextAlign::Left);
+            }
+            let ok_r = Rect::new(mr.x + mw - 20.0 - 90.0, mr.y + mh - 46.0, 90.0, 28.0);
+            let cancel_r = Rect::new(ok_r.x - 8.0 - 68.0, ok_r.y, 68.0, 28.0);
+            draw_ui_button(app, gfx, cancel_r, "Cancel", UiBtnVariant::Secondary, true, pal);
+            draw_ui_button(app, gfx, ok_r, "Connect", UiBtnVariant::Primary, true, pal);
+            push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
+            push_hit(app, ok_r, HitAction::SmbAuthSubmit, CursorKind::Pointer, None);
+        }
+        ActiveModal::CompressArchive { sources, name_input, dest_dir, format, store_only, password_input, focus_field } => {
+            use crate::fs::archive::ArchiveFormat;
+            let mw = 460.0f32.min(win.w - 32.0);
+            let mh = 292.0;
+            let sub = format!("{} item(s) -> {}", sources.len(), dest_dir.display());
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Compress to Archive", Some(&sub), pal);
+            let mut y = mr.y + 70.0;
+
+            gfx.draw_text("Archive name", Rect::new(mr.x + 20.0, y, mw - 40.0, 16.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+            y += 20.0;
+            let n_r = Rect::new(mr.x + 20.0, y, mw - 40.0, 32.0);
+            gfx.fill_rounded_rect(n_r, 6.0, if *focus_field == 0 { pal.bg_input_focus } else { pal.bg_input });
+            gfx.stroke_rounded_rect(n_r, 6.0, if *focus_field == 0 { pal.border_focus } else { pal.border_subtle }, 1.0);
+            name_input.draw(gfx, n_r.inset(10.0, 0.0), FontKey::Mono12, pal);
+            push_hit(app, n_r, HitAction::CompressField(0), CursorKind::Text, None);
+            y += 42.0;
+
+            let mut fx = mr.x + 20.0;
+            for (fmt, lbl) in [(ArchiveFormat::Zip, ".zip"), (ArchiveFormat::SevenZip, ".7z"), (ArchiveFormat::TarGz, ".tar.gz"), (ArchiveFormat::Tar, ".tar")] {
+                let active = *format == fmt;
+                let w = 62.0;
+                let r = Rect::new(fx, y, w, 26.0);
+                gfx.fill_rounded_rect(r, 5.0, if active { pal.bg_selected } else { pal.bg_input });
+                gfx.stroke_rounded_rect(r, 5.0, if active { pal.border_focus } else { pal.border_subtle }, 1.0);
+                gfx.draw_text(lbl, r, FontKey::Mono115, pal.text_primary, TextAlign::Center);
+                push_hit(app, r, HitAction::CompressSetFormat(fmt), CursorKind::Pointer, None);
+                fx += w + 6.0;
+            }
+            let st_r = Rect::new(mr.x + mw - 116.0, y, 96.0, 26.0);
+            draw_ui_checkbox(gfx, Rect::new(st_r.x, st_r.y + 6.0, 14.0, 14.0), *store_only, modal_hovered(app, st_r), pal);
+            gfx.draw_text("Store only", Rect::new(st_r.x + 20.0, st_r.y, 76.0, 26.0), FontKey::Ui115, pal.text_body, TextAlign::Left);
+            push_hit(app, st_r, HitAction::CompressToggleStore, CursorKind::Pointer, None);
+            y += 38.0;
+
+            gfx.draw_text("Password (optional, .7z / .zip)", Rect::new(mr.x + 20.0, y, mw - 40.0, 16.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+            y += 20.0;
+            let p_r = Rect::new(mr.x + 20.0, y, mw - 40.0, 30.0);
+            gfx.fill_rounded_rect(p_r, 6.0, if *focus_field == 1 { pal.bg_input_focus } else { pal.bg_input });
+            gfx.stroke_rounded_rect(p_r, 6.0, if *focus_field == 1 { pal.border_focus } else { pal.border_subtle }, 1.0);
+            password_input.draw(gfx, p_r.inset(10.0, 0.0), FontKey::Mono12, pal);
+            push_hit(app, p_r, HitAction::CompressField(1), CursorKind::Text, None);
+
+            let ok_r = Rect::new(mr.x + mw - 20.0 - 94.0, mr.y + mh - 46.0, 94.0, 28.0);
+            let cancel_r = Rect::new(ok_r.x - 8.0 - 68.0, ok_r.y, 68.0, 28.0);
+            let can_ok = !name_input.text.trim().is_empty();
+            draw_ui_button(app, gfx, cancel_r, "Cancel", UiBtnVariant::Secondary, true, pal);
+            draw_ui_button(app, gfx, ok_r, "Compress", UiBtnVariant::Primary, can_ok, pal);
+            push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
+            push_hit(app, ok_r, if can_ok { HitAction::CompressSubmit } else { HitAction::Noop }, if can_ok { CursorKind::Pointer } else { CursorKind::Arrow }, None);
+        }
+        ActiveModal::SelectPattern { input, use_regex, .. } => {
+            let mw = 400.0f32.min(win.w - 32.0);
+            let mh = 186.0;
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Select by Pattern", Some("Wildcards (*.rs, log_?) or Regex"), pal);
+            let box_r = Rect::new(mr.x + 20.0, mr.y + 72.0, mw - 40.0, 32.0);
+            gfx.fill_rounded_rect(box_r, 6.0, pal.bg_input_focus);
+            gfx.stroke_rounded_rect(box_r, 6.0, pal.border_focus, 1.0);
+            input.draw(gfx, box_r.inset(10.0, 0.0), FontKey::Mono12, pal);
+            let rx_r = Rect::new(mr.x + 20.0, mr.y + 114.0, 118.0, 24.0);
+            draw_ui_checkbox(gfx, Rect::new(rx_r.x, rx_r.y + 5.0, 14.0, 14.0), *use_regex, modal_hovered(app, rx_r), pal);
+            gfx.draw_text("Use Regex (Tab)", Rect::new(rx_r.x + 20.0, rx_r.y, 100.0, 24.0), FontKey::Ui115, pal.text_body, TextAlign::Left);
+            push_hit(app, rx_r, HitAction::SelectPatternToggle, CursorKind::Pointer, None);
+
+            let ok_r = Rect::new(mr.x + mw - 20.0 - 82.0, mr.y + mh - 46.0, 82.0, 28.0);
+            let cancel_r = Rect::new(ok_r.x - 8.0 - 68.0, ok_r.y, 68.0, 28.0);
+            draw_ui_button(app, gfx, cancel_r, "Cancel", UiBtnVariant::Secondary, true, pal);
+            draw_ui_button(app, gfx, ok_r, "Select", UiBtnVariant::Primary, true, pal);
+            push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
+            push_hit(app, ok_r, HitAction::SelectPatternSubmit, CursorKind::Pointer, None);
+        }
+        ActiveModal::Permissions { path, info, scroll_y, target_scroll_y, max_scroll } => {
+            let mw = 540.0f32.min(win.w - 32.0);
+            let mh = 420.0f32.min(win.h - 48.0);
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "NTFS Permissions", Some(&path.to_string_lossy()), pal);
+            let body_r = Rect::new(mr.x + 20.0, mr.y + 68.0, mw - 40.0, mh - 124.0);
+            gfx.fill_rounded_rect(body_r, 8.0, pal.bg_main);
+            gfx.stroke_rounded_rect(body_r, 8.0, pal.border_subtle, 1.0);
+            match info {
+                Ok(perm) => {
+                    let row_h = 22.0;
+                    let total_h = (perm.entries.len() + 2) as f32 * row_h + 16.0;
+                    let msc = (total_h - body_r.h).max(0.0);
+                    *max_scroll = msc;
+                    *scroll_y = (*scroll_y).clamp(0.0, msc);
+                    *target_scroll_y = (*target_scroll_y).clamp(0.0, msc);
+                    gfx.push_clip(body_r.inset(4.0, 4.0));
+                    let mut ly = body_r.y + 10.0 - *scroll_y;
+                    gfx.draw_text(&format!("Owner: {}", perm.owner), Rect::new(body_r.x + 12.0, ly, body_r.w - 24.0, row_h), FontKey::Ui12, pal.text_primary, TextAlign::Left);
+                    ly += row_h + 6.0;
+                    for ace in &perm.entries {
+                        if ly + row_h >= body_r.y && ly <= body_r.y + body_r.h {
+                            let line = format!("{}  ·  {}  ·  {}", ace.access_kind, ace.principal, ace.rights);
+                            gfx.draw_text(&line, Rect::new(body_r.x + 12.0, ly, body_r.w - 24.0, row_h), FontKey::Mono11, pal.text_secondary, TextAlign::Left);
+                        }
+                        ly += row_h;
+                    }
+                    gfx.pop_clip();
+                    draw_scrollbar_interactive(app, gfx, body_r, total_h, *scroll_y, Some(ScrollTarget::PermissionsModal), pal);
+                }
+                Err(err) => {
+                    gfx.draw_text(err, body_r, FontKey::Ui12, theme::ACCENT_RED, TextAlign::Center);
+                }
+            }
+            let close_r = Rect::new(mr.x + mw - 20.0 - 76.0, mr.y + mh - 44.0, 76.0, 28.0);
+            draw_ui_button(app, gfx, close_r, "Close", UiBtnVariant::Primary, true, pal);
+            push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, None);
+        }
+        ActiveModal::RecycleProperties { stats } => {
+            let mw = 400.0f32.min(win.w - 32.0);
+            let mh = 200.0;
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Recycle Bin Properties", None, pal);
+            let mut y = mr.y + 74.0;
+            gfx.draw_text(&format!("Items in Recycle Bin: {}", stats.total_items), Rect::new(mr.x + 20.0, y, mw - 40.0, 22.0), FontKey::Ui125, pal.text_primary, TextAlign::Left);
+            y += 28.0;
+            gfx.draw_text(&format!("Total size: {}", format_size(stats.total_bytes.max(0) as u64)), Rect::new(mr.x + 20.0, y, mw - 40.0, 22.0), FontKey::Ui125, pal.text_secondary, TextAlign::Left);
+            let close_r = Rect::new(mr.x + mw - 20.0 - 76.0, mr.y + mh - 44.0, 76.0, 28.0);
+            draw_ui_button(app, gfx, close_r, "Close", UiBtnVariant::Primary, true, pal);
+            push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, None);
+        }
+        ActiveModal::GitInteractiveRebase { onto_sha, entries, selected, scroll_y, .. } => {
+            let mw = 580.0f32.min(win.w - 32.0);
+            let mh = 430.0f32.min(win.h - 48.0);
+            let short = &onto_sha[..onto_sha.len().min(7)];
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Interactive Rebase", Some(&format!("Onto {short}")), pal);
+            let body_r = Rect::new(mr.x + 20.0, mr.y + 68.0, mw - 40.0, mh - 126.0);
+            gfx.fill_rounded_rect(body_r, 8.0, pal.bg_main);
+            gfx.stroke_rounded_rect(body_r, 8.0, pal.border_subtle, 1.0);
+            let row_h = 36.0;
+            let total_h = entries.len() as f32 * row_h + 8.0;
+            *scroll_y = (*scroll_y).clamp(0.0, (total_h - body_r.h).max(0.0));
+            gfx.push_clip(body_r.inset(2.0, 2.0));
+            let mut ry = body_r.y + 4.0 - *scroll_y;
+            for (i, ent) in entries.iter().enumerate() {
+                let rr = Rect::new(body_r.x + 6.0, ry, body_r.w - 16.0, row_h - 2.0);
+                if rr.y + rr.h >= body_r.y && rr.y <= body_r.y + body_r.h {
+                    if *selected == i {
+                        gfx.fill_rounded_rect(rr, 5.0, pal.bg_selected);
+                    }
+                    let act_lbl = ent.action.as_str();
+                    let act_r = Rect::new(rr.x + 6.0, rr.y + 5.0, 66.0, 24.0);
+                    gfx.fill_rounded_rect(act_r, 4.0, pal.bg_hover);
+                    gfx.draw_text(act_lbl, act_r, FontKey::Mono11, theme::ACCENT_CYAN, TextAlign::Center);
+                    push_hit(app, act_r, HitAction::GitRebaseCycleAction(i), CursorKind::Pointer, Some("Cycle rebase action"));
+
+                    let txt = format!("{}  {}", &ent.sha[..ent.sha.len().min(7)], ent.summary);
+                    gfx.draw_text(&txt, Rect::new(act_r.x + 74.0, rr.y, (rr.w - 140.0).max(40.0), rr.h), FontKey::Ui12, pal.text_primary, TextAlign::Left);
+                    push_hit(app, Rect::new(act_r.x + 74.0, rr.y, (rr.w - 140.0).max(40.0), rr.h), HitAction::GitRebaseSelect(i), CursorKind::Pointer, None);
+
+                    let up_r = Rect::new(rr.x + rr.w - 50.0, rr.y + 5.0, 22.0, 24.0);
+                    let dn_r = Rect::new(rr.x + rr.w - 25.0, rr.y + 5.0, 22.0, 24.0);
+                    gfx.draw_text(theme::icons::ARROW_UP, up_r, FontKey::Icon10, pal.text_secondary, TextAlign::Center);
+                    gfx.draw_text(theme::icons::CHEVRON_DOWN, dn_r, FontKey::Icon10, pal.text_secondary, TextAlign::Center);
+                    push_hit(app, up_r, HitAction::GitRebaseMoveUp(i), CursorKind::Pointer, Some("Move commit earlier"));
+                    push_hit(app, dn_r, HitAction::GitRebaseMoveDown(i), CursorKind::Pointer, Some("Move commit later"));
+                }
+                ry += row_h;
+            }
+            gfx.pop_clip();
+            draw_scrollbar_interactive(app, gfx, body_r, total_h, *scroll_y, Some(ScrollTarget::GitRebaseModal), pal);
+            let ok_r = Rect::new(mr.x + mw - 20.0 - 110.0, mr.y + mh - 46.0, 110.0, 28.0);
+            let cancel_r = Rect::new(ok_r.x - 8.0 - 68.0, ok_r.y, 68.0, 28.0);
+            draw_ui_button(app, gfx, cancel_r, "Cancel", UiBtnVariant::Secondary, true, pal);
+            draw_ui_button(app, gfx, ok_r, "Start Rebase", UiBtnVariant::Primary, true, pal);
+            push_hit(app, cancel_r, HitAction::ModalClose, CursorKind::Pointer, None);
+            push_hit(app, ok_r, HitAction::GitRebaseSubmit, CursorKind::Pointer, None);
+        }
+        ActiveModal::GitAskpass { prompt, input, .. } => {
+            let mw = 420.0f32.min(win.w - 32.0);
+            let mh = 186.0;
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Git Authentication", Some(prompt.as_str()), pal);
+            let box_r = Rect::new(mr.x + 20.0, mr.y + 74.0, mw - 40.0, 32.0);
+            gfx.fill_rounded_rect(box_r, 6.0, pal.bg_input_focus);
+            gfx.stroke_rounded_rect(box_r, 6.0, pal.border_focus, 1.0);
+            input.draw(gfx, box_r.inset(10.0, 0.0), FontKey::Mono12, pal);
+            let ok_r = Rect::new(mr.x + mw - 20.0 - 82.0, mr.y + mh - 46.0, 82.0, 28.0);
+            let cancel_r = Rect::new(ok_r.x - 8.0 - 68.0, ok_r.y, 68.0, 28.0);
+            draw_ui_button(app, gfx, cancel_r, "Cancel", UiBtnVariant::Secondary, true, pal);
+            draw_ui_button(app, gfx, ok_r, "Submit", UiBtnVariant::Primary, true, pal);
+            push_hit(app, cancel_r, HitAction::GitAskpassCancel, CursorKind::Pointer, None);
+            push_hit(app, ok_r, HitAction::GitAskpassSubmit, CursorKind::Pointer, None);
+        }
+        ActiveModal::GitBlame { path, lines, scroll_y, target_scroll_y, max_scroll } => {
+            let mw = 680.0f32.min(win.w - 32.0);
+            let mh = 480.0f32.min(win.h - 48.0);
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Git Blame", Some(&path.to_string_lossy()), pal);
+            let body_r = Rect::new(mr.x + 20.0, mr.y + 68.0, mw - 40.0, mh - 124.0);
+            gfx.fill_rounded_rect(body_r, 8.0, pal.bg_main);
+            gfx.stroke_rounded_rect(body_r, 8.0, pal.border_subtle, 1.0);
+            match lines {
+                Ok(bls) => {
+                    let row_h = 18.0;
+                    let total_h = bls.len().max(1) as f32 * row_h + 12.0;
+                    let msc = (total_h - body_r.h).max(0.0);
+                    *max_scroll = msc;
+                    *scroll_y = (*scroll_y).clamp(0.0, msc);
+                    *target_scroll_y = (*target_scroll_y).clamp(0.0, msc);
+                    gfx.push_clip(body_r.inset(4.0, 4.0));
+                    let mut ly = body_r.y + 6.0 - *scroll_y;
+                    for b in bls.iter() {
+                        if ly + row_h >= body_r.y && ly <= body_r.y + body_r.h {
+                            let meta = format!("{:>4} {} {}", b.line_no, b.short_sha, b.author);
+                            gfx.draw_text(&meta, Rect::new(body_r.x + 8.0, ly, 168.0, row_h), FontKey::Mono11, theme::ACCENT_CYAN, TextAlign::Left);
+                            gfx.draw_text(&b.text, Rect::new(body_r.x + 180.0, ly, (body_r.w - 192.0).max(40.0), row_h), FontKey::Mono11, pal.text_secondary, TextAlign::Left);
+                        }
+                        ly += row_h;
+                    }
+                    gfx.pop_clip();
+                    draw_scrollbar_interactive(app, gfx, body_r, total_h, *scroll_y, Some(ScrollTarget::GitBlameModal), pal);
+                }
+                Err(err) => {
+                    gfx.draw_text(err, body_r, FontKey::Ui12, pal.text_muted, TextAlign::Center);
+                }
+            }
+            let close_r = Rect::new(mr.x + mw - 20.0 - 76.0, mr.y + mh - 44.0, 76.0, 28.0);
+            draw_ui_button(app, gfx, close_r, "Close", UiBtnVariant::Primary, true, pal);
+            push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, None);
+        }
+        ActiveModal::Submodules { items, scroll_y, .. } => {
+            let mw = 520.0f32.min(win.w - 32.0);
+            let mh = 360.0f32.min(win.h - 48.0);
+            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Git Submodules", None, pal);
+            let body_r = Rect::new(mr.x + 20.0, mr.y + 68.0, mw - 40.0, mh - 124.0);
+            gfx.fill_rounded_rect(body_r, 8.0, pal.bg_main);
+            gfx.stroke_rounded_rect(body_r, 8.0, pal.border_subtle, 1.0);
+            let row_h = 44.0;
+            let total_h = items.len() as f32 * row_h + 8.0;
+            *scroll_y = (*scroll_y).clamp(0.0, (total_h - body_r.h).max(0.0));
+            if items.is_empty() {
+                gfx.draw_text("No submodules configured in repository", body_r, FontKey::Ui12, pal.text_dim, TextAlign::Center);
+            } else {
+                gfx.push_clip(body_r.inset(2.0, 2.0));
+                let mut ry = body_r.y + 4.0 - *scroll_y;
+                for sm in items.iter() {
+                    let rr = Rect::new(body_r.x + 8.0, ry, body_r.w - 20.0, row_h - 4.0);
+                    if rr.y + rr.h >= body_r.y && rr.y <= body_r.y + body_r.h {
+                        gfx.draw_text(&sm.path, Rect::new(rr.x + 4.0, rr.y + 2.0, rr.w - 92.0, 18.0), FontKey::Ui125, pal.text_primary, TextAlign::Left);
+                        let sub_txt = format!("{} · {}", &sm.sha[..sm.sha.len().min(7)], sm.description);
+                        gfx.draw_text(&sub_txt, Rect::new(rr.x + 4.0, rr.y + 20.0, rr.w - 92.0, 16.0), FontKey::Mono11, pal.text_muted, TextAlign::Left);
+                        let up_r = Rect::new(rr.x + rr.w - 82.0, rr.y + 6.0, 78.0, 26.0);
+                        draw_ui_button(app, gfx, up_r, "Update", UiBtnVariant::Secondary, true, pal);
+                        push_hit(app, up_r, HitAction::GitSubmoduleUpdate(sm.path.clone()), CursorKind::Pointer, Some("git submodule update --init"));
+                    }
+                    ry += row_h;
+                }
+                gfx.pop_clip();
+                draw_scrollbar_interactive(app, gfx, body_r, total_h, *scroll_y, Some(ScrollTarget::SubmodulesModal), pal);
+            }
+            let close_r = Rect::new(mr.x + mw - 20.0 - 76.0, mr.y + mh - 44.0, 76.0, 28.0);
+            draw_ui_button(app, gfx, close_r, "Close", UiBtnVariant::Primary, true, pal);
+            push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, None);
+        }
     }
 
     app.active_modal = Some(modal);
@@ -9173,7 +10384,12 @@ fn split_stem_and_ext(name: &str, is_dir: bool) -> (&str, &str) {
 pub fn compute_batch_preview(target: &BatchTarget, idx: usize, br: &BatchRenameState) -> BatchPreview {
     let (orig_stem, orig_ext) = split_stem_and_ext(&target.orig_name, target.is_dir);
     let base_stem = if br.preserve_ext { orig_stem } else { target.orig_name.as_str() };
-    let pad_w = br.targets.len().to_string().len().max(2);
+    let pad_w = if br.pad_width > 0 {
+        br.pad_width
+    } else {
+        br.targets.len().to_string().len().max(2)
+    };
+    let seq_num = br.start_num + idx * br.step_num.max(1);
 
     let new_hl = if br.pattern_mode {
         let pat = br.pattern_input.text.as_str();
@@ -9181,7 +10397,7 @@ pub fn compute_batch_preview(target: &BatchTarget, idx: usize, br: &BatchRenameS
             base_stem.to_string()
         } else {
             let (yy, mm, dd, hh, min, sec) = crate::fs::format_local_date_parts(target.modified_unix);
-            let num_str = format!("{:0width$}", idx + 1, width = pad_w);
+            let num_str = format!("{seq_num:0width$}", width = pad_w);
             let date_str = format!("{yy:04}-{mm:02}-{dd:02}");
             let time_str = format!("{hh:02}-{min:02}-{sec:02}");
             let ext_plain = orig_ext.strip_prefix('.').unwrap_or("");
@@ -9202,13 +10418,19 @@ pub fn compute_batch_preview(target: &BatchTarget, idx: usize, br: &BatchRenameS
         let repl = br.replace_input.text.as_str();
         let mut s = if find.is_empty() {
             base_stem.to_string()
+        } else if br.use_regex {
+            if let Ok(re) = crate::fs::search::SimpleRegex::compile(find) {
+                re.replace_all(base_stem, repl)
+            } else {
+                base_stem.to_string()
+            }
         } else if br.ignore_case {
             replace_case_insensitive(base_stem, find, repl)
         } else {
             base_stem.replace(find, repl)
         };
         if br.sequential {
-            s = format!("{s}_{:0width$}", idx + 1, width = pad_w);
+            s = format!("{s}_{seq_num:0width$}", width = pad_w);
         }
         s
     };
@@ -9854,6 +11076,7 @@ fn draw_transfer_hud(
         crate::fs::transfer::TransferKind::Copy | crate::fs::transfer::TransferKind::Duplicate => theme::icons::COPY,
         crate::fs::transfer::TransferKind::Move => theme::icons::CUT,
         crate::fs::transfer::TransferKind::DeleteRecycle | crate::fs::transfer::TransferKind::DeletePermanent => theme::icons::TRASH,
+        crate::fs::transfer::TransferKind::Compress | crate::fs::transfer::TransferKind::Extract => theme::icons::ARCHIVE,
     };
     let ratio = if snap.total_bytes > 0 {
         (snap.completed_bytes as f64 / snap.total_bytes as f64).clamp(0.0, 1.0) as f32
@@ -10949,7 +12172,31 @@ fn draw_git_mode_bar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: u
         }
         draw_diff_split_icon(gfx, s_r, if diff_split || s_hov || s_press { pal.text_primary } else { pal.text_muted });
         push_hit(app, s_r, HitAction::GitDiffToggleSplit(true), CursorKind::Pointer, Some("Split diff view"));
-        lx += btn_w + 8.0;
+        lx += btn_w + 4.0;
+
+        let f_r = Rect::new(lx, pill_y, btn_w, pill_h);
+        let f_on = app.panes[pane_idx].git_tree.diff_search.open;
+        let f_hov = ui_hovered(app, f_r);
+        if f_on {
+            gfx.fill_rounded_rect(f_r, 5.0, pal.bg_selected);
+        } else if f_hov {
+            gfx.fill_rounded_rect(f_r, 5.0, pal.bg_hover);
+        }
+        gfx.draw_text(theme::icons::SEARCH, f_r, FontKey::Icon10, if f_on || f_hov { pal.text_primary } else { pal.text_muted }, TextAlign::Center);
+        push_hit(app, f_r, HitAction::DiffSearchOpen, CursorKind::Pointer, Some("Find in diff (Ctrl+F)"));
+        lx += btn_w + 4.0;
+    }
+
+    if g.root.join(".gitmodules").exists() {
+        let sm_w = 84.0;
+        let sm_r = Rect::new(lx, pill_y, sm_w, pill_h);
+        let sm_hov = ui_hovered(app, sm_r);
+        if sm_hov {
+            gfx.fill_rounded_rect(sm_r, 5.0, pal.bg_hover);
+        }
+        gfx.draw_text("Submodules", sm_r, FontKey::Ui11, if sm_hov { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+        push_hit(app, sm_r, HitAction::GitSubmodulesOpen, CursorKind::Pointer, Some("View Git submodules"));
+        lx += sm_w + 6.0;
     }
 
     if !app.panes[pane_idx].git.as_ref().is_some_and(|g| g.conflict_paths.is_empty()) || g.operation.is_some() {
@@ -13126,12 +14373,55 @@ fn draw_git_tree_commit_diff(
         gfx.draw_text(&a_lbl, Rect::new(sx, y, aw, 16.0), FontKey::Mono11, theme::ACCENT_GREEN, TextAlign::Left);
         sx += aw + 6.0;
     }
-    if detail.deletions > 0 {
-        let d_lbl = format!("-{}", detail.deletions);
-        let dw = gfx.measure_text(&d_lbl, FontKey::Mono11) + 4.0;
-        gfx.draw_text(&d_lbl, Rect::new(sx, y, dw, 16.0), FontKey::Mono11, theme::ACCENT_RED, TextAlign::Left);
+    let d_lbl = if detail.deletions > 0 { Some(format!("-{}", detail.deletions)) } else { None };
+    if let Some(ref dl) = d_lbl {
+        let dw = gfx.measure_text(dl, FontKey::Mono11) + 4.0;
+        gfx.draw_text(dl, Rect::new(sx, y, dw, 16.0), FontKey::Mono11, theme::ACCENT_RED, TextAlign::Left);
+        sx += dw + 8.0;
+    }
+    let repo_root_c = app.panes[pane_idx].git.as_ref().map(|g| g.root.clone());
+    if let Some(rr_c) = repo_root_c {
+        let mut ax = lx + inner_w;
+        for (lbl, act, danger) in [
+            ("Reset Hard", HitAction::GitResetPrompt { repo_root: rr_c.clone(), sha: detail.full_sha.clone(), mode: crate::git::GitResetMode::Hard }, true),
+            ("Reset Soft", HitAction::GitResetPrompt { repo_root: rr_c.clone(), sha: detail.full_sha.clone(), mode: crate::git::GitResetMode::Soft }, false),
+            ("Rebase Onto", HitAction::GitInteractiveRebaseOpen { repo_root: rr_c.clone(), onto_sha: detail.full_sha.clone() }, false),
+            ("Cherry-pick", HitAction::GitCherryPick(detail.full_sha.clone()), false),
+        ] {
+            let bw = gfx.measure_text(lbl, FontKey::Ui11) + 12.0;
+            if ax - bw < sx + 4.0 {
+                break;
+            }
+            let br = Rect::new(ax - bw, y - 2.0, bw, 20.0);
+            let hov = ui_hovered(app, br);
+            if hov {
+                gfx.fill_rounded_rect(br, 4.0, pal.bg_hover);
+            }
+            gfx.draw_text(lbl, br, FontKey::Ui11, if hov && danger { theme::ACCENT_RED } else if hov { pal.text_primary } else { pal.text_secondary }, TextAlign::Center);
+            if br.y + br.h > rect.y && br.y < rect.y + rect.h {
+                push_hit(app, br, act, CursorKind::Pointer, None);
+            }
+            ax -= bw + 4.0;
+        }
     }
     y += 20.0;
+
+    if app.panes[pane_idx].git_tree.diff_search.open {
+        let bar_r = Rect::new(lx, y, inner_w, 26.0);
+        gfx.fill_rounded_rect(bar_r, 5.0, pal.bg_input_focus);
+        gfx.stroke_rounded_rect(bar_r, 5.0, pal.border_focus, 1.0);
+        app.panes[pane_idx].git_tree.diff_search.input.draw(gfx, Rect::new(bar_r.x + 8.0, bar_r.y, (bar_r.w - 64.0).max(40.0), bar_r.h), FontKey::Mono115, pal);
+        let prev_r = Rect::new(bar_r.x + bar_r.w - 58.0, bar_r.y + 2.0, 18.0, 22.0);
+        let next_r = Rect::new(bar_r.x + bar_r.w - 39.0, bar_r.y + 2.0, 18.0, 22.0);
+        let cl_r = Rect::new(bar_r.x + bar_r.w - 20.0, bar_r.y + 2.0, 18.0, 22.0);
+        gfx.draw_text(theme::icons::ARROW_UP, prev_r, FontKey::Icon10, pal.text_secondary, TextAlign::Center);
+        gfx.draw_text(theme::icons::CHEVRON_DOWN, next_r, FontKey::Icon10, pal.text_secondary, TextAlign::Center);
+        gfx.draw_text(theme::icons::CLOSE, cl_r, FontKey::Icon10, pal.text_muted, TextAlign::Center);
+        push_hit(app, prev_r, HitAction::DiffSearchPrev, CursorKind::Pointer, None);
+        push_hit(app, next_r, HitAction::DiffSearchNext, CursorKind::Pointer, None);
+        push_hit(app, cl_r, HitAction::DiffSearchClose, CursorKind::Pointer, None);
+        y += 30.0;
+    }
 
     gfx.draw_line(lx, y, lx + inner_w, y, pal.border_subtle, 1.0);
     y += 12.0;
@@ -13659,6 +14949,10 @@ mod tests {
             sequential: false,
             preserve_ext: true,
             ignore_case: true,
+            use_regex: false,
+            start_num: 1,
+            step_num: 1,
+            pad_width: 0,
             case_mode: BatchCaseMode::AsIs,
             id_seed: 1,
         };
@@ -13678,6 +14972,18 @@ mod tests {
         br_rep.case_mode = BatchCaseMode::Lower;
         let pr = compute_batch_preview(&br_rep.targets[0], 0, &br_rep);
         assert_eq!(pr.full_name, "shot1_01.jpg");
+
+        let mut br_rx = br.clone();
+        br_rx.pattern_mode = false;
+        br_rx.use_regex = true;
+        br_rx.find_input.set_text(r"\d+", false);
+        br_rx.replace_input.set_text("99", false);
+        br_rx.start_num = 10;
+        br_rx.step_num = 5;
+        br_rx.pad_width = 3;
+        br_rx.sequential = true;
+        let pr_rx = compute_batch_preview(&br_rx.targets[1], 1, &br_rx);
+        assert_eq!(pr_rx.full_name, "img99_015.png");
     }
 
     #[test]

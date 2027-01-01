@@ -225,6 +225,11 @@ pub fn open_url_in_browser(url: &str) {
 }
 
 pub fn launch_velum_at(path: Option<&Path>) {
+    if let Some(p) = path {
+        if crate::platform::send_path_to_existing_velum(p) {
+            return;
+        }
+    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };

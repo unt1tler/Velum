@@ -1,8 +1,8 @@
 use std::ffi::OsStr;
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 mod ole_dnd;
@@ -18,11 +18,13 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ReleaseDC, ScreenToClient, ValidateRect,
+    BI_RGB, BITMAPINFOHEADER, GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
+    ReleaseDC, ScreenToClient, ValidateRect,
 };
+use windows::Win32::Media::Multimedia::mciSendStringW;
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    AddClipboardFormatListener, COPYDATASTRUCT, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
@@ -53,20 +55,21 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, CS_DBLCLKS, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, HCURSOR, HICON, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    LR_SHARED, LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, NCCALCSIZE_PARAMS, PM_NOREMOVE,
-    PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXICON,
-    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer, KillTimer,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, CS_DBLCLKS,
+    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HCURSOR, HICON, IMAGE_ICON,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, LR_SHARED, LoadCursorW, LoadImageW,
+    MF_SEPARATOR, MF_STRING, NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow, SetTimer, KillTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
     TranslateMessage, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
     WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
@@ -87,13 +90,16 @@ const WM_VELUM_SPOTLIGHT_RELOAD_HOTKEY: u32 = WM_APP + 5;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ANIM_ID: usize = 1;
 const HOTKEY_SPOTLIGHT_ID: i32 = 1;
+const CF_DIB_U32: u32 = 8;
 const CF_UNICODETEXT_U32: u32 = 13;
 const CF_HDROP_U32: u32 = 15;
+const COPYDATA_VELUM_OPEN_PATH: usize = 0x5645_4C4D;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static WAKE_QUEUED: AtomicBool = AtomicBool::new(false);
 static SPOTLIGHT_TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static PENDING_LAUNCH_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 unsafe fn enable_dpi_awareness() {
     unsafe {
@@ -235,6 +241,7 @@ pub enum PlatformEvent {
     WindowClickActivated,
     CloseRequested,
     ClipboardChanged,
+    OpenPathInNewTab(PathBuf),
 }
 
 pub trait WindowHandler {
@@ -299,6 +306,12 @@ impl Window {
             } else {
                 let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
             }
+        }
+    }
+
+    pub fn restore_show(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_RESTORE);
         }
     }
 
@@ -538,8 +551,11 @@ impl Window {
                 px_h,
                 SWP_NOACTIVATE,
             );
-            let ptr = GetWindowLongPtrW(self.hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut u8;
-            let _ = ptr;
+            let ptr = GetWindowLongPtrW(self.hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                as *mut WindowStateHeader;
+            if !ptr.is_null() {
+                (*ptr).dpi = target_dpi;
+            }
         }
     }
 
@@ -566,6 +582,20 @@ impl Window {
             };
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
                 return mi.rcMonitor;
+            }
+        }
+        self.window_rect_px()
+    }
+
+    pub fn monitor_work_rect_px(&self) -> RECT {
+        unsafe {
+            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                return mi.rcWork;
             }
         }
         self.window_rect_px()
@@ -632,9 +662,15 @@ pub fn clipboard_sequence_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-struct WindowState<H: WindowHandler> {
-    handler: H,
+#[repr(C)]
+struct WindowStateHeader {
     dpi: f32,
+}
+
+#[repr(C)]
+struct WindowState<H: WindowHandler> {
+    dpi: f32,
+    handler: H,
     timer_ms: Option<u32>,
     current_cursor: CursorKind,
     tracking_leave: bool,
@@ -889,7 +925,7 @@ fn run_window<H: WindowHandler + 'static>(
         let init_dpi = window_dpi_safe(hwnd);
         let win = Window { hwnd, dpi: init_dpi };
         let handler = init_handler(&win);
-        let dpi = window_dpi_safe(hwnd);
+        let actual_dpi = window_dpi_safe(hwnd);
 
         let cursors = [
             LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -900,9 +936,9 @@ fn run_window<H: WindowHandler + 'static>(
             LoadCursorW(None, IDC_NO).unwrap_or_default(),
         ];
 
-        let state = Box::new(WindowState {
+        let mut state = Box::new(WindowState {
+            dpi: actual_dpi,
             handler,
-            dpi,
             timer_ms: None,
             current_cursor: CursorKind::Arrow,
             tracking_leave: false,
@@ -911,6 +947,7 @@ fn run_window<H: WindowHandler + 'static>(
             last_frame_at: std::time::Instant::now(),
             cursors,
         });
+        state.dpi = actual_dpi;
         SetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA, Box::into_raw(state) as isize);
 
         let _ = SetWindowPos(
@@ -931,7 +968,15 @@ fn run_window<H: WindowHandler + 'static>(
                 if !ptr.is_null() {
                     start_max = (*ptr).handler.initial_show_maximized();
                     let paint_win = Window { hwnd, dpi: (*ptr).dpi };
-                    (*ptr).handler.on_event(&paint_win, PlatformEvent::Paint);
+                    if (actual_dpi - init_dpi).abs() > 0.5 {
+                        (*ptr).handler.on_event(&paint_win, PlatformEvent::DpiChanged { dpi: actual_dpi });
+                    }
+                    let ptr_paint = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                        as *mut WindowState<H>;
+                    if !ptr_paint.is_null() {
+                        let pw = Window { hwnd, dpi: (*ptr_paint).dpi };
+                        (*ptr_paint).handler.on_event(&pw, PlatformEvent::Paint);
+                    }
                     let ptr_now = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                         as *mut WindowState<H>;
                     if !ptr_now.is_null() {
@@ -1423,9 +1468,36 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             WM_PAINT => {
                 let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
                 let _ = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-                dispatch(PlatformEvent::Paint);
+                if !((*ptr).is_spotlight && !IsWindowVisible(hwnd).as_bool()) {
+                    dispatch(PlatformEvent::Paint);
+                }
                 let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
                 resync_timer();
+                return LRESULT(0);
+            }
+            WM_COPYDATA => {
+                if is_spotlight_win || lparam.0 == 0 {
+                    return LRESULT(0);
+                }
+                let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+                if cds.dwData == COPYDATA_VELUM_OPEN_PATH
+                    && cds.cbData > 0
+                    && cds.cbData <= 65536
+                    && !cds.lpData.is_null()
+                {
+                    let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                    if let Some(path) = decode_open_path_copydata(cds.dwData, bytes) {
+                        if IsIconic(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        } else if !IsWindowVisible(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_SHOW);
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        dispatch(PlatformEvent::OpenPathInNewTab(path));
+                        resync_timer();
+                        return LRESULT(1);
+                    }
+                }
                 return LRESULT(0);
             }
             WM_TIMER => {
@@ -2286,5 +2358,370 @@ pub fn run_as_admin(path: &std::path::Path, args: Option<&str>) -> bool {
             ..Default::default()
         };
         ShellExecuteExW(&mut sei).is_ok()
+    }
+}
+
+pub fn set_pending_launch_path(path: Option<PathBuf>) {
+    *PENDING_LAUNCH_PATH.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+pub fn take_pending_launch_path() -> Option<PathBuf> {
+    PENDING_LAUNCH_PATH.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn encode_open_path_copydata(path: &Path) -> Option<Vec<u8>> {
+    let s = path.to_str()?;
+    if s.is_empty() {
+        return None;
+    }
+    Some(s.as_bytes().to_vec())
+}
+
+fn decode_open_path_copydata(dw_data: usize, bytes: &[u8]) -> Option<PathBuf> {
+    if dw_data != COPYDATA_VELUM_OPEN_PATH || bytes.is_empty() {
+        return None;
+    }
+    let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    let s = std::str::from_utf8(trimmed).ok()?;
+    if s.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(s))
+}
+
+pub fn send_path_to_existing_velum(path: &Path) -> bool {
+    let Some(mut payload) = encode_open_path_copydata(path) else {
+        return false;
+    };
+    let Ok(cb_data) = u32::try_from(payload.len()) else {
+        return false;
+    };
+    unsafe {
+        let Ok(existing) = FindWindowW(w!("VelumMainWindowClass"), None) else {
+            return false;
+        };
+        if existing.is_invalid() || !IsWindow(Some(existing)).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(existing, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_VELUM_OPEN_PATH,
+            cbData: cb_data,
+            lpData: payload.as_mut_ptr() as *mut std::ffi::c_void,
+        };
+        let res = SendMessageW(
+            existing,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
+        );
+        res.0 != 0
+    }
+}
+
+pub fn spawn_new_velum_window(path: Option<&Path>) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--new-window");
+    if let Some(p) = path {
+        cmd.arg(p);
+    }
+    cmd.spawn().is_ok()
+}
+
+fn format_mci_open_command(path: &Path) -> Result<String, String> {
+    let s = path.to_str().ok_or_else(|| "Invalid audio path".to_string())?;
+    if s.is_empty() || s.contains('"') || s.chars().any(|c| c.is_control()) {
+        return Err("Unsupported characters in audio path".to_string());
+    }
+    Ok(format!("open \"{s}\" alias velum_prev"))
+}
+
+fn mci_exec(cmd: &str) -> Result<(), u32> {
+    let wide = to_wide_null(cmd);
+    let err = unsafe { mciSendStringW(PCWSTR(wide.as_ptr()), None, None) };
+    if err == 0 { Ok(()) } else { Err(err) }
+}
+
+fn mci_query(cmd: &str) -> Result<String, u32> {
+    let wide = to_wide_null(cmd);
+    let mut buf = [0u16; 256];
+    let err = unsafe { mciSendStringW(PCWSTR(wide.as_ptr()), Some(&mut buf), None) };
+    if err == 0 {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Ok(String::from_utf16_lossy(&buf[..len]))
+    } else {
+        Err(err)
+    }
+}
+
+pub fn audio_preview_play(path: &Path) -> Result<(), String> {
+    let open_cmd = format_mci_open_command(path)?;
+    audio_preview_stop();
+    if let Err(err) = mci_exec(&open_cmd) {
+        return Err(format!("Failed to open audio preview ({err})"));
+    }
+    let _ = mci_exec("set velum_prev time format milliseconds");
+    if let Err(err) = mci_exec("play velum_prev") {
+        let _ = mci_exec("close velum_prev");
+        return Err(format!("Failed to play audio preview ({err})"));
+    }
+    Ok(())
+}
+
+pub fn audio_preview_pause() {
+    let _ = mci_exec("pause velum_prev");
+}
+
+pub fn audio_preview_resume() {
+    let _ = mci_exec("resume velum_prev");
+}
+
+pub fn audio_preview_stop() {
+    let _ = mci_exec("stop velum_prev");
+    let _ = mci_exec("close velum_prev");
+}
+
+pub fn audio_preview_status() -> Option<(u64, u64, bool)> {
+    let mode = mci_query("status velum_prev mode").ok()?;
+    let pos_ms = mci_query("status velum_prev position")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let total_ms = mci_query("status velum_prev length")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let is_playing = mode.trim().eq_ignore_ascii_case("playing");
+    Some((pos_ms, total_ms, is_playing))
+}
+
+fn decode_dib_bgra(dib_bytes: &[u8], max_dim: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let hdr_min = std::mem::size_of::<BITMAPINFOHEADER>();
+    if dib_bytes.len() < hdr_min {
+        return None;
+    }
+    let hdr = unsafe { std::ptr::read_unaligned(dib_bytes.as_ptr() as *const BITMAPINFOHEADER) };
+    let hdr_size = hdr.biSize as usize;
+    if hdr_size < hdr_min || hdr_size > dib_bytes.len() {
+        return None;
+    }
+    if hdr.biPlanes != 1 || hdr.biCompression != BI_RGB.0 {
+        return None;
+    }
+    if hdr.biBitCount != 24 && hdr.biBitCount != 32 {
+        return None;
+    }
+    if hdr.biWidth <= 0 || hdr.biWidth > 16384 {
+        return None;
+    }
+    let src_w = hdr.biWidth as u32;
+    let src_h = hdr.biHeight.unsigned_abs();
+    if src_h == 0 || src_h > 16384 {
+        return None;
+    }
+    let top_down = hdr.biHeight < 0;
+    let palette_entries = if hdr.biClrUsed > 0 && hdr.biClrUsed <= 256 {
+        hdr.biClrUsed as usize
+    } else {
+        0
+    };
+    let pixel_offset = hdr_size.checked_add(palette_entries.checked_mul(4)?)?;
+    let row_bits = (src_w as usize).checked_mul(hdr.biBitCount as usize)?;
+    let row_bytes = row_bits.checked_add(31)? / 32 * 4;
+    let need_bytes = pixel_offset.checked_add(row_bytes.checked_mul(src_h as usize)?)?;
+    if dib_bytes.len() < need_bytes {
+        return None;
+    }
+
+    let max_dim = max_dim.max(1);
+    let (dst_w, dst_h) = if src_w <= max_dim && src_h <= max_dim {
+        (src_w, src_h)
+    } else {
+        let scale = (max_dim as f64 / src_w as f64).min(max_dim as f64 / src_h as f64);
+        (
+            ((src_w as f64 * scale).round() as u32).clamp(1, max_dim),
+            ((src_h as f64 * scale).round() as u32).clamp(1, max_dim),
+        )
+    };
+
+    let out_len = (dst_w as usize).checked_mul(dst_h as usize)?.checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
+    let pixels = &dib_bytes[pixel_offset..];
+    let is_32 = hdr.biBitCount == 32;
+    let mut any_nonzero_alpha = false;
+
+    for dy in 0..dst_h {
+        let sy = if dst_h == src_h {
+            dy
+        } else {
+            ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as u32
+        };
+        let dib_row = if top_down { sy } else { src_h - 1 - sy };
+        let row = &pixels[dib_row as usize * row_bytes..];
+        let dst_row = &mut out[dy as usize * dst_w as usize * 4..];
+
+        for dx in 0..dst_w {
+            let sx = if dst_w == src_w {
+                dx
+            } else {
+                ((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as u32
+            };
+            let d_off = dx as usize * 4;
+            if is_32 {
+                let s_off = sx as usize * 4;
+                let a = row[s_off + 3];
+                if a != 0 {
+                    any_nonzero_alpha = true;
+                }
+                dst_row[d_off] = row[s_off];
+                dst_row[d_off + 1] = row[s_off + 1];
+                dst_row[d_off + 2] = row[s_off + 2];
+                dst_row[d_off + 3] = a;
+            } else {
+                let s_off = sx as usize * 3;
+                dst_row[d_off] = row[s_off];
+                dst_row[d_off + 1] = row[s_off + 1];
+                dst_row[d_off + 2] = row[s_off + 2];
+                dst_row[d_off + 3] = 255;
+            }
+        }
+    }
+
+    if is_32 {
+        if !any_nonzero_alpha {
+            for px in out.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        } else {
+            for px in out.chunks_exact_mut(4) {
+                let a = px[3] as u16;
+                if a < 255 {
+                    px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+                    px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+                    px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+
+    Some((out, dst_w, dst_h))
+}
+
+pub fn get_clipboard_image_rgba(max_dim: u32) -> Option<(Vec<u8>, u32, u32)> {
+    unsafe {
+        if OpenClipboard(clipboard_owner()).is_err() {
+            return None;
+        }
+        if IsClipboardFormatAvailable(CF_DIB_U32).is_err() {
+            let _ = CloseClipboard();
+            return None;
+        }
+        let mut out = None;
+        if let Ok(handle) = GetClipboardData(CF_DIB_U32) {
+            let hmem = HGLOBAL(handle.0);
+            let byte_sz = GlobalSize(hmem);
+            if byte_sz >= std::mem::size_of::<BITMAPINFOHEADER>() && byte_sz <= 128 * 1024 * 1024 {
+                let ptr = GlobalLock(hmem) as *const u8;
+                if !ptr.is_null() {
+                    let slice = std::slice::from_raw_parts(ptr, byte_sz);
+                    out = decode_dib_bgra(slice, max_dim);
+                    let _ = GlobalUnlock(hmem);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copydata_open_path_roundtrip() {
+        let p = Path::new(r"C:\Users\velum\Documents\Projects");
+        let bytes = encode_open_path_copydata(p).expect("encode path");
+        assert_eq!(
+            decode_open_path_copydata(COPYDATA_VELUM_OPEN_PATH, &bytes),
+            Some(p.to_path_buf())
+        );
+
+        let mut nul_terminated = bytes.clone();
+        nul_terminated.push(0);
+        assert_eq!(
+            decode_open_path_copydata(COPYDATA_VELUM_OPEN_PATH, &nul_terminated),
+            Some(p.to_path_buf())
+        );
+
+        assert_eq!(decode_open_path_copydata(0x1234_5678, &bytes), None);
+        assert_eq!(decode_open_path_copydata(COPYDATA_VELUM_OPEN_PATH, &[]), None);
+        assert_eq!(decode_open_path_copydata(COPYDATA_VELUM_OPEN_PATH, &[0]), None);
+        assert_eq!(decode_open_path_copydata(COPYDATA_VELUM_OPEN_PATH, &[0xFF, 0xFE]), None);
+    }
+
+    #[test]
+    fn mci_open_command_rejects_quotes_and_control_chars() {
+        let ok_cmd = format_mci_open_command(Path::new(r"C:\Music\track 01.mp3"));
+        assert_eq!(
+            ok_cmd,
+            Ok("open \"C:\\Music\\track 01.mp3\" alias velum_prev".to_string())
+        );
+        assert!(format_mci_open_command(Path::new("bad\"quote.mp3")).is_err());
+        assert!(format_mci_open_command(Path::new("bad\nctrl.mp3")).is_err());
+        assert!(format_mci_open_command(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn decode_dib_bgra_24_and_32_bit() {
+        let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        let mut dib24 = vec![0u8; hdr_size + 8];
+        let hdr = BITMAPINFOHEADER {
+            biSize: hdr_size as u32,
+            biWidth: 1,
+            biHeight: 2,
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        unsafe {
+            std::ptr::write_unaligned(dib24.as_mut_ptr() as *mut BITMAPINFOHEADER, hdr);
+        }
+        dib24[hdr_size] = 10;
+        dib24[hdr_size + 1] = 20;
+        dib24[hdr_size + 2] = 30;
+        dib24[hdr_size + 4] = 40;
+        dib24[hdr_size + 5] = 50;
+        dib24[hdr_size + 6] = 60;
+
+        let (px24, w24, h24) = decode_dib_bgra(&dib24, 64).expect("24-bit dib");
+        assert_eq!((w24, h24), (1, 2));
+        assert_eq!(px24, vec![40, 50, 60, 255, 10, 20, 30, 255]);
+
+        let mut dib32 = vec![0u8; hdr_size + 8];
+        let hdr32 = BITMAPINFOHEADER {
+            biSize: hdr_size as u32,
+            biWidth: 2,
+            biHeight: -1,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        unsafe {
+            std::ptr::write_unaligned(dib32.as_mut_ptr() as *mut BITMAPINFOHEADER, hdr32);
+        }
+        dib32[hdr_size..hdr_size + 8].copy_from_slice(&[1, 2, 3, 0, 4, 5, 6, 0]);
+        let (px32, w32, h32) = decode_dib_bgra(&dib32, 64).expect("32-bit zero-alpha dib");
+        assert_eq!((w32, h32), (2, 1));
+        assert_eq!(px32, vec![1, 2, 3, 255, 4, 5, 6, 255]);
     }
 }

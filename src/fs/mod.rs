@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod hash;
+pub mod inflate;
 pub mod ops;
 pub mod search;
 pub mod shell_new;
@@ -23,6 +24,10 @@ use windows::Win32::NetworkManagement::WNet::{
     RESOURCEUSAGE_CONTAINER, RESOURCEUSAGE_NONE, WNetAddConnection2W, WNetCloseEnum,
     WNetEnumResourceW, WNetOpenEnumW,
 };
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_Audio_EncodingBitrate, PKEY_DateModified, PKEY_Media_Duration, PKEY_Size,
+    PKEY_Video_FrameHeight, PKEY_Video_FrameWidth,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
     FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_DIRECTORY,
@@ -38,14 +43,16 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize, IPersistFile, STGM,
+    CoUninitialize, IPersistFile, IStream, STGM,
 };
 use windows::Win32::System::IO::GetOverlappedResult;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
-    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD,
+    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegGetValueW,
+    RegOpenKeyExW,
 };
+use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER, SFGAO_STREAM};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects};
 
 pub(crate) struct ComGuard(bool);
@@ -65,16 +72,17 @@ pub(crate) fn init_sta() -> ComGuard {
 }
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
-    FOLDERID_NetworkFolder, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_RecycleBinFolder,
-    FOLDERID_Videos, IEnumShellItems, IShellItem, IShellItem2, IShellItemImageFactory,
-    IShellLinkW, KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON,
-    SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_LARGEICON,
-    SHGSI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderItem, SHGetKnownFolderPath,
-    SHGetStockIconInfo, SHIL_EXTRALARGE, SHIL_JUMBO, SHSTOCKICONID, SHSTOCKICONINFO,
-    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORADDRESSBAR, SIID_DRIVEFIXED,
-    SIID_FOLDER, SIID_RECYCLER, SIID_STUFFEDFOLDER, SIID_WORLD, SIIGBF_ICONONLY,
-    SIIGBF_RESIZETOFIT, SLGP_RAWPATH, ShellLink,
+    BHID_EnumItems, BHID_Stream, FOLDERID_ComputerFolder, FOLDERID_Desktop, FOLDERID_Documents,
+    FOLDERID_Downloads, FOLDERID_Music, FOLDERID_NetworkFolder, FOLDERID_Pictures,
+    FOLDERID_Profile, FOLDERID_RecycleBinFolder, FOLDERID_Videos, IEnumShellItems, IShellItem,
+    IShellItem2, IShellItemImageFactory, IShellLinkW, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+    SHGSI_ICON, SHGSI_LARGEICON, SHGSI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList,
+    SHGetKnownFolderItem, SHGetKnownFolderPath, SHGetStockIconInfo, SHIL_EXTRALARGE, SHIL_JUMBO,
+    SHSTOCKICONID, SHSTOCKICONINFO, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORADDRESSBAR, SIID_DRIVEFIXED, SIID_FOLDER,
+    SIID_RECYCLER, SIID_STUFFEDFOLDER, SIID_WORLD, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    SLGP_RAWPATH, ShellLink,
 };
 use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
 
@@ -398,8 +406,20 @@ pub fn discover_places() -> KnownPlaces {
     ];
     let repos = repos_candidates.into_iter().find(|p| p.is_dir());
 
-    let drives = enumerate_drives();
+    let mut drives = enumerate_drives();
     let cloud_drives = discover_cloud_drives(&home, &drives);
+    for (idx, (name, parsing_path)) in enumerate_mtp_devices().into_iter().enumerate() {
+        drives.push(DriveInfo {
+            id: format!("mtp-{idx}"),
+            label: name,
+            path: PathBuf::from(&parsing_path),
+            free_bytes: 0,
+            total_bytes: 0,
+            kind: DriveKind::Removable,
+            is_ejectable: false,
+            fs_name: "MTP".to_string(),
+        });
+    }
 
     KnownPlaces {
         home,
@@ -1036,6 +1056,9 @@ pub fn scan_directory_with_tags_cancel(
     tags: &TagStore,
     cancel: Option<(&AtomicU64, u64)>,
 ) -> Option<Vec<FileEntry>> {
+    if dir.to_string_lossy().starts_with("::") {
+        return Some(scan_mtp_dir(dir).unwrap_or_default());
+    }
     let mut entries = scan_directory_raw_opts_cancel(dir, show_hidden, show_system_files, cancel)?;
     let guard = tags.map.read();
     if !guard.is_empty() {
@@ -1064,6 +1087,39 @@ pub enum QuickPreviewData {
         path: PathBuf,
         size_bytes: u64,
         decoded: Option<Arc<(u32, u32, Vec<u8>)>>,
+    },
+    Svg {
+        path: PathBuf,
+        size_bytes: u64,
+        svg_bytes: Vec<u8>,
+    },
+    AnimatedGif {
+        path: PathBuf,
+        size_bytes: u64,
+        frames: Vec<crate::gfx::DecodedGifFrame>,
+        width: u32,
+        height: u32,
+    },
+    Font {
+        path: PathBuf,
+        size_bytes: u64,
+        font_bytes: Vec<u8>,
+        font_label: String,
+    },
+    Hex {
+        path: PathBuf,
+        size_bytes: u64,
+        kind: FileKind,
+        bytes: Vec<u8>,
+    },
+    Media {
+        path: PathBuf,
+        size_bytes: u64,
+        kind: FileKind,
+        duration_ms: Option<u64>,
+        width: Option<u32>,
+        height: Option<u32>,
+        bitrate_bps: Option<u32>,
     },
     Pdf {
         path: PathBuf,
@@ -1163,6 +1219,17 @@ pub enum FsEvent {
     HashComputed {
         path: PathBuf,
         sha256: String,
+    },
+    MultiHashComputed {
+        gen_id: u64,
+        path: PathBuf,
+        digest: hash::MultiHashDigest,
+    },
+    NetworkConnectResult {
+        req_id: u64,
+        unc: String,
+        result: Result<Option<PathBuf>, String>,
+        auth_required: bool,
     },
     IconReady {
         key: String,
@@ -1278,6 +1345,7 @@ pub enum FsCommand {
         gen_id: u64,
         roots: Vec<PathBuf>,
         raw_query: String,
+        regex_mode: bool,
     },
     WatchDir {
         dir: PathBuf,
@@ -1288,7 +1356,15 @@ pub enum FsCommand {
         is_dir: bool,
         kind: FileKind,
     },
+    ReadHexPreview {
+        gen_id: u64,
+        path: PathBuf,
+    },
     ComputeHash {
+        path: PathBuf,
+    },
+    ComputeMultiHash {
+        gen_id: u64,
         path: PathBuf,
     },
     HydrateCloudFile {
@@ -1302,6 +1378,12 @@ pub enum FsCommand {
         gen_id: u64,
         container: Option<String>,
     },
+    ConnectNetwork {
+        unc: String,
+        drive_letter: Option<String>,
+        username: Option<String>,
+        password: Option<String>,
+    },
     LoadHome {
         pane_id: usize,
         gen_id: u64,
@@ -1310,6 +1392,9 @@ pub enum FsCommand {
     LoadRecycleBin {
         pane_id: usize,
         gen_id: u64,
+    },
+    RestoreRecycle {
+        paths: Option<Vec<PathBuf>>,
     },
     LoadIcon {
         path: PathBuf,
@@ -1366,6 +1451,14 @@ struct SearchRequest {
     gen_id: u64,
     roots: Vec<PathBuf>,
     raw_query: String,
+    regex_mode: bool,
+}
+
+#[derive(Default)]
+struct PendingIndexDeltas {
+    upserts: Vec<PathBuf>,
+    removals: Vec<PathBuf>,
+    dir_snapshots: Vec<(PathBuf, Vec<(String, bool, u64, u64)>)>,
 }
 
 struct LazyPdfQueue {
@@ -1519,6 +1612,7 @@ pub struct FsEngine {
     pub preview_gen: Arc<AtomicU64>,
     pub folder_size_gen: Arc<AtomicU64>,
     pub cloud_size_gen: Arc<AtomicU64>,
+    evt_tx: Sender<FsEvent>,
     watch_tx: Sender<PathBuf>,
     watch_wake: isize,
     fast_icon_tx: Sender<IconRequest>,
@@ -1598,16 +1692,18 @@ impl FsEngine {
             rx: Mutex::new(Some(hash_rx)),
             evt_tx: evt_tx.clone(),
         });
-        let pc_index: Arc<RwLock<Option<Arc<search::PcSearchIndex>>>> = Arc::new(RwLock::new(None));
+        let pc_index: Arc<RwLock<Option<search::PcSearchIndex>>> = Arc::new(RwLock::new(None));
         let index_dirty = Arc::new(AtomicBool::new(false));
         let index_enabled = Arc::new(AtomicBool::new(false));
         let index_cancel = Arc::new(AtomicBool::new(false));
+        let index_deltas = Arc::new(Mutex::new(PendingIndexDeltas::default()));
 
         {
             let pc_index = pc_index.clone();
             let index_dirty = index_dirty.clone();
             let index_enabled = index_enabled.clone();
             let index_cancel = index_cancel.clone();
+            let index_deltas = index_deltas.clone();
             thread::spawn(move || {
                 archive::cleanup_stale_archive_temp();
                 let drive_roots = || -> Vec<PathBuf> {
@@ -1619,6 +1715,7 @@ impl FsEngine {
                 };
                 let mut built_once = false;
                 let mut last_build = std::time::Instant::now();
+                let mut usn_cursors: HashMap<char, (u64, i64)> = HashMap::new();
                 loop {
                     if index_cancel.load(Ordering::Relaxed) {
                         return;
@@ -1639,22 +1736,106 @@ impl FsEngine {
                     if !index_enabled.load(Ordering::Relaxed) {
                         continue;
                     }
+
                     if built_once {
+                        let deltas = {
+                            let mut g = index_deltas.lock();
+                            std::mem::take(&mut *g)
+                        };
+                        let mut usn_updated: Vec<PathBuf> = Vec::new();
+                        let mut usn_deleted: Vec<PathBuf> = Vec::new();
+                        let mut usn_broken = false;
+                        for (&drv, cursor) in usn_cursors.iter_mut() {
+                            match search::PcSearchIndex::read_usn_journal_deltas(drv, cursor.0, cursor.1) {
+                                Some((next_usn, upd, del)) => {
+                                    cursor.1 = next_usn;
+                                    usn_updated.extend(upd);
+                                    usn_deleted.extend(del);
+                                }
+                                None => {
+                                    usn_broken = true;
+                                }
+                            }
+                        }
+
+                        let total_delta_items = deltas.upserts.len()
+                            + deltas.removals.len()
+                            + usn_updated.len()
+                            + usn_deleted.len();
+
+                        if total_delta_items > 10_000 {
+                            index_dirty.store(true, Ordering::Relaxed);
+                        } else if !deltas.dir_snapshots.is_empty()
+                            || !deltas.upserts.is_empty()
+                            || !deltas.removals.is_empty()
+                            || !usn_updated.is_empty()
+                            || !usn_deleted.is_empty()
+                        {
+                            let mut all_removals = deltas.removals;
+                            all_removals.extend(usn_deleted);
+                            let mut to_upsert: Vec<(PathBuf, bool, u64, u64)> = Vec::new();
+                            for p in deltas.upserts.into_iter().chain(usn_updated) {
+                                match std::fs::symlink_metadata(&p) {
+                                    Ok(meta) => {
+                                        let is_dir = meta.is_dir();
+                                        let size = if is_dir { 0 } else { meta.len() };
+                                        let mtime = meta
+                                            .modified()
+                                            .ok()
+                                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0);
+                                        to_upsert.push((p, is_dir, size, mtime));
+                                    }
+                                    Err(_) => {
+                                        all_removals.push(p);
+                                    }
+                                }
+                            }
+                            let mut idx_guard = pc_index.write();
+                            if let Some(ref mut idx) = *idx_guard {
+                                for (dir, entries) in deltas.dir_snapshots {
+                                    idx.insert_or_replace_dir_entries(&dir, &entries);
+                                }
+                                if !all_removals.is_empty() {
+                                    idx.remove_paths(&all_removals);
+                                }
+                                for (p, is_dir, size, mtime) in to_upsert {
+                                    idx.upsert_path(&p, is_dir, size, mtime);
+                                }
+                            }
+                        }
+
                         if !index_dirty.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if !usn_broken && !usn_cursors.is_empty() {
+                            index_dirty.store(false, Ordering::Relaxed);
                             continue;
                         }
                         let since = last_build.elapsed();
                         if since < std::time::Duration::from_secs(300) {
-                            thread::sleep(std::time::Duration::from_secs(300) - since);
-                        }
-                        if index_cancel.load(Ordering::Relaxed) {
-                            return;
+                            continue;
                         }
                     }
+
                     index_dirty.store(false, Ordering::Relaxed);
                     let roots = drive_roots();
+                    usn_cursors.clear();
+                    for r in &roots {
+                        if let Some(ch) = r
+                            .to_string_lossy()
+                            .chars()
+                            .next()
+                            .filter(|c| c.is_ascii_alphabetic())
+                        {
+                            if let Some(cur) = search::PcSearchIndex::query_usn_journal_cursor(ch) {
+                                usn_cursors.insert(ch.to_ascii_uppercase(), cur);
+                            }
+                        }
+                    }
                     if let Some(full) = search::PcSearchIndex::build(&roots, true, &index_cancel) {
-                        *pc_index.write() = Some(Arc::new(full));
+                        *pc_index.write() = Some(full);
                     }
                     built_once = true;
                     last_build = std::time::Instant::now();
@@ -1674,7 +1855,7 @@ impl FsEngine {
                     if search_gen.load(Ordering::Relaxed) != req.gen_id {
                         continue;
                     }
-                    let parsed = search::parse_query(&req.raw_query);
+                    let parsed = search::parse_query_with_opts(&req.raw_query, req.regex_mode);
                     let search_roots = if let Some(ref scope) = parsed.scope_dir {
                         vec![scope.clone()]
                     } else {
@@ -1683,13 +1864,13 @@ impl FsEngine {
                     let is_pc_scope = search::is_pc_search_roots(&search_roots);
                     let multi_root = search_roots.len() > 1;
                     let max_results = if is_pc_scope { 400 } else { 200 };
-                    let idx_snap = pc_index.read().clone();
-                    let idx_is_complete = idx_snap.as_ref().is_some_and(|i| i.complete);
                     let mut seeded_hits: Vec<FileEntry> = Vec::new();
                     let tags_empty = tags.map.read().is_empty();
 
                     if parsed.contains.is_none() && parsed.tag_filter.is_none() {
-                        if let Some(ref idx) = idx_snap {
+                        let idx_guard = pc_index.read();
+                        if let Some(ref idx) = *idx_guard {
+                            let idx_is_complete = idx.complete;
                             let mut idx_hits = idx.query(
                                 &search_roots,
                                 multi_root,
@@ -1698,6 +1879,7 @@ impl FsEngine {
                                 req.gen_id,
                                 &search_gen,
                             );
+                            drop(idx_guard);
                             if search_gen.load(Ordering::Relaxed) != req.gen_id {
                                 continue;
                             }
@@ -1791,6 +1973,9 @@ impl FsEngine {
             let (slow_tx, slow_rx) = unbounded::<FsCommand>();
             let hash_q = hash_queue.clone();
             let pdf_q = pdf_queue.clone();
+            let index_deltas_cmd = index_deltas.clone();
+            let index_enabled_cmd = index_enabled.clone();
+            let index_wake_cmd = index_wake_tx.clone();
             {
                 let evt_tx = evt_tx.clone();
                 let tags = tags.clone();
@@ -1800,6 +1985,82 @@ impl FsEngine {
                     let _com = init_sta();
                     while let Ok(cmd) = slow_rx.recv() {
                         match cmd {
+                            FsCommand::LoadDir {
+                                pane_id,
+                                gen_id,
+                                dir,
+                                ..
+                            } => {
+                                let pane_slot = pane_id.min(1);
+                                if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
+                                    continue;
+                                }
+                                let entries = match scan_mtp_dir(&dir) {
+                                    Ok(list) => list,
+                                    Err(err) => {
+                                        let _ = evt_tx.send(FsEvent::OpToast {
+                                            message: err,
+                                            toast_key: None,
+                                            ok: Some(false),
+                                            refresh_dir: None,
+                                            select_path: None,
+                                            open_dir: None,
+                                        });
+                                        Vec::new()
+                                    }
+                                };
+                                if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
+                                    let _ = evt_tx.send(FsEvent::DirLoaded {
+                                        pane_id,
+                                        gen_id,
+                                        dir,
+                                        entries,
+                                    });
+                                    post_wake();
+                                }
+                            }
+                            FsCommand::ConnectNetwork {
+                                unc,
+                                drive_letter,
+                                username,
+                                password,
+                            } => {
+                                let result = connect_network_share_impl(
+                                    &unc,
+                                    drive_letter.as_deref(),
+                                    username.as_deref(),
+                                    password.as_deref(),
+                                );
+                                let auth_required = result
+                                    .as_ref()
+                                    .is_err_and(|e| e.starts_with("SMB_AUTH_REQUIRED:"));
+                                let _ = evt_tx.send(FsEvent::NetworkConnectResult {
+                                    req_id: 0,
+                                    unc,
+                                    result,
+                                    auth_required,
+                                });
+                                post_wake();
+                            }
+                            FsCommand::RestoreRecycle { paths } => {
+                                let res = match paths {
+                                    Some(ref list) => ops::restore_recycled_paths(list),
+                                    None => ops::restore_all_recycle_items(),
+                                };
+                                let (message, ok) = match res {
+                                    Ok(n) => (format!("Restored {n} item(s) from Recycle Bin"), true),
+                                    Err(e) => (format!("Restore failed: {e}"), false),
+                                };
+                                let _ = evt_tx.send(FsEvent::OpToast {
+                                    message,
+                                    toast_key: Some("recycle:restore".to_string()),
+                                    ok: Some(ok),
+                                    refresh_dir: None,
+                                    select_path: None,
+                                    open_dir: None,
+                                });
+                                post_wake();
+                            }
                             FsCommand::HydrateCloudFile { path } => {
                                 let refresh_dir = path.parent().map(|p| p.to_path_buf());
                                 let (message, ok) = match ops::hydrate_cloud_file(&path) {
@@ -2122,6 +2383,16 @@ impl FsEngine {
                             if pane_atom.load(Ordering::Relaxed) != gen_id {
                                 continue;
                             }
+                            if dir.to_string_lossy().starts_with("::") {
+                                let _ = slow_tx.send(FsCommand::LoadDir {
+                                    pane_id,
+                                    gen_id,
+                                    dir,
+                                    show_hidden,
+                                    show_system_files,
+                                });
+                                continue;
+                            }
                             if let Some(entries) = scan_directory_with_tags_cancel(
                                 &dir,
                                 show_hidden,
@@ -2129,6 +2400,27 @@ impl FsEngine {
                                 &tags,
                                 Some((pane_atom, gen_id)),
                             ) {
+                                if index_enabled_cmd.load(Ordering::Relaxed)
+                                    && entries.len() <= 4096
+                                {
+                                    let snap: Vec<(String, bool, u64, u64)> = entries
+                                        .iter()
+                                        .map(|e| {
+                                            (
+                                                e.name.clone(),
+                                                e.is_dir,
+                                                e.size,
+                                                e.modified_unix,
+                                            )
+                                        })
+                                        .collect();
+                                    let mut g = index_deltas_cmd.lock();
+                                    if g.dir_snapshots.len() < 32 {
+                                        g.dir_snapshots.push((dir.clone(), snap));
+                                    }
+                                    drop(g);
+                                    let _ = index_wake_cmd.try_send(());
+                                }
                                 let _ = evt_tx.send(FsEvent::DirLoaded {
                                     pane_id,
                                     gen_id,
@@ -2185,8 +2477,26 @@ impl FsEngine {
                                 post_wake();
                             }
                         }
+                        FsCommand::ReadHexPreview { gen_id, path } => {
+                            let data = read_hex_preview(&path, 8192);
+                            let _ = evt_tx.send(FsEvent::PreviewLoaded { gen_id, data });
+                            post_wake();
+                        }
                         FsCommand::ComputeHash { path } => {
                             hash_q.send(path);
+                        }
+                        FsCommand::ComputeMultiHash { gen_id, path } => {
+                            let evt_tx_bg = evt_tx.clone();
+                            thread::spawn(move || {
+                                if let Ok(digest) = hash::compute_multi_hash(&path) {
+                                    let _ = evt_tx_bg.send(FsEvent::MultiHashComputed {
+                                        gen_id,
+                                        path,
+                                        digest,
+                                    });
+                                    post_wake();
+                                }
+                            });
                         }
                         FsCommand::EjectDrive { path } => {
                             let evt_tx_bg = evt_tx.clone();
@@ -2203,8 +2513,10 @@ impl FsEngine {
                         }
                         other @ (FsCommand::HydrateCloudFile { .. }
                         | FsCommand::LoadNetwork { .. }
+                        | FsCommand::ConnectNetwork { .. }
                         | FsCommand::LoadHome { .. }
                         | FsCommand::LoadRecycleBin { .. }
+                        | FsCommand::RestoreRecycle { .. }
                         | FsCommand::LoadArchive { .. }
                         | FsCommand::ExtractArchiveItems { .. }
                         | FsCommand::SmartExtract { .. }
@@ -2274,7 +2586,19 @@ impl FsEngine {
 
         {
             let evt_tx = evt_tx.clone();
-            thread::spawn(move || run_watcher_loop(watch_rx, watch_wake, evt_tx));
+            let index_deltas = index_deltas.clone();
+            let index_enabled = index_enabled.clone();
+            let index_wake_tx = index_wake_tx.clone();
+            thread::spawn(move || {
+                run_watcher_loop(
+                    watch_rx,
+                    watch_wake,
+                    evt_tx,
+                    index_deltas,
+                    index_enabled,
+                    index_wake_tx,
+                );
+            });
         }
 
         {
@@ -2301,6 +2625,7 @@ impl FsEngine {
             preview_gen,
             folder_size_gen,
             cloud_size_gen,
+            evt_tx,
             watch_tx,
             watch_wake,
             fast_icon_tx,
@@ -2329,10 +2654,12 @@ impl FsEngine {
 
     pub fn request_dir(&self, pane_id: usize, dir: PathBuf, show_hidden: bool, show_system_files: bool) -> u64 {
         let gen_id = self.scan_gen[pane_id.min(1)].fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.watch_tx.send(dir.clone());
-        if self.watch_wake != 0 {
-            unsafe {
-                let _ = SetEvent(windows::Win32::Foundation::HANDLE(self.watch_wake as *mut _));
+        if !dir.to_string_lossy().starts_with("::") {
+            let _ = self.watch_tx.send(dir.clone());
+            if self.watch_wake != 0 {
+                unsafe {
+                    let _ = SetEvent(windows::Win32::Foundation::HANDLE(self.watch_wake as *mut _));
+                }
             }
         }
         let _ = self.tx.send(FsCommand::LoadDir {
@@ -2355,11 +2682,23 @@ impl FsEngine {
         gen_id
     }
 
-    pub fn request_search(&self, pane_id: usize, root: PathBuf, raw_query: String) -> u64 {
-        self.request_search_roots(pane_id, vec![root], raw_query)
+    pub fn request_search(
+        &self,
+        pane_id: usize,
+        root: PathBuf,
+        raw_query: String,
+        regex_mode: bool,
+    ) -> u64 {
+        self.request_search_roots(pane_id, vec![root], raw_query, regex_mode)
     }
 
-    pub fn request_search_roots(&self, pane_id: usize, roots: Vec<PathBuf>, raw_query: String) -> u64 {
+    pub fn request_search_roots(
+        &self,
+        pane_id: usize,
+        roots: Vec<PathBuf>,
+        raw_query: String,
+        regex_mode: bool,
+    ) -> u64 {
         if !self.index_enabled.swap(true, Ordering::AcqRel) {
             let _ = self.index_wake_tx.try_send(());
         }
@@ -2369,8 +2708,40 @@ impl FsEngine {
             gen_id,
             roots,
             raw_query,
+            regex_mode,
         });
         gen_id
+    }
+
+    pub fn request_hex_preview(&self, path: PathBuf) -> u64 {
+        let gen_id = self.preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.tx.send(FsCommand::ReadHexPreview { gen_id, path });
+        gen_id
+    }
+
+    pub fn request_multi_hash(&self, path: PathBuf) -> u64 {
+        let gen_id = self.preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.tx.send(FsCommand::ComputeMultiHash { gen_id, path });
+        gen_id
+    }
+
+    pub fn request_connect_network(
+        &self,
+        unc: String,
+        drive_letter: Option<String>,
+        username: Option<String>,
+        password: Option<String>,
+    ) {
+        let _ = self.tx.send(FsCommand::ConnectNetwork {
+            unc,
+            drive_letter,
+            username,
+            password,
+        });
+    }
+
+    pub fn request_restore_recycle(&self, paths: Option<Vec<PathBuf>>) {
+        let _ = self.tx.send(FsCommand::RestoreRecycle { paths });
     }
 
     pub fn cancel_search(&self) {
@@ -2627,6 +2998,271 @@ impl FsEngine {
             pairs,
             control: control.clone(),
             conflict_rx,
+        });
+        (job_id, control)
+    }
+
+    pub fn start_compress_archive(
+        &self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        opts: archive::ArchiveCompressOpts,
+    ) -> (u64, transfer::TransferControl) {
+        let job_id = self.transfer_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let (control, _conflict_rx) =
+            transfer::create_control(job_id, transfer::TransferKind::Compress);
+        let ctrl_worker = control.clone();
+        let evt_tx = self.evt_tx.clone();
+        thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let dest_name = dest
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive")
+                .to_string();
+            let source_label = sources
+                .first()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let label = format!("Compressing {} item(s) to {dest_name}", sources.len());
+            let _ = evt_tx.send(FsEvent::TransferProgress {
+                snapshot: transfer::TransferProgressSnapshot {
+                    job_id,
+                    kind: transfer::TransferKind::Compress,
+                    label: label.clone(),
+                    source_label: source_label.clone(),
+                    dest_label: dest_name.clone(),
+                    current_item: String::new(),
+                    completed_items: 0,
+                    total_items: sources.len() as u64,
+                    completed_bytes: 0,
+                    total_bytes: 0,
+                    bytes_per_sec: 0.0,
+                    eta_secs: None,
+                    paused: false,
+                },
+            });
+            post_wake();
+
+            let mut prev_t = started;
+            let mut last_emit = started;
+            let mut prev_bytes = 0u64;
+            let mut smooth_bps = 0.0f64;
+            let mut last_items = 0u64;
+
+            let res = archive::compress_archive_with_progress(
+                &sources,
+                &dest,
+                &opts,
+                &ctrl_worker.cancelled,
+                &mut |ap| {
+                    last_items = ap.completed_items;
+                    let now = std::time::Instant::now();
+                    if now.duration_since(last_emit) >= std::time::Duration::from_millis(60)
+                        || (ap.total_bytes > 0 && ap.completed_bytes >= ap.total_bytes)
+                    {
+                        let dt = now.duration_since(prev_t).as_secs_f64().max(0.01);
+                        let inst_bps = ap.completed_bytes.saturating_sub(prev_bytes) as f64 / dt;
+                        smooth_bps = if smooth_bps <= 0.1 {
+                            inst_bps
+                        } else {
+                            smooth_bps * 0.65 + inst_bps * 0.35
+                        };
+                        prev_bytes = ap.completed_bytes;
+                        prev_t = now;
+                        last_emit = now;
+                        let eta_secs = if smooth_bps >= 1024.0 && ap.total_bytes > ap.completed_bytes {
+                            Some(((ap.total_bytes - ap.completed_bytes) as f64 / smooth_bps).ceil() as u64)
+                        } else {
+                            None
+                        };
+                        let _ = evt_tx.send(FsEvent::TransferProgress {
+                            snapshot: transfer::TransferProgressSnapshot {
+                                job_id,
+                                kind: transfer::TransferKind::Compress,
+                                label: label.clone(),
+                                source_label: source_label.clone(),
+                                dest_label: dest_name.clone(),
+                                current_item: ap.current_item,
+                                completed_items: ap.completed_items,
+                                total_items: ap.total_items,
+                                completed_bytes: ap.completed_bytes,
+                                total_bytes: ap.total_bytes,
+                                bytes_per_sec: smooth_bps,
+                                eta_secs,
+                                paused: false,
+                            },
+                        });
+                        post_wake();
+                    }
+                },
+            );
+
+            let cancelled = ctrl_worker.cancelled.load(Ordering::Relaxed);
+            let errors = match res {
+                Ok(()) => Vec::new(),
+                Err(_) if cancelled => Vec::new(),
+                Err(e) => vec![e],
+            };
+            let ok = errors.is_empty() && !cancelled;
+            let affected_dirs = dest.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default();
+            let created_paths = if ok { vec![dest.clone()] } else { Vec::new() };
+            let primary_select = if ok { Some(dest) } else { None };
+            let _ = evt_tx.send(FsEvent::TransferFinished {
+                result: transfer::TransferResult {
+                    job_id,
+                    kind: transfer::TransferKind::Compress,
+                    succeeded: if ok { last_items.max(1) } else { 0 },
+                    skipped: 0,
+                    errors,
+                    cancelled,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    moved_pairs: Vec::new(),
+                    created_paths,
+                    affected_dirs,
+                    primary_select,
+                    trashed_any: false,
+                    is_undo: false,
+                },
+            });
+            post_wake();
+        });
+        (job_id, control)
+    }
+
+    pub fn start_extract_archive(
+        &self,
+        archive_path: PathBuf,
+        selected_rels: Option<Vec<String>>,
+        dest_dir: PathBuf,
+    ) -> (u64, transfer::TransferControl) {
+        let job_id = self.transfer_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let (control, _conflict_rx) =
+            transfer::create_control(job_id, transfer::TransferKind::Extract);
+        let ctrl_worker = control.clone();
+        let evt_tx = self.evt_tx.clone();
+        thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let arc_name = archive_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive")
+                .to_string();
+            let dest_label = dest_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| dest_dir.to_string_lossy().into_owned());
+            let label = format!("Extracting {arc_name} to {dest_label}");
+            let total_hint = selected_rels.as_ref().map(|v| v.len() as u64).unwrap_or(1);
+            let _ = evt_tx.send(FsEvent::TransferProgress {
+                snapshot: transfer::TransferProgressSnapshot {
+                    job_id,
+                    kind: transfer::TransferKind::Extract,
+                    label: label.clone(),
+                    source_label: arc_name.clone(),
+                    dest_label: dest_label.clone(),
+                    current_item: String::new(),
+                    completed_items: 0,
+                    total_items: total_hint,
+                    completed_bytes: 0,
+                    total_bytes: 0,
+                    bytes_per_sec: 0.0,
+                    eta_secs: None,
+                    paused: false,
+                },
+            });
+            post_wake();
+
+            let mut prev_t = started;
+            let mut last_emit = started;
+            let mut prev_bytes = 0u64;
+            let mut smooth_bps = 0.0f64;
+            let mut last_items = 0u64;
+
+            let res = archive::extract_archive_with_progress(
+                &archive_path,
+                selected_rels.as_deref(),
+                &dest_dir,
+                &ctrl_worker.cancelled,
+                &mut |ap| {
+                    last_items = ap.completed_items;
+                    let now = std::time::Instant::now();
+                    if now.duration_since(last_emit) >= std::time::Duration::from_millis(60)
+                        || (ap.total_bytes > 0 && ap.completed_bytes >= ap.total_bytes)
+                    {
+                        let dt = now.duration_since(prev_t).as_secs_f64().max(0.01);
+                        let inst_bps = ap.completed_bytes.saturating_sub(prev_bytes) as f64 / dt;
+                        smooth_bps = if smooth_bps <= 0.1 {
+                            inst_bps
+                        } else {
+                            smooth_bps * 0.65 + inst_bps * 0.35
+                        };
+                        prev_bytes = ap.completed_bytes;
+                        prev_t = now;
+                        last_emit = now;
+                        let eta_secs = if smooth_bps >= 1024.0 && ap.total_bytes > ap.completed_bytes {
+                            Some(((ap.total_bytes - ap.completed_bytes) as f64 / smooth_bps).ceil() as u64)
+                        } else {
+                            None
+                        };
+                        let _ = evt_tx.send(FsEvent::TransferProgress {
+                            snapshot: transfer::TransferProgressSnapshot {
+                                job_id,
+                                kind: transfer::TransferKind::Extract,
+                                label: label.clone(),
+                                source_label: arc_name.clone(),
+                                dest_label: dest_label.clone(),
+                                current_item: ap.current_item,
+                                completed_items: ap.completed_items,
+                                total_items: ap.total_items,
+                                completed_bytes: ap.completed_bytes,
+                                total_bytes: ap.total_bytes,
+                                bytes_per_sec: smooth_bps,
+                                eta_secs,
+                                paused: false,
+                            },
+                        });
+                        post_wake();
+                    }
+                },
+            );
+
+            let cancelled = ctrl_worker.cancelled.load(Ordering::Relaxed);
+            let (created_paths, errors) = match res {
+                Ok(paths) => (paths, Vec::new()),
+                Err(_) if cancelled => (Vec::new(), Vec::new()),
+                Err(e) => (Vec::new(), vec![e]),
+            };
+            let ok = errors.is_empty() && !cancelled;
+            let succeeded = if ok {
+                last_items.max(created_paths.len() as u64).max(1)
+            } else {
+                0
+            };
+            let primary_select = created_paths.first().cloned();
+            let _ = evt_tx.send(FsEvent::TransferFinished {
+                result: transfer::TransferResult {
+                    job_id,
+                    kind: transfer::TransferKind::Extract,
+                    succeeded,
+                    skipped: 0,
+                    errors,
+                    cancelled,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    moved_pairs: Vec::new(),
+                    created_paths,
+                    affected_dirs: vec![dest_dir],
+                    primary_select,
+                    trashed_any: false,
+                    is_undo: false,
+                },
+            });
+            post_wake();
         });
         (job_id, control)
     }
@@ -4494,6 +5130,12 @@ fn run_folder_size_coordinator(
             FolderSizeCmd::Append { gen_id, folders } => {
                 if *ui_gen == 0 || *ui_gen == gen_id {
                     *ui_gen = gen_id;
+                    if ui_seen.len() > 16_384 {
+                        ui_seen.clear();
+                        for q in ui_queue.iter() {
+                            ui_seen.insert(q.clone());
+                        }
+                    }
                     for d in folders {
                         if ui_seen.insert(d.clone()) {
                             ui_queue.push_back(d);
@@ -4505,8 +5147,14 @@ fn run_folder_size_coordinator(
                 *cloud_gen = gen_id;
                 cloud_queue.clear();
                 cloud_seen.clear();
-                for d in folders {
-                    if cloud_seen.insert(d.clone()) {
+                if folders.len() <= 16_384 {
+                    for d in folders {
+                        if cloud_seen.insert(d.clone()) {
+                            cloud_queue.push_back(d);
+                        }
+                    }
+                } else {
+                    for d in folders {
                         cloud_queue.push_back(d);
                     }
                 }
@@ -4647,6 +5295,13 @@ fn run_folder_size_coordinator(
                                 if cur_g == 0 || cur_g == gen_id {
                                     *ui_gen_mut.lock() = gen_id;
                                     let mut g = shared_ui.lock();
+                                    if g.1.len() > 16_384 {
+                                        let mut keep = HashSet::with_capacity(g.0.len());
+                                        for q in &g.0 {
+                                            keep.insert(q.clone());
+                                        }
+                                        g.1 = keep;
+                                    }
                                     for d in folders {
                                         if g.1.insert(d.clone()) {
                                             g.0.push_back(d);
@@ -4700,9 +5355,21 @@ fn run_folder_size_coordinator(
         let (uq, us) = shared_ui.into_inner();
         ui_queue = uq;
         ui_seen = us;
+        if ui_seen.len() > 16_384 {
+            ui_seen.clear();
+            for q in &ui_queue {
+                ui_seen.insert(q.clone());
+            }
+        }
         let (cq, cs) = shared_cloud.into_inner();
         cloud_queue = cq;
         cloud_seen = cs;
+        if cloud_seen.len() > 16_384 {
+            cloud_seen.clear();
+            for q in &cloud_queue {
+                cloud_seen.insert(q.clone());
+            }
+        }
         flush_fsize_updates(&updates, &last_flush, &evt_tx, true);
     }
 }
@@ -4844,6 +5511,40 @@ fn build_preview(path: &Path, is_dir: bool, kind: FileKind) -> QuickPreviewData 
             kind,
         };
     }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "svg" && size_bytes <= 1024 * 1024 {
+        if let Ok(svg_bytes) = std::fs::read(path) {
+            if !svg_bytes.is_empty() {
+                return QuickPreviewData::Svg {
+                    path: path.to_path_buf(),
+                    size_bytes,
+                    svg_bytes,
+                };
+            }
+        }
+    }
+
+    if ext == "gif" {
+        let _com = init_sta();
+        if let Some((frames, width, height)) = crate::gfx::decode_animated_gif_from_path(path, 512, 72) {
+            if frames.len() > 1 {
+                return QuickPreviewData::AnimatedGif {
+                    path: path.to_path_buf(),
+                    size_bytes,
+                    frames,
+                    width,
+                    height,
+                };
+            }
+        }
+    }
+
     if kind == FileKind::Image {
         let decoded = crate::gfx::Renderer::decode_image_bgra_from_path(path, 512).map(Arc::new);
         return QuickPreviewData::Image {
@@ -4853,7 +5554,51 @@ fn build_preview(path: &Path, is_dir: bool, kind: FileKind) -> QuickPreviewData 
         };
     }
 
-    if kind == FileKind::Archive {
+    if matches!(ext.as_str(), "ttf" | "otf" | "ttc") && size_bytes <= 8 * 1024 * 1024 {
+        if let Ok(font_bytes) = std::fs::read(path) {
+            if !font_bytes.is_empty() {
+                let fallback = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Font");
+                let font_label = extract_font_label(&font_bytes, fallback);
+                return QuickPreviewData::Font {
+                    path: path.to_path_buf(),
+                    size_bytes,
+                    font_bytes,
+                    font_label,
+                };
+            }
+        }
+    }
+
+    if ext == "docx" {
+        if let Some(text) = inflate::extract_docx_text(path, 32768) {
+            let truncated = text.chars().count() >= 32768;
+            let lines: Vec<String> = text.lines().take(120).map(|l| l.to_string()).collect();
+            return QuickPreviewData::Text {
+                path: path.to_path_buf(),
+                lines,
+                total_bytes: size_bytes,
+                truncated,
+            };
+        }
+    }
+
+    if ext == "xlsx" {
+        if let Some(text) = inflate::extract_xlsx_text(path, 200) {
+            let lines: Vec<String> = text.lines().take(200).map(|l| l.to_string()).collect();
+            let truncated = lines.len() >= 200;
+            return QuickPreviewData::Text {
+                path: path.to_path_buf(),
+                lines,
+                total_bytes: size_bytes,
+                truncated,
+            };
+        }
+    }
+
+    if ext == "zip" {
         if let Some(entries) = hash::inspect_zip(path, 80) {
             return QuickPreviewData::Archive {
                 path: path.to_path_buf(),
@@ -4861,6 +5606,44 @@ fn build_preview(path: &Path, is_dir: bool, kind: FileKind) -> QuickPreviewData 
                 total_bytes: size_bytes,
             };
         }
+    }
+
+    if matches!(
+        ext.as_str(),
+        "7z" | "rar" | "tar" | "tgz" | "txz" | "tzst" | "tbz2" | "iso" | "gz" | "xz" | "zst"
+            | "bz2" | "cab" | "wim"
+    ) || kind == FileKind::Archive
+    {
+        if let Ok(tree) = archive::list_archive_tree(path) {
+            let entries: Vec<hash::ZipEntryInfo> = tree
+                .into_iter()
+                .take(80)
+                .map(|e| hash::ZipEntryInfo {
+                    name: e.rel_path,
+                    uncomp_size: e.size,
+                    is_dir: e.is_dir,
+                    modified_unix: e.modified_unix,
+                })
+                .collect();
+            return QuickPreviewData::Archive {
+                path: path.to_path_buf(),
+                entries,
+                total_bytes: size_bytes,
+            };
+        }
+    }
+
+    if matches!(kind, FileKind::Audio | FileKind::Video) {
+        let (duration_ms, width, height, bitrate_bps) = query_media_metadata(path);
+        return QuickPreviewData::Media {
+            path: path.to_path_buf(),
+            size_bytes,
+            kind,
+            duration_ms,
+            width,
+            height,
+            bitrate_bps,
+        };
     }
 
     if matches!(kind, FileKind::Code | FileKind::Document | FileKind::Sheet | FileKind::File) {
@@ -4897,6 +5680,161 @@ fn build_preview(path: &Path, is_dir: bool, kind: FileKind) -> QuickPreviewData 
         path: path.to_path_buf(),
         size_bytes,
         kind,
+    }
+}
+
+pub fn read_hex_preview(path: &Path, max_bytes: usize) -> QuickPreviewData {
+    use std::io::Read;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let kind = classify_extension(name);
+    let cap = max_bytes.min(64 * 1024);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return QuickPreviewData::Hex {
+            path: path.to_path_buf(),
+            size_bytes: 0,
+            kind,
+            bytes: Vec::new(),
+        };
+    };
+    let size_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut bytes = vec![0u8; cap];
+    let mut read_total = 0usize;
+    while read_total < cap {
+        match file.read(&mut bytes[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    bytes.truncate(read_total);
+    QuickPreviewData::Hex {
+        path: path.to_path_buf(),
+        size_bytes,
+        kind,
+        bytes,
+    }
+}
+
+fn extract_font_label(font_bytes: &[u8], fallback: &str) -> String {
+    let be_u16 = |b: &[u8], off: usize| -> Option<u16> {
+        let s = b.get(off..off.checked_add(2)?)?;
+        Some(u16::from_be_bytes([s[0], s[1]]))
+    };
+    let be_u32 = |b: &[u8], off: usize| -> Option<u32> {
+        let s = b.get(off..off.checked_add(4)?)?;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let sfnt_off = if font_bytes.get(0..4) == Some(b"ttcf") {
+        let count = be_u32(font_bytes, 8).unwrap_or(0);
+        if count > 0 {
+            be_u32(font_bytes, 12).unwrap_or(0) as usize
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    if let Some(num_tables) = be_u16(font_bytes, sfnt_off.saturating_add(4)) {
+        let dir_start = sfnt_off.saturating_add(12);
+        let mut name_range: Option<(usize, usize)> = None;
+        for i in 0..(num_tables as usize).min(128) {
+            let rec = dir_start.saturating_add(i * 16);
+            if font_bytes.get(rec..rec + 4) == Some(b"name") {
+                if let (Some(off), Some(len)) = (be_u32(font_bytes, rec + 8), be_u32(font_bytes, rec + 12)) {
+                    name_range = Some((off as usize, len as usize));
+                }
+                break;
+            }
+        }
+        if let Some((noff, nlen)) = name_range {
+            if let Some(tbl) = font_bytes.get(noff..noff.saturating_add(nlen)) {
+                let count = be_u16(tbl, 2).unwrap_or(0) as usize;
+                let str_storage = be_u16(tbl, 4).unwrap_or(0) as usize;
+                let mut best_family: Option<String> = None;
+                for i in 0..count.min(256) {
+                    let rec = 6 + i * 12;
+                    let (Some(plat), Some(name_id), Some(len), Some(soff)) = (
+                        be_u16(tbl, rec),
+                        be_u16(tbl, rec + 6),
+                        be_u16(tbl, rec + 8),
+                        be_u16(tbl, rec + 10),
+                    ) else {
+                        break;
+                    };
+                    if name_id != 4 && name_id != 1 {
+                        continue;
+                    }
+                    let start = str_storage.saturating_add(soff as usize);
+                    let Some(raw) = tbl.get(start..start.saturating_add(len as usize)) else {
+                        continue;
+                    };
+                    let decoded = if plat == 3 || plat == 0 {
+                        let u16s: Vec<u16> = raw
+                            .chunks_exact(2)
+                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                            .collect();
+                        String::from_utf16_lossy(&u16s)
+                    } else if plat == 1 {
+                        String::from_utf8_lossy(raw).into_owned()
+                    } else {
+                        continue;
+                    };
+                    let cleaned = decoded.trim().trim_matches('\0').to_string();
+                    if !cleaned.is_empty() {
+                        if name_id == 4 {
+                            return cleaned;
+                        }
+                        if best_family.is_none() {
+                            best_family = Some(cleaned);
+                        }
+                    }
+                }
+                if let Some(fam) = best_family {
+                    return fam;
+                }
+            }
+        }
+    }
+    if fallback.is_empty() {
+        "Font".to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn query_media_metadata(path: &Path) -> (Option<u64>, Option<u32>, Option<u32>, Option<u32>) {
+    let _com = init_sta();
+    let wide = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
+        else {
+            return (None, None, None, None);
+        };
+        let Ok(item2) = item.cast::<IShellItem2>() else {
+            return (None, None, None, None);
+        };
+        let duration_ms = item2
+            .GetUInt64(&PKEY_Media_Duration)
+            .ok()
+            .filter(|&v| v > 0)
+            .map(|v| v / 10_000);
+        let width = item2
+            .GetUInt32(&PKEY_Video_FrameWidth)
+            .ok()
+            .filter(|&v| v > 0);
+        let height = item2
+            .GetUInt32(&PKEY_Video_FrameHeight)
+            .ok()
+            .filter(|&v| v > 0);
+        let bitrate_bps = item2
+            .GetUInt32(&PKEY_Audio_EncodingBitrate)
+            .ok()
+            .filter(|&v| v > 0);
+        (duration_ms, width, height, bitrate_bps)
     }
 }
 
@@ -5533,7 +6471,14 @@ pub fn preload_core_icons_sync() -> Vec<(String, IconPayload)> {
     out
 }
 
-fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender<FsEvent>) {
+fn run_watcher_loop(
+    watch_rx: Receiver<PathBuf>,
+    wake_raw: isize,
+    evt_tx: Sender<FsEvent>,
+    index_deltas: Arc<Mutex<PendingIndexDeltas>>,
+    index_enabled: Arc<AtomicBool>,
+    index_wake_tx: Sender<()>,
+) {
     let mut current_dir: Option<PathBuf> = None;
     let wake_handle = if wake_raw != 0 {
         Some(windows::Win32::Foundation::HANDLE(wake_raw as *mut _))
@@ -5672,6 +6617,9 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                         if GetOverlappedResult(dir_handle, &overlapped, &mut bytes, false).is_ok() {
                             let mut direct_relevant = bytes == 0;
                             let mut dirty_children: Vec<PathBuf> = Vec::new();
+                            let track_index = index_enabled.load(Ordering::Relaxed);
+                            let mut idx_upserts: Vec<PathBuf> = Vec::new();
+                            let mut idx_removals: Vec<PathBuf> = Vec::new();
                             if bytes > 0 {
                                 let buf_len = (bytes as usize).min(buf.len());
                                 let mut off = 0usize;
@@ -5698,6 +6646,21 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                                                 | FILE_ACTION_RENAMED_NEW_NAME
                                         );
                                         if is_dir_action && !is_noisy {
+                                            if track_index {
+                                                let full_changed = latest.join(&fname);
+                                                match info.Action {
+                                                    FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => {
+                                                        if idx_removals.len() < 256 {
+                                                            idx_removals.push(full_changed);
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        if idx_upserts.len() < 256 {
+                                                            idx_upserts.push(full_changed);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             if fname.contains('\\') || fname.contains('/') {
                                                 if dirty_children.len() < 16 {
                                                     let child = latest.join(top_part);
@@ -5719,6 +6682,17 @@ fn run_watcher_loop(watch_rx: Receiver<PathBuf>, wake_raw: isize, evt_tx: Sender
                                     }
                                     off = next;
                                 }
+                            }
+                            if !idx_upserts.is_empty() || !idx_removals.is_empty() {
+                                let mut g = index_deltas.lock();
+                                if g.upserts.len() + idx_upserts.len() <= 8192 {
+                                    g.upserts.extend(idx_upserts);
+                                }
+                                if g.removals.len() + idx_removals.len() <= 8192 {
+                                    g.removals.extend(idx_removals);
+                                }
+                                drop(g);
+                                let _ = index_wake_tx.try_send(());
                             }
                             let now = std::time::Instant::now();
                             let mut woke = false;
@@ -5786,6 +6760,294 @@ fn extract_shell_uri_thumbnail(uri: &str, size_px: i32) -> Option<HBITMAP> {
     }
 }
 
+fn reg_read_dword(root: HKEY, subkey: &str, value_name: PCWSTR) -> Option<u32> {
+    let sub_w = to_wide_null(subkey);
+    let mut val = 0u32;
+    let mut bytes = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        if RegGetValueW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            value_name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut bytes),
+        )
+        .is_ok()
+        {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn discover_wsl_distros() -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let base_key = "Software\\Microsoft\\Windows\\CurrentVersion\\Lxss";
+    let base_w = to_wide_null(base_key);
+    unsafe {
+        let mut h_lxss = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(base_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut h_lxss,
+        )
+        .is_err()
+        {
+            return out;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut sub_buf = [0u16; 256];
+            let mut sub_len = sub_buf.len() as u32;
+            if RegEnumKeyExW(
+                h_lxss,
+                idx,
+                Some(PWSTR(sub_buf.as_mut_ptr())),
+                &mut sub_len,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                break;
+            }
+            idx += 1;
+            let sub_name = String::from_utf16_lossy(&sub_buf[..sub_len as usize]);
+            let sub_path = format!("{base_key}\\{sub_name}");
+            let state = reg_read_dword(HKEY_CURRENT_USER, &sub_path, w!("State"));
+            if state == Some(0) {
+                continue;
+            }
+            if let Some(name) = reg_read_sz(HKEY_CURRENT_USER, &sub_path, w!("DistributionName")) {
+                if !name.is_empty() {
+                    out.push((
+                        format!("WSL: {name}"),
+                        PathBuf::from(format!("\\\\wsl.localhost\\{name}")),
+                    ));
+                }
+            }
+        }
+        let _ = RegCloseKey(h_lxss);
+    }
+    out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    out
+}
+
+pub fn enumerate_mtp_devices() -> Vec<(String, String)> {
+    let _com = init_sta();
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(pc_item): Result<IShellItem, _> =
+            SHGetKnownFolderItem(&FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, None)
+        else {
+            return out;
+        };
+        let Ok(enum_items): Result<IEnumShellItems, _> = pc_item.BindToHandler(None, &BHID_EnumItems)
+        else {
+            return out;
+        };
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        while enum_items.Next(&mut batch, Some(&mut fetched)).is_ok() && fetched == 1 {
+            let Some(item) = batch[0].take() else {
+                continue;
+            };
+            let is_fs = item
+                .GetAttributes(SFGAO_FILESYSTEM)
+                .map(|a| (a.0 & SFGAO_FILESYSTEM.0) != 0)
+                .unwrap_or(true);
+            if is_fs {
+                continue;
+            }
+            let parsing_path = item
+                .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)
+                .ok()
+                .map(|p| {
+                    let s = p.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(p.0 as *const _));
+                    s
+                })
+                .unwrap_or_default();
+            if !parsing_path.starts_with("::") {
+                continue;
+            }
+            let name = item
+                .GetDisplayName(SIGDN_NORMALDISPLAY)
+                .ok()
+                .map(|p| {
+                    let s = p.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(p.0 as *const _));
+                    s
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| parsing_path.clone());
+            out.push((name, parsing_path));
+        }
+    }
+    out
+}
+
+pub fn scan_mtp_dir(parsing_path: &Path) -> Result<Vec<FileEntry>, String> {
+    let _com = init_sta();
+    let wide = to_wide_null(&parsing_path.to_string_lossy());
+    unsafe {
+        let folder: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
+            .map_err(|e| e.message())?;
+        let enum_items: IEnumShellItems = folder
+            .BindToHandler(None, &BHID_EnumItems)
+            .map_err(|e| e.message())?;
+        let now = now_unix_secs();
+        let (ny, nm, nd, _, _, _) = format_local_date_parts(now);
+        let now_day = civil_days(ny as i32, nm as u32, nd as u32);
+        let mut entries = Vec::new();
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        while enum_items.Next(&mut batch, Some(&mut fetched)).is_ok() && fetched == 1 {
+            let Some(item) = batch[0].take() else {
+                continue;
+            };
+            let item_parsing = item
+                .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)
+                .ok()
+                .map(|p| {
+                    let s = p.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(p.0 as *const _));
+                    s
+                })
+                .unwrap_or_default();
+            let name = item
+                .GetDisplayName(SIGDN_NORMALDISPLAY)
+                .ok()
+                .map(|p| {
+                    let s = p.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(p.0 as *const _));
+                    s
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| item_parsing.clone());
+            if item_parsing.is_empty() && name.is_empty() {
+                continue;
+            }
+            let attrs = item
+                .GetAttributes(SFGAO_FOLDER | SFGAO_STREAM)
+                .map(|a| a.0)
+                .unwrap_or(0);
+            let is_dir = (attrs & SFGAO_FOLDER.0) != 0 && (attrs & SFGAO_STREAM.0) == 0;
+            let mut size = 0u64;
+            let mut modified_unix = 0u64;
+            if let Ok(item2) = item.cast::<IShellItem2>() {
+                if !is_dir {
+                    if let Ok(sz) = item2.GetUInt64(&PKEY_Size) {
+                        size = sz;
+                    }
+                }
+                if let Ok(ft) = item2.GetFileTime(&PKEY_DateModified) {
+                    modified_unix = filetime_to_unix(ft);
+                }
+            }
+            let ext = if is_dir {
+                String::new()
+            } else {
+                Path::new(&name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default()
+            };
+            let kind = if is_dir {
+                FileKind::Folder
+            } else {
+                classify_ext_lower(&ext)
+            };
+            let entry_path = if item_parsing.is_empty() {
+                parsing_path.join(&name)
+            } else {
+                PathBuf::from(&item_parsing)
+            };
+            entries.push(FileEntry {
+                display_rel: name.clone(),
+                name,
+                path: entry_path,
+                is_dir,
+                is_hidden: false,
+                is_reparse: false,
+                size: if is_dir { 0 } else { size },
+                modified_unix,
+                modified_label: format_relative_time_with_day(modified_unix, now, now_day),
+                size_label: if is_dir { String::new() } else { format_size(size) },
+                kind,
+                ext,
+                tag: None,
+                cloud_state: CloudSyncState::None,
+            });
+        }
+        Ok(entries)
+    }
+}
+
+pub fn copy_mtp_item_to_path(
+    parsing_path: &Path,
+    dest_file: &Path,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    use std::io::Write;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".to_string());
+    }
+    let _com = init_sta();
+    let wide = to_wide_null(&parsing_path.to_string_lossy());
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
+            .map_err(|e| e.message())?;
+        let stream: IStream = item
+            .BindToHandler(None, &BHID_Stream)
+            .map_err(|e| e.message())?;
+        if let Some(parent) = dest_file.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let mut file = std::fs::File::create(dest_file).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                drop(file);
+                let _ = std::fs::remove_file(dest_file);
+                return Err("Cancelled".to_string());
+            }
+            let mut read_bytes = 0u32;
+            let hr = stream.Read(
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as u32,
+                Some(&mut read_bytes),
+            );
+            if hr.is_err() {
+                drop(file);
+                let _ = std::fs::remove_file(dest_file);
+                return Err(format!("MTP stream read failed (0x{:08X})", hr.0 as u32));
+            }
+            if read_bytes == 0 {
+                break;
+            }
+            if let Err(e) = file.write_all(&buf[..read_bytes as usize]) {
+                drop(file);
+                let _ = std::fs::remove_file(dest_file);
+                return Err(e.to_string());
+            }
+            total = total.saturating_add(read_bytes as u64);
+        }
+        Ok(total)
+    }
+}
+
 pub fn enumerate_network_resources(container_unc: Option<&str>) -> Vec<FileEntry> {
     let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -5806,14 +7068,59 @@ pub fn enumerate_network_resources(container_unc: Option<&str>) -> Vec<FileEntry
     collect_wnet(RESOURCE_CONNECTED, None, 0, &mut seen, &mut entries);
     collect_wnet(RESOURCE_REMEMBERED, None, 0, &mut seen, &mut entries);
 
+    for (label, wsl_path) in discover_wsl_distros() {
+        let unc = wsl_path.to_string_lossy().to_string();
+        if seen.insert(unc.to_ascii_lowercase()) {
+            entries.push(FileEntry {
+                display_rel: unc,
+                name: label,
+                path: wsl_path,
+                is_dir: true,
+                is_hidden: false,
+                is_reparse: false,
+                size: 0,
+                modified_unix: 0,
+                modified_label: "WSL Distro".into(),
+                size_label: String::new(),
+                kind: FileKind::Folder,
+                ext: String::new(),
+                tag: None,
+                cloud_state: CloudSyncState::None,
+            });
+        }
+    }
+
+    for (name, parsing_path) in enumerate_mtp_devices() {
+        if seen.insert(parsing_path.to_ascii_lowercase()) {
+            entries.push(FileEntry {
+                display_rel: parsing_path.clone(),
+                name,
+                path: PathBuf::from(&parsing_path),
+                is_dir: true,
+                is_hidden: false,
+                is_reparse: false,
+                size: 0,
+                modified_unix: 0,
+                modified_label: "Portable Device".into(),
+                size_label: String::new(),
+                kind: FileKind::Folder,
+                ext: String::new(),
+                tag: None,
+                cloud_state: CloudSyncState::None,
+            });
+        }
+    }
+
     collect_shell_network_devices(&mut seen, &mut entries);
 
     entries.sort_by(|a, b| {
         let rank = |m: &str| match m {
             "Mapped Drive" => 0,
             "Shared Folder" => 1,
-            "Network Computer" => 2,
-            _ => 3,
+            "WSL Distro" => 2,
+            "Portable Device" => 3,
+            "Network Computer" => 4,
+            _ => 5,
         };
         rank(&a.modified_label)
             .cmp(&rank(&b.modified_label))
@@ -5983,12 +7290,23 @@ pub fn available_drive_letters() -> Vec<String> {
     out
 }
 
-pub fn connect_network_share(unc: &str, drive_letter: Option<&str>) -> Result<Option<PathBuf>, String> {
-    let remote_w = to_wide_null(unc.trim());
+fn connect_network_share_impl(
+    unc: &str,
+    drive_letter: Option<&str>,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let trimmed_unc = unc.trim();
+    let remote_w = to_wide_null(trimmed_unc);
     let local_str = drive_letter
         .map(|d| d.trim().trim_end_matches('\\').to_string())
         .filter(|d| d.len() == 2 && d.ends_with(':'));
     let local_w = local_str.as_ref().map(|d| to_wide_null(d));
+    let user_w = username
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(to_wide_null);
+    let pass_w = password.map(to_wide_null);
     let nr = NETRESOURCEW {
         dwType: RESOURCETYPE_DISK,
         lpLocalName: local_w
@@ -6004,13 +7322,39 @@ pub fn connect_network_share(unc: &str, drive_letter: Option<&str>) -> Result<Op
         windows::Win32::NetworkManagement::WNet::NET_CONNECT_FLAGS(0)
     };
     unsafe {
-        let err = WNetAddConnection2W(&nr, PCWSTR::null(), PCWSTR::null(), flags);
+        let err = WNetAddConnection2W(
+            &nr,
+            pass_w
+                .as_ref()
+                .map(|w| PCWSTR(w.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            user_w
+                .as_ref()
+                .map(|w| PCWSTR(w.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            flags,
+        );
         if err.0 == 0 {
             Ok(local_str.map(|d| PathBuf::from(format!("{d}\\"))))
+        } else if matches!(err.0, 5 | 86 | 1219 | 1312 | 1326) {
+            Err(format!("SMB_AUTH_REQUIRED:{trimmed_unc}"))
         } else {
             Err(format!("Windows error {}", err.0))
         }
     }
+}
+
+pub fn connect_network_share(unc: &str, drive_letter: Option<&str>) -> Result<Option<PathBuf>, String> {
+    connect_network_share_impl(unc, drive_letter, None, None)
+}
+
+pub fn connect_network_share_auth(
+    unc: &str,
+    drive_letter: Option<&str>,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<(), String> {
+    connect_network_share_impl(unc, drive_letter, username, password).map(|_| ())
 }
 
 pub fn disconnect_network_drive(local_or_unc: &str) -> Result<(), String> {
@@ -6293,5 +7637,198 @@ mod tests {
         assert!(all_updates.iter().any(|(p, b, _, done)| p == &base.join("sub_c") && *b == 0 && *done));
         assert!(all_updates.iter().any(|(p, b, _, done)| p == &base && *b == 8000 && *done));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave1_wsl_and_mtp_discovery_smoke_no_panic() {
+        let wsl = discover_wsl_distros();
+        for (label, path) in &wsl {
+            assert!(label.starts_with("WSL: "));
+            assert!(path.to_string_lossy().starts_with("\\\\wsl.localhost\\"));
+        }
+        let mtp = enumerate_mtp_devices();
+        for (name, parsing) in &mtp {
+            assert!(!name.is_empty());
+            assert!(parsing.starts_with("::"));
+        }
+    }
+
+    #[test]
+    fn wave1_transfer_kind_compress_extract_labels() {
+        assert_eq!(transfer::TransferKind::Compress.verb_ing(), "Compressing");
+        assert_eq!(transfer::TransferKind::Extract.verb_ing(), "Extracting");
+        assert_eq!(transfer::TransferKind::Compress.label(), "Compress");
+        assert_eq!(transfer::TransferKind::Extract.label(), "Extract");
+    }
+
+    #[test]
+    fn wave1_quick_preview_docx_xlsx_svg_ttf_and_hex() {
+        fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for (name, payload) in entries {
+                let local_off = out.len() as u32;
+                let nb = name.as_bytes();
+                let len = payload.len() as u32;
+                out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(nb);
+                out.extend_from_slice(payload);
+
+                cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&local_off.to_le_bytes());
+                cd.extend_from_slice(nb);
+            }
+            let cd_off = out.len() as u32;
+            let cd_len = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_len.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        let dir = std::env::temp_dir().join(format!("velum_wave1_prev_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let docx_p = dir.join("note.docx");
+        let docx_xml = br#"<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>Hello Docx</w:t></w:r></w:p></w:body></w:document>"#;
+        std::fs::write(&docx_p, build_stored_zip(&[("word/document.xml", docx_xml)])).unwrap();
+        match build_preview(&docx_p, false, FileKind::Document) {
+            QuickPreviewData::Text { lines, .. } => assert_eq!(lines, vec!["Hello Docx".to_string()]),
+            other => panic!("expected Text for docx, got {:?}", other),
+        }
+
+        let xlsx_p = dir.join("sheet.xlsx");
+        let sst = br#"<sst><si><t>Item</t></si></sst>"#;
+        let sheet = br#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>"#;
+        std::fs::write(
+            &xlsx_p,
+            build_stored_zip(&[
+                ("xl/sharedStrings.xml", sst),
+                ("xl/worksheets/sheet1.xml", sheet),
+            ]),
+        )
+        .unwrap();
+        match build_preview(&xlsx_p, false, FileKind::Sheet) {
+            QuickPreviewData::Text { lines, .. } => assert_eq!(lines, vec!["Item\t42".to_string()]),
+            other => panic!("expected Text for xlsx, got {:?}", other),
+        }
+
+        let svg_p = dir.join("icon.svg");
+        let svg_raw = b"<svg viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\"/></svg>";
+        std::fs::write(&svg_p, svg_raw).unwrap();
+        match build_preview(&svg_p, false, FileKind::Image) {
+            QuickPreviewData::Svg { svg_bytes, size_bytes, .. } => {
+                assert_eq!(svg_bytes, svg_raw);
+                assert_eq!(size_bytes, svg_raw.len() as u64);
+            }
+            other => panic!("expected Svg, got {:?}", other),
+        }
+
+        let font_name_utf16be: Vec<u8> = "Velum Sans"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let mut name_tbl = Vec::new();
+        name_tbl.extend_from_slice(&0u16.to_be_bytes());
+        name_tbl.extend_from_slice(&1u16.to_be_bytes());
+        name_tbl.extend_from_slice(&18u16.to_be_bytes());
+        name_tbl.extend_from_slice(&3u16.to_be_bytes());
+        name_tbl.extend_from_slice(&1u16.to_be_bytes());
+        name_tbl.extend_from_slice(&0x0409u16.to_be_bytes());
+        name_tbl.extend_from_slice(&4u16.to_be_bytes());
+        name_tbl.extend_from_slice(&(font_name_utf16be.len() as u16).to_be_bytes());
+        name_tbl.extend_from_slice(&0u16.to_be_bytes());
+        name_tbl.extend_from_slice(&font_name_utf16be);
+
+        let mut ttf = Vec::new();
+        ttf.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttf.extend_from_slice(&1u16.to_be_bytes());
+        ttf.extend_from_slice(&16u16.to_be_bytes());
+        ttf.extend_from_slice(&0u16.to_be_bytes());
+        ttf.extend_from_slice(&0u16.to_be_bytes());
+        ttf.extend_from_slice(b"name");
+        ttf.extend_from_slice(&0u32.to_be_bytes());
+        ttf.extend_from_slice(&28u32.to_be_bytes());
+        ttf.extend_from_slice(&(name_tbl.len() as u32).to_be_bytes());
+        ttf.extend_from_slice(&name_tbl);
+
+        let ttf_p = dir.join("velum.ttf");
+        std::fs::write(&ttf_p, &ttf).unwrap();
+        match build_preview(&ttf_p, false, FileKind::File) {
+            QuickPreviewData::Font { font_bytes, font_label, .. } => {
+                assert_eq!(font_bytes, ttf);
+                assert_eq!(font_label, "Velum Sans");
+            }
+            other => panic!("expected Font, got {:?}", other),
+        }
+
+        let bin_p = dir.join("payload.bin");
+        let payload: Vec<u8> = (0..10_000usize).map(|i| (i & 0xFF) as u8).collect();
+        std::fs::write(&bin_p, &payload).unwrap();
+        match read_hex_preview(&bin_p, 8192) {
+            QuickPreviewData::Hex { bytes, size_bytes, .. } => {
+                assert_eq!(size_bytes, 10_000);
+                assert_eq!(bytes.len(), 8192);
+                assert_eq!(&bytes[..], &payload[..8192]);
+            }
+            other => panic!("expected Hex, got {:?}", other),
+        }
+
+        let engine = FsEngine::start();
+        let _ = engine.tx.send(FsCommand::ReadHexPreview {
+            gen_id: 77,
+            path: bin_p.clone(),
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut got_hex = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(evt) = engine.rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                if let FsEvent::PreviewLoaded {
+                    gen_id: 77,
+                    data: QuickPreviewData::Hex { bytes, size_bytes, .. },
+                } = evt
+                {
+                    assert_eq!(size_bytes, 10_000);
+                    assert_eq!(bytes.len(), 8192);
+                    got_hex = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_hex);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

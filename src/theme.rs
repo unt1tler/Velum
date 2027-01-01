@@ -1,3 +1,8 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::app::state::{GroupBy, SortBy, ViewMode};
+
 #[derive(Clone, Copy, Debug)]
 pub struct Color {
     pub r: f32,
@@ -710,6 +715,28 @@ impl TextEditorApp {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderViewPref {
+    pub view_mode: ViewMode,
+    pub sort_by: SortBy,
+    pub sort_asc: bool,
+    pub group_by: GroupBy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSearch {
+    pub name: String,
+    pub query: String,
+    pub regex_mode: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomBang {
+    pub trigger: String,
+    pub name: String,
+    pub url_template: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct AppSettings {
     pub theme_mode: ThemeMode,
@@ -765,6 +792,14 @@ pub struct AppSettings {
     pub pinned_sidebar_paths: Vec<std::path::PathBuf>,
     pub saved_network_locations: Vec<String>,
     pub last_location: String,
+    pub folder_views: HashMap<String, FolderViewPref>,
+    pub list_col_widths: [f32; 4],
+    pub list_show_modified: bool,
+    pub list_show_type: bool,
+    pub list_show_size: bool,
+    pub saved_searches: Vec<SavedSearch>,
+    pub custom_shortcuts: HashMap<String, String>,
+    pub custom_bangs: Vec<CustomBang>,
 }
 
 impl Default for AppSettings {
@@ -823,6 +858,14 @@ impl Default for AppSettings {
             pinned_sidebar_paths: Vec::new(),
             saved_network_locations: Vec::new(),
             last_location: "home".into(),
+            folder_views: HashMap::new(),
+            list_col_widths: [0.0, 0.0, 0.0, 0.0],
+            list_show_modified: true,
+            list_show_type: true,
+            list_show_size: true,
+            saved_searches: Vec::new(),
+            custom_shortcuts: HashMap::new(),
+            custom_bangs: Vec::new(),
         }
     }
 }
@@ -835,7 +878,152 @@ fn parse_ini_bool(val: &str, default: bool) -> bool {
     }
 }
 
+fn escape_ini_field(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '|' => out.push_str("%7C"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_ini_field(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    let bytes = val.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let code = [
+                bytes[i + 1].to_ascii_uppercase(),
+                bytes[i + 2].to_ascii_uppercase(),
+            ];
+            let decoded = match &code {
+                b"25" => Some('%'),
+                b"7C" => Some('|'),
+                b"0D" => Some('\r'),
+                b"0A" => Some('\n'),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i += 3;
+                continue;
+            }
+        }
+        let ch = val[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn serialize_view_mode(mode: ViewMode) -> &'static str {
+    match mode {
+        ViewMode::ExtraLargeIcons => "extra_large_icons",
+        ViewMode::LargeIcons => "large_icons",
+        ViewMode::MediumIcons => "medium_icons",
+        ViewMode::SmallIcons => "small_icons",
+        ViewMode::List => "list",
+        ViewMode::Details => "details",
+        ViewMode::Tiles => "tiles",
+        ViewMode::Content => "content",
+        ViewMode::Columns => "columns",
+    }
+}
+
+fn parse_view_mode(s: &str) -> ViewMode {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "extra_large_icons" | "extralargeicons" | "xlarge" => ViewMode::ExtraLargeIcons,
+        "large_icons" | "largeicons" | "large" => ViewMode::LargeIcons,
+        "medium_icons" | "mediumicons" | "medium" => ViewMode::MediumIcons,
+        "small_icons" | "smallicons" | "small" => ViewMode::SmallIcons,
+        "details" => ViewMode::Details,
+        "tiles" => ViewMode::Tiles,
+        "content" => ViewMode::Content,
+        "columns" => ViewMode::Columns,
+        _ => ViewMode::List,
+    }
+}
+
+fn serialize_sort_by(sort_by: SortBy) -> &'static str {
+    match sort_by {
+        SortBy::Name => "name",
+        SortBy::Modified => "modified",
+        SortBy::Type => "type",
+        SortBy::Size => "size",
+    }
+}
+
+fn parse_sort_by(s: &str) -> SortBy {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "modified" | "date" => SortBy::Modified,
+        "type" | "kind" => SortBy::Type,
+        "size" => SortBy::Size,
+        _ => SortBy::Name,
+    }
+}
+
+fn serialize_group_by(group_by: GroupBy) -> &'static str {
+    match group_by {
+        GroupBy::None => "none",
+        GroupBy::Date => "date",
+    }
+}
+
+fn parse_group_by(s: &str) -> GroupBy {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "date" => GroupBy::Date,
+        _ => GroupBy::None,
+    }
+}
+
 impl AppSettings {
+    pub const MAX_FOLDER_VIEWS: usize = 400;
+
+    pub fn normalize_folder_key(path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim().replace('/', "\\");
+        let stripped = trimmed.trim_end_matches('\\');
+        if stripped.is_ascii() && stripped.len() == 2 && stripped.as_bytes()[1] == b':' {
+            format!("{}\\", stripped.to_ascii_lowercase())
+        } else if stripped.is_empty() && !trimmed.is_empty() {
+            "\\".to_string()
+        } else {
+            stripped.to_ascii_lowercase()
+        }
+    }
+
+    pub fn set_folder_view(&mut self, path: &Path, pref: FolderViewPref) {
+        let key = Self::normalize_folder_key(path);
+        if key.is_empty() {
+            return;
+        }
+        if !self.folder_views.contains_key(&key) {
+            while self.folder_views.len() >= Self::MAX_FOLDER_VIEWS {
+                if let Some(evict) = self.folder_views.keys().min().cloned() {
+                    self.folder_views.remove(&evict);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.folder_views.insert(key, pref);
+    }
+
+    pub fn get_folder_view(&self, path: &Path) -> Option<&FolderViewPref> {
+        let key = Self::normalize_folder_key(path);
+        if key.is_empty() {
+            return None;
+        }
+        self.folder_views
+            .get(&key)
+            .or_else(|| self.folder_views.get(path.to_string_lossy().as_ref()))
+    }
     pub fn file_path() -> std::path::PathBuf {
         std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("USERPROFILE").map(|p| {
@@ -962,6 +1150,112 @@ impl AppSettings {
                     "pinned_sidebar_path" => push_unique_path(&mut s.pinned_sidebar_paths, raw_val),
                     "saved_network" => push_unique_str(&mut s.saved_network_locations, val),
                     "last_location" if !val.is_empty() => s.last_location = val.to_string(),
+                    "list_col_widths" => {
+                        let mut parts = val.split(',');
+                        if let (Some(a), Some(b), Some(c), Some(d), None) = (
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                        ) {
+                            if let (Ok(w0), Ok(w1), Ok(w2), Ok(w3)) = (
+                                a.trim().parse::<f32>(),
+                                b.trim().parse::<f32>(),
+                                c.trim().parse::<f32>(),
+                                d.trim().parse::<f32>(),
+                            ) {
+                                let clean = |w: f32| if w.is_finite() && w >= 0.0 { w } else { 0.0 };
+                                s.list_col_widths = [clean(w0), clean(w1), clean(w2), clean(w3)];
+                            }
+                        }
+                    }
+                    "list_show_modified" => s.list_show_modified = parse_ini_bool(val, s.list_show_modified),
+                    "list_show_type" => s.list_show_type = parse_ini_bool(val, s.list_show_type),
+                    "list_show_size" => s.list_show_size = parse_ini_bool(val, s.list_show_size),
+                    "folder_view" => {
+                        let mut parts = raw_val.split('|');
+                        if let (Some(k_raw), Some(vm), Some(sb), Some(asc), Some(gb), None) = (
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                        ) {
+                            let unescaped = unescape_ini_field(k_raw);
+                            let folder_key = Self::normalize_folder_key(Path::new(&unescaped));
+                            if !folder_key.is_empty()
+                                && (s.folder_views.len() < Self::MAX_FOLDER_VIEWS
+                                    || s.folder_views.contains_key(&folder_key))
+                            {
+                                s.folder_views.insert(
+                                    folder_key,
+                                    FolderViewPref {
+                                        view_mode: parse_view_mode(vm),
+                                        sort_by: parse_sort_by(sb),
+                                        sort_asc: parse_ini_bool(asc, true),
+                                        group_by: parse_group_by(gb),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    "saved_search" => {
+                        let mut parts = raw_val.split('|');
+                        if let (Some(n), Some(q), Some(r), None) = (
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                        ) {
+                            let item = SavedSearch {
+                                name: unescape_ini_field(n),
+                                query: unescape_ini_field(q),
+                                regex_mode: parse_ini_bool(r, false),
+                            };
+                            if !(item.name.is_empty() && item.query.is_empty())
+                                && !s.saved_searches.contains(&item)
+                            {
+                                s.saved_searches.push(item);
+                            }
+                        }
+                    }
+                    "custom_shortcut" => {
+                        let mut parts = raw_val.split('|');
+                        if let (Some(cmd), Some(binding), None) = (
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                        ) {
+                            let cmd_name = unescape_ini_field(cmd);
+                            let shortcut = unescape_ini_field(binding);
+                            if !cmd_name.is_empty() {
+                                s.custom_shortcuts.insert(cmd_name, shortcut);
+                            }
+                        }
+                    }
+                    "custom_bang" => {
+                        let mut parts = raw_val.split('|');
+                        if let (Some(t), Some(n), Some(u), None) = (
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                        ) {
+                            let bang = CustomBang {
+                                trigger: unescape_ini_field(t),
+                                name: unescape_ini_field(n),
+                                url_template: unescape_ini_field(u),
+                            };
+                            if !bang.trigger.is_empty()
+                                && !bang.url_template.is_empty()
+                                && !s.custom_bangs.contains(&bang)
+                            {
+                                s.custom_bangs.push(bang);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1068,6 +1362,60 @@ impl AppSettings {
         }
         if !self.last_location.is_empty() {
             write_sanitized(&mut body, "last_location", &self.last_location);
+        }
+        let col_widths = self.list_col_widths.map(|w| if w.is_finite() && w >= 0.0 { w } else { 0.0 });
+        let _ = writeln!(
+            body,
+            "list_col_widths={},{},{},{}",
+            col_widths[0], col_widths[1], col_widths[2], col_widths[3]
+        );
+        let _ = writeln!(body, "list_show_modified={}", u8::from(self.list_show_modified));
+        let _ = writeln!(body, "list_show_type={}", u8::from(self.list_show_type));
+        let _ = writeln!(body, "list_show_size={}", u8::from(self.list_show_size));
+        let mut folder_keys: Vec<&String> = self.folder_views.keys().collect();
+        folder_keys.sort();
+        for key in folder_keys {
+            if let Some(pref) = self.folder_views.get(key) {
+                let line = format!(
+                    "{}|{}|{}|{}|{}",
+                    escape_ini_field(key),
+                    serialize_view_mode(pref.view_mode),
+                    serialize_sort_by(pref.sort_by),
+                    u8::from(pref.sort_asc),
+                    serialize_group_by(pref.group_by),
+                );
+                write_sanitized(&mut body, "folder_view", &line);
+            }
+        }
+        for search in &self.saved_searches {
+            let line = format!(
+                "{}|{}|{}",
+                escape_ini_field(&search.name),
+                escape_ini_field(&search.query),
+                u8::from(search.regex_mode),
+            );
+            write_sanitized(&mut body, "saved_search", &line);
+        }
+        let mut shortcut_keys: Vec<&String> = self.custom_shortcuts.keys().collect();
+        shortcut_keys.sort();
+        for cmd in shortcut_keys {
+            if let Some(binding) = self.custom_shortcuts.get(cmd) {
+                let line = format!(
+                    "{}|{}",
+                    escape_ini_field(cmd),
+                    escape_ini_field(binding),
+                );
+                write_sanitized(&mut body, "custom_shortcut", &line);
+            }
+        }
+        for bang in &self.custom_bangs {
+            let line = format!(
+                "{}|{}|{}",
+                escape_ini_field(&bang.trigger),
+                escape_ini_field(&bang.name),
+                escape_ini_field(&bang.url_template),
+            );
+            write_sanitized(&mut body, "custom_bang", &line);
         }
 
         let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1180,6 +1528,15 @@ pub mod icons {
     pub const GEAR: &str = "\u{E713}";
     pub const SUN: &str = "\u{E706}";
     pub const MOON: &str = "\u{E708}";
+    pub const ARROW_UP: &str = "\u{E74A}";
+    pub const VOLUME: &str = "\u{E767}";
+    pub const FONT: &str = "\u{E8D2}";
+    pub const FILTER: &str = "\u{E71C}";
+    pub const STAR: &str = "\u{E734}";
+    pub const STAR_FILL: &str = "\u{E735}";
+    pub const LOCK: &str = "\u{E72E}";
+    pub const EYE: &str = "\u{E890}";
+    pub const HISTORY: &str = "\u{E81C}";
 }
 
 pub fn parse_spotlight_hotkey(spec: &str) -> Option<(u32, u32, String)> {
@@ -1422,6 +1779,136 @@ mod tests {
         assert_eq!(reloaded.saved_tabs, parsed.saved_tabs);
         assert_eq!(reloaded.win_w, 1400);
         assert!(reloaded.win_maximized);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_roundtrips_new_views_columns_searches_shortcuts_bangs_and_caps_folder_views() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.list_col_widths, [0.0, 0.0, 0.0, 0.0]);
+        assert!(settings.list_show_modified);
+        assert!(settings.list_show_type);
+        assert!(settings.list_show_size);
+        assert!(settings.folder_views.is_empty());
+        assert!(settings.saved_searches.is_empty());
+        assert!(settings.custom_shortcuts.is_empty());
+        assert!(settings.custom_bangs.is_empty());
+
+        settings.list_col_widths = [320.5, 160.0, 120.25, 96.0];
+        settings.list_show_modified = false;
+        settings.list_show_type = true;
+        settings.list_show_size = false;
+
+        settings.set_folder_view(
+            Path::new(r"C:\Users\Alice\Projects\"),
+            FolderViewPref {
+                view_mode: ViewMode::Details,
+                sort_by: SortBy::Modified,
+                sort_asc: false,
+                group_by: GroupBy::Date,
+            },
+        );
+        settings.set_folder_view(
+            Path::new(r"D:\"),
+            FolderViewPref {
+                view_mode: ViewMode::LargeIcons,
+                sort_by: SortBy::Size,
+                sort_asc: true,
+                group_by: GroupBy::None,
+            },
+        );
+
+        settings.saved_searches.push(SavedSearch {
+            name: "Rust | TOML % files".into(),
+            query: r"\.(rs|toml)$%".into(),
+            regex_mode: true,
+        });
+        settings.saved_searches.push(SavedSearch {
+            name: "Invoices\n2026".into(),
+            query: "invoice|receipt".into(),
+            regex_mode: false,
+        });
+
+        settings
+            .custom_shortcuts
+            .insert("view.toggle_hidden".into(), "Ctrl+Shift+H".into());
+        settings
+            .custom_shortcuts
+            .insert("file.new|folder".into(), "Ctrl+Shift+N".into());
+
+        settings.custom_bangs.push(CustomBang {
+            trigger: "!gh".into(),
+            name: "GitHub | Code".into(),
+            url_template: "https://github.com/search?q={query}&type=code&p=%25".into(),
+        });
+
+        let dir = std::env::temp_dir().join(format!("velum_new_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("settings.ini");
+        settings.save_to_path(&cfg_path).expect("save settings");
+
+        let raw = std::fs::read_to_string(&cfg_path).expect("read saved settings");
+        let reloaded = AppSettings::load_from_str(&raw);
+
+        assert_eq!(reloaded.list_col_widths, [320.5, 160.0, 120.25, 96.0]);
+        assert!(!reloaded.list_show_modified);
+        assert!(reloaded.list_show_type);
+        assert!(!reloaded.list_show_size);
+
+        assert_eq!(
+            reloaded.get_folder_view(Path::new("c:/users/alice/projects")),
+            Some(&FolderViewPref {
+                view_mode: ViewMode::Details,
+                sort_by: SortBy::Modified,
+                sort_asc: false,
+                group_by: GroupBy::Date,
+            })
+        );
+        assert_eq!(
+            reloaded.get_folder_view(Path::new("D:")),
+            Some(&FolderViewPref {
+                view_mode: ViewMode::LargeIcons,
+                sort_by: SortBy::Size,
+                sort_asc: true,
+                group_by: GroupBy::None,
+            })
+        );
+
+        assert_eq!(reloaded.saved_searches, settings.saved_searches);
+        assert_eq!(reloaded.custom_shortcuts, settings.custom_shortcuts);
+        assert_eq!(reloaded.custom_bangs, settings.custom_bangs);
+
+        let mut capped = AppSettings::default();
+        for idx in 0..450 {
+            let p = format!(r"C:\Folder_{idx:03}");
+            capped.set_folder_view(
+                Path::new(&p),
+                FolderViewPref {
+                    view_mode: ViewMode::List,
+                    sort_by: SortBy::Name,
+                    sort_asc: true,
+                    group_by: GroupBy::None,
+                },
+            );
+        }
+        assert_eq!(capped.folder_views.len(), AppSettings::MAX_FOLDER_VIEWS);
+        assert!(capped.get_folder_view(Path::new(r"C:\Folder_449")).is_some());
+
+        capped.set_folder_view(
+            Path::new(r"C:\Folder_449"),
+            FolderViewPref {
+                view_mode: ViewMode::Columns,
+                sort_by: SortBy::Type,
+                sort_asc: false,
+                group_by: GroupBy::None,
+            },
+        );
+        assert_eq!(capped.folder_views.len(), AppSettings::MAX_FOLDER_VIEWS);
+        assert_eq!(
+            capped.get_folder_view(Path::new(r"C:\Folder_449")).map(|p| p.view_mode),
+            Some(ViewMode::Columns)
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

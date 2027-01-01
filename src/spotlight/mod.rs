@@ -4,7 +4,7 @@ pub mod eval;
 pub mod timers;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -17,7 +17,13 @@ use parking_lot::RwLock;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
-use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_V,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetForegroundWindow, IsWindow, SetForegroundWindow,
+};
 
 use crate::app::text_input::TextInput;
 use crate::fs::search::{
@@ -101,7 +107,593 @@ fn windows_root_lower() -> &'static str {
     })
 }
 
-fn filter_and_rank_file_hits(mut hits: Vec<FileEntry>, raw_query: &str) -> Vec<FileEntry> {
+const MAX_CLIP_HISTORY: usize = 40;
+const INDEX_REFRESH_INTERVAL: Duration = Duration::from_secs(600);
+
+fn velum_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Velum")
+}
+
+fn escape_tsv(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_tsv(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClipHistoryKind {
+    Text(String),
+    Files(Vec<PathBuf>),
+    Image { path: PathBuf, w: u32, h: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClipHistoryItem {
+    id: u64,
+    kind: ClipHistoryKind,
+    title: String,
+    preview: String,
+    search_low: String,
+    pinned: bool,
+    ts_unix: u64,
+}
+
+fn clip_history_tsv_path() -> PathBuf {
+    velum_data_dir().join("spotlight_clipboard.tsv")
+}
+
+fn clip_images_dir() -> PathBuf {
+    velum_data_dir().join("clip_imgs")
+}
+
+fn fnv1a_64(bytes: &[u8], w: u32, h: u32) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in w.to_le_bytes().into_iter().chain(h.to_le_bytes()) {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn write_bgra_bmp(path: &Path, w: u32, h: u32, bgra: &[u8]) -> std::io::Result<()> {
+    let row_bytes = (w as usize) * 4;
+    let img_bytes = row_bytes * (h as usize);
+    if w == 0 || h == 0 || bgra.len() < img_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid bitmap",
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_size = (54 + img_bytes) as u32;
+    let mut hdr = [0u8; 54];
+    hdr[0] = b'B';
+    hdr[1] = b'M';
+    hdr[2..6].copy_from_slice(&file_size.to_le_bytes());
+    hdr[10..14].copy_from_slice(&54u32.to_le_bytes());
+    hdr[14..18].copy_from_slice(&40u32.to_le_bytes());
+    hdr[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    hdr[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+    hdr[26..28].copy_from_slice(&1u16.to_le_bytes());
+    hdr[28..30].copy_from_slice(&32u16.to_le_bytes());
+    hdr[34..38].copy_from_slice(&(img_bytes as u32).to_le_bytes());
+    let mut f = std::fs::File::create(path)?;
+    use std::io::Write as _;
+    f.write_all(&hdr)?;
+    for y in (0..h as usize).rev() {
+        let start = y * row_bytes;
+        f.write_all(&bgra[start..start + row_bytes])?;
+    }
+    Ok(())
+}
+
+fn bmp_matches_bgra(path: &Path, w: u32, h: u32, bgra: &[u8]) -> bool {
+    let row_bytes = (w as usize) * 4;
+    let img_bytes = row_bytes * (h as usize);
+    if w == 0 || h == 0 || bgra.len() < img_bytes {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    if bytes.len() != 54 + img_bytes {
+        return false;
+    }
+    if &bytes[18..22] != (w as i32).to_le_bytes() || &bytes[22..26] != (h as i32).to_le_bytes() {
+        return false;
+    }
+    let pixels = &bytes[54..];
+    for (idx, y) in (0..h as usize).rev().enumerate() {
+        let bmp_off = idx * row_bytes;
+        let src_off = y * row_bytes;
+        if pixels[bmp_off..bmp_off + row_bytes] != bgra[src_off..src_off + row_bytes] {
+            return false;
+        }
+    }
+    true
+}
+
+fn serialize_clipboard_tsv(items: &VecDeque<ClipHistoryItem>) -> String {
+    let mut out = String::new();
+    for item in items {
+        let (kind_tag, payload) = match &item.kind {
+            ClipHistoryKind::Text(t) => ("text", t.clone()),
+            ClipHistoryKind::Files(paths) => {
+                let joined = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ("files", joined)
+            }
+            ClipHistoryKind::Image { path, w, h } => {
+                ("image", format!("{w}x{h}\t{}", path.to_string_lossy()))
+            }
+        };
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            item.id,
+            kind_tag,
+            if item.pinned { "1" } else { "0" },
+            item.ts_unix,
+            escape_tsv(&item.title),
+            escape_tsv(&item.preview),
+            escape_tsv(&payload)
+        ));
+    }
+    out
+}
+
+fn parse_clipboard_tsv(raw: &str, verify_image_files: bool) -> (VecDeque<ClipHistoryItem>, u64) {
+    let mut out = VecDeque::new();
+    let mut max_id = 0u64;
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let Ok(id) = parts[0].parse::<u64>() else {
+            continue;
+        };
+        let pinned = parts[2] == "1";
+        let Ok(ts_unix) = parts[3].parse::<u64>() else {
+            continue;
+        };
+        let title = unescape_tsv(parts[4]);
+        let preview = unescape_tsv(parts[5]);
+        let payload = unescape_tsv(parts[6]);
+        let (kind, search_low) = match parts[1] {
+            "text" => {
+                if payload.is_empty() {
+                    continue;
+                }
+                let low = payload.to_ascii_lowercase();
+                (ClipHistoryKind::Text(payload), low)
+            }
+            "files" => {
+                let paths: Vec<PathBuf> = payload
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                if paths.is_empty() {
+                    continue;
+                }
+                let low = format!("files {}", preview.to_ascii_lowercase());
+                (ClipHistoryKind::Files(paths), low)
+            }
+            "image" => {
+                let Some((dims, path_str)) = payload.split_once('\t') else {
+                    continue;
+                };
+                let Some((w_s, h_s)) = dims.split_once('x') else {
+                    continue;
+                };
+                let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>()) else {
+                    continue;
+                };
+                let path = PathBuf::from(path_str);
+                if verify_image_files && !path.is_file() {
+                    continue;
+                }
+                let low = format!("image screenshot {w}x{h}");
+                (ClipHistoryKind::Image { path, w, h }, low)
+            }
+            _ => continue,
+        };
+        max_id = max_id.max(id);
+        out.push_back(ClipHistoryItem {
+            id,
+            kind,
+            title,
+            preview,
+            search_low,
+            pinned,
+            ts_unix,
+        });
+    }
+    let _ = enforce_clipboard_order_and_cap(&mut out, MAX_CLIP_HISTORY);
+    (out, max_id.saturating_add(1))
+}
+
+fn enforce_clipboard_order_and_cap(
+    items: &mut VecDeque<ClipHistoryItem>,
+    max_items: usize,
+) -> Vec<PathBuf> {
+    let mut pinned = Vec::with_capacity(items.len());
+    let mut unpinned = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        if item.pinned {
+            pinned.push(item);
+        } else {
+            unpinned.push(item);
+        }
+    }
+    items.extend(pinned);
+    items.extend(unpinned);
+
+    let mut evicted_imgs = Vec::new();
+    while items.len() > max_items {
+        let drop_idx = items
+            .iter()
+            .rposition(|item| !item.pinned)
+            .unwrap_or(items.len() - 1);
+        if let Some(removed) = items.remove(drop_idx) {
+            if let ClipHistoryKind::Image { path, .. } = removed.kind {
+                evicted_imgs.push(path);
+            }
+        }
+    }
+    evicted_imgs
+}
+
+fn load_clipboard_history(path: &Path) -> (VecDeque<ClipHistoryItem>, u64) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (VecDeque::new(), 1);
+    };
+    let (items, next_id) = parse_clipboard_tsv(&raw, true);
+    cleanup_orphan_clip_images(&clip_images_dir(), &items);
+    (items, next_id)
+}
+
+fn save_clipboard_history(path: &Path, items: &VecDeque<ClipHistoryItem>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serialize_clipboard_tsv(items);
+    let _ = std::fs::write(path, body);
+}
+
+fn cleanup_orphan_clip_images(dir: &Path, items: &VecDeque<ClipHistoryItem>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let keep: HashSet<String> = items
+        .iter()
+        .filter_map(|it| match &it.kind {
+            ClipHistoryKind::Image { path, .. } => {
+                Some(path.to_string_lossy().to_ascii_lowercase())
+            }
+            _ => None,
+        })
+        .collect();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_file() {
+            let low = p.to_string_lossy().to_ascii_lowercase();
+            if !keep.contains(&low) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn send_ctrl_v_to_hwnd(prev: Option<HWND>) {
+    let Some(target) = prev else {
+        return;
+    };
+    let raw = target.0 as isize;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        unsafe {
+            let h = HWND(raw as *mut std::ffi::c_void);
+            if !IsWindow(Some(h)).as_bool() {
+                return;
+            }
+            if !SetForegroundWindow(h).as_bool() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            if GetForegroundWindow() != h {
+                return;
+            }
+            let mk = |vk: VIRTUAL_KEY, up: bool| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: if up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            KEYBD_EVENT_FLAGS(0)
+                        },
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let inputs = [
+                mk(VK_CONTROL, false),
+                mk(VK_V, false),
+                mk(VK_V, true),
+                mk(VK_CONTROL, true),
+            ];
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    });
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FrecencyEntry {
+    count: u32,
+    last_unix: u64,
+}
+
+struct FrecencyStore {
+    path: Option<PathBuf>,
+    entries: HashMap<String, FrecencyEntry>,
+}
+
+fn frecency_tsv_path() -> PathBuf {
+    velum_data_dir().join("spotlight_frecency.tsv")
+}
+
+fn frecency_weight(age_secs: u64) -> f64 {
+    if age_secs < 3600 {
+        4.0
+    } else if age_secs < 86_400 {
+        2.5
+    } else if age_secs < 7 * 86_400 {
+        1.5
+    } else {
+        1.0
+    }
+}
+
+fn frecency_boost_value(count: u32, last_unix: u64, now_unix: u64) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let age = now_unix.saturating_sub(last_unix);
+    ((count as f64) * frecency_weight(age)).round() as u32
+}
+
+impl FrecencyStore {
+    fn in_memory() -> Self {
+        Self {
+            path: None,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn load_default() -> Self {
+        Self::load_from(frecency_tsv_path())
+    }
+
+    fn load_from(path: PathBuf) -> Self {
+        let mut store = Self {
+            path: Some(path),
+            entries: HashMap::new(),
+        };
+        if let Some(ref p) = store.path {
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                store.parse_body(&raw);
+            }
+        }
+        store
+    }
+
+    fn parse_body(&mut self, raw: &str) {
+        self.entries.clear();
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split('\t');
+            let (Some(k), Some(c), Some(ts), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let key = unescape_tsv(k);
+            let (Ok(count), Ok(last_unix)) = (c.parse::<u32>(), ts.parse::<u64>()) else {
+                continue;
+            };
+            if !key.is_empty() && count > 0 {
+                self.entries.insert(key, FrecencyEntry { count, last_unix });
+            }
+        }
+    }
+
+    fn serialize_body(&self) -> String {
+        let mut rows: Vec<(&String, &FrecencyEntry)> = self.entries.iter().collect();
+        rows.sort_by(|a, b| b.1.last_unix.cmp(&a.1.last_unix).then_with(|| a.0.cmp(b.0)));
+        let mut out = String::new();
+        for (k, e) in rows {
+            out.push_str(&format!("{}\t{}\t{}\n", escape_tsv(k), e.count, e.last_unix));
+        }
+        out
+    }
+
+    fn save(&self) {
+        let Some(ref path) = self.path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, self.serialize_body());
+    }
+
+    fn bump(&mut self, key: &str, now_unix: u64) {
+        if key.is_empty() {
+            return;
+        }
+        let ent = self.entries.entry(key.to_string()).or_insert(FrecencyEntry {
+            count: 0,
+            last_unix: now_unix,
+        });
+        ent.count = ent.count.saturating_add(1);
+        ent.last_unix = now_unix;
+        if self.entries.len() > 2000 {
+            let mut scored: Vec<(String, u32, u64)> = self
+                .entries
+                .iter()
+                .map(|(k, e)| {
+                    (
+                        k.clone(),
+                        frecency_boost_value(e.count, e.last_unix, now_unix),
+                        e.last_unix,
+                    )
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+            scored.truncate(1500);
+            let keep: HashSet<String> = scored.into_iter().map(|(k, _, _)| k).collect();
+            self.entries.retain(|k, _| keep.contains(k));
+        }
+        self.save();
+    }
+
+    fn boost(&self, key: &str, now_unix: u64) -> u32 {
+        self.entries
+            .get(key)
+            .map(|e| frecency_boost_value(e.count, e.last_unix, now_unix))
+            .unwrap_or(0)
+    }
+
+    fn app_key(name: &str) -> String {
+        format!("app:{}", name.to_ascii_lowercase())
+    }
+
+    fn cmd_key(kind: SystemCmdKind) -> String {
+        format!("cmd:{kind:?}")
+    }
+
+    fn path_key(path: &Path) -> String {
+        format!("path:{}", path.to_string_lossy().to_ascii_lowercase())
+    }
+}
+
+fn substitute_bang_template(url_template: &str, query: &str) -> String {
+    let encoded = url_encode(query.trim());
+    if url_template.contains("{query}") {
+        url_template.replace("{query}", &encoded)
+    } else {
+        format!("{url_template}{encoded}")
+    }
+}
+
+fn match_custom_bang<'a>(
+    raw: &'a str,
+    bangs: &'a [theme::CustomBang],
+) -> Option<(&'a theme::CustomBang, String, &'a str)> {
+    let trimmed = raw.trim();
+    for bang in bangs {
+        let trig = bang.trigger.trim();
+        if trig.is_empty() || bang.url_template.trim().is_empty() {
+            continue;
+        }
+        if trimmed.len() > trig.len() {
+            if let Some(prefix) = trimmed.get(..trig.len()) {
+                if prefix.eq_ignore_ascii_case(trig) {
+                    let rest = &trimmed[trig.len()..];
+                    if rest.starts_with(char::is_whitespace) {
+                        let q = rest.trim();
+                        if !q.is_empty() {
+                            return Some((bang, substitute_bang_template(&bang.url_template, q), q));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn url_host_label(url: &str) -> String {
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_string()
+}
+
+fn is_valid_spotlight_filename(name: &str) -> bool {
+    let t = name.trim();
+    if t.is_empty() || t == "." || t == ".." || t.ends_with(' ') || t.ends_with('.') {
+        return false;
+    }
+    !t.chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+}
+
+fn filter_and_rank_file_hits(
+    mut hits: Vec<FileEntry>,
+    raw_query: &str,
+    frecency: Option<(&FrecencyStore, u64)>,
+) -> Vec<FileEntry> {
     let q_low = raw_query.trim().to_ascii_lowercase();
     let allow_mui = q_low.contains("mui");
     let allow_winsxs = q_low.contains("winsxs");
@@ -156,7 +748,10 @@ fn filter_and_rank_file_hits(mut hits: Vec<FileEntry>, raw_query: &str) -> Vec<F
         } else {
             5
         };
-        (tier, p_low.len(), n_low)
+        let boost = frecency
+            .map(|(fs, now)| fs.boost(&FrecencyStore::path_key(&e.path), now))
+            .unwrap_or(0);
+        (tier, std::cmp::Reverse(boost), p_low.len(), n_low)
     });
     hits.truncate(8);
     hits
@@ -277,6 +872,17 @@ enum ResultAction {
     RestartTimer(u64),
     SnoozeOrAddSeconds { id: u64, secs: u64 },
     DismissTimer(u64),
+    ClipCopy(u64),
+    ClipPaste(u64),
+    ClipTogglePin(u64),
+    ClipDelete(u64),
+    ClipClearUnpinned,
+    CopyFile(PathBuf),
+    CompressToZip(PathBuf),
+    MoveToTrash(PathBuf),
+    BeginRename(PathBuf),
+    CommitRename,
+    ShowProperties(PathBuf),
 }
 
 fn primary_action_label(res: &SpotlightResult) -> &'static str {
@@ -318,6 +924,22 @@ fn primary_action_label(res: &SpotlightResult) -> &'static str {
         ResultAction::RestartTimer(_) => "Restart",
         ResultAction::SnoozeOrAddSeconds { .. } => "Add time",
         ResultAction::DismissTimer(_) => "Dismiss",
+        ResultAction::ClipCopy(_) => "Copy",
+        ResultAction::ClipPaste(_) => "Paste",
+        ResultAction::ClipTogglePin(_) => {
+            if res.title.starts_with("Unpin") {
+                "Unpin"
+            } else {
+                "Pin"
+            }
+        }
+        ResultAction::ClipDelete(_) => "Delete",
+        ResultAction::ClipClearUnpinned => "Clear history",
+        ResultAction::CopyFile(_) => "Copy file",
+        ResultAction::CompressToZip(_) => "Compress ZIP",
+        ResultAction::MoveToTrash(_) => "Move to Trash",
+        ResultAction::BeginRename(_) | ResultAction::CommitRename => "Rename",
+        ResultAction::ShowProperties(_) => "Properties",
     }
 }
 
@@ -390,13 +1012,21 @@ struct ActionMenuState {
     saved_scroll: f32,
 }
 
+struct RenameState {
+    path: PathBuf,
+    is_dir: bool,
+    saved_query: String,
+    error: Option<String>,
+}
+
 enum BgEvent {
     AppsReady(Vec<InstalledApp>),
     IndexReady { complete: bool },
     FxReady(FxRates),
-    FileResults { gen_id: u64, query: String, hits: Vec<FileEntry>, raw_hits: Vec<FileEntry> },
+    FileResults { gen_id: u64, query: String, raw_hits: Vec<FileEntry> },
     IconReady { key: String, payload: IconPayload },
     ShellOutputReady { gen_id: u64, result: ShellRunOutput },
+    ZipFinished { dest: PathBuf, ok: bool, err: Option<String> },
     HwDeviceReady(SendableD3DDevice),
 }
 
@@ -442,8 +1072,10 @@ pub struct SpotlightApp {
     hits: Vec<HitBox>,
 
     apps: Vec<InstalledApp>,
-    pc_index: Arc<RwLock<Option<Arc<PcSearchIndex>>>>,
+    pc_index: Arc<RwLock<Option<PcSearchIndex>>>,
     index_complete: bool,
+    last_index_at: Instant,
+    index_rebuilding: Arc<AtomicBool>,
     search_gen: Arc<AtomicU64>,
     file_search_tx: Sender<(u64, String)>,
     cached_file_query: String,
@@ -451,8 +1083,12 @@ pub struct SpotlightApp {
     cached_raw_file_hits: Vec<FileEntry>,
     dispatched_file_query: String,
     pending_rebuild_on_menu_close: bool,
-    clipboard_history: VecDeque<(String, String)>,
+    clipboard_history: VecDeque<ClipHistoryItem>,
+    clipboard_path: PathBuf,
+    next_clip_id: u64,
     last_clip_seq: u32,
+    last_clip_img_hash: Option<u64>,
+    frecency: FrecencyStore,
 
     icon_cache: HashMap<String, ID2D1Bitmap1>,
     icon_order: VecDeque<String>,
@@ -468,6 +1104,7 @@ pub struct SpotlightApp {
     shell_gen: Arc<AtomicU64>,
     shell_output: Option<ShellOutputState>,
     actions_menu: Option<ActionMenuState>,
+    rename_target: Option<RenameState>,
     prev_foreground_hwnd: Option<HWND>,
     matcher: Matcher,
     utf_buf: Vec<char>,
@@ -507,7 +1144,7 @@ impl SpotlightApp {
         let (bg_tx, bg_rx) = unbounded::<BgEvent>();
         let (icon_tx, icon_rx) = unbounded::<IconJob>();
         let (file_search_tx, file_search_rx) = unbounded::<(u64, String)>();
-        let pc_index: Arc<RwLock<Option<Arc<PcSearchIndex>>>> = Arc::new(RwLock::new(None));
+        let pc_index: Arc<RwLock<Option<PcSearchIndex>>> = Arc::new(RwLock::new(None));
         let search_gen = Arc::new(AtomicU64::new(0));
 
         {
@@ -521,17 +1158,18 @@ impl SpotlightApp {
                     if sgen.load(Ordering::Relaxed) != gen_id {
                         continue;
                     }
-                    let Some(idx) = idx_lock.read().clone() else {
-                        continue;
+                    let raw_hits = {
+                        let guard = idx_lock.read();
+                        let Some(ref idx) = *guard else {
+                            continue;
+                        };
+                        let parsed = parse_query(raw_query.trim());
+                        idx.query(&[], true, &parsed, 96, gen_id, &sgen)
                     };
-                    let parsed = parse_query(raw_query.trim());
-                    let raw_hits = idx.query(&[], true, &parsed, 96, gen_id, &sgen);
                     if sgen.load(Ordering::Relaxed) == gen_id {
-                        let ranked = filter_and_rank_file_hits(raw_hits.clone(), &raw_query);
                         let _ = tx.send(BgEvent::FileResults {
                             gen_id,
                             query: raw_query,
-                            hits: ranked,
                             raw_hits,
                         });
                         post_wake();
@@ -575,6 +1213,10 @@ impl SpotlightApp {
         let mut input = TextInput::new("Search apps, files, math, units, or commands...");
         input.focus(false);
 
+        let clipboard_path = clip_history_tsv_path();
+        let (clipboard_history, next_clip_id) = load_clipboard_history(&clipboard_path);
+        let frecency = FrecencyStore::load_default();
+
         let mut app = Self {
             hwnd: win.hwnd,
             gfx,
@@ -608,6 +1250,8 @@ impl SpotlightApp {
             apps: Vec::new(),
             pc_index,
             index_complete: false,
+            last_index_at: Instant::now(),
+            index_rebuilding: Arc::new(AtomicBool::new(false)),
             search_gen,
             file_search_tx,
             cached_file_query: String::new(),
@@ -615,8 +1259,12 @@ impl SpotlightApp {
             cached_raw_file_hits: Vec::new(),
             dispatched_file_query: String::new(),
             pending_rebuild_on_menu_close: false,
-            clipboard_history: VecDeque::with_capacity(25),
+            clipboard_history,
+            clipboard_path,
+            next_clip_id,
             last_clip_seq: u32::MAX,
+            last_clip_img_hash: None,
+            frecency,
             icon_cache: HashMap::new(),
             icon_order: VecDeque::with_capacity(260),
             cat_widths: HashMap::new(),
@@ -634,6 +1282,7 @@ impl SpotlightApp {
             shell_gen: Arc::new(AtomicU64::new(0)),
             shell_output: None,
             actions_menu: None,
+            rename_target: None,
             prev_foreground_hwnd: None,
             matcher: Matcher::new(Config::DEFAULT),
             utf_buf: Vec::with_capacity(64),
@@ -657,6 +1306,33 @@ impl SpotlightApp {
         app.capture_clipboard();
         app.process_timers(win);
         app
+    }
+
+    fn spawn_index_rebuild(&mut self) {
+        if self.index_rebuilding.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.last_index_at = Instant::now();
+        let idx_lock = self.pc_index.clone();
+        let tx = self.bg_tx.clone();
+        let rebuilding = self.index_rebuilding.clone();
+        thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let roots: Vec<PathBuf> = enumerate_drives()
+                .into_iter()
+                .filter(|d| matches!(d.kind, crate::fs::DriveKind::Fixed | crate::fs::DriveKind::RamDisk))
+                .map(|d| d.path)
+                .collect();
+            let built = PcSearchIndex::build(&roots, true, &cancel);
+            if let Some(full) = built {
+                *idx_lock.write() = Some(full);
+                rebuilding.store(false, Ordering::Release);
+                let _ = tx.send(BgEvent::IndexReady { complete: true });
+                post_wake();
+            } else {
+                rebuilding.store(false, Ordering::Release);
+            }
+        });
     }
 
     fn ensure_runtime_started(&mut self, win: &Window) {
@@ -692,23 +1368,7 @@ impl SpotlightApp {
             });
         }
 
-        {
-            let idx_lock = self.pc_index.clone();
-            let tx = self.bg_tx.clone();
-            thread::spawn(move || {
-                let cancel = AtomicBool::new(false);
-                let roots: Vec<PathBuf> = enumerate_drives()
-                    .into_iter()
-                    .filter(|d| matches!(d.kind, crate::fs::DriveKind::Fixed | crate::fs::DriveKind::RamDisk))
-                    .map(|d| d.path)
-                    .collect();
-                if let Some(full) = PcSearchIndex::build(&roots, true, &cancel) {
-                    *idx_lock.write() = Some(Arc::new(full));
-                    let _ = tx.send(BgEvent::IndexReady { complete: true });
-                    post_wake();
-                }
-            });
-        }
+        self.spawn_index_rebuild();
 
         if !FxRates::cache_is_fresh() {
             let tx = self.bg_tx.clone();
@@ -775,21 +1435,123 @@ impl SpotlightApp {
         }
     }
 
+    fn push_clip_item(
+        &mut self,
+        kind: ClipHistoryKind,
+        title: String,
+        preview: String,
+        search_low: String,
+    ) {
+        let now_s = now_unix_secs();
+        let existing_pos = self.clipboard_history.iter().position(|it| it.kind == kind);
+        let pinned = existing_pos
+            .and_then(|i| self.clipboard_history.get(i))
+            .is_some_and(|it| it.pinned);
+        let id = existing_pos
+            .and_then(|i| self.clipboard_history.remove(i))
+            .map(|it| it.id)
+            .unwrap_or_else(|| {
+                let next = self.next_clip_id;
+                self.next_clip_id = self.next_clip_id.saturating_add(1);
+                next
+            });
+        self.clipboard_history.push_front(ClipHistoryItem {
+            id,
+            kind,
+            title,
+            preview,
+            search_low,
+            pinned,
+            ts_unix: now_s,
+        });
+        let evicted = enforce_clipboard_order_and_cap(&mut self.clipboard_history, MAX_CLIP_HISTORY);
+        for p in evicted {
+            let _ = std::fs::remove_file(p);
+        }
+        save_clipboard_history(&self.clipboard_path, &self.clipboard_history);
+    }
+
     fn capture_clipboard(&mut self) {
         let seq = platform::clipboard_sequence_number();
         if seq == self.last_clip_seq {
             return;
         }
         self.last_clip_seq = seq;
+
+        if platform::has_clipboard_files() {
+            if let Some((paths, _is_cut)) = platform::get_clipboard_files() {
+                if !paths.is_empty() {
+                    let first_name = paths[0]
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| paths[0].to_string_lossy().into_owned());
+                    let title = if paths.len() == 1 {
+                        first_name
+                    } else {
+                        format!("{} files ({}, ...)", paths.len(), first_name)
+                    };
+                    let preview = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let search_low = format!("files {}", preview.to_ascii_lowercase());
+                    self.push_clip_item(ClipHistoryKind::Files(paths), title, preview, search_low);
+                    return;
+                }
+            }
+        }
+
         if let Some(txt) = platform::get_clipboard_text_capped(16_384) {
             let trimmed = txt.trim().to_string();
             if !trimmed.is_empty() && trimmed.len() <= 8192 {
-                let low = trimmed.to_ascii_lowercase();
-                self.clipboard_history.retain(|(x, _)| x != &trimmed);
-                self.clipboard_history.push_front((trimmed, low));
-                while self.clipboard_history.len() > 25 {
-                    self.clipboard_history.pop_back();
+                let title: String = trimmed
+                    .lines()
+                    .next()
+                    .unwrap_or(&trimmed)
+                    .chars()
+                    .take(80)
+                    .collect();
+                let search_low = trimmed.to_ascii_lowercase();
+                self.push_clip_item(ClipHistoryKind::Text(trimmed.clone()), title, trimmed, search_low);
+                return;
+            }
+        }
+
+        if let Some((bgra, w, h)) = platform::get_clipboard_image_rgba(256) {
+            let hash = fnv1a_64(&bgra, w, h);
+            if self.last_clip_img_hash == Some(hash) {
+                return;
+            }
+            if let Some(existing_idx) = self.clipboard_history.iter().position(|it| {
+                matches!(&it.kind, ClipHistoryKind::Image { path, w: ew, h: eh } if *ew == w && *eh == h && bmp_matches_bgra(path, w, h, &bgra))
+            }) {
+                self.last_clip_img_hash = Some(hash);
+                if let Some(mut item) = self.clipboard_history.remove(existing_idx) {
+                    item.ts_unix = now_unix_secs();
+                    self.clipboard_history.push_front(item);
+                    let evicted = enforce_clipboard_order_and_cap(&mut self.clipboard_history, MAX_CLIP_HISTORY);
+                    for p in evicted {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    save_clipboard_history(&self.clipboard_path, &self.clipboard_history);
                 }
+                return;
+            }
+            let id = self.next_clip_id;
+            let file_name = format!("clip_{id}_{}.bmp", now_unix_secs());
+            let img_path = clip_images_dir().join(file_name);
+            if write_bgra_bmp(&img_path, w, h, &bgra).is_ok() {
+                self.last_clip_img_hash = Some(hash);
+                let title = format!("Clipboard Image ({w}×{h})");
+                let preview = img_path.to_string_lossy().into_owned();
+                let search_low = format!("image screenshot {w}x{h}");
+                self.push_clip_item(
+                    ClipHistoryKind::Image { path: img_path, w, h },
+                    title,
+                    preview,
+                    search_low,
+                );
             }
         }
     }
@@ -1263,7 +2025,14 @@ impl SpotlightApp {
             dpi: win.current_dpi(),
         };
         let win = &win_dpi;
+        let was_started = self.runtime_started;
         self.ensure_runtime_started(win);
+        if was_started
+            && self.last_index_at.elapsed() >= INDEX_REFRESH_INTERVAL
+            && !self.index_rebuilding.load(Ordering::Acquire)
+        {
+            self.spawn_index_rebuild();
+        }
         self.capture_clipboard();
         self.process_timers(win);
         self.search_gen.fetch_add(1, Ordering::Relaxed);
@@ -1273,6 +2042,7 @@ impl SpotlightApp {
         self.cached_file_hits.clear();
         self.cached_raw_file_hits.clear();
         self.pending_rebuild_on_menu_close = false;
+        self.rename_target = None;
         self.clear_hover_state();
         self.input.blur();
         self.input.set_text("", false);
@@ -1306,6 +2076,7 @@ impl SpotlightApp {
         self.cached_file_hits.clear();
         self.cached_raw_file_hits.clear();
         self.pending_rebuild_on_menu_close = false;
+        self.rename_target = None;
         self.clear_hover_state();
         self.input.blur();
         self.input.set_text("", false);
@@ -1461,12 +2232,15 @@ impl SpotlightApp {
         let pat = Pattern::parse(raw, CaseMatching::Ignore, Normalization::Smart);
         self.utf_buf.clear();
 
+        let now_unix = now_unix_secs();
         let mut app_scored: Vec<(u32, usize)> = Vec::new();
         for (idx, app_item) in self.apps.iter().enumerate() {
             self.utf_buf.clear();
             let hay = Utf32Str::new(&app_item.name, &mut self.utf_buf);
             if let Some(score) = pat.score(hay, &mut self.matcher) {
-                app_scored.push((score, idx));
+                let boost = self.frecency.boost(&FrecencyStore::app_key(&app_item.name), now_unix);
+                let total = score.saturating_add(boost.min(75).saturating_mul(8));
+                app_scored.push((total, idx));
             }
         }
         app_scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1503,38 +2277,57 @@ impl SpotlightApp {
             .or_else(|| low.strip_prefix("cb"))
             .unwrap_or("")
             .trim();
+        let max_cb = if cb_trigger { 8 } else { 4 };
         let mut cb_added = 0usize;
-        for (clip, clip_low) in &self.clipboard_history {
-            if cb_added >= 4 {
+        for clip in &self.clipboard_history {
+            if cb_added >= max_cb {
                 break;
             }
             let matches = if cb_trigger {
-                cb_query.is_empty() || clip_low.contains(cb_query)
+                cb_query.is_empty() || clip.search_low.contains(cb_query)
             } else {
-                raw.len() >= 2 && clip_low.contains(&low)
+                raw.len() >= 2 && clip.search_low.contains(&low)
             };
             if matches {
                 cb_added += 1;
-                let single_line: String = clip
-                    .lines()
-                    .next()
-                    .unwrap_or(clip)
-                    .chars()
-                    .take(80)
-                    .collect();
+                let pin_prefix = if clip.pinned { "Pinned · " } else { "" };
+                let (subtitle, glyph, preview_path, preview_text) = match &clip.kind {
+                    ClipHistoryKind::Text(txt) => (
+                        format!("{pin_prefix}Clipboard · {} chars", txt.chars().count()),
+                        if clip.pinned { theme::icons::PIN } else { theme::icons::PASTE },
+                        None,
+                        Some(txt.clone()),
+                    ),
+                    ClipHistoryKind::Files(paths) => (
+                        format!(
+                            "{pin_prefix}Clipboard · {} {}",
+                            paths.len(),
+                            if paths.len() == 1 { "file" } else { "files" }
+                        ),
+                        if clip.pinned { theme::icons::PIN } else { theme::icons::FOLDER },
+                        paths.first().cloned(),
+                        Some(clip.preview.clone()),
+                    ),
+                    ClipHistoryKind::Image { path, w, h } => (
+                        format!("{pin_prefix}Clipboard Image · {w}×{h}"),
+                        if clip.pinned { theme::icons::PIN } else { theme::icons::IMAGE },
+                        Some(path.clone()),
+                        None,
+                    ),
+                };
                 out.push(SpotlightResult {
-                    title: single_line,
-                    subtitle: format!("Clipboard · {} chars", clip.chars().count()),
+                    title: clip.title.clone(),
+                    subtitle,
                     category: "Clipboard",
-                    icon_glyph: theme::icons::PASTE,
+                    icon_glyph: glyph,
                     vector_icon: ResultVectorIcon::None,
                     icon_key: None,
                     color: None,
-                    action: ResultAction::CopyText(clip.clone()),
-                    preview_path: None,
+                    action: ResultAction::ClipCopy(clip.id),
+                    preview_path,
                     preview_is_dir: false,
                     preview_size: 0,
-                    preview_text: Some(clip.clone()),
+                    preview_text,
                 });
             }
         }
@@ -1551,7 +2344,8 @@ impl SpotlightApp {
                 best = best.max(s);
             }
             if best > 0 {
-                cmd_scored.push((best, i));
+                let boost = self.frecency.boost(&FrecencyStore::cmd_key(cmd.kind), now_unix);
+                cmd_scored.push((best.saturating_add(boost.min(75).saturating_mul(8)), i));
             }
         }
         cmd_scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1621,7 +2415,7 @@ impl SpotlightApp {
                     }
                 }
                 if !narrowed.is_empty() {
-                    filter_and_rank_file_hits(narrowed, raw)
+                    filter_and_rank_file_hits(narrowed, raw, Some((&self.frecency, now_unix)))
                 } else {
                     let cq_low = self.cached_file_query.to_ascii_lowercase();
                     if !self.cached_file_hits.is_empty()
@@ -1688,7 +2482,12 @@ impl SpotlightApp {
             self.cached_raw_file_hits.clear();
         }
 
-        let (web_q, force_yt, force_gh) = if let Some(rest) = low.strip_prefix("yt ").or_else(|| low.strip_prefix("youtube ")) {
+        let custom_bang_hit = match_custom_bang(raw, &self.settings.custom_bangs)
+            .map(|(b, url, q)| (b.name.clone(), b.trigger.clone(), url, q.to_string()));
+
+        let (web_q, force_yt, force_gh) = if custom_bang_hit.is_some() {
+            (String::new(), false, false)
+        } else if let Some(rest) = low.strip_prefix("yt ").or_else(|| low.strip_prefix("youtube ")) {
             (url_encode(rest.trim()), true, false)
         } else if let Some(rest) = low.strip_prefix("gh ").or_else(|| low.strip_prefix("github ")) {
             (url_encode(rest.trim()), false, true)
@@ -1705,7 +2504,8 @@ impl SpotlightApp {
             || low.starts_with("emojis ")
             || low.starts_with(':');
         let skip_emoji = !explicit_emoji
-            && (force_yt
+            && (custom_bang_hit.is_some()
+                || force_yt
                 || force_gh
                 || out.iter().any(|r| {
                     matches!(
@@ -1747,10 +2547,10 @@ impl SpotlightApp {
             }
         }
 
-        let make_web = |title: String, subtitle: &'static str, icon_glyph: &'static str, vector_icon: ResultVectorIcon, url: String| {
+        let make_web = |title: String, subtitle: String, icon_glyph: &'static str, vector_icon: ResultVectorIcon, url: String| {
             SpotlightResult {
                 title,
-                subtitle: subtitle.into(),
+                subtitle,
                 category: "Web",
                 icon_glyph,
                 vector_icon,
@@ -1764,10 +2564,20 @@ impl SpotlightApp {
             }
         };
 
-        if force_yt {
+        if let Some((b_name, b_trig, b_url, b_q)) = custom_bang_hit {
+            let label = if b_name.trim().is_empty() { b_trig } else { b_name };
+            let host = url_host_label(&b_url);
+            out.insert(0, make_web(
+                format!("Search {label} for \"{b_q}\""),
+                host,
+                theme::icons::GLOBE,
+                ResultVectorIcon::None,
+                b_url,
+            ));
+        } else if force_yt {
             out.insert(0, make_web(
                 format!("Search YouTube for \"{raw}\""),
-                "youtube.com",
+                "youtube.com".into(),
                 theme::icons::VIDEO,
                 ResultVectorIcon::YouTube,
                 format!("https://www.youtube.com/results?search_query={web_q}"),
@@ -1775,7 +2585,7 @@ impl SpotlightApp {
         } else if force_gh {
             out.insert(0, make_web(
                 format!("Search GitHub for \"{raw}\""),
-                "github.com",
+                "github.com".into(),
                 theme::icons::CODE,
                 ResultVectorIcon::GitHub,
                 format!("https://github.com/search?q={web_q}"),
@@ -1783,14 +2593,14 @@ impl SpotlightApp {
         } else {
             out.push(make_web(
                 format!("Search Google for \"{raw}\""),
-                "google.com",
+                "google.com".into(),
                 theme::icons::GLOBE,
                 ResultVectorIcon::None,
                 format!("https://www.google.com/search?q={web_q}"),
             ));
             out.push(make_web(
                 format!("Search YouTube for \"{raw}\""),
-                "youtube.com",
+                "youtube.com".into(),
                 theme::icons::VIDEO,
                 ResultVectorIcon::YouTube,
                 format!("https://www.youtube.com/results?search_query={web_q}"),
@@ -1798,7 +2608,7 @@ impl SpotlightApp {
             if non_emoji_count <= 5 {
                 out.push(make_web(
                     format!("Search GitHub for \"{raw}\""),
-                    "github.com",
+                    "github.com".into(),
                     theme::icons::CODE,
                     ResultVectorIcon::GitHub,
                     format!("https://github.com/search?q={web_q}"),
@@ -1894,12 +2704,243 @@ impl SpotlightApp {
         });
     }
 
+    fn copy_clip_item_to_clipboard(&self, id: u64) {
+        let Some(item) = self.clipboard_history.iter().find(|c| c.id == id) else {
+            return;
+        };
+        match &item.kind {
+            ClipHistoryKind::Text(t) => platform::set_clipboard_text(t),
+            ClipHistoryKind::Files(paths) => platform::set_clipboard_files(paths, false),
+            ClipHistoryKind::Image { path, .. } => {
+                platform::set_clipboard_files(std::slice::from_ref(path), false);
+            }
+        }
+    }
+
+    fn paste_clip_item(&self, id: u64, prev: Option<HWND>) {
+        let Some(item) = self.clipboard_history.iter().find(|c| c.id == id) else {
+            return;
+        };
+        match &item.kind {
+            ClipHistoryKind::Text(t) => paste_to_hwnd(prev, t),
+            ClipHistoryKind::Files(paths) => {
+                platform::set_clipboard_files(paths, false);
+                send_ctrl_v_to_hwnd(prev);
+            }
+            ClipHistoryKind::Image { path, .. } => {
+                platform::set_clipboard_files(std::slice::from_ref(path), false);
+                send_ctrl_v_to_hwnd(prev);
+            }
+        }
+    }
+
+    fn toggle_clip_pin(&mut self, id: u64) {
+        if let Some(pos) = self.clipboard_history.iter().position(|c| c.id == id) {
+            if let Some(mut item) = self.clipboard_history.remove(pos) {
+                item.pinned = !item.pinned;
+                self.clipboard_history.push_front(item);
+                let evicted = enforce_clipboard_order_and_cap(&mut self.clipboard_history, MAX_CLIP_HISTORY);
+                for p in evicted {
+                    let _ = std::fs::remove_file(p);
+                }
+                save_clipboard_history(&self.clipboard_path, &self.clipboard_history);
+            }
+        }
+    }
+
+    fn delete_clip_item(&mut self, id: u64) {
+        if let Some(pos) = self.clipboard_history.iter().position(|c| c.id == id) {
+            if let Some(removed) = self.clipboard_history.remove(pos) {
+                if let ClipHistoryKind::Image { path, .. } = removed.kind {
+                    let _ = std::fs::remove_file(path);
+                }
+                save_clipboard_history(&self.clipboard_path, &self.clipboard_history);
+            }
+        }
+    }
+
+    fn clear_unpinned_clips(&mut self) {
+        let mut kept = VecDeque::with_capacity(self.clipboard_history.len());
+        for item in self.clipboard_history.drain(..) {
+            if item.pinned {
+                kept.push_back(item);
+            } else if let ClipHistoryKind::Image { path, .. } = item.kind {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        self.clipboard_history = kept;
+        save_clipboard_history(&self.clipboard_path, &self.clipboard_history);
+    }
+
+    fn invalidate_file_cache_for_path(&mut self, old_path: &Path) {
+        self.cached_file_hits.retain(|e| e.path != old_path);
+        self.cached_raw_file_hits.retain(|e| e.path != old_path);
+        self.cached_file_query.clear();
+        self.dispatched_file_query.clear();
+        if self.preview_cache.as_ref().is_some_and(|c| c.path == old_path) {
+            self.preview_cache = None;
+        }
+    }
+
+    fn begin_rename(&mut self, win: &Window, path: PathBuf) {
+        let is_dir = path.is_dir();
+        let saved_query = self.input.text.clone();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.actions_menu = None;
+        self.rename_target = Some(RenameState {
+            path,
+            is_dir,
+            saved_query,
+            error: None,
+        });
+        self.input.set_text(&name, false);
+        self.input.focus(false);
+        if !is_dir {
+            if let Some(dot) = name.rfind('.') {
+                if dot > 0 {
+                    self.input.anchor = Some(0);
+                    self.input.cursor = dot;
+                } else {
+                    self.input.focus(true);
+                }
+            } else {
+                self.input.focus(true);
+            }
+        } else {
+            self.input.focus(true);
+        }
+        self.refresh_rename_result(win);
+    }
+
+    fn cancel_rename(&mut self, win: &Window) {
+        let Some(st) = self.rename_target.take() else {
+            return;
+        };
+        self.input.set_text(&st.saved_query, false);
+        self.input.focus(false);
+        self.rebuild_results(win);
+        win.request_paint();
+    }
+
+    fn refresh_rename_result(&mut self, win: &Window) {
+        let Some(ref st) = self.rename_target else {
+            return;
+        };
+        let parent_str = st
+            .path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let trimmed = self.input.text.trim();
+        let subtitle = if let Some(ref err) = st.error {
+            err.clone()
+        } else {
+            format!("Press Enter to rename · Esc to cancel · {parent_str}")
+        };
+        self.results = vec![SpotlightResult {
+            title: format!("Rename to \"{}\"", trimmed),
+            subtitle,
+            category: "Rename",
+            icon_glyph: theme::icons::RENAME,
+            vector_icon: ResultVectorIcon::None,
+            icon_key: None,
+            color: None,
+            action: ResultAction::CommitRename,
+            preview_path: Some(st.path.clone()),
+            preview_is_dir: st.is_dir,
+            preview_size: 0,
+            preview_text: None,
+        }];
+        self.sync_layout();
+        self.selected_idx = 0;
+        self.emoji_grid_focused = false;
+        self.scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
+        if !self.animations_enabled() {
+            self.shell_h_anim = self.body_raw_height();
+        }
+        win.request_paint();
+    }
+
+    fn commit_rename(&mut self, win: &Window) {
+        let Some(mut st) = self.rename_target.take() else {
+            return;
+        };
+        let new_name = self.input.text.trim().to_string();
+        if !is_valid_spotlight_filename(&new_name) {
+            st.error = Some("Invalid filename".into());
+            self.rename_target = Some(st);
+            self.refresh_rename_result(win);
+            return;
+        }
+        let Some(parent) = st.path.parent() else {
+            st.error = Some("Cannot rename root path".into());
+            self.rename_target = Some(st);
+            self.refresh_rename_result(win);
+            return;
+        };
+        let new_path = parent.join(&new_name);
+        if new_path == st.path {
+            self.input.set_text(&st.saved_query, false);
+            self.input.focus(false);
+            self.rebuild_results(win);
+            return;
+        }
+        let case_only = st
+            .path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&new_path.to_string_lossy());
+        if !case_only && new_path.exists() {
+            st.error = Some("A file or folder with that name already exists".into());
+            self.rename_target = Some(st);
+            self.refresh_rename_result(win);
+            return;
+        }
+        match std::fs::rename(&st.path, &new_path) {
+            Ok(()) => {
+                if let Some(ref mut idx) = *self.pc_index.write() {
+                    idx.remove_paths(std::slice::from_ref(&st.path));
+                    if let Ok(meta) = std::fs::symlink_metadata(&new_path) {
+                        let is_dir = meta.is_dir();
+                        let size = if is_dir { 0 } else { meta.len() };
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        idx.upsert_path(&new_path, is_dir, size, mtime);
+                    }
+                }
+                self.invalidate_file_cache_for_path(&st.path);
+                self.input.set_text(&new_name, false);
+                self.input.focus(false);
+                self.rebuild_results(win);
+                win.request_paint();
+            }
+            Err(e) => {
+                st.error = Some(format!("Rename failed: {e}"));
+                self.rename_target = Some(st);
+                self.refresh_rename_result(win);
+            }
+        }
+    }
+
     fn activate_selected(&mut self, win: &Window, mods: Modifiers) {
+        if self.rename_target.is_some() {
+            self.commit_rename(win);
+            return;
+        }
         let Some(item) = self.results.get(self.selected_idx).cloned() else {
             return;
         };
+        let now_unix = now_unix_secs();
         if mods.ctrl {
             if let Some(ref p) = item.preview_path {
+                self.frecency.bump(&FrecencyStore::path_key(p), now_unix);
                 let target = if item.preview_is_dir {
                     p.as_path()
                 } else {
@@ -1917,15 +2958,18 @@ impl SpotlightApp {
             }
             ResultAction::LaunchApp(idx) => {
                 if let Some(app_item) = self.apps.get(idx) {
+                    self.frecency.bump(&FrecencyStore::app_key(&app_item.name), now_unix);
                     launch_installed_app(app_item);
                 }
                 self.hide_bar(win);
             }
             ResultAction::OpenFolderInVelum(dir) => {
+                self.frecency.bump(&FrecencyStore::path_key(&dir), now_unix);
                 launch_velum_at(Some(&dir));
                 self.hide_bar(win);
             }
             ResultAction::OpenFile(path) => {
+                self.frecency.bump(&FrecencyStore::path_key(&path), now_unix);
                 let _ = crate::fs::ops::open_item(&path);
                 self.hide_bar(win);
             }
@@ -1934,6 +2978,7 @@ impl SpotlightApp {
                 self.hide_bar(win);
             }
             ResultAction::RunCommand(cmd) => {
+                self.frecency.bump(&FrecencyStore::cmd_key(cmd), now_unix);
                 let prev = self.prev_foreground_hwnd;
                 self.hide_bar(win);
                 let _ = execute_system_command(cmd, self.hwnd, prev);
@@ -1948,6 +2993,7 @@ impl SpotlightApp {
                 launch_in_windows_terminal(&spec, &dir, as_admin);
             }
             ResultAction::RevealInVelum(p) => {
+                self.frecency.bump(&FrecencyStore::path_key(&p), now_unix);
                 let target = if p.is_dir() {
                     p.clone()
                 } else {
@@ -1957,10 +3003,12 @@ impl SpotlightApp {
                 self.hide_bar(win);
             }
             ResultAction::RunAsAdmin(p) => {
+                self.frecency.bump(&FrecencyStore::path_key(&p), now_unix);
                 self.hide_bar(win);
                 let _ = run_as_admin(&p, None);
             }
             ResultAction::OpenWith(p) => {
+                self.frecency.bump(&FrecencyStore::path_key(&p), now_unix);
                 self.hide_bar(win);
                 crate::fs::ops::open_with_dialog(&p);
             }
@@ -2012,6 +3060,80 @@ impl SpotlightApp {
                 self.actions_menu = None;
                 self.rebuild_results(win);
                 win.request_paint();
+            }
+            ResultAction::ClipCopy(id) => {
+                self.copy_clip_item_to_clipboard(id);
+                self.hide_bar(win);
+            }
+            ResultAction::ClipPaste(id) => {
+                let prev = self.prev_foreground_hwnd;
+                self.hide_bar(win);
+                self.paste_clip_item(id, prev);
+            }
+            ResultAction::ClipTogglePin(id) => {
+                self.toggle_clip_pin(id);
+                self.actions_menu = None;
+                self.rebuild_results_inner(win, true);
+                win.request_paint();
+            }
+            ResultAction::ClipDelete(id) => {
+                self.delete_clip_item(id);
+                self.actions_menu = None;
+                self.rebuild_results_inner(win, true);
+                win.request_paint();
+            }
+            ResultAction::ClipClearUnpinned => {
+                self.clear_unpinned_clips();
+                self.actions_menu = None;
+                self.rebuild_results_inner(win, true);
+                win.request_paint();
+            }
+            ResultAction::CopyFile(p) => {
+                platform::set_clipboard_files(&[p], false);
+                self.hide_bar(win);
+            }
+            ResultAction::CompressToZip(p) => {
+                let parent = p.parent().map(Path::to_path_buf).unwrap_or_else(|| self.home_dir.clone());
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("archive");
+                let dest = crate::fs::ops::unique_path_in_dir(&parent, stem, Some("zip"));
+                let tx = self.bg_tx.clone();
+                self.hide_bar(win);
+                thread::spawn(move || {
+                    let res = crate::fs::ops::compress_to_zip(&[p], &dest);
+                    let _ = tx.send(BgEvent::ZipFinished {
+                        dest,
+                        ok: res.is_ok(),
+                        err: res.err(),
+                    });
+                    post_wake();
+                });
+            }
+            ResultAction::MoveToTrash(p) => {
+                if crate::fs::ops::delete_items(std::slice::from_ref(&p), false).is_ok() {
+                    if let Some(ref mut idx) = *self.pc_index.write() {
+                        idx.remove_paths(std::slice::from_ref(&p));
+                    }
+                    self.invalidate_file_cache_for_path(&p);
+                    self.actions_menu = None;
+                    self.rebuild_results_inner(win, true);
+                    win.request_paint();
+                } else {
+                    self.close_actions_menu(win);
+                }
+            }
+            ResultAction::BeginRename(p) => {
+                self.begin_rename(win, p);
+            }
+            ResultAction::CommitRename => {
+                self.commit_rename(win);
+            }
+            ResultAction::ShowProperties(p) => {
+                self.hide_bar(win);
+                crate::fs::ops::open_properties(&p);
             }
         }
     }
@@ -2205,6 +3327,101 @@ impl SpotlightApp {
                     ));
                 }
             }
+            ResultAction::ClipCopy(clip_id) => {
+                let id = *clip_id;
+                if let Some(clip) = self.clipboard_history.iter().find(|c| c.id == id).cloned() {
+                    match &clip.kind {
+                        ClipHistoryKind::Text(txt) => {
+                            actions.push(mk(
+                                "Copy to Clipboard".into(),
+                                clip.title.clone(),
+                                theme::icons::COPY,
+                                ResultAction::ClipCopy(id),
+                            ));
+                            actions.push(mk(
+                                "Paste into Active App".into(),
+                                format!("Send {} chars to previous window", txt.chars().count()),
+                                theme::icons::PASTE,
+                                ResultAction::ClipPaste(id),
+                            ));
+                        }
+                        ClipHistoryKind::Files(paths) => {
+                            actions.push(mk(
+                                "Copy Files to Clipboard".into(),
+                                clip.title.clone(),
+                                theme::icons::COPY,
+                                ResultAction::ClipCopy(id),
+                            ));
+                            actions.push(mk(
+                                "Paste Files into Active App".into(),
+                                "Send file drop to previous window".into(),
+                                theme::icons::PASTE,
+                                ResultAction::ClipPaste(id),
+                            ));
+                            if let Some(first) = paths.first() {
+                                actions.push(mk(
+                                    "Reveal in Velum".into(),
+                                    first.to_string_lossy().into_owned(),
+                                    theme::icons::FOLDER,
+                                    ResultAction::RevealInVelum(first.clone()),
+                                ));
+                            }
+                            actions.push(mk(
+                                "Copy Path(s) as Text".into(),
+                                clip.preview.clone(),
+                                theme::icons::COPY,
+                                ResultAction::CopyText(clip.preview.clone()),
+                            ));
+                        }
+                        ClipHistoryKind::Image { path, w, h } => {
+                            actions.push(mk(
+                                "Copy Image File to Clipboard".into(),
+                                format!("{w}×{h} image"),
+                                theme::icons::COPY,
+                                ResultAction::ClipCopy(id),
+                            ));
+                            actions.push(mk(
+                                "Paste Image into Active App".into(),
+                                "Send image file to previous window".into(),
+                                theme::icons::PASTE,
+                                ResultAction::ClipPaste(id),
+                            ));
+                            actions.push(mk(
+                                "Open / View Image".into(),
+                                path.to_string_lossy().into_owned(),
+                                theme::icons::IMAGE,
+                                ResultAction::OpenFile(path.clone()),
+                            ));
+                            actions.push(mk(
+                                "Reveal Image in Velum".into(),
+                                path.to_string_lossy().into_owned(),
+                                theme::icons::FOLDER,
+                                ResultAction::RevealInVelum(path.clone()),
+                            ));
+                        }
+                    }
+                    actions.push(mk(
+                        if clip.pinned { "Unpin Entry".into() } else { "Pin Entry".into() },
+                        if clip.pinned { "Allow normal eviction".into() } else { "Keep at top of clipboard history".into() },
+                        if clip.pinned { theme::icons::UNPIN } else { theme::icons::PIN },
+                        ResultAction::ClipTogglePin(id),
+                    ));
+                    actions.push(mk(
+                        "Delete Clipboard Entry".into(),
+                        "Remove this item from history".into(),
+                        theme::icons::TRASH,
+                        ResultAction::ClipDelete(id),
+                    ));
+                    if self.clipboard_history.iter().any(|c| !c.pinned) {
+                        actions.push(mk(
+                            "Clear Unpinned History".into(),
+                            "Keep pinned items and remove the rest".into(),
+                            theme::icons::TRASH,
+                            ResultAction::ClipClearUnpinned,
+                        ));
+                    }
+                }
+            }
             ResultAction::OpenFile(p) | ResultAction::OpenFolderInVelum(p) => {
                 let p_str = p.to_string_lossy().into_owned();
                 actions.push(mk(
@@ -2222,6 +3439,36 @@ impl SpotlightApp {
                     "Open parent folder in Velum".into(),
                     theme::icons::FOLDER,
                     ResultAction::RevealInVelum(p.clone()),
+                ));
+                actions.push(mk(
+                    "Copy File".into(),
+                    "Copy item to file clipboard".into(),
+                    theme::icons::COPY,
+                    ResultAction::CopyFile(p.clone()),
+                ));
+                actions.push(mk(
+                    "Compress to ZIP".into(),
+                    "Create .zip archive alongside item".into(),
+                    theme::icons::ARCHIVE,
+                    ResultAction::CompressToZip(p.clone()),
+                ));
+                actions.push(mk(
+                    "Rename".into(),
+                    "Rename this item inline".into(),
+                    theme::icons::RENAME,
+                    ResultAction::BeginRename(p.clone()),
+                ));
+                actions.push(mk(
+                    "Move to Trash".into(),
+                    "Send item to Recycle Bin".into(),
+                    theme::icons::TRASH,
+                    ResultAction::MoveToTrash(p.clone()),
+                ));
+                actions.push(mk(
+                    "Properties".into(),
+                    "Open Windows Properties dialog".into(),
+                    theme::icons::INFO,
+                    ResultAction::ShowProperties(p.clone()),
                 ));
                 let dir = if target.preview_is_dir {
                     p.clone()
@@ -2455,8 +3702,22 @@ impl SpotlightApp {
             | ResultAction::ToggleTimerPause(_)
             | ResultAction::RestartTimer(_)
             | ResultAction::SnoozeOrAddSeconds { .. }
-            | ResultAction::DismissTimer(_) => {
+            | ResultAction::DismissTimer(_)
+            | ResultAction::ClipTogglePin(_)
+            | ResultAction::ClipDelete(_)
+            | ResultAction::ClipClearUnpinned
+            | ResultAction::BeginRename(_)
+            | ResultAction::CommitRename => {
                 platform::set_clipboard_text(&item.title);
+            }
+            ResultAction::ClipCopy(id) | ResultAction::ClipPaste(id) => {
+                self.copy_clip_item_to_clipboard(*id);
+            }
+            ResultAction::CopyFile(p)
+            | ResultAction::CompressToZip(p)
+            | ResultAction::MoveToTrash(p)
+            | ResultAction::ShowProperties(p) => {
+                platform::set_clipboard_files(std::slice::from_ref(p), false);
             }
         }
     }
@@ -2468,14 +3729,15 @@ impl SpotlightApp {
             match evt {
                 BgEvent::AppsReady(apps) => {
                     self.apps = apps;
-                    if !self.input.text.trim().is_empty() {
+                    if !self.input.text.trim().is_empty() && self.rename_target.is_none() {
                         need_rebuild = true;
                     }
                 }
                 BgEvent::IndexReady { complete } => {
                     self.index_complete = complete;
+                    self.last_index_at = Instant::now();
                     let q = self.input.text.trim();
-                    if q.len() >= 2 {
+                    if q.len() >= 2 && self.rename_target.is_none() {
                         let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
                         self.dispatched_file_query = q.to_string();
                         let _ = self.file_search_tx.send((gen_id, q.to_string()));
@@ -2486,16 +3748,23 @@ impl SpotlightApp {
                 BgEvent::FxReady(fresh) => {
                     self.fx_rates = fresh;
                     if !self.input.text.trim().is_empty()
+                        && self.rename_target.is_none()
                         && self.results.iter().any(|r| r.category == "Currency")
                     {
                         need_rebuild = true;
                     }
                 }
-                BgEvent::FileResults { gen_id, query, hits, raw_hits } => {
+                BgEvent::FileResults { gen_id, query, raw_hits } => {
                     if self.search_gen.load(Ordering::Relaxed) == gen_id
                         && self.input.text.trim() == query.as_str()
+                        && self.rename_target.is_none()
                     {
-                        self.cached_file_hits = hits;
+                        let ranked = filter_and_rank_file_hits(
+                            raw_hits.clone(),
+                            &query,
+                            Some((&self.frecency, now_unix_secs())),
+                        );
+                        self.cached_file_hits = ranked;
                         self.cached_raw_file_hits = raw_hits;
                         self.cached_file_query = query;
                         need_rebuild = true;
@@ -2521,6 +3790,36 @@ impl SpotlightApp {
                         need_paint = true;
                     }
                 }
+                BgEvent::ZipFinished { dest, ok, err } => {
+                    if ok {
+                        if let Some(ref mut idx) = *self.pc_index.write() {
+                            if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                                let mtime = meta
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                idx.upsert_path(&dest, false, meta.len(), mtime);
+                            }
+                        }
+                        let name = dest
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Archive".into());
+                        platform::show_spotlight_notification(
+                            self.hwnd,
+                            "Compressed to ZIP",
+                            &format!("Created {name}"),
+                        );
+                    } else if let Some(msg) = err {
+                        platform::show_spotlight_notification(
+                            self.hwnd,
+                            "Compression failed",
+                            &msg,
+                        );
+                    }
+                }
                 BgEvent::HwDeviceReady(hw) => {
                     self.pending_hw_device = Some(hw);
                     need_paint = true;
@@ -2528,7 +3827,7 @@ impl SpotlightApp {
             }
         }
         if need_rebuild {
-            if self.actions_menu.is_none() {
+            if self.actions_menu.is_none() && self.rename_target.is_none() {
                 self.rebuild_results_inner(win, true);
                 need_paint = true;
             } else {
@@ -2613,7 +3912,11 @@ impl SpotlightApp {
 
         let (inp_r, timer_chip, clear_r) = self.header_geometry(Some(&gfx), shell_r);
         gfx.draw_text(
-            theme::icons::SEARCH,
+            if self.rename_target.is_some() {
+                theme::icons::RENAME
+            } else {
+                theme::icons::SEARCH
+            },
             Rect::new(ox + 16.0, oy, 22.0, HEADER_H),
             FontKey::Icon14,
             pal.text_secondary,
@@ -3595,7 +4898,11 @@ impl WindowHandler for SpotlightApp {
                         self.actions_menu = None;
                         self.input.set_text("", false);
                         self.input.focus(false);
-                        self.rebuild_results(win);
+                        if self.rename_target.is_some() {
+                            self.refresh_rename_result(win);
+                        } else {
+                            self.rebuild_results(win);
+                        }
                         win.request_paint();
                     }
                     Some(HitKind::Row(idx)) => {
@@ -3665,7 +4972,9 @@ impl WindowHandler for SpotlightApp {
             }
             PlatformEvent::KeyDown { vk, mods } => {
                 if vk == VK_ESCAPE {
-                    if self.actions_menu.is_some() {
+                    if self.rename_target.is_some() {
+                        self.cancel_rename(win);
+                    } else if self.actions_menu.is_some() {
                         self.close_actions_menu(win);
                     } else if !self.input.text.is_empty() {
                         self.input.set_text("", false);
@@ -3677,7 +4986,7 @@ impl WindowHandler for SpotlightApp {
                     }
                     return;
                 }
-                if mods.ctrl && vk == VK_K {
+                if mods.ctrl && vk == VK_K && self.rename_target.is_none() {
                     if self.actions_menu.is_some() {
                         self.close_actions_menu(win);
                     } else if !self.results.is_empty() {
@@ -3753,7 +5062,14 @@ impl WindowHandler for SpotlightApp {
                 let (handled, changed) = self.input.on_key_down(vk, mods);
                 if changed {
                     self.actions_menu = None;
-                    self.rebuild_results(win);
+                    if self.rename_target.is_some() {
+                        if let Some(ref mut st) = self.rename_target {
+                            st.error = None;
+                        }
+                        self.refresh_rename_result(win);
+                    } else {
+                        self.rebuild_results(win);
+                    }
                     win.request_paint();
                 } else if handled {
                     win.request_paint();
@@ -3763,7 +5079,14 @@ impl WindowHandler for SpotlightApp {
                 self.emoji_grid_focused = false;
                 if self.input.on_char(ch, mods) {
                     self.actions_menu = None;
-                    self.rebuild_results(win);
+                    if self.rename_target.is_some() {
+                        if let Some(ref mut st) = self.rename_target {
+                            st.error = None;
+                        }
+                        self.refresh_rename_result(win);
+                    } else {
+                        self.rebuild_results(win);
+                    }
                     win.request_paint();
                 }
             }
@@ -3834,5 +5157,164 @@ impl WindowHandler for SpotlightApp {
             consider(ms);
         }
         best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_tsv_escape_and_roundtrip() {
+        let raw = "hello\tworld\nline2\r\nback\\slash";
+        let esc = escape_tsv(raw);
+        assert!(!esc.contains('\t'));
+        assert!(!esc.contains('\n'));
+        assert!(!esc.contains('\r'));
+        assert_eq!(unescape_tsv(&esc), raw);
+
+        let mut items = VecDeque::new();
+        items.push_back(ClipHistoryItem {
+            id: 1,
+            kind: ClipHistoryKind::Text("line1\nline2\tcol\\end".into()),
+            title: "line1".into(),
+            preview: "line1\nline2\tcol\\end".into(),
+            search_low: "line1\nline2\tcol\\end".into(),
+            pinned: true,
+            ts_unix: 1000,
+        });
+        items.push_back(ClipHistoryItem {
+            id: 2,
+            kind: ClipHistoryKind::Files(vec![
+                PathBuf::from(r"C:\Temp\a.txt"),
+                PathBuf::from(r"C:\Temp\b folder\c.png"),
+            ]),
+            title: "2 files (a.txt, ...)".into(),
+            preview: "C:\\Temp\\a.txt\nC:\\Temp\\b folder\\c.png".into(),
+            search_low: "files c:\\temp\\a.txt\nc:\\temp\\b folder\\c.png".into(),
+            pinned: false,
+            ts_unix: 1001,
+        });
+        items.push_back(ClipHistoryItem {
+            id: 3,
+            kind: ClipHistoryKind::Image {
+                path: PathBuf::from(r"C:\Temp\clip_3.bmp"),
+                w: 120,
+                h: 80,
+            },
+            title: "Clipboard Image (120×80)".into(),
+            preview: r"C:\Temp\clip_3.bmp".into(),
+            search_low: "image screenshot 120x80".into(),
+            pinned: false,
+            ts_unix: 1002,
+        });
+
+        let tsv = serialize_clipboard_tsv(&items);
+        let (parsed, next_id) = parse_clipboard_tsv(&tsv, false);
+        assert_eq!(next_id, 4);
+        assert_eq!(parsed, items);
+    }
+
+    #[test]
+    fn clipboard_pinning_and_eviction() {
+        let mut items = VecDeque::new();
+        for i in 1..=45u64 {
+            let pinned = i <= 5;
+            items.push_front(ClipHistoryItem {
+                id: i,
+                kind: if i == 6 {
+                    ClipHistoryKind::Image {
+                        path: PathBuf::from(format!(r"C:\Temp\img_{i}.bmp")),
+                        w: 64,
+                        h: 64,
+                    }
+                } else {
+                    ClipHistoryKind::Text(format!("item {i}"))
+                },
+                title: format!("item {i}"),
+                preview: format!("item {i}"),
+                search_low: format!("item {i}"),
+                pinned,
+                ts_unix: 1000 + i,
+            });
+        }
+        let evicted = enforce_clipboard_order_and_cap(&mut items, MAX_CLIP_HISTORY);
+        assert_eq!(items.len(), MAX_CLIP_HISTORY);
+        assert_eq!(evicted, vec![PathBuf::from(r"C:\Temp\img_6.bmp")]);
+        for i in 0..5 {
+            assert!(items[i].pinned);
+        }
+        for i in 5..items.len() {
+            assert!(!items[i].pinned);
+        }
+        let ids: HashSet<u64> = items.iter().map(|x| x.id).collect();
+        for pinned_id in 1..=5 {
+            assert!(ids.contains(&pinned_id));
+        }
+        for oldest_unpinned in 6..=10 {
+            assert!(!ids.contains(&oldest_unpinned));
+        }
+    }
+
+    #[test]
+    fn frecency_boost_calculation() {
+        let now = 1_750_000_000u64;
+        assert_eq!(frecency_boost_value(0, now, now), 0);
+        assert_eq!(frecency_boost_value(3, now - 600, now), 12);
+        assert_eq!(frecency_boost_value(4, now - 7200, now), 10);
+        assert_eq!(frecency_boost_value(4, now - 3 * 86_400, now), 6);
+        assert_eq!(frecency_boost_value(4, now - 14 * 86_400, now), 4);
+
+        let mut store = FrecencyStore::in_memory();
+        let key = FrecencyStore::app_key("Visual Studio Code");
+        assert_eq!(store.boost(&key, now), 0);
+        store.bump(&key, now - 100);
+        store.bump(&key, now - 10);
+        assert_eq!(store.boost(&key, now), 8);
+
+        let serialized = store.serialize_body();
+        let mut reloaded = FrecencyStore::in_memory();
+        reloaded.parse_body(&serialized);
+        assert_eq!(reloaded.boost(&key, now), 8);
+    }
+
+    #[test]
+    fn custom_bang_matching_and_template_substitution() {
+        assert_eq!(
+            substitute_bang_template("https://doc.rust-lang.org/std/?search={query}", "HashMap & Vec"),
+            "https://doc.rust-lang.org/std/?search=HashMap+%26+Vec"
+        );
+        assert_eq!(
+            substitute_bang_template("https://crates.io/search?q=", "tokio"),
+            "https://crates.io/search?q=tokio"
+        );
+
+        let bangs = vec![
+            theme::CustomBang {
+                trigger: "rs".into(),
+                name: "Rust Docs".into(),
+                url_template: "https://doc.rust-lang.org/std/?search={query}".into(),
+            },
+            theme::CustomBang {
+                trigger: "!so".into(),
+                name: "Stack Overflow".into(),
+                url_template: "https://stackoverflow.com/search?q={query}".into(),
+            },
+        ];
+
+        assert!(match_custom_bang("rs", &bangs).is_none());
+        assert!(match_custom_bang("rs   ", &bangs).is_none());
+        assert!(match_custom_bang("rsync foo", &bangs).is_none());
+
+        let (bang, url, q) = match_custom_bang("RS BTreeMap<K, V>", &bangs).expect("rs bang");
+        assert_eq!(bang.name, "Rust Docs");
+        assert_eq!(q, "BTreeMap<K, V>");
+        assert_eq!(
+            url,
+            "https://doc.rust-lang.org/std/?search=BTreeMap%3CK%2C+V%3E"
+        );
+
+        let (_, so_url, _) = match_custom_bang("!so async trait", &bangs).expect("!so bang");
+        assert_eq!(so_url, "https://stackoverflow.com/search?q=async+trait");
     }
 }

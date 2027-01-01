@@ -2,37 +2,46 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HWND, MAX_PATH,
-    POINT,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, FreeLibrary, GENERIC_READ, GENERIC_WRITE,
+    HLOCAL, HWND, LocalFree, MAX_PATH, POINT, PROPERTYKEY,
+};
+use windows::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+    AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, INHERITED_ACE,
+    LookupAccountSidW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
-    OPEN_EXISTING, SetFileAttributesW,
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetFileAttributesW,
+    GetLogicalDriveStringsW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, SetFileAttributesW,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ,
+    CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IDataObject, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
 };
+use windows::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, BHID_SFUIObject, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, CMF_NORMAL, FOLDERID_RecycleBinFolder, FileOpenDialog, FileOperation,
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION,
+    BHID_DataObject, BHID_EnumItems, BHID_SFUIObject, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX,
+    CMF_NORMAL, FOLDERID_RecycleBinFolder, FileOpenDialog, FileOperation, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION,
     FOFX_RECYCLEONDELETE, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, IContextMenu,
-    IEnumShellItems, IFileOpenDialog, IFileOperation, IShellFolder, IShellItem, IShellItemArray,
-    IShellLinkW, KF_FLAG_DEFAULT, SHBindToParent, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
-    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHEmptyRecycleBinW,
-    SHGetKnownFolderItem, SHParseDisplayName, SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE,
-    SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, SLGP_RAWPATH, ShellExecuteExW, ShellLink,
+    IEnumShellItems, IFileOpenDialog, IFileOperation, IShellFolder, IShellItem, IShellItem2,
+    IShellItemArray, IShellLinkW, KF_FLAG_DEFAULT, SHBindToParent, SHCNE_ASSOCCHANGED,
+    SHCNF_IDLIST, SHChangeNotify, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
+    SHEmptyRecycleBinW, SHGetKnownFolderItem, SHMultiFileProperties, SHParseDisplayName,
+    SHQUERYRBINFO, SHQueryRecycleBinW, SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE, SHELLEXECUTEINFOW,
+    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SLGP_RAWPATH, ShellExecuteExW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
     SW_SHOWNORMAL, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
 };
-use windows::core::{Interface, PCSTR, PCWSTR, s, w};
+use windows::core::{GUID, Interface, PCSTR, PCWSTR, PWSTR, s, w};
 
 use crate::platform::to_wide_null;
 
@@ -43,6 +52,7 @@ pub enum UndoAction {
     Create { path: PathBuf },
     Move { items: Vec<(PathBuf, PathBuf)> },
     CopyCreated { paths: Vec<PathBuf> },
+    Recycle { original_paths: Vec<PathBuf> },
 }
 
 fn create_shell_item(path: &Path) -> Result<IShellItem, windows::core::Error> {
@@ -449,6 +459,133 @@ pub fn open_properties(path: &Path) {
     }
 }
 
+pub fn open_multi_properties(hwnd: HWND, paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if paths.len() == 1 {
+        let wide = to_wide_null(&paths[0].to_string_lossy());
+        let verb = to_wide_null("properties");
+        unsafe {
+            let mut sei = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_INVOKEIDLIST,
+                hwnd,
+                lpVerb: PCWSTR(verb.as_ptr()),
+                lpFile: PCWSTR(wide.as_ptr()),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            return ShellExecuteExW(&mut sei).map_err(|e| e.message());
+        }
+    }
+
+    let _com = super::init_sta();
+    let res = (|| -> Result<(), windows::core::Error> {
+        let arr = create_shell_item_array(paths)?;
+        let data_obj: IDataObject = unsafe { arr.BindToHandler(None, &BHID_DataObject)? };
+        unsafe { SHMultiFileProperties(&data_obj, 0) }
+    })();
+    if let Err(err) = res {
+        if let Some(first) = paths.first() {
+            open_properties(first);
+            return Ok(());
+        }
+        return Err(err.message());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct RecycleBinStats {
+    pub total_items: i64,
+    pub total_bytes: i64,
+    pub drives: Vec<(String, i64, i64)>,
+}
+
+pub fn query_recycle_bin_stats() -> RecycleBinStats {
+    let mut overall = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    let (total_items, total_bytes) = unsafe {
+        if SHQueryRecycleBinW(PCWSTR::null(), &mut overall).is_ok() {
+            (overall.i64NumItems, overall.i64Size)
+        } else {
+            (0, 0)
+        }
+    };
+
+    let mut drives = Vec::new();
+    unsafe {
+        let mut buf = [0u16; 512];
+        let len = GetLogicalDriveStringsW(Some(&mut buf));
+        let max = (len as usize).min(buf.len());
+        let mut idx = 0usize;
+        while idx < max && buf[idx] != 0 {
+            let end = buf[idx..max].iter().position(|&c| c == 0).unwrap_or(0);
+            if end == 0 {
+                break;
+            }
+            let root_str = String::from_utf16_lossy(&buf[idx..idx + end]);
+            let root_w = to_wide_null(&root_str);
+            let dtype = GetDriveTypeW(PCWSTR(root_w.as_ptr()));
+            if dtype == 3 {
+                let mut drv_info = SHQUERYRBINFO {
+                    cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+                    ..Default::default()
+                };
+                if SHQueryRecycleBinW(PCWSTR(root_w.as_ptr()), &mut drv_info).is_ok() {
+                    drives.push((
+                        root_str.trim_end_matches('\\').to_string(),
+                        drv_info.i64NumItems,
+                        drv_info.i64Size,
+                    ));
+                }
+            }
+            idx += end + 1;
+        }
+    }
+
+    RecycleBinStats {
+        total_items,
+        total_bytes,
+        drives,
+    }
+}
+
+pub fn open_recycle_bin_properties(hwnd: HWND) -> Result<(), String> {
+    let _com = super::init_sta();
+    unsafe {
+        if let Ok(rb_item) =
+            SHGetKnownFolderItem::<IShellItem>(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+        {
+            if let Ok(ctx) = rb_item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) {
+                let mut ici = CMINVOKECOMMANDINFOEX {
+                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                    hwnd,
+                    lpVerb: s!("properties"),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
+                };
+                if ctx.InvokeCommand(&mut ici as *mut _ as *mut _).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            hwnd,
+            lpVerb: w!("properties"),
+            lpFile: w!("shell:RecycleBinFolder"),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut sei).map_err(|e| e.message())
+    }
+}
+
 pub fn empty_recycle_bin(hwnd: HWND) -> Result<(), String> {
     let _com = super::init_sta();
     const SHERB_NOCONFIRMATION: u32 = 0x0000_0001;
@@ -517,6 +654,142 @@ pub fn invoke_recycle_verb(hwnd: HWND, disk_paths: &[PathBuf], verb: PCSTR) -> R
 
 pub fn restore_recycle_items(hwnd: HWND, disk_paths: &[PathBuf]) -> Result<usize, String> {
     invoke_recycle_verb(hwnd, disk_paths, s!("undelete"))
+}
+
+const PKEY_ORIG_LOCATION: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9b174b33_40ff_11d2_a27e_00c04fc30871),
+    pid: 2,
+};
+
+fn normalize_cmp_path(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+pub fn restore_recycled_paths(original_paths: &[PathBuf]) -> Result<usize, String> {
+    if original_paths.is_empty() {
+        return Ok(0);
+    }
+    let _com = super::init_sta();
+    let mut remaining: Vec<String> = original_paths
+        .iter()
+        .map(|p| normalize_cmp_path(p))
+        .collect();
+
+    unsafe {
+        let rb_item: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+                .map_err(|e| e.message())?;
+        let enum_items: IEnumShellItems = rb_item
+            .BindToHandler(None, &BHID_EnumItems)
+            .map_err(|e| e.message())?;
+
+        let mut matched: Vec<IShellItem> = Vec::new();
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        while enum_items.Next(&mut batch, Some(&mut fetched)).is_ok() && fetched == 1 {
+            let Some(item) = batch[0].take() else {
+                continue;
+            };
+            let name = item
+                .GetDisplayName(SIGDN_NORMALDISPLAY)
+                .ok()
+                .map(|pw| {
+                    let s = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as *const _));
+                    s
+                })
+                .unwrap_or_default();
+            let orig_dir = item
+                .cast::<IShellItem2>()
+                .ok()
+                .and_then(|item2| {
+                    item2.GetString(&PKEY_ORIG_LOCATION).ok().map(|pw| {
+                        let s = pw.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pw.0 as *const _));
+                        s
+                    })
+                })
+                .unwrap_or_default();
+
+            if name.is_empty() && orig_dir.is_empty() {
+                continue;
+            }
+            let combined = if orig_dir.is_empty() {
+                PathBuf::from(&name)
+            } else {
+                Path::new(&orig_dir).join(&name)
+            };
+            let combined_norm = normalize_cmp_path(&combined);
+            let dir_norm = normalize_cmp_path(Path::new(&orig_dir));
+
+            if let Some(pos) = remaining
+                .iter()
+                .position(|t| *t == combined_norm || (!dir_norm.is_empty() && *t == dir_norm))
+            {
+                remaining.swap_remove(pos);
+                matched.push(item);
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        let mut restored = 0usize;
+        for item in matched {
+            if let Ok(ctx) = item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) {
+                let mut ici = CMINVOKECOMMANDINFOEX {
+                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                    lpVerb: s!("undelete"),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
+                };
+                ctx.InvokeCommand(&mut ici as *mut _ as *mut _)
+                    .map_err(|e| e.message())?;
+                restored += 1;
+            }
+        }
+        Ok(restored)
+    }
+}
+
+pub fn restore_all_recycle_items() -> Result<usize, String> {
+    let _com = super::init_sta();
+    unsafe {
+        let rb_item: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+                .map_err(|e| e.message())?;
+        let enum_items: IEnumShellItems = rb_item
+            .BindToHandler(None, &BHID_EnumItems)
+            .map_err(|e| e.message())?;
+
+        let mut items: Vec<IShellItem> = Vec::new();
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        while enum_items.Next(&mut batch, Some(&mut fetched)).is_ok() && fetched == 1 {
+            if let Some(item) = batch[0].take() {
+                items.push(item);
+            }
+        }
+
+        let mut restored = 0usize;
+        for item in items {
+            if let Ok(ctx) = item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) {
+                let mut ici = CMINVOKECOMMANDINFOEX {
+                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                    lpVerb: s!("undelete"),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
+                };
+                ctx.InvokeCommand(&mut ici as *mut _ as *mut _)
+                    .map_err(|e| e.message())?;
+                restored += 1;
+            }
+        }
+        Ok(restored)
+    }
 }
 
 pub fn delete_recycle_items(_hwnd: HWND, disk_paths: &[PathBuf]) -> Result<usize, String> {
@@ -711,43 +984,252 @@ pub fn open_url(url: &str) {
 }
 
 pub fn compress_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<(), String> {
-    if sources.is_empty() {
-        return Err("No items selected".into());
-    }
-    let enc = |s: &str| {
-        let mut out = String::with_capacity(s.len() + 4);
-        out.push('\'');
-        for ch in s.chars() {
-            match ch {
-                '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
-                    out.push(ch);
-                    out.push(ch);
-                }
-                _ => out.push(ch),
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    super::archive::compress_archive_with_progress(
+        sources,
+        dest_zip,
+        &super::archive::ArchiveCompressOpts {
+            format: super::archive::ArchiveFormat::Zip,
+            store_only: false,
+            password: None,
+        },
+        &cancel,
+        &mut |_| {},
+    )
+}
+
+#[derive(Clone, Debug)]
+pub struct AclEntryInfo {
+    pub principal: String,
+    pub access_kind: String,
+    pub rights: String,
+    pub inherited: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NtfsPermissionsInfo {
+    pub owner: String,
+    pub entries: Vec<AclEntryInfo>,
+}
+
+struct SecurityDescriptorGuard(PSECURITY_DESCRIPTOR);
+
+impl Drop for SecurityDescriptorGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0.0)));
             }
         }
-        out.push('\'');
-        out
-    };
-    let quoted_list: Vec<String> = sources
-        .iter()
-        .map(|p| enc(&p.to_string_lossy()))
-        .collect();
-    let dest_esc = enc(&dest_zip.to_string_lossy());
-    let script = format!(
-        "Compress-Archive -LiteralPath @({}) -DestinationPath {dest_esc} -Force",
-        quoted_list.join(",")
-    );
-    let encoded = encode_powershell_command(&script);
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-EncodedCommand", &encoded])
-        .creation_flags_no_window()
-        .output()
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
+    }
+}
+
+unsafe fn sid_to_display_name(
+    sid: PSID,
+    convert_sid_fn: Option<unsafe extern "system" fn(PSID, *mut PWSTR) -> i32>,
+) -> String {
+    if sid.0.is_null() {
+        return "Unknown".to_string();
+    }
+    let mut name_len = 0u32;
+    let mut dom_len = 0u32;
+    let mut sid_use = SID_NAME_USE::default();
+    unsafe {
+        let _ = LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            None,
+            &mut name_len,
+            None,
+            &mut dom_len,
+            &mut sid_use,
+        );
+        if name_len > 0 {
+            let mut name_buf = vec![0u16; name_len as usize];
+            let mut dom_buf = vec![0u16; dom_len.max(1) as usize];
+            if LookupAccountSidW(
+                PCWSTR::null(),
+                sid,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                Some(PWSTR(dom_buf.as_mut_ptr())),
+                &mut dom_len,
+                &mut sid_use,
+            )
+            .is_ok()
+            {
+                let name = String::from_utf16_lossy(&name_buf[..(name_len as usize).min(name_buf.len())]);
+                let dom = String::from_utf16_lossy(&dom_buf[..(dom_len as usize).min(dom_buf.len())]);
+                let name_clean = name.trim_end_matches('\0');
+                let dom_clean = dom.trim_end_matches('\0');
+                if !name_clean.is_empty() {
+                    if dom_clean.is_empty() {
+                        return name_clean.to_string();
+                    }
+                    return format!("{dom_clean}\\{name_clean}");
+                }
+            }
+        }
+        if let Some(conv) = convert_sid_fn {
+            let mut str_sid = PWSTR::null();
+            if conv(sid, &mut str_sid) != 0 && !str_sid.is_null() {
+                let s = str_sid.to_string().unwrap_or_else(|_| "Unknown SID".to_string());
+                let _ = LocalFree(Some(HLOCAL(str_sid.0 as *mut _)));
+                return s;
+            }
+        }
+    }
+    "Unknown SID".to_string()
+}
+
+fn format_access_rights(mask: u32) -> String {
+    const FILE_ALL_ACCESS_MASK: u32 = 0x001F_01FF;
+    const FILE_MODIFY_MASK: u32 = 0x0013_01BF;
+    const FILE_READ_EXEC_MASK: u32 = 0x0012_00A9;
+    const FILE_READ_MASK: u32 = 0x0012_0089;
+    const FILE_WRITE_MASK: u32 = 0x0010_0116;
+
+    if (mask & FILE_ALL_ACCESS_MASK) == FILE_ALL_ACCESS_MASK || (mask & 0x1000_0000) != 0 {
+        return "Full control".to_string();
+    }
+    if (mask & FILE_MODIFY_MASK) == FILE_MODIFY_MASK {
+        return "Modify".to_string();
+    }
+    if (mask & FILE_READ_EXEC_MASK) == FILE_READ_EXEC_MASK {
+        return "Read & execute".to_string();
+    }
+    if (mask & FILE_READ_MASK) == FILE_READ_MASK {
+        return "Read".to_string();
+    }
+    if (mask & FILE_WRITE_MASK) == FILE_WRITE_MASK {
+        return "Write".to_string();
+    }
+
+    let mut parts = Vec::new();
+    if (mask & (0x0000_0001 | 0x8000_0000)) != 0 {
+        parts.push("Read");
+    }
+    if (mask & (0x0000_0002 | 0x0000_0004 | 0x4000_0000)) != 0 {
+        parts.push("Write");
+    }
+    if (mask & (0x0000_0020 | 0x2000_0000)) != 0 {
+        parts.push("Execute");
+    }
+    if (mask & 0x0001_0000) != 0 {
+        parts.push("Delete");
+    }
+    if (mask & 0x0004_0000) != 0 {
+        parts.push("Change permissions");
+    }
+    if (mask & 0x0008_0000) != 0 {
+        parts.push("Take ownership");
+    }
+    if parts.is_empty() {
+        format!("Special (0x{mask:08X})")
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        parts.join(", ")
+    }
+}
+
+pub fn read_ntfs_permissions(path: &Path) -> Result<NtfsPermissionsInfo, String> {
+    type GetNamedSecurityInfoWFn = unsafe extern "system" fn(
+        PCWSTR,
+        u32,
+        u32,
+        *mut PSID,
+        *mut PSID,
+        *mut *mut ACL,
+        *mut *mut ACL,
+        *mut PSECURITY_DESCRIPTOR,
+    ) -> u32;
+    type ConvertSidToStringSidWFn = unsafe extern "system" fn(PSID, *mut PWSTR) -> i32;
+
+    let wide = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let lib = LoadLibraryW(w!("advapi32.dll")).map_err(|e| e.message())?;
+        let res = (|| -> Result<NtfsPermissionsInfo, String> {
+            let get_info_proc = GetProcAddress(lib, s!("GetNamedSecurityInfoW"))
+                .ok_or_else(|| "GetNamedSecurityInfoW unavailable".to_string())?;
+            let get_named_security_info: GetNamedSecurityInfoWFn = std::mem::transmute(get_info_proc);
+            let convert_sid_fn: Option<ConvertSidToStringSidWFn> =
+                GetProcAddress(lib, s!("ConvertSidToStringSidW"))
+                    .map(|p| std::mem::transmute(p));
+
+            let mut owner_sid = PSID::default();
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+
+            const SE_FILE_OBJECT_VAL: u32 = 1;
+            let sec_info = (OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).0;
+            let status = get_named_security_info(
+                PCWSTR(wide.as_ptr()),
+                SE_FILE_OBJECT_VAL,
+                sec_info,
+                &mut owner_sid,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            let _sd_guard = SecurityDescriptorGuard(sd);
+            if status != ERROR_SUCCESS.0 {
+                return Err(format!("Failed to read security descriptor (error {status})"));
+            }
+
+            let owner = sid_to_display_name(owner_sid, convert_sid_fn);
+            let mut entries = Vec::new();
+            if !dacl.is_null() {
+                let mut size_info = ACL_SIZE_INFORMATION::default();
+                if GetAclInformation(
+                    dacl,
+                    &mut size_info as *mut _ as *mut _,
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+                .is_ok()
+                {
+                    for idx in 0..size_info.AceCount {
+                        let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                        if GetAce(dacl, idx, &mut ace_ptr).is_err() || ace_ptr.is_null() {
+                            continue;
+                        }
+                        let header = *(ace_ptr as *const ACE_HEADER);
+                        let inherited = (header.AceFlags as u32 & INHERITED_ACE.0) != 0;
+                        let (access_kind, mask, sid) = match header.AceType as u32 {
+                            ACCESS_ALLOWED_ACE_TYPE => {
+                                let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                                (
+                                    "Allow".to_string(),
+                                    ace.Mask,
+                                    PSID(&ace.SidStart as *const u32 as *mut _),
+                                )
+                            }
+                            ACCESS_DENIED_ACE_TYPE => {
+                                let ace = &*(ace_ptr as *const ACCESS_DENIED_ACE);
+                                (
+                                    "Deny".to_string(),
+                                    ace.Mask,
+                                    PSID(&ace.SidStart as *const u32 as *mut _),
+                                )
+                            }
+                            _ => continue,
+                        };
+                        let principal = sid_to_display_name(sid, convert_sid_fn);
+                        let rights = format_access_rights(mask);
+                        entries.push(AclEntryInfo {
+                            principal,
+                            access_kind,
+                            rights,
+                            inherited,
+                        });
+                    }
+                }
+            }
+
+            Ok(NtfsPermissionsInfo { owner, entries })
+        })();
+        let _ = FreeLibrary(lib);
+        res
     }
 }
 
@@ -1351,5 +1833,25 @@ mod tests {
     fn win_e_command_quotes_executable_path() {
         let cmd = format_win_e_command(Path::new(r"C:\Program Files\Velum\velum.exe"));
         assert_eq!(cmd, r#""C:\Program Files\Velum\velum.exe""#);
+    }
+
+    #[test]
+    fn reads_ntfs_permissions_and_queries_recycle_bin_stats() {
+        let dir = std::env::temp_dir().join(format!("velum_acl_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("perm.txt");
+        std::fs::write(&file, b"acl check").unwrap();
+
+        let perms = read_ntfs_permissions(&file).unwrap();
+        assert!(!perms.owner.is_empty());
+        assert!(!perms.entries.is_empty());
+        assert!(perms.entries.iter().any(|e| e.access_kind == "Allow"));
+
+        let stats = query_recycle_bin_stats();
+        assert!(stats.total_items >= 0);
+        assert!(stats.total_bytes >= 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

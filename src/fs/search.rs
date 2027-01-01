@@ -1,8 +1,736 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{FileKind, FileTag, classify_ext_lower, format_relative_time_with_day, format_size};
+
+const REGEX_MAX_PATTERN_LEN: usize = 1024;
+const REGEX_MAX_DEPTH: usize = 64;
+const REGEX_MAX_STATES: usize = 4096;
+const REGEX_MAX_REPEAT: usize = 128;
+const REGEX_MAX_STEPS: usize = 200_000;
+
+#[derive(Clone, Debug)]
+enum CharClassItem {
+    Literal(char),
+    Range(char, char),
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+}
+
+#[derive(Clone, Debug)]
+struct CharClass {
+    negated: bool,
+    items: Vec<CharClassItem>,
+}
+
+impl CharClass {
+    fn matches(&self, ch: char) -> bool {
+        let mut hit = false;
+        for item in &self.items {
+            let ok = match *item {
+                CharClassItem::Literal(c) => chars_eq_ci(ch, c),
+                CharClassItem::Range(lo, hi) => char_in_range_ci(ch, lo, hi),
+                CharClassItem::Digit => ch.is_ascii_digit(),
+                CharClassItem::NonDigit => !ch.is_ascii_digit(),
+                CharClassItem::Word => ch.is_ascii_alphanumeric() || ch == '_',
+                CharClassItem::NonWord => !(ch.is_ascii_alphanumeric() || ch == '_'),
+                CharClassItem::Space => ch.is_whitespace(),
+                CharClassItem::NonSpace => !ch.is_whitespace(),
+            };
+            if ok {
+                hit = true;
+                break;
+            }
+        }
+        if self.negated { !hit } else { hit }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Matcher {
+    Any,
+    Literal(char),
+    Class(CharClass),
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+}
+
+impl Matcher {
+    #[inline]
+    fn matches(&self, ch: char) -> bool {
+        match self {
+            Self::Any => ch != '\n',
+            Self::Literal(c) => chars_eq_ci(ch, *c),
+            Self::Class(cls) => cls.matches(ch),
+            Self::Digit => ch.is_ascii_digit(),
+            Self::NonDigit => !ch.is_ascii_digit(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::NonWord => !(ch.is_ascii_alphanumeric() || ch == '_'),
+            Self::Space => ch.is_whitespace(),
+            Self::NonSpace => !ch.is_whitespace(),
+        }
+    }
+}
+
+#[inline]
+fn chars_eq_ci(a: char, b: char) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.to_ascii_lowercase() == b.to_ascii_lowercase()
+    } else {
+        a == b || a.to_lowercase().eq(b.to_lowercase())
+    }
+}
+
+#[inline]
+fn char_in_range_ci(ch: char, lo: char, hi: char) -> bool {
+    if ch >= lo && ch <= hi {
+        return true;
+    }
+    if ch.is_ascii() && lo.is_ascii() && hi.is_ascii() {
+        let cl = ch.to_ascii_lowercase();
+        let cu = ch.to_ascii_uppercase();
+        (cl >= lo && cl <= hi) || (cu >= lo && cu <= hi)
+    } else {
+        false
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RegexAst {
+    Empty,
+    AnchorStart,
+    AnchorEnd,
+    Match(Matcher),
+    Concat(Vec<RegexAst>),
+    Alt(Vec<RegexAst>),
+    Repeat {
+        node: Box<RegexAst>,
+        min: usize,
+        max: Option<usize>,
+    },
+}
+
+impl RegexAst {
+    fn starts_with_anchor(&self) -> bool {
+        match self {
+            Self::AnchorStart => true,
+            Self::Concat(items) => items.first().map(|n| n.starts_with_anchor()).unwrap_or(false),
+            Self::Alt(branches) => !branches.is_empty() && branches.iter().all(|b| b.starts_with_anchor()),
+            Self::Repeat { node, min, .. } => *min > 0 && node.starts_with_anchor(),
+            _ => false,
+        }
+    }
+}
+
+struct RegexParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl RegexParser {
+    fn new(pattern: &str) -> Self {
+        Self {
+            chars: pattern.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let ch = self.chars.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn parse(&mut self) -> Result<RegexAst, String> {
+        let ast = self.parse_alt(0)?;
+        if self.pos < self.chars.len() {
+            return Err("unexpected closing parenthesis".to_string());
+        }
+        Ok(ast)
+    }
+
+    fn parse_alt(&mut self, depth: usize) -> Result<RegexAst, String> {
+        if depth > REGEX_MAX_DEPTH {
+            return Err("regex nesting depth exceeded".to_string());
+        }
+        let mut branches = Vec::new();
+        loop {
+            branches.push(self.parse_concat(depth)?);
+            if self.peek() == Some('|') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap())
+        } else {
+            Ok(RegexAst::Alt(branches))
+        }
+    }
+
+    fn parse_concat(&mut self, depth: usize) -> Result<RegexAst, String> {
+        let mut items = Vec::new();
+        while let Some(ch) = self.peek() {
+            if ch == ')' || ch == '|' {
+                break;
+            }
+            let mut atom = self.parse_atom(depth)?;
+            if let Some(q) = self.peek() {
+                if matches!(q, '*' | '+' | '?' | '{') {
+                    if matches!(atom, RegexAst::AnchorStart | RegexAst::AnchorEnd) {
+                        return Err("cannot quantify anchor".to_string());
+                    }
+                    let (min, max) = self.parse_quantifier()?;
+                    if self.peek() == Some('?') {
+                        self.pos += 1;
+                    }
+                    if matches!(self.peek(), Some('*' | '+' | '?' | '{')) {
+                        return Err("unexpected nested quantifier".to_string());
+                    }
+                    if !(min == 1 && max == Some(1)) {
+                        atom = RegexAst::Repeat {
+                            node: Box::new(atom),
+                            min,
+                            max,
+                        };
+                    }
+                }
+            }
+            items.push(atom);
+        }
+        if items.is_empty() {
+            Ok(RegexAst::Empty)
+        } else if items.len() == 1 {
+            Ok(items.pop().unwrap())
+        } else {
+            Ok(RegexAst::Concat(items))
+        }
+    }
+
+    fn parse_quantifier(&mut self) -> Result<(usize, Option<usize>), String> {
+        match self.next() {
+            Some('*') => Ok((0, None)),
+            Some('+') => Ok((1, None)),
+            Some('?') => Ok((0, Some(1))),
+            Some('{') => {
+                let min = self.parse_uint()?;
+                if min > REGEX_MAX_REPEAT {
+                    return Err("repeat count exceeds limit".to_string());
+                }
+                match self.next() {
+                    Some('}') => Ok((min, Some(min))),
+                    Some(',') => {
+                        if self.peek() == Some('}') {
+                            self.pos += 1;
+                            Ok((min, None))
+                        } else {
+                            let max = self.parse_uint()?;
+                            if max > REGEX_MAX_REPEAT {
+                                return Err("repeat count exceeds limit".to_string());
+                            }
+                            if max < min {
+                                return Err("invalid repeat range".to_string());
+                            }
+                            if self.next() != Some('}') {
+                                return Err("unclosed repeat quantifier".to_string());
+                            }
+                            Ok((min, Some(max)))
+                        }
+                    }
+                    _ => Err("invalid repeat quantifier".to_string()),
+                }
+            }
+            _ => Err("invalid quantifier".to_string()),
+        }
+    }
+
+    fn parse_uint(&mut self) -> Result<usize, String> {
+        let start = self.pos;
+        let mut val: usize = 0;
+        while let Some(ch) = self.peek() {
+            if let Some(d) = ch.to_digit(10) {
+                self.pos += 1;
+                val = val
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(d as usize))
+                    .ok_or_else(|| "repeat count overflow".to_string())?;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err("expected number in quantifier".to_string());
+        }
+        Ok(val)
+    }
+
+    fn parse_atom(&mut self, depth: usize) -> Result<RegexAst, String> {
+        match self.next() {
+            Some('^') => Ok(RegexAst::AnchorStart),
+            Some('$') => Ok(RegexAst::AnchorEnd),
+            Some('.') => Ok(RegexAst::Match(Matcher::Any)),
+            Some('(') => {
+                if self.chars.get(self.pos..self.pos + 2) == Some(&['?', ':']) {
+                    self.pos += 2;
+                }
+                let inner = self.parse_alt(depth + 1)?;
+                if self.next() != Some(')') {
+                    return Err("unclosed group".to_string());
+                }
+                Ok(inner)
+            }
+            Some('*' | '+' | '?' | '{') => Err("quantifier has no preceding atom".to_string()),
+            Some('[') => self.parse_class().map(|c| RegexAst::Match(Matcher::Class(c))),
+            Some('\\') => self.parse_escape_matcher().map(RegexAst::Match),
+            Some(c) => Ok(RegexAst::Match(Matcher::Literal(c))),
+            None => Err("unexpected end of pattern".to_string()),
+        }
+    }
+
+    fn parse_escape_matcher(&mut self) -> Result<Matcher, String> {
+        let Some(esc) = self.next() else {
+            return Err("trailing backslash".to_string());
+        };
+        Ok(match esc {
+            'd' => Matcher::Digit,
+            'D' => Matcher::NonDigit,
+            'w' => Matcher::Word,
+            'W' => Matcher::NonWord,
+            's' => Matcher::Space,
+            'S' => Matcher::NonSpace,
+            'n' => Matcher::Literal('\n'),
+            'r' => Matcher::Literal('\r'),
+            't' => Matcher::Literal('\t'),
+            other => Matcher::Literal(other),
+        })
+    }
+
+    fn parse_class(&mut self) -> Result<CharClass, String> {
+        let mut negated = false;
+        if self.peek() == Some('^') {
+            negated = true;
+            self.pos += 1;
+        }
+        let mut items = Vec::new();
+        let mut first = true;
+        loop {
+            let Some(ch) = self.next() else {
+                return Err("unclosed character class".to_string());
+            };
+            if ch == ']' && !first {
+                break;
+            }
+            let was_first = first;
+            first = false;
+            if was_first && ch == '-' {
+                items.push(CharClassItem::Literal('-'));
+                continue;
+            }
+            let start_ch = if ch == '\\' {
+                let Some(esc) = self.next() else {
+                    return Err("trailing backslash in character class".to_string());
+                };
+                match esc {
+                    'd' => {
+                        items.push(CharClassItem::Digit);
+                        continue;
+                    }
+                    'D' => {
+                        items.push(CharClassItem::NonDigit);
+                        continue;
+                    }
+                    'w' => {
+                        items.push(CharClassItem::Word);
+                        continue;
+                    }
+                    'W' => {
+                        items.push(CharClassItem::NonWord);
+                        continue;
+                    }
+                    's' => {
+                        items.push(CharClassItem::Space);
+                        continue;
+                    }
+                    'S' => {
+                        items.push(CharClassItem::NonSpace);
+                        continue;
+                    }
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    other => other,
+                }
+            } else {
+                ch
+            };
+
+            if self.peek() == Some('-') && self.chars.get(self.pos + 1).copied() != Some(']') {
+                self.pos += 1;
+                let Some(ec) = self.next() else {
+                    return Err("unclosed character class".to_string());
+                };
+                let end_ch = if ec == '\\' {
+                    let Some(esc2) = self.next() else {
+                        return Err("trailing backslash in character class".to_string());
+                    };
+                    match esc2 {
+                        'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
+                            return Err("invalid range in character class".to_string());
+                        }
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        other => other,
+                    }
+                } else {
+                    ec
+                };
+                if start_ch > end_ch {
+                    return Err("character class range out of order".to_string());
+                }
+                items.push(CharClassItem::Range(start_ch, end_ch));
+            } else {
+                items.push(CharClassItem::Literal(start_ch));
+            }
+        }
+        if items.is_empty() {
+            return Err("empty character class".to_string());
+        }
+        Ok(CharClass { negated, items })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Inst {
+    Match,
+    Char(Matcher, usize),
+    Split(usize, usize),
+    Jump(usize),
+    AssertStart(usize),
+    AssertEnd(usize),
+}
+
+struct RegexCompiler {
+    insts: Vec<Inst>,
+}
+
+impl RegexCompiler {
+    fn new() -> Self {
+        Self {
+            insts: Vec::with_capacity(32),
+        }
+    }
+
+    fn emit(&mut self, inst: Inst) -> Result<usize, String> {
+        if self.insts.len() >= REGEX_MAX_STATES {
+            return Err("regex complexity limit exceeded".to_string());
+        }
+        let idx = self.insts.len();
+        self.insts.push(inst);
+        Ok(idx)
+    }
+
+    fn compile_node(&mut self, ast: &RegexAst, next: usize) -> Result<usize, String> {
+        match ast {
+            RegexAst::Empty => Ok(next),
+            RegexAst::AnchorStart => self.emit(Inst::AssertStart(next)),
+            RegexAst::AnchorEnd => self.emit(Inst::AssertEnd(next)),
+            RegexAst::Match(m) => self.emit(Inst::Char(m.clone(), next)),
+            RegexAst::Concat(items) => {
+                let mut cur = next;
+                for item in items.iter().rev() {
+                    cur = self.compile_node(item, cur)?;
+                }
+                Ok(cur)
+            }
+            RegexAst::Alt(branches) => {
+                if branches.is_empty() {
+                    return Ok(next);
+                }
+                let mut cur = self.compile_node(branches.last().unwrap(), next)?;
+                for b in branches[..branches.len() - 1].iter().rev() {
+                    let b_entry = self.compile_node(b, next)?;
+                    cur = self.emit(Inst::Split(b_entry, cur))?;
+                }
+                Ok(cur)
+            }
+            RegexAst::Repeat { node, min, max } => {
+                let mut cur = next;
+                match max {
+                    None => {
+                        let split = self.emit(Inst::Jump(0))?;
+                        let body = self.compile_node(node, split)?;
+                        self.insts[split] = Inst::Split(body, next);
+                        cur = split;
+                    }
+                    Some(max_n) => {
+                        let opt = max_n.saturating_sub(*min);
+                        for _ in 0..opt {
+                            let opt_entry = self.compile_node(node, cur)?;
+                            cur = self.emit(Inst::Split(opt_entry, cur))?;
+                        }
+                    }
+                }
+                for _ in 0..*min {
+                    cur = self.compile_node(node, cur)?;
+                }
+                Ok(cur)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SimpleRegex {
+    pattern: String,
+    insts: Vec<Inst>,
+    start: usize,
+    anchored_start: bool,
+}
+
+impl SimpleRegex {
+    pub fn compile(pattern: &str) -> Result<Self, String> {
+        if pattern.len() > REGEX_MAX_PATTERN_LEN {
+            return Err("regex pattern too long".to_string());
+        }
+        let mut parser = RegexParser::new(pattern);
+        let ast = parser.parse()?;
+        let anchored_start = ast.starts_with_anchor();
+        let mut compiler = RegexCompiler::new();
+        let match_pc = compiler.emit(Inst::Match)?;
+        let start = compiler.compile_node(&ast, match_pc)?;
+        Ok(Self {
+            pattern: pattern.to_string(),
+            insts: compiler.insts,
+            start,
+            anchored_start,
+        })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn is_match(&self, haystack: &str) -> bool {
+        let n_states = self.insts.len();
+        if n_states == 0 {
+            return false;
+        }
+        if haystack.is_ascii() {
+            let bytes = haystack.as_bytes();
+            self.run_nfa(bytes.len(), |i| bytes[i] as char)
+        } else {
+            let chars: Vec<char> = haystack.chars().collect();
+            self.run_nfa(chars.len(), |i| chars[i])
+        }
+    }
+
+    fn run_nfa(&self, len: usize, char_at: impl Fn(usize) -> char) -> bool {
+        let n_states = self.insts.len();
+        let mut visited = vec![0u32; n_states];
+        let mut gen_stamp = 1u32;
+        let mut active: Vec<usize> = Vec::with_capacity(n_states.min(64));
+        let mut next_active: Vec<usize> = Vec::with_capacity(n_states.min(64));
+        let mut eps_stack: Vec<usize> = Vec::with_capacity(n_states.min(64));
+        let mut char_states: Vec<usize> = Vec::with_capacity(n_states.min(64));
+        let mut steps = 0usize;
+
+        active.push(self.start);
+
+        for pos in 0..=len {
+            let at_start = pos == 0;
+            let at_end = pos == len;
+            gen_stamp = gen_stamp.wrapping_add(1).max(1);
+            eps_stack.clear();
+            for &pc in &active {
+                eps_stack.push(pc);
+            }
+            if pos > 0 && !self.anchored_start {
+                eps_stack.push(self.start);
+            }
+            char_states.clear();
+
+            while let Some(pc) = eps_stack.pop() {
+                steps += 1;
+                if steps > REGEX_MAX_STEPS {
+                    return false;
+                }
+                if visited[pc] == gen_stamp {
+                    continue;
+                }
+                visited[pc] = gen_stamp;
+                match self.insts[pc] {
+                    Inst::Match => return true,
+                    Inst::Jump(t) => eps_stack.push(t),
+                    Inst::Split(a, b) => {
+                        eps_stack.push(b);
+                        eps_stack.push(a);
+                    }
+                    Inst::AssertStart(t) => {
+                        if at_start {
+                            eps_stack.push(t);
+                        }
+                    }
+                    Inst::AssertEnd(t) => {
+                        if at_end {
+                            eps_stack.push(t);
+                        }
+                    }
+                    Inst::Char(_, _) => char_states.push(pc),
+                }
+            }
+
+            if pos == len {
+                break;
+            }
+
+            let ch = char_at(pos);
+            next_active.clear();
+            for &pc in &char_states {
+                steps += 1;
+                if steps > REGEX_MAX_STEPS {
+                    return false;
+                }
+                if let Inst::Char(ref matcher, target) = self.insts[pc] {
+                    if matcher.matches(ch) {
+                        next_active.push(target);
+                    }
+                }
+            }
+
+            if next_active.is_empty() && self.anchored_start {
+                return false;
+            }
+            std::mem::swap(&mut active, &mut next_active);
+        }
+
+        false
+    }
+
+    pub fn match_end_at(&self, haystack: &str, start_pos: usize) -> Option<usize> {
+        let n_states = self.insts.len();
+        if n_states == 0 {
+            return None;
+        }
+        let mut active: Vec<usize> = vec![self.start];
+        let mut next_active: Vec<usize> = Vec::with_capacity(n_states);
+        let mut eps_stack: Vec<usize> = Vec::with_capacity(n_states);
+        let mut char_states: Vec<usize> = Vec::with_capacity(n_states);
+        let mut visited: Vec<u32> = vec![0; n_states];
+        let mut gen_stamp: u32 = 0;
+        let mut steps: usize = 0;
+        let chars: Vec<(usize, char)> = haystack.char_indices().collect();
+        let len = chars.len();
+        let mut best_end: Option<usize> = None;
+
+        for pos in start_pos..=len {
+            if active.is_empty() {
+                break;
+            }
+            gen_stamp = gen_stamp.wrapping_add(1).max(1);
+            let at_start = pos == 0;
+            let at_end = pos == len;
+            eps_stack.clear();
+            for &pc in &active {
+                eps_stack.push(pc);
+            }
+            char_states.clear();
+            while let Some(pc) = eps_stack.pop() {
+                steps += 1;
+                if steps > REGEX_MAX_STEPS {
+                    return best_end;
+                }
+                if visited[pc] == gen_stamp {
+                    continue;
+                }
+                visited[pc] = gen_stamp;
+                match self.insts[pc] {
+                    Inst::Match => {
+                        let byte_end = if pos < len { chars[pos].0 } else { haystack.len() };
+                        best_end = Some(byte_end);
+                    }
+                    Inst::Jump(t) => eps_stack.push(t),
+                    Inst::Split(a, b) => {
+                        eps_stack.push(b);
+                        eps_stack.push(a);
+                    }
+                    Inst::AssertStart(t) => {
+                        if at_start {
+                            eps_stack.push(t);
+                        }
+                    }
+                    Inst::AssertEnd(t) => {
+                        if at_end {
+                            eps_stack.push(t);
+                        }
+                    }
+                    Inst::Char(_, _) => char_states.push(pc),
+                }
+            }
+            if pos == len || char_states.is_empty() {
+                break;
+            }
+            let ch = chars[pos].1;
+            next_active.clear();
+            for &pc in &char_states {
+                steps += 1;
+                if steps > REGEX_MAX_STEPS {
+                    return best_end;
+                }
+                if let Inst::Char(ref matcher, target) = self.insts[pc] {
+                    if matcher.matches(ch) {
+                        next_active.push(target);
+                    }
+                }
+            }
+            std::mem::swap(&mut active, &mut next_active);
+        }
+        best_end
+    }
+
+    pub fn replace_all(&self, haystack: &str, repl: &str) -> String {
+        let chars: Vec<(usize, char)> = haystack.char_indices().collect();
+        let len = chars.len();
+        let mut out = String::with_capacity(haystack.len());
+        let mut pos = 0usize;
+        let max_pos = if self.anchored_start { 1.min(len + 1) } else { len + 1 };
+        while pos < max_pos {
+            let start_b = if pos < len { chars[pos].0 } else { haystack.len() };
+            if let Some(end_b) = self.match_end_at(haystack, pos) {
+                out.push_str(repl);
+                if end_b > start_b {
+                    while pos < len && chars[pos].0 < end_b {
+                        pos += 1;
+                    }
+                    continue;
+                }
+            }
+            if pos < len {
+                out.push(chars[pos].1);
+            }
+            pos += 1;
+        }
+        if pos < len {
+            out.push_str(&haystack[chars[pos].0..]);
+        }
+        out
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SizeOp {
@@ -22,6 +750,7 @@ pub struct SearchQuery {
     pub scope_dir: Option<PathBuf>,
     pub tag_filter: Option<FileTag>,
     pub contains: Option<String>,
+    pub regex_pat: Option<SimpleRegex>,
 }
 
 impl SearchQuery {
@@ -33,6 +762,7 @@ impl SearchQuery {
             || self.scope_dir.is_some()
             || self.tag_filter.is_some()
             || self.contains.is_some()
+            || self.regex_pat.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -41,6 +771,10 @@ impl SearchQuery {
 }
 
 pub fn parse_query(raw: &str) -> SearchQuery {
+    parse_query_with_opts(raw, false)
+}
+
+pub fn parse_query_with_opts(raw: &str, force_regex: bool) -> SearchQuery {
     let mut q = SearchQuery::default();
     let mut text_parts = Vec::new();
 
@@ -111,6 +845,13 @@ pub fn parse_query(raw: &str) -> SearchQuery {
             if !needle.is_empty() {
                 q.contains = Some(needle);
             }
+        } else if low.starts_with("regex:") {
+            let pat = token[6..].trim_matches('"');
+            if !pat.is_empty() {
+                if let Ok(re) = SimpleRegex::compile(pat) {
+                    q.regex_pat = Some(re);
+                }
+            }
         } else if low.starts_with("filename:") {
             let cleaned = token[9..].trim_matches('"');
             if !cleaned.is_empty() {
@@ -124,7 +865,16 @@ pub fn parse_query(raw: &str) -> SearchQuery {
         }
     }
 
-    q.text = text_parts.join(" ");
+    let joined = text_parts.join(" ");
+    if force_regex && q.regex_pat.is_none() && !joined.trim().is_empty() {
+        if let Ok(re) = SimpleRegex::compile(joined.trim()) {
+            q.regex_pat = Some(re);
+        } else {
+            q.text = joined;
+        }
+    } else {
+        q.text = joined;
+    }
     q
 }
 
@@ -555,6 +1305,19 @@ pub fn matches_name_tokens(name_lower: &str, tokens: &[String]) -> bool {
     })
 }
 
+pub fn matches_name(name: &str, q: &SearchQuery) -> bool {
+    if let Some(ref re) = q.regex_pat {
+        if !re.is_match(name) {
+            return false;
+        }
+    }
+    let tokens = tokenize_text(&q.text);
+    if tokens.is_empty() {
+        return true;
+    }
+    matches_name_tokens(&name.to_ascii_lowercase(), &tokens)
+}
+
 pub fn is_pc_search_roots(roots: &[PathBuf]) -> bool {
     roots.len() > 1 || (!roots.is_empty() && roots.iter().all(|r| r.parent().is_none()))
 }
@@ -877,8 +1640,144 @@ pub struct PcSearchIndex {
     names: Vec<u8>,
     lower_names: Vec<u8>,
     items: Vec<IndexEntry>,
+    dead_entries: HashSet<u32>,
     pub complete: bool,
     pub built_at: std::time::Instant,
+}
+
+fn normalize_dir_key(dir: &Path) -> (String, String) {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let clean = if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{trimmed}\\")
+    } else if trimmed.is_empty() {
+        raw.into_owned()
+    } else {
+        trimmed.to_string()
+    };
+    let lower = clean.to_ascii_lowercase();
+    (clean, lower)
+}
+
+fn compute_ext_len(name_bytes: &[u8], is_dir: bool) -> u16 {
+    if is_dir {
+        return 0;
+    }
+    if let Some(dot) = name_bytes.iter().rposition(|&b| b == b'.') {
+        if dot > 0 && dot + 1 < name_bytes.len() {
+            return (name_bytes.len() - dot - 1) as u16;
+        }
+    }
+    0
+}
+
+fn open_volume_handle(drive_letter: char) -> Option<windows::Win32::Foundation::HANDLE> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+    use windows::core::PCWSTR;
+
+    if !drive_letter.is_ascii_alphabetic() {
+        return None;
+    }
+    let drive = drive_letter.to_ascii_uppercase();
+    let vol = format!("\\\\.\\{drive}:");
+    let wide: Vec<u16> = OsStr::new(&vol).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        match CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) {
+            Ok(h) if h != INVALID_HANDLE_VALUE => Some(h),
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.into() => None,
+            _ => None,
+        }
+    }
+}
+
+struct HandleCloser(windows::Win32::Foundation::HANDLE);
+
+impl Drop for HandleCloser {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+fn resolve_parent_dir_by_id(
+    vol_handle: windows::Win32::Foundation::HANDLE,
+    parent_frn: u64,
+    cache: &mut HashMap<u64, Option<PathBuf>>,
+) -> Option<PathBuf> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType,
+        GetFinalPathNameByHandleW, OpenFileById, VOLUME_NAME_DOS,
+    };
+
+    if let Some(cached) = cache.get(&parent_frn) {
+        return cached.clone();
+    }
+
+    let desc = FILE_ID_DESCRIPTOR {
+        dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            FileId: parent_frn as i64,
+        },
+    };
+    let resolved = unsafe {
+        match OpenFileById(
+            vol_handle,
+            &desc,
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        ) {
+            Ok(h) => {
+                let _guard = HandleCloser(h);
+                let mut buf = vec![0u16; 520];
+                let len = GetFinalPathNameByHandleW(h, &mut buf, VOLUME_NAME_DOS);
+                if len == 0 {
+                    None
+                } else if (len as usize) >= buf.len() {
+                    buf.resize(len as usize + 1, 0);
+                    let len2 = GetFinalPathNameByHandleW(h, &mut buf, VOLUME_NAME_DOS);
+                    if len2 == 0 || (len2 as usize) >= buf.len() {
+                        None
+                    } else {
+                        Some(strip_dos_prefix(&String::from_utf16_lossy(&buf[..len2 as usize])))
+                    }
+                } else {
+                    Some(strip_dos_prefix(&String::from_utf16_lossy(&buf[..len as usize])))
+                }
+            }
+            Err(_) => None,
+        }
+    };
+    cache.insert(parent_frn, resolved.clone());
+    resolved
+}
+
+fn strip_dos_prefix(s: &str) -> PathBuf {
+    if let Some(unc) = s.strip_prefix("\\\\?\\UNC\\") {
+        PathBuf::from(format!("\\\\{unc}"))
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        PathBuf::from(s)
+    }
 }
 
 impl PcSearchIndex {
@@ -1124,9 +2023,337 @@ impl PcSearchIndex {
             names,
             lower_names,
             items,
+            dead_entries: HashSet::new(),
             complete: deep,
             built_at: std::time::Instant::now(),
         })
+    }
+
+    pub fn insert_or_replace_dir_entries(
+        &mut self,
+        dir: &Path,
+        entries: &[(String, bool, u64, u64)],
+    ) {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+
+        let (dir_clean, dir_lower) = normalize_dir_key(dir);
+        let dir_idx = if let Some(pos) = self.dirs_lower.iter().position(|d| d == &dir_lower) {
+            let idx = pos as u32;
+            for (i, it) in self.items.iter().enumerate() {
+                if it.dir_idx == idx {
+                    self.dead_entries.insert(i as u32);
+                }
+            }
+            idx
+        } else {
+            let Ok(idx) = u32::try_from(self.dirs.len()) else {
+                return;
+            };
+            self.dirs.push(dir_clean);
+            self.dirs_lower.push(dir_lower);
+            idx
+        };
+
+        for (name, is_dir, size, modified_unix) in entries {
+            let nb = name.as_bytes();
+            if nb.is_empty() || nb.len() > u16::MAX as usize {
+                continue;
+            }
+            if self.names.len() + nb.len() > u32::MAX as usize
+                || self.items.len() >= u32::MAX as usize
+            {
+                break;
+            }
+            let name_off = self.names.len() as u32;
+            let name_len = nb.len() as u16;
+            self.names.extend_from_slice(nb);
+            for &b in nb {
+                self.lower_names.push(b.to_ascii_lowercase());
+            }
+            let ext_len = compute_ext_len(nb, *is_dir);
+            let attrs = if *is_dir {
+                FILE_ATTRIBUTE_DIRECTORY.0
+            } else {
+                0x20u32
+            };
+            self.items.push(IndexEntry {
+                dir_idx,
+                name_off,
+                name_len,
+                ext_len,
+                size: if *is_dir { 0 } else { *size },
+                modified_unix: *modified_unix,
+                attrs,
+            });
+        }
+    }
+
+    pub fn upsert_path(&mut self, path: &Path, is_dir: bool, size: u64, modified_unix: u64) {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let Some(name_os) = path.file_name() else {
+            return;
+        };
+        let name = name_os.to_string_lossy();
+        let nb = name.as_bytes();
+        if nb.is_empty() || nb.len() > u16::MAX as usize {
+            return;
+        }
+        let (dir_clean, dir_lower) = normalize_dir_key(parent);
+        let name_lower = name.to_ascii_lowercase();
+        let dir_idx = if let Some(pos) = self.dirs_lower.iter().position(|d| d == &dir_lower) {
+            let idx = pos as u32;
+            let target = name_lower.as_bytes();
+            for (i, it) in self.items.iter().enumerate() {
+                if it.dir_idx == idx && !self.dead_entries.contains(&(i as u32)) {
+                    let off = it.name_off as usize;
+                    let len = it.name_len as usize;
+                    if &self.lower_names[off..off + len] == target {
+                        self.dead_entries.insert(i as u32);
+                    }
+                }
+            }
+            idx
+        } else {
+            let Ok(idx) = u32::try_from(self.dirs.len()) else {
+                return;
+            };
+            self.dirs.push(dir_clean);
+            self.dirs_lower.push(dir_lower);
+            idx
+        };
+
+        if self.names.len() + nb.len() > u32::MAX as usize
+            || self.items.len() >= u32::MAX as usize
+        {
+            return;
+        }
+        let name_off = self.names.len() as u32;
+        let name_len = nb.len() as u16;
+        self.names.extend_from_slice(nb);
+        self.lower_names.extend_from_slice(name_lower.as_bytes());
+        let ext_len = compute_ext_len(nb, is_dir);
+        let attrs = if is_dir {
+            FILE_ATTRIBUTE_DIRECTORY.0
+        } else {
+            0x20u32
+        };
+        self.items.push(IndexEntry {
+            dir_idx,
+            name_off,
+            name_len,
+            ext_len,
+            size: if is_dir { 0 } else { size },
+            modified_unix,
+            attrs,
+        });
+    }
+
+    pub fn remove_paths(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut dir_lookup: HashMap<&str, u32> = HashMap::with_capacity(self.dirs_lower.len().min(4096));
+        for (i, d) in self.dirs_lower.iter().enumerate() {
+            dir_lookup.insert(d.as_str(), i as u32);
+        }
+        let mut targets: Vec<(u32, String)> = Vec::new();
+        let mut deleted_dirs: Vec<(String, String)> = Vec::new();
+
+        for p in paths {
+            let (_, full_lower) = normalize_dir_key(p);
+            if dir_lookup.contains_key(full_lower.as_str()) {
+                let slash = if full_lower.ends_with('\\') {
+                    full_lower.clone()
+                } else {
+                    format!("{full_lower}\\")
+                };
+                deleted_dirs.push((full_lower, slash));
+            }
+            if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+                let (_, p_low) = normalize_dir_key(parent);
+                if let Some(&dir_idx) = dir_lookup.get(p_low.as_str()) {
+                    targets.push((dir_idx, name.to_string_lossy().to_ascii_lowercase()));
+                }
+            }
+        }
+
+        if targets.is_empty() && deleted_dirs.is_empty() {
+            return;
+        }
+
+        let mut dead_dir_idxs: HashSet<u32> = HashSet::new();
+        if !deleted_dirs.is_empty() {
+            for (i, d) in self.dirs_lower.iter().enumerate() {
+                if deleted_dirs.iter().any(|(base, slash)| d == base || d.starts_with(slash)) {
+                    dead_dir_idxs.insert(i as u32);
+                }
+            }
+        }
+
+        let mut by_dir: HashMap<u32, Vec<Vec<u8>>> = HashMap::new();
+        for (didx, nlow) in targets {
+            by_dir.entry(didx).or_default().push(nlow.into_bytes());
+        }
+
+        for (i, it) in self.items.iter().enumerate() {
+            if self.dead_entries.contains(&(i as u32)) {
+                continue;
+            }
+            if dead_dir_idxs.contains(&it.dir_idx) {
+                self.dead_entries.insert(i as u32);
+                continue;
+            }
+            if let Some(names) = by_dir.get(&it.dir_idx) {
+                let off = it.name_off as usize;
+                let len = it.name_len as usize;
+                let slice = &self.lower_names[off..off + len];
+                if names.iter().any(|n| n.as_slice() == slice) {
+                    self.dead_entries.insert(i as u32);
+                }
+            }
+        }
+    }
+
+    pub fn query_usn_journal_cursor(drive_letter: char) -> Option<(u64, i64)> {
+        use windows::Win32::System::IO::DeviceIoControl;
+        use windows::Win32::System::Ioctl::{FSCTL_QUERY_USN_JOURNAL, USN_JOURNAL_DATA_V0};
+
+        let handle = open_volume_handle(drive_letter)?;
+        let _guard = HandleCloser(handle);
+        let mut journal = USN_JOURNAL_DATA_V0::default();
+        let mut bytes_returned = 0u32;
+        unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_QUERY_USN_JOURNAL,
+                None,
+                0,
+                Some(&mut journal as *mut _ as *mut core::ffi::c_void),
+                std::mem::size_of::<USN_JOURNAL_DATA_V0>() as u32,
+                Some(&mut bytes_returned),
+                None,
+            )
+            .ok()?;
+        }
+        Some((journal.UsnJournalID, journal.NextUsn))
+    }
+
+    pub fn read_usn_journal_deltas(
+        drive_letter: char,
+        journal_id: u64,
+        next_usn: i64,
+    ) -> Option<(i64, Vec<PathBuf>, Vec<PathBuf>)> {
+        use windows::Win32::System::IO::DeviceIoControl;
+        use windows::Win32::System::Ioctl::{
+            FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_REASON_BASIC_INFO_CHANGE,
+            USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION,
+            USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME,
+            USN_REASON_RENAME_OLD_NAME, USN_RECORD_COMMON_HEADER, USN_RECORD_V2,
+        };
+
+        let handle = open_volume_handle(drive_letter)?;
+        let _guard = HandleCloser(handle);
+
+        let mut read_data = READ_USN_JOURNAL_DATA_V0 {
+            StartUsn: next_usn,
+            ReasonMask: USN_REASON_FILE_CREATE
+                | USN_REASON_FILE_DELETE
+                | USN_REASON_RENAME_NEW_NAME
+                | USN_REASON_RENAME_OLD_NAME
+                | USN_REASON_DATA_OVERWRITE
+                | USN_REASON_DATA_EXTEND
+                | USN_REASON_DATA_TRUNCATION
+                | USN_REASON_BASIC_INFO_CHANGE,
+            ReturnOnlyOnClose: 0,
+            Timeout: 0,
+            BytesToWaitFor: 0,
+            UsnJournalID: journal_id,
+        };
+
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut dir_cache: HashMap<u64, Option<PathBuf>> = HashMap::new();
+        let mut updated = Vec::new();
+        let mut deleted = Vec::new();
+        let mut cur_usn = next_usn;
+
+        for page in 0..64 {
+            let mut bytes_returned = 0u32;
+            let io_res = unsafe {
+                DeviceIoControl(
+                    handle,
+                    FSCTL_READ_USN_JOURNAL,
+                    Some(&read_data as *const _ as *const core::ffi::c_void),
+                    std::mem::size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+                    Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                    buf.len() as u32,
+                    Some(&mut bytes_returned),
+                    None,
+                )
+            };
+            if io_res.is_err() {
+                if page == 0 {
+                    return None;
+                }
+                break;
+            }
+            if (bytes_returned as usize) < 8 {
+                break;
+            }
+            let batch_next_usn = i64::from_le_bytes(buf[0..8].try_into().ok()?);
+            cur_usn = batch_next_usn;
+            if (bytes_returned as usize) <= 8 {
+                break;
+            }
+
+            let mut offset = 8usize;
+            let limit = bytes_returned as usize;
+            while offset + std::mem::size_of::<USN_RECORD_COMMON_HEADER>() <= limit {
+                let hdr = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const USN_RECORD_COMMON_HEADER)
+                };
+                let rec_len = hdr.RecordLength as usize;
+                if rec_len == 0 || offset + rec_len > limit {
+                    break;
+                }
+                if hdr.MajorVersion == 2 && rec_len >= std::mem::size_of::<USN_RECORD_V2>() {
+                    let rec = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const USN_RECORD_V2)
+                    };
+                    let fn_off = rec.FileNameOffset as usize;
+                    let fn_len = rec.FileNameLength as usize;
+                    if fn_off + fn_len <= rec_len && (fn_len % 2) == 0 && fn_len > 0 {
+                        let name_bytes = &buf[offset + fn_off..offset + fn_off + fn_len];
+                        let mut u16_buf = Vec::with_capacity(fn_len / 2);
+                        for chunk in name_bytes.chunks_exact(2) {
+                            u16_buf.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                        }
+                        let file_name = String::from_utf16_lossy(&u16_buf);
+                        if let Some(parent_dir) =
+                            resolve_parent_dir_by_id(handle, rec.ParentFileReferenceNumber, &mut dir_cache)
+                        {
+                            let full_path = parent_dir.join(&file_name);
+                            if (rec.Reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME)) != 0 {
+                                deleted.push(full_path);
+                            } else {
+                                updated.push(full_path);
+                            }
+                        }
+                    }
+                }
+                offset += rec_len;
+            }
+
+            if batch_next_usn <= read_data.StartUsn {
+                break;
+            }
+            read_data.StartUsn = batch_next_usn;
+        }
+
+        Some((cur_usn, updated, deleted))
     }
 
     pub fn stats(&self) -> (usize, usize, usize) {
@@ -1210,6 +2437,9 @@ impl PcSearchIndex {
             if (idx & 1023) == 0 && current_gen.load(Ordering::Relaxed) != gen_id {
                 break;
             }
+            if !self.dead_entries.is_empty() && self.dead_entries.contains(&(idx as u32)) {
+                continue;
+            }
             if let Some(ref mask) = scope_mask {
                 if !mask[it.dir_idx as usize] {
                     continue;
@@ -1218,6 +2448,13 @@ impl PcSearchIndex {
             let off = it.name_off as usize;
             let len = it.name_len as usize;
             let lower_slice = &self.lower_names[off..off + len];
+
+            if let Some(ref re) = q.regex_pat {
+                let name_str = String::from_utf8_lossy(&self.names[off..off + len]);
+                if !re.is_match(&name_str) {
+                    continue;
+                }
+            }
 
             let name_ok = if let Some(needle) = single_needle {
                 find_subslice_bytes(lower_slice, needle)
@@ -1534,7 +2771,18 @@ pub fn recursive_search_roots_scoped(
                                                         q,
                                                         now,
                                                     ) {
-                                                        let pat_ok = if fast_needle.is_some()
+                                                        let pat_ok = if let Some(ref re) = q.regex_pat {
+                                                            if !re.is_match(&name) {
+                                                                false
+                                                            } else if fast_needle.is_some() || text_tokens.is_empty() {
+                                                                true
+                                                            } else {
+                                                                matches_name_tokens(
+                                                                    &name.to_ascii_lowercase(),
+                                                                    text_tokens,
+                                                                )
+                                                            }
+                                                        } else if fast_needle.is_some()
                                                             || text_tokens.is_empty()
                                                         {
                                                             true
@@ -1623,7 +2871,18 @@ pub fn recursive_search_roots_scoped(
                                                         q,
                                                         now,
                                                     ) {
-                                                        let pat_ok = if fast_needle.is_some()
+                                                        let pat_ok = if let Some(ref re) = q.regex_pat {
+                                                            if !re.is_match(&name) {
+                                                                false
+                                                            } else if fast_needle.is_some() || text_tokens.is_empty() {
+                                                                true
+                                                            } else {
+                                                                matches_name_tokens(
+                                                                    &name.to_ascii_lowercase(),
+                                                                    text_tokens,
+                                                                )
+                                                            }
+                                                        } else if fast_needle.is_some()
                                                             || text_tokens.is_empty()
                                                         {
                                                             true
@@ -1882,6 +3141,7 @@ mod tests {
             names,
             lower_names,
             items: idx_items,
+            dead_entries: HashSet::new(),
             complete: true,
             built_at: std::time::Instant::now(),
         };
@@ -1945,6 +3205,7 @@ mod tests {
             names,
             lower_names,
             items: idx_items,
+            dead_entries: HashSet::new(),
             complete: true,
             built_at: std::time::Instant::now(),
         };
@@ -2004,6 +3265,7 @@ mod tests {
             names,
             lower_names,
             items: idx_items,
+            dead_entries: HashSet::new(),
             complete: true,
             built_at: std::time::Instant::now(),
         };
@@ -2016,5 +3278,125 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "deadstream.exe");
         eprintln!("BENCH_200K_INDEX_QUERY_US={elapsed_us}");
+    }
+
+    #[test]
+    fn simple_regex_matches_anchors_groups_classes_and_safety() {
+        let re = SimpleRegex::compile(r"^img_[0-9]{0}\d+\.(png|jpg)$").unwrap();
+        assert!(re.is_match("img_123.png"));
+        assert!(re.is_match("IMG_001.JPG"));
+        assert!(!re.is_match("ximg_123.png"));
+        assert!(!re.is_match("img_123.pngx"));
+        assert!(!re.is_match("img_.png"));
+
+        let alt = SimpleRegex::compile(r"(foo|bar)_test").unwrap();
+        assert!(alt.is_match("my_foo_test.rs"));
+        assert!(alt.is_match("BAR_TEST"));
+        assert!(!alt.is_match("baz_test"));
+
+        let neg = SimpleRegex::compile(r"^[^a-z]+$").unwrap();
+        assert!(neg.is_match("123_!@#"));
+        assert!(!neg.is_match("123a"));
+        assert!(!neg.is_match("ABC"));
+
+        let neg_digits = SimpleRegex::compile(r"^[^0-9]+$").unwrap();
+        assert!(neg_digits.is_match("hello_world"));
+        assert!(!neg_digits.is_match("hello1"));
+
+        let short = SimpleRegex::compile(r"^\w+\s\S+\d$").unwrap();
+        assert!(short.is_match("file_1 ok9"));
+        assert!(!short.is_match("file_1 ok"));
+
+        assert!(SimpleRegex::compile("[abc").is_err());
+        assert!(SimpleRegex::compile("[]").is_err());
+        assert!(SimpleRegex::compile("(abc").is_err());
+        assert!(SimpleRegex::compile("abc)").is_err());
+        assert!(SimpleRegex::compile("[z-a]").is_err());
+        assert!(SimpleRegex::compile("a{999}").is_err());
+        let deep = format!("{}a{}", "(".repeat(70), ")".repeat(70));
+        assert!(SimpleRegex::compile(&deep).is_err());
+
+        let evil = SimpleRegex::compile("(a+)+b").unwrap();
+        assert!(!evil.is_match(&"a".repeat(60)));
+        assert!(evil.is_match("aaaaab"));
+    }
+
+    #[test]
+    fn search_query_regex_and_pc_index_deltas() {
+        let q = parse_query(r"ext:png regex:^img_\d+\.png$");
+        assert_eq!(q.exts, vec!["png"]);
+        assert!(q.regex_pat.is_some());
+        assert!(q.has_filters());
+        assert!(!q.is_empty());
+        assert!(matches_name("IMG_042.png", &q));
+        assert!(!matches_name("thumb_042.png", &q));
+
+        let q_force = parse_query_with_opts(r"^(foo|bar)_test$", true);
+        assert!(q_force.regex_pat.is_some());
+        assert!(matches_name("foo_test", &q_force));
+        assert!(!matches_name("foo_test_extra", &q_force));
+
+        let dir_a = PathBuf::from(r"C:\DeltaTest\Alpha");
+        let dir_b = PathBuf::from(r"C:\DeltaTest\Beta");
+        let now = now_unix_secs();
+        let mut idx = PcSearchIndex {
+            dirs: vec![dir_a.to_string_lossy().into_owned()],
+            dirs_lower: vec![dir_a.to_string_lossy().to_ascii_lowercase()],
+            names: b"old_file.txt".to_vec(),
+            lower_names: b"old_file.txt".to_vec(),
+            items: vec![IndexEntry {
+                dir_idx: 0,
+                name_off: 0,
+                name_len: 12,
+                ext_len: 3,
+                size: 100,
+                modified_unix: now,
+                attrs: 0x20,
+            }],
+            dead_entries: HashSet::new(),
+            complete: true,
+            built_at: std::time::Instant::now(),
+        };
+
+        idx.insert_or_replace_dir_entries(
+            &dir_a,
+            &[
+                ("img_007.png".to_string(), false, 2048, now),
+                ("notes.md".to_string(), false, 512, now),
+            ],
+        );
+        idx.insert_or_replace_dir_entries(
+            &dir_b,
+            &[("img_999.jpg".to_string(), false, 4096, now)],
+        );
+
+        let gen_id = AtomicU64::new(1);
+        let old_hits = idx.query(&[], true, &parse_query("old_file"), 20, 1, &gen_id);
+        assert!(old_hits.is_empty());
+
+        let re_hits = idx.query(
+            &[],
+            true,
+            &parse_query(r"regex:^img_\d+\.(png|jpg)$"),
+            20,
+            1,
+            &gen_id,
+        );
+        assert_eq!(re_hits.len(), 2);
+
+        idx.remove_paths(&[dir_b.join("img_999.jpg")]);
+        let after_del = idx.query(
+            &[],
+            true,
+            &parse_query(r"regex:^img_\d+\.(png|jpg)$"),
+            20,
+            1,
+            &gen_id,
+        );
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(after_del[0].name, "img_007.png");
+
+        assert!(PcSearchIndex::query_usn_journal_cursor('?').is_none());
+        assert!(PcSearchIndex::read_usn_journal_deltas('?', 0, 0).is_none());
     }
 }

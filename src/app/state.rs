@@ -161,6 +161,10 @@ pub enum ScrollTarget {
     ExtractModal,
     GitConflictModal,
     CommandPalette,
+    PermissionsModal,
+    GitBlameModal,
+    GitRebaseModal,
+    SubmodulesModal,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -222,6 +226,69 @@ impl DiffCollapseAnim {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareMark {
+    Unique,
+    Newer,
+    Older,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListColResizeKind {
+    Name,
+    Modified,
+    Type,
+    Size,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ListColDragState {
+    pub kind: ListColResizeKind,
+    pub start_x: f32,
+    pub start_w: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiffSearchState {
+    pub open: bool,
+    pub input: TextInput,
+    pub matches: Vec<usize>,
+    pub active_match: usize,
+}
+
+impl Default for DiffSearchState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            input: TextInput::new("Find in diff..."),
+            matches: Vec::new(),
+            active_match: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PreviewHashAlgo {
+    #[default]
+    Sha256,
+    Sha512,
+    Sha1,
+    Md5,
+    Crc32,
+}
+
+impl PreviewHashAlgo {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Sha256 => Self::Sha512,
+            Self::Sha512 => Self::Sha1,
+            Self::Sha1 => Self::Md5,
+            Self::Md5 => Self::Crc32,
+            Self::Crc32 => Self::Sha256,
+        }
+    }
+}
+
 pub struct GitTreeState {
     pub loading_history: bool,
     pub history_gen: u64,
@@ -249,6 +316,7 @@ pub struct GitTreeState {
     pub diff_max_scroll: f32,
     pub diff_rect: Rect,
     pub diff_split: bool,
+    pub diff_search: DiffSearchState,
     pub working_diffs_gen: u64,
     pub working_diffs_loading: bool,
     pub working_diffs_repo: Option<PathBuf>,
@@ -258,6 +326,8 @@ pub struct GitTreeState {
     pub working_target_scroll_y: f32,
     pub working_max_scroll: f32,
     pub collapse_anim: HashMap<String, DiffCollapseAnim>,
+    pub submodules: Vec<crate::git::GitSubmoduleInfo>,
+    pub submodules_loading: bool,
 }
 
 impl Default for GitTreeState {
@@ -289,6 +359,7 @@ impl Default for GitTreeState {
             diff_max_scroll: 0.0,
             diff_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
             diff_split: false,
+            diff_search: DiffSearchState::default(),
             working_diffs_gen: 0,
             working_diffs_loading: false,
             working_diffs_repo: None,
@@ -298,6 +369,8 @@ impl Default for GitTreeState {
             working_target_scroll_y: 0.0,
             working_max_scroll: 0.0,
             collapse_anim: HashMap::new(),
+            submodules: Vec::new(),
+            submodules_loading: false,
         }
     }
 }
@@ -375,6 +448,9 @@ pub struct PaneState {
     pub is_search_mode: bool,
     pub search_gen: u64,
     pub search_query: String,
+    pub search_regex_mode: bool,
+    pub compare_status: HashMap<PathBuf, CompareMark>,
+    pub compare_active: bool,
     pub miller_cols: Vec<MillerColumn>,
     pub miller_scroll_x: f32,
     pub miller_target_scroll_x: f32,
@@ -432,6 +508,9 @@ impl PaneState {
             is_search_mode: false,
             search_gen: 0,
             search_query: String::new(),
+            search_regex_mode: false,
+            compare_status: HashMap::new(),
+            compare_active: false,
             miller_cols: Vec::new(),
             miller_scroll_x: 0.0,
             miller_target_scroll_x: 0.0,
@@ -525,6 +604,10 @@ pub enum ActiveMenu {
     SidebarContext { x: f32, y: f32, item_id: Option<String>, show_more: bool },
     TabContext { x: f32, y: f32, tab_id: u64 },
     ToolbarContext { x: f32, y: f32 },
+    BreadcrumbSiblings { x: f32, y: f32, parent_dir: PathBuf, siblings: Vec<(String, PathBuf)>, scroll: usize },
+    HistoryDropdown { x: f32, y: f32, pane_id: usize, forward: bool, entries: Vec<(String, usize)> },
+    AddressAutocomplete { x: f32, y: f32, w: f32, suggestions: Vec<(String, PathBuf)>, selected: usize },
+    ListColumnMenu { x: f32, y: f32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,6 +659,10 @@ pub struct BatchRenameState {
     pub sequential: bool,
     pub preserve_ext: bool,
     pub ignore_case: bool,
+    pub use_regex: bool,
+    pub start_num: usize,
+    pub step_num: usize,
+    pub pad_width: usize,
     pub case_mode: BatchCaseMode,
     pub id_seed: u64,
 }
@@ -689,6 +776,11 @@ pub enum ActiveModal {
         target_scroll_y: f32,
         max_scroll: f32,
         recording_hotkey: bool,
+        recording_shortcut: Option<String>,
+        bang_trigger_input: TextInput,
+        bang_name_input: TextInput,
+        bang_url_input: TextInput,
+        bang_focus: usize,
         open_progress: f32,
         closing: bool,
         seg_anim_x: [Option<f32>; 8],
@@ -699,6 +791,62 @@ pub enum ActiveModal {
         picker_drag: u8,
         picker_sv_rect: Rect,
         picker_hue_rect: Rect,
+    },
+    SmbAuth {
+        unc: String,
+        drive_letter: Option<String>,
+        user_input: TextInput,
+        pass_input: TextInput,
+        focus_field: usize,
+        error: Option<String>,
+    },
+    CompressArchive {
+        sources: Vec<PathBuf>,
+        name_input: TextInput,
+        dest_dir: PathBuf,
+        format: crate::fs::archive::ArchiveFormat,
+        store_only: bool,
+        password_input: TextInput,
+        focus_field: usize,
+    },
+    SelectPattern {
+        pane_id: usize,
+        input: TextInput,
+        use_regex: bool,
+    },
+    Permissions {
+        path: PathBuf,
+        info: Result<crate::fs::ops::NtfsPermissionsInfo, String>,
+        scroll_y: f32,
+        target_scroll_y: f32,
+        max_scroll: f32,
+    },
+    RecycleProperties {
+        stats: crate::fs::ops::RecycleBinStats,
+    },
+    GitInteractiveRebase {
+        repo_root: PathBuf,
+        onto_sha: String,
+        entries: Vec<crate::git::GitRebaseTodoEntry>,
+        selected: usize,
+        scroll_y: f32,
+    },
+    GitAskpass {
+        req_id: u64,
+        prompt: String,
+        input: TextInput,
+    },
+    GitBlame {
+        path: PathBuf,
+        lines: Result<Vec<crate::git::GitBlameLine>, String>,
+        scroll_y: f32,
+        target_scroll_y: f32,
+        max_scroll: f32,
+    },
+    Submodules {
+        repo_root: PathBuf,
+        items: Vec<crate::git::GitSubmoduleInfo>,
+        scroll_y: f32,
     },
     Confirm {
         title: String,
@@ -749,6 +897,12 @@ pub enum ConfirmAction {
     CancelTransfersAndClose,
     PermanentDeleteRecycle(Vec<PathBuf>),
     EmptyRecycleBin,
+    RestoreAllRecycle,
+    GitReset {
+        repo_root: PathBuf,
+        sha: String,
+        mode: crate::git::GitResetMode,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1064,6 +1218,77 @@ pub enum HitAction {
         card_key: String,
         op: crate::git::DiffPatchOp,
     },
+    NewWindow,
+    TearOffTab(u64),
+    NavUp,
+    NavHistoryMenu {
+        forward: bool,
+    },
+    HistoryJump {
+        pane_id: usize,
+        forward: bool,
+        steps: usize,
+    },
+    BreadcrumbChev(usize),
+    AddressSuggestionClick(usize),
+    ToggleSearchChip(&'static str),
+    ToggleSearchRegex,
+    SaveCurrentSearch,
+    ApplySavedSearch(usize),
+    DeleteSavedSearch(usize),
+    ToolbarRestoreAllRecycle,
+    ToolbarRecycleProperties,
+    CtxPermissions(PathBuf),
+    CompressOpenModal(Vec<PathBuf>),
+    CompressSetFormat(crate::fs::archive::ArchiveFormat),
+    CompressToggleStore,
+    CompressField(usize),
+    CompressSubmit,
+    SelectPatternOpen,
+    SelectPatternToggle,
+    SelectPatternSubmit,
+    ComparePanesToggle,
+    ToggleListCol(ListColResizeKind),
+    ColHeaderResizeStart(ListColResizeKind),
+    ColHeaderResetWidths,
+    UndoAction,
+    RedoAction,
+    PreviewToggleMarkdownRaw,
+    PreviewToggleHex,
+    PreviewCycleHashAlgo,
+    PreviewToggleBlame,
+    AudioTogglePlayPause,
+    SmbAuthField(usize),
+    SmbAuthSubmit,
+    GitCherryPick(String),
+    GitResetPrompt {
+        repo_root: PathBuf,
+        sha: String,
+        mode: crate::git::GitResetMode,
+    },
+    GitSubmodulesOpen,
+    GitSubmoduleUpdate(String),
+    GitBlameOpen(PathBuf),
+    GitInteractiveRebaseOpen {
+        repo_root: PathBuf,
+        onto_sha: String,
+    },
+    GitRebaseSelect(usize),
+    GitRebaseMoveUp(usize),
+    GitRebaseMoveDown(usize),
+    GitRebaseCycleAction(usize),
+    GitRebaseSubmit,
+    GitAskpassSubmit,
+    GitAskpassCancel,
+    DiffSearchOpen,
+    DiffSearchClose,
+    DiffSearchNext,
+    DiffSearchPrev,
+    StartShortcutRecord(String),
+    ClearShortcut(String),
+    SettingsBangField(usize),
+    AddCustomBang,
+    RemoveCustomBang(usize),
     MenuDismiss,
     Noop,
 }
@@ -1178,6 +1403,24 @@ pub enum PaletteCmd {
     GoRecycleBin,
     GoCloudDrives,
     GoNetwork,
+    NewWindow,
+    RedoAction,
+    ToggleSearchRegex,
+    SaveCurrentSearch,
+    RestoreAllRecycle,
+    RecycleProperties,
+    OpenPermissions,
+    CompressArchive,
+    SelectByPattern,
+    ComparePanesToggle,
+    ResetColumnWidths,
+    PreviewToggleMarkdownRaw,
+    PreviewToggleHex,
+    PreviewCycleHashAlgo,
+    GitSubmodules,
+    GitBlame,
+    GitInteractiveRebase,
+    DiffSearch,
 }
 
 pub const PALETTE_COMMANDS: &[PaletteEntry] = &[
@@ -1274,6 +1517,24 @@ pub const PALETTE_COMMANDS: &[PaletteEntry] = &[
     PaletteEntry { label: "Open Settings", shortcut: "Ctrl+,", icon: crate::theme::icons::GEAR, action: PaletteCmd::OpenSettings },
     PaletteEntry { label: "Open settings file (settings.ini)", shortcut: "Ctrl+Shift+,", icon: crate::theme::icons::CODE, action: PaletteCmd::OpenSettingsFile },
     PaletteEntry { label: "Open online documentation", shortcut: "F1", icon: crate::theme::icons::INFO, action: PaletteCmd::OpenHelpDocs },
+    PaletteEntry { label: "New window", shortcut: "", icon: crate::theme::icons::OPEN_NEW_WINDOW, action: PaletteCmd::NewWindow },
+    PaletteEntry { label: "Redo last file operation", shortcut: "Ctrl+Y", icon: crate::theme::icons::SYNC, action: PaletteCmd::RedoAction },
+    PaletteEntry { label: "Toggle regex search mode", shortcut: "", icon: crate::theme::icons::FILTER, action: PaletteCmd::ToggleSearchRegex },
+    PaletteEntry { label: "Save current search", shortcut: "", icon: crate::theme::icons::STAR, action: PaletteCmd::SaveCurrentSearch },
+    PaletteEntry { label: "Restore all items from Recycle Bin", shortcut: "", icon: crate::theme::icons::TRASH, action: PaletteCmd::RestoreAllRecycle },
+    PaletteEntry { label: "Recycle Bin properties", shortcut: "", icon: crate::theme::icons::INFO, action: PaletteCmd::RecycleProperties },
+    PaletteEntry { label: "View NTFS permissions", shortcut: "", icon: crate::theme::icons::LOCK, action: PaletteCmd::OpenPermissions },
+    PaletteEntry { label: "Compress to archive...", shortcut: "", icon: crate::theme::icons::ARCHIVE, action: PaletteCmd::CompressArchive },
+    PaletteEntry { label: "Select items by pattern...", shortcut: "", icon: crate::theme::icons::FILTER, action: PaletteCmd::SelectByPattern },
+    PaletteEntry { label: "Compare panes", shortcut: "", icon: crate::theme::icons::SPLIT, action: PaletteCmd::ComparePanesToggle },
+    PaletteEntry { label: "Reset Details column widths", shortcut: "", icon: crate::theme::icons::COLUMNS, action: PaletteCmd::ResetColumnWidths },
+    PaletteEntry { label: "Preview: Toggle raw Markdown", shortcut: "", icon: crate::theme::icons::CODE, action: PaletteCmd::PreviewToggleMarkdownRaw },
+    PaletteEntry { label: "Preview: Toggle Hex view", shortcut: "", icon: crate::theme::icons::CODE, action: PaletteCmd::PreviewToggleHex },
+    PaletteEntry { label: "Preview: Cycle hash algorithm", shortcut: "", icon: crate::theme::icons::SHIELD, action: PaletteCmd::PreviewCycleHashAlgo },
+    PaletteEntry { label: "Git: Submodules...", shortcut: "", icon: crate::theme::icons::GIT_BRANCH, action: PaletteCmd::GitSubmodules },
+    PaletteEntry { label: "Git: Blame file", shortcut: "", icon: crate::theme::icons::EYE, action: PaletteCmd::GitBlame },
+    PaletteEntry { label: "Git: Interactive rebase...", shortcut: "", icon: crate::theme::icons::HISTORY, action: PaletteCmd::GitInteractiveRebase },
+    PaletteEntry { label: "Diff: Search in diff", shortcut: "", icon: crate::theme::icons::SEARCH, action: PaletteCmd::DiffSearch },
 ];
 
 pub struct PreviewCache {
@@ -1292,6 +1553,60 @@ pub struct PreviewCache {
     pub pdf_target_scroll_y: f32,
     pub pdf_max_scroll: f32,
     pub sha256: HashMap<PathBuf, String>,
+    pub markdown_raw: bool,
+    pub hex_mode: bool,
+    pub hash_algo: PreviewHashAlgo,
+    pub multi_hashes: HashMap<PathBuf, crate::fs::hash::MultiHashDigest>,
+    pub svg_bitmap: Option<ID2D1Bitmap1>,
+    pub gif_frames: Vec<(ID2D1Bitmap1, u32)>,
+    pub gif_frame_idx: usize,
+    pub gif_last_tick: Instant,
+    pub font_bitmap: Option<ID2D1Bitmap1>,
+    pub audio_playing: bool,
+    pub audio_pos_ms: u64,
+    pub audio_total_ms: u64,
+    pub diff_search: DiffSearchState,
+    pub blame_lines: Vec<crate::git::GitBlameLine>,
+    pub blame_loading: bool,
+    pub show_blame: bool,
+}
+
+impl Default for PreviewCache {
+    fn default() -> Self {
+        Self {
+            gen_id: 0,
+            path: None,
+            data: None,
+            git_diff: None,
+            show_git_diff: true,
+            diff_scroll_y: 0.0,
+            diff_target_scroll_y: 0.0,
+            diff_max_scroll: 0.0,
+            image_bmp: None,
+            pdf_pages: HashMap::new(),
+            pdf_requested: HashSet::new(),
+            pdf_scroll_y: 0.0,
+            pdf_target_scroll_y: 0.0,
+            pdf_max_scroll: 0.0,
+            sha256: HashMap::new(),
+            markdown_raw: false,
+            hex_mode: false,
+            hash_algo: PreviewHashAlgo::Sha256,
+            multi_hashes: HashMap::new(),
+            svg_bitmap: None,
+            gif_frames: Vec::new(),
+            gif_frame_idx: 0,
+            gif_last_tick: Instant::now(),
+            font_bitmap: None,
+            audio_playing: false,
+            audio_pos_ms: 0,
+            audio_total_ms: 0,
+            diff_search: DiffSearchState::default(),
+            blame_lines: Vec::new(),
+            blame_loading: false,
+            show_blame: false,
+        }
+    }
 }
 
 pub struct MarqueeState {
@@ -1316,6 +1631,15 @@ pub enum DropTarget {
         label: String,
     },
     RecycleBin,
+    FtpUpload {
+        pane_id: usize,
+        loc: FtpLocation,
+    },
+    FtpDownload {
+        pane_id: usize,
+        src_loc: FtpLocation,
+        dest_dir: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1350,6 +1674,8 @@ pub struct TabDragState {
     pub cur_x: f32,
     pub cur_y: f32,
     pub active: bool,
+    pub insert_idx: Option<usize>,
+    pub tearoff: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

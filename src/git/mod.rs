@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
@@ -369,6 +372,73 @@ pub struct DiffPatchAction {
     pub target: DiffPatchTarget,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitResetMode {
+    Soft,
+    Mixed,
+    Hard,
+}
+
+impl GitResetMode {
+    pub fn as_flag(self) -> &'static str {
+        match self {
+            Self::Soft => "--soft",
+            Self::Mixed => "--mixed",
+            Self::Hard => "--hard",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitSubmoduleInfo {
+    pub path: String,
+    pub sha: String,
+    pub state_char: char,
+    pub dirty: bool,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitBlameLine {
+    pub line_no: u32,
+    pub sha: String,
+    pub short_sha: String,
+    pub author: String,
+    pub timestamp: i64,
+    pub summary: String,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitRebaseTodoAction {
+    Pick,
+    Reword,
+    Edit,
+    Squash,
+    Fixup,
+    Drop,
+}
+
+impl GitRebaseTodoAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pick => "pick",
+            Self::Reword => "reword",
+            Self::Edit => "edit",
+            Self::Squash => "squash",
+            Self::Fixup => "fixup",
+            Self::Drop => "drop",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitRebaseTodoEntry {
+    pub action: GitRebaseTodoAction,
+    pub sha: String,
+    pub summary: String,
+}
+
 pub enum GitCommand {
     InspectDir {
         pane_id: usize,
@@ -488,6 +558,44 @@ pub enum GitCommand {
         path: PathBuf,
         action: DiffPatchAction,
     },
+    CherryPick {
+        repo_root: PathBuf,
+        sha: String,
+    },
+    Reset {
+        repo_root: PathBuf,
+        sha: String,
+        mode: GitResetMode,
+    },
+    LoadSubmodules {
+        gen_id: u64,
+        repo_root: PathBuf,
+    },
+    SubmoduleUpdate {
+        repo_root: PathBuf,
+        init: bool,
+        recursive: bool,
+        path: Option<String>,
+    },
+    LoadBlame {
+        gen_id: u64,
+        repo_root: PathBuf,
+        path: PathBuf,
+    },
+    LoadInteractiveRebase {
+        gen_id: u64,
+        repo_root: PathBuf,
+        onto_sha: String,
+    },
+    RunInteractiveRebase {
+        repo_root: PathBuf,
+        onto_sha: String,
+        entries: Vec<GitRebaseTodoEntry>,
+    },
+    RespondAskpass {
+        id: u64,
+        response: Option<String>,
+    },
 }
 
 pub enum GitEvent {
@@ -542,12 +650,33 @@ pub enum GitEvent {
         gen_id: u64,
         conflict: GitConflictFile,
     },
+    SubmodulesReady {
+        gen_id: u64,
+        repo_root: PathBuf,
+        submodules: Vec<GitSubmoduleInfo>,
+    },
+    BlameReady {
+        gen_id: u64,
+        path: PathBuf,
+        lines: Result<Vec<GitBlameLine>, String>,
+    },
+    InteractiveRebaseLoaded {
+        gen_id: u64,
+        repo_root: PathBuf,
+        onto_sha: String,
+        entries: Result<Vec<GitRebaseTodoEntry>, String>,
+    },
+    AskpassRequested {
+        id: u64,
+        prompt: String,
+    },
 }
 
 pub struct GitEngine {
     pub tx: Sender<GitCommand>,
     pub rx: Receiver<GitEvent>,
     pub generation: Arc<[AtomicU64; 2]>,
+    askpass_waiters: Arc<Mutex<HashMap<u64, Sender<Option<String>>>>>,
 }
 
 impl GitEngine {
@@ -558,6 +687,13 @@ impl GitEngine {
         let (net_tx, net_rx) = unbounded::<GitCommand>();
         let generation = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
         let worker_gen = generation.clone();
+        let askpass_waiters: Arc<Mutex<HashMap<u64, Sender<Option<String>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let askpass_ctx = AskpassContext {
+            waiters: askpass_waiters.clone(),
+            next_id: Arc::new(AtomicU64::new(1)),
+            evt_tx: evt_tx.clone(),
+        };
 
         let av_evt_tx = evt_tx.clone();
         thread::spawn(move || {
@@ -658,11 +794,17 @@ impl GitEngine {
 
         {
             let net_evt_tx = evt_tx.clone();
+            let net_askpass = askpass_ctx.clone();
             thread::spawn(move || {
                 while let Ok(cmd) = net_rx.recv() {
                     match cmd {
                         GitCommand::Fetch { repo_root } => {
-                            let (ok, msg) = run_git_action(&repo_root, &["fetch", "--prune"], "Fetched remote");
+                            let (ok, msg) = run_git_action_net(
+                                &repo_root,
+                                &["fetch", "--prune"],
+                                "Fetched remote",
+                                &net_askpass,
+                            );
                             let _ = net_evt_tx.send(GitEvent::ActionFinished {
                                 repo_root,
                                 ok,
@@ -672,7 +814,12 @@ impl GitEngine {
                             post_wake();
                         }
                         GitCommand::Pull { repo_root } => {
-                            let (ok, msg) = run_git_action(&repo_root, &["pull"], "Pulled latest changes");
+                            let (ok, msg) = run_git_action_net(
+                                &repo_root,
+                                &["pull"],
+                                "Pulled latest changes",
+                                &net_askpass,
+                            );
                             let _ = net_evt_tx.send(GitEvent::ActionFinished {
                                 repo_root,
                                 ok,
@@ -682,7 +829,7 @@ impl GitEngine {
                             post_wake();
                         }
                         GitCommand::Push { repo_root } => {
-                            let (ok, msg) = run_git_push(&repo_root);
+                            let (ok, msg) = run_git_push_net(&repo_root, &net_askpass);
                             let _ = net_evt_tx.send(GitEvent::ActionFinished {
                                 repo_root,
                                 ok,
@@ -706,12 +853,13 @@ impl GitEngine {
                                 if target.exists() {
                                     (false, format!("Folder '{repo_name}' already exists here"), None)
                                 } else {
-                                    let out = git_cmd()
-                                        .args(["clone", "--"])
-                                        .arg(trimmed_url)
-                                        .arg(&target)
-                                        .creation_flags_no_window()
-                                        .output();
+                                    let _askpass = AskpassGuard::start(&net_askpass);
+                                    let mut command = git_cmd();
+                                    command.args(["clone", "--"]).arg(trimmed_url).arg(&target);
+                                    if let Some(ref guard) = _askpass {
+                                        guard.apply_env(&mut command);
+                                    }
+                                    let out = command.creation_flags_no_window().output();
                                     match out {
                                         Ok(o) if o.status.success() => {
                                             (true, format!("Cloned {repo_name}"), Some(target))
@@ -729,12 +877,34 @@ impl GitEngine {
                             });
                             post_wake();
                         }
+                        GitCommand::SubmoduleUpdate {
+                            repo_root,
+                            init,
+                            recursive,
+                            path,
+                        } => {
+                            let (ok, msg) = run_git_submodule_update(
+                                &repo_root,
+                                init,
+                                recursive,
+                                path.as_deref(),
+                                &net_askpass,
+                            );
+                            let _ = net_evt_tx.send(GitEvent::ActionFinished {
+                                repo_root,
+                                ok,
+                                message: msg,
+                                cloned_dir: None,
+                            });
+                            post_wake();
+                        }
                         _ => {}
                     }
                 }
             });
         }
 
+        let cmd_askpass_waiters = askpass_waiters.clone();
         thread::spawn(move || {
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
@@ -819,7 +989,8 @@ impl GitEngine {
                     other @ (GitCommand::Fetch { .. }
                     | GitCommand::Pull { .. }
                     | GitCommand::Push { .. }
-                    | GitCommand::Clone { .. }) => {
+                    | GitCommand::Clone { .. }
+                    | GitCommand::SubmoduleUpdate { .. }) => {
                         let _ = net_tx.send(other);
                     }
                     GitCommand::Stage { repo_root, paths } => {
@@ -1085,11 +1256,97 @@ impl GitEngine {
                         });
                         post_wake();
                     }
+                    GitCommand::CherryPick { repo_root, sha } => {
+                        let (ok, msg) = run_git_cherry_pick(&repo_root, &sha);
+                        let _ = evt_tx.send(GitEvent::ActionFinished {
+                            repo_root,
+                            ok,
+                            message: msg,
+                            cloned_dir: None,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::Reset {
+                        repo_root,
+                        sha,
+                        mode,
+                    } => {
+                        let (ok, msg) = run_git_reset(&repo_root, &sha, mode);
+                        let _ = evt_tx.send(GitEvent::ActionFinished {
+                            repo_root,
+                            ok,
+                            message: msg,
+                            cloned_dir: None,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::LoadSubmodules { gen_id, repo_root } => {
+                        let submodules = load_submodules(&repo_root);
+                        let _ = evt_tx.send(GitEvent::SubmodulesReady {
+                            gen_id,
+                            repo_root,
+                            submodules,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::LoadBlame {
+                        gen_id,
+                        repo_root,
+                        path,
+                    } => {
+                        let lines = load_blame(&repo_root, &path);
+                        let _ = evt_tx.send(GitEvent::BlameReady {
+                            gen_id,
+                            path,
+                            lines,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::LoadInteractiveRebase {
+                        gen_id,
+                        repo_root,
+                        onto_sha,
+                    } => {
+                        let entries = load_interactive_rebase(&repo_root, &onto_sha);
+                        let _ = evt_tx.send(GitEvent::InteractiveRebaseLoaded {
+                            gen_id,
+                            repo_root,
+                            onto_sha,
+                            entries,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::RunInteractiveRebase {
+                        repo_root,
+                        onto_sha,
+                        entries,
+                    } => {
+                        let (ok, msg) = run_interactive_rebase(&repo_root, &onto_sha, &entries);
+                        let _ = evt_tx.send(GitEvent::ActionFinished {
+                            repo_root,
+                            ok,
+                            message: msg,
+                            cloned_dir: None,
+                        });
+                        post_wake();
+                    }
+                    GitCommand::RespondAskpass { id, response } => {
+                        if let Ok(mut map) = cmd_askpass_waiters.lock() {
+                            if let Some(waiter) = map.remove(&id) {
+                                let _ = waiter.send(response);
+                            }
+                        }
+                    }
                 }
             }
         });
 
-        Self { tx, rx, generation }
+        Self {
+            tx,
+            rx,
+            generation,
+            askpass_waiters,
+        }
     }
 
     pub fn inspect_dir(&self, pane_id: usize, dir: PathBuf, visible_files: Vec<PathBuf>) -> u64 {
@@ -2460,15 +2717,34 @@ fn extract_diff_git_path(rest: &str) -> String {
 }
 
 fn run_git_action(root: &Path, args: &[&str], ok_msg: &str) -> (bool, String) {
-    let out = git_cmd()
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .creation_flags_no_window()
-        .output();
+    run_git_action_inner(root, args, ok_msg, None)
+}
+
+fn run_git_action_net(
+    root: &Path,
+    args: &[&str],
+    ok_msg: &str,
+    askpass: &AskpassContext,
+) -> (bool, String) {
+    run_git_action_inner(root, args, ok_msg, Some(askpass))
+}
+
+fn run_git_action_inner(
+    root: &Path,
+    args: &[&str],
+    ok_msg: &str,
+    askpass: Option<&AskpassContext>,
+) -> (bool, String) {
+    let _guard = askpass.and_then(AskpassGuard::start);
+    let mut cmd = git_cmd();
+    cmd.arg("-C").arg(root).args(args);
+    if let Some(ref g) = _guard {
+        g.apply_env(&mut cmd);
+    }
+    let out = cmd.creation_flags_no_window().output();
     match out {
         Ok(o) if o.status.success() => (true, ok_msg.to_string()),
-        Ok(o) => (false, first_err_line(&o.stderr)),
+        Ok(o) => (false, output_err_message(&o)),
         Err(e) => (false, e.to_string()),
     }
 }
@@ -2529,6 +2805,14 @@ fn run_git_commit(root: &Path, message: &str, stage_all: bool, amend: bool) -> (
 }
 
 fn run_git_push(root: &Path) -> (bool, String) {
+    run_git_push_inner(root, None)
+}
+
+fn run_git_push_net(root: &Path, askpass: &AskpassContext) -> (bool, String) {
+    run_git_push_inner(root, Some(askpass))
+}
+
+fn run_git_push_inner(root: &Path, askpass: Option<&AskpassContext>) -> (bool, String) {
     let has_upstream = git_cmd()
         .arg("-C")
         .arg(root)
@@ -2537,7 +2821,7 @@ fn run_git_push(root: &Path) -> (bool, String) {
         .output()
         .is_ok_and(|o| o.status.success());
     if has_upstream {
-        return run_git_action(root, &["push"], "Pushed commits");
+        return run_git_action_inner(root, &["push"], "Pushed commits", askpass);
     }
     let Some(remote) = first_remote_name(root) else {
         return (false, "No remote configured for this repository".to_string());
@@ -2555,10 +2839,11 @@ fn run_git_push(root: &Path) -> (bool, String) {
     if !bo.status.success() || branch.is_empty() || branch.starts_with('-') {
         return (false, "Cannot push from detached HEAD without upstream".to_string());
     }
-    run_git_action(
+    run_git_action_inner(
         root,
         &["push", "-u", &remote, "--", &branch],
         &format!("Pushed {branch} -> {remote}"),
+        askpass,
     )
 }
 
@@ -3225,6 +3510,322 @@ mod tests {
         assert!(un_new, "{msg_un_new}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn rev_parse_head(root: &Path) -> String {
+        let out = git_cmd()
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "HEAD"])
+            .creation_flags_no_window()
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn cherry_pick_clean_and_conflict_work() {
+        let base = std::env::temp_dir().join(format!("velum_git_cp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(run_git_action(&base, &["init"], "init").0);
+        let _ = run_git_action(&base, &["config", "user.email", "t@example.com"], "email");
+        let _ = run_git_action(&base, &["config", "user.name", "Tester"], "name");
+        let main_file = base.join("main.txt");
+        let extra_file = base.join("extra.txt");
+        std::fs::write(&main_file, "base\n").unwrap();
+        assert!(run_git_commit(&base, "base", true, false).0);
+        let default_branch = read_head_branch_fast(&base);
+
+        assert!(run_git_checkout(&base, "side", true, false).0);
+        std::fs::write(&extra_file, "clean-pick\n").unwrap();
+        assert!(run_git_commit(&base, "add extra", true, false).0);
+        let clean_sha = rev_parse_head(&base);
+
+        std::fs::write(&main_file, "side-conflict\n").unwrap();
+        assert!(run_git_commit(&base, "edit main on side", true, false).0);
+        let conflict_sha = rev_parse_head(&base);
+
+        assert!(run_git_checkout(&base, &default_branch, false, false).0);
+        std::fs::write(&main_file, "main-conflict\n").unwrap();
+        assert!(run_git_commit(&base, "edit main on main", true, false).0);
+
+        let (bad_ok, _) = run_git_cherry_pick(&base, "--exec=evil");
+        assert!(!bad_ok);
+
+        let (cp_ok, cp_msg) = run_git_cherry_pick(&base, &clean_sha);
+        assert!(cp_ok, "{cp_msg}");
+        assert_eq!(std::fs::read_to_string(&extra_file).unwrap().replace("\r\n", "\n"), "clean-pick\n");
+
+        let (conf_ok, _) = run_git_cherry_pick(&base, &conflict_sha);
+        assert!(!conf_ok);
+        let summary = read_repo_status(&base);
+        assert_eq!(summary.operation, Some(GitInProgressOp::CherryPick));
+        assert_eq!(summary.conflict_paths.len(), 1);
+
+        let (abort_ok, abort_msg) = run_git_op_abort(&base);
+        assert!(abort_ok, "{abort_msg}");
+        assert_eq!(read_repo_status(&base).operation, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_soft_mixed_hard_modes_work() {
+        let base = std::env::temp_dir().join(format!("velum_git_reset_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(run_git_action(&base, &["init"], "init").0);
+        let _ = run_git_action(&base, &["config", "user.email", "t@example.com"], "email");
+        let _ = run_git_action(&base, &["config", "user.name", "Tester"], "name");
+        let f = base.join("data.txt");
+        std::fs::write(&f, "v1\n").unwrap();
+        assert!(run_git_commit(&base, "c1", true, false).0);
+        let c1 = rev_parse_head(&base);
+
+        std::fs::write(&f, "v2\n").unwrap();
+        assert!(run_git_commit(&base, "c2", true, false).0);
+        let c2 = rev_parse_head(&base);
+
+        let (soft_ok, soft_msg) = run_git_reset(&base, &c1, GitResetMode::Soft);
+        assert!(soft_ok, "{soft_msg}");
+        assert_eq!(rev_parse_head(&base), c1);
+        let staged_after_soft = run_git_diff_capped(&base, &["diff", "--staged", "--no-color", "-U1"]).unwrap();
+        assert!(staged_after_soft.contains("+v2"));
+
+        let (back_ok, _) = run_git_commit(&base, "c2-recommit", false, false);
+        assert!(back_ok);
+        let c2b = rev_parse_head(&base);
+        assert_ne!(c2b, c1);
+
+        let (mixed_ok, mixed_msg) = run_git_reset(&base, &c1, GitResetMode::Mixed);
+        assert!(mixed_ok, "{mixed_msg}");
+        assert_eq!(rev_parse_head(&base), c1);
+        let staged_after_mixed = run_git_diff_capped(&base, &["diff", "--staged", "--no-color", "-U1"]).unwrap_or_default();
+        assert!(staged_after_mixed.is_empty());
+        assert_eq!(std::fs::read_to_string(&f).unwrap().replace("\r\n", "\n"), "v2\n");
+
+        assert!(run_git_commit(&base, "c3", true, false).0);
+        assert_ne!(rev_parse_head(&base), c1);
+        assert_ne!(rev_parse_head(&base), c2);
+        let (hard_ok, hard_msg) = run_git_reset(&base, &c1, GitResetMode::Hard);
+        assert!(hard_ok, "{hard_msg}");
+        assert_eq!(rev_parse_head(&base), c1);
+        assert_eq!(std::fs::read_to_string(&f).unwrap().replace("\r\n", "\n"), "v1\n");
+        assert!(!has_working_changes(&base));
+
+        let (invalid_ok, _) = run_git_reset(&base, "--bad-flag", GitResetMode::Hard);
+        assert!(!invalid_ok);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn blame_porcelain_parser_and_repo_blame_work() {
+        let sample = "\
+0123456789abcdef0123456789abcdef01234567 1 1 2\n\
+author Alice\n\
+author-mail <alice@example.com>\n\
+author-time 1700000000\n\
+author-tz +0000\n\
+committer Alice\n\
+committer-mail <alice@example.com>\n\
+committer-time 1700000000\n\
+committer-tz +0000\n\
+summary Initial commit\n\
+filename src/lib.rs\n\
+\tfn main() {}\n\
+fedcba9876543210fedcba9876543210fedcba98 2 2 1\n\
+author Bob\n\
+author-mail <bob@example.com>\n\
+author-time 1700001234\n\
+author-tz +0000\n\
+committer Bob\n\
+committer-mail <bob@example.com>\n\
+committer-time 1700001234\n\
+committer-tz +0000\n\
+summary Add greeting\n\
+filename src/lib.rs\n\
+\t# hi\r\n";
+
+        let parsed = parse_blame_porcelain(sample);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].line_no, 1);
+        assert_eq!(parsed[0].short_sha, "0123456");
+        assert_eq!(parsed[0].author, "Alice");
+        assert_eq!(parsed[0].timestamp, 1_700_000_000);
+        assert_eq!(parsed[0].summary, "Initial commit");
+        assert_eq!(parsed[0].text, "fn main() {}");
+        assert_eq!(parsed[1].line_no, 2);
+        assert_eq!(parsed[1].author, "Bob");
+        assert_eq!(parsed[1].text, "# hi");
+
+        let base = std::env::temp_dir().join(format!("velum_git_blame_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(run_git_action(&base, &["init"], "init").0);
+        let _ = run_git_action(&base, &["config", "user.email", "t@example.com"], "email");
+        let _ = run_git_action(&base, &["config", "user.name", "Blamer"], "name");
+        let f = base.join("hello.txt");
+        std::fs::write(&f, "line one\n").unwrap();
+        assert!(run_git_commit(&base, "first blame commit", true, false).0);
+        std::fs::write(&f, "line one\nline two\n").unwrap();
+        assert!(run_git_commit(&base, "second blame commit", true, false).0);
+
+        let lines = load_blame(&base, &f).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].summary, "first blame commit");
+        assert_eq!(lines[0].text, "line one");
+        assert_eq!(lines[1].summary, "second blame commit");
+        assert_eq!(lines[1].text, "line two");
+        assert_eq!(lines[1].author, "Blamer");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn submodule_status_parser_handles_all_states() {
+        let raw = concat!(
+            " 1111111111111111111111111111111111111111 libs/core (v1.0.0)\n",
+            "-2222222222222222222222222222222222222222 vendor/uninit\n",
+            "+3333333333333333333333333333333333333333 deps/my mod (heads/main)\n",
+            "U4444444444444444444444444444444444444444 sub/conflict (remotes/origin/main-1-g4444)\r\n",
+        );
+
+        let subs = parse_submodule_status(raw);
+        assert_eq!(subs.len(), 4);
+        assert_eq!(subs[0].state_char, ' ');
+        assert_eq!(subs[0].path, "libs/core");
+        assert_eq!(subs[0].description, "v1.0.0");
+        assert_eq!(subs[1].state_char, '-');
+        assert_eq!(subs[1].path, "vendor/uninit");
+        assert_eq!(subs[1].description, "");
+        assert_eq!(subs[2].state_char, '+');
+        assert_eq!(subs[2].path, "deps/my mod");
+        assert_eq!(subs[2].description, "heads/main");
+        assert_eq!(subs[3].state_char, 'U');
+        assert_eq!(subs[3].path, "sub/conflict");
+        assert_eq!(subs[3].description, "remotes/origin/main-1-g4444");
+    }
+
+    #[test]
+    fn interactive_rebase_todo_serializer_and_loader_work() {
+        let entries = vec![
+            GitRebaseTodoEntry {
+                action: GitRebaseTodoAction::Pick,
+                sha: "aaaa111".into(),
+                summary: "feat: one".into(),
+            },
+            GitRebaseTodoEntry {
+                action: GitRebaseTodoAction::Reword,
+                sha: "bbbb222".into(),
+                summary: "fix: two".into(),
+            },
+            GitRebaseTodoEntry {
+                action: GitRebaseTodoAction::Edit,
+                sha: "cccc333".into(),
+                summary: "chore: three".into(),
+            },
+            GitRebaseTodoEntry {
+                action: GitRebaseTodoAction::Squash,
+                sha: "dddd444".into(),
+                summary: "squash me".into(),
+            },
+            GitRebaseTodoEntry {
+                action: GitRebaseTodoAction::Fixup,
+                sha: "eeee555".into(),
+                summary: "fixup me".into(),
+            },
+            GitRebaseTodoEntry {
+                action: GitRebaseTodoAction::Drop,
+                sha: "ffff666".into(),
+                summary: "drop me".into(),
+            },
+        ];
+        let text = serialize_rebase_todo(&entries);
+        assert_eq!(
+            text,
+            "pick aaaa111 feat: one\nreword bbbb222 fix: two\nedit cccc333 chore: three\nsquash dddd444 squash me\nfixup eeee555 fixup me\ndrop ffff666 drop me\n"
+        );
+
+        let base = std::env::temp_dir().join(format!("velum_git_irebase_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(run_git_action(&base, &["init"], "init").0);
+        let _ = run_git_action(&base, &["config", "user.email", "t@example.com"], "email");
+        let _ = run_git_action(&base, &["config", "user.name", "Tester"], "name");
+        let f = base.join("seq.txt");
+        std::fs::write(&f, "0\n").unwrap();
+        assert!(run_git_commit(&base, "root", true, false).0);
+        let root_sha = rev_parse_head(&base);
+
+        std::fs::write(&f, "1\n").unwrap();
+        assert!(run_git_commit(&base, "first", true, false).0);
+        std::fs::write(&f, "2\n").unwrap();
+        assert!(run_git_commit(&base, "second", true, false).0);
+
+        let loaded = load_interactive_rebase(&base, &root_sha).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].action, GitRebaseTodoAction::Pick);
+        assert_eq!(loaded[0].summary, "first");
+        assert_eq!(loaded[1].action, GitRebaseTodoAction::Pick);
+        assert_eq!(loaded[1].summary, "second");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn askpass_ephemeral_server_exchanges_secret_and_cleans_up() {
+        let eng = GitEngine::start();
+        let (evt_tx, evt_rx) = unbounded::<GitEvent>();
+        let waiters = eng.askpass_waiters.clone();
+        let test_ctx = AskpassContext {
+            waiters,
+            next_id: Arc::new(AtomicU64::new(10)),
+            evt_tx,
+        };
+        let guard = AskpassGuard::start(&test_ctx).expect("askpass guard");
+        let addr = guard.addr.clone();
+        let token = guard.token.clone();
+
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(&addr).unwrap();
+            let payload = format!("{token}\nPassword for 'https://example.com': ");
+            stream.write_all(payload.as_bytes()).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        });
+
+        let evt = evt_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let req_id = match evt {
+            GitEvent::AskpassRequested { id, prompt } => {
+                assert!(prompt.contains("Password"));
+                id
+            }
+            _ => panic!("expected AskpassRequested"),
+        };
+
+        eng.tx
+            .send(GitCommand::RespondAskpass {
+                id: req_id,
+                response: Some("s3cr3t".to_string()),
+            })
+            .unwrap();
+
+        let response = client.join().unwrap();
+        assert_eq!(response, "OK\ns3cr3t");
+        let wrapper = guard.cmd_wrapper_path.clone();
+        drop(guard);
+        if let Some(p) = wrapper {
+            assert!(!p.exists());
+        }
     }
 }
 
@@ -4251,4 +4852,638 @@ fn apply_diff_patch(root: &Path, path: &Path, action: &DiffPatchAction) -> (bool
     } else {
         (false, msg)
     }
+}
+
+static ASKPASS_SEQ: AtomicU64 = AtomicU64::new(1);
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_valid_sha(sha: &str) -> bool {
+    let s = sha.trim();
+    (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_rev_arg(rev: &str) -> bool {
+    let r = rev.trim();
+    !r.is_empty()
+        && r.len() <= 256
+        && !r.starts_with('-')
+        && !r.contains('\0')
+        && !r.contains("..")
+        && !r.chars().any(char::is_whitespace)
+}
+
+fn output_err_message(o: &std::process::Output) -> String {
+    let err = first_err_line(&o.stderr);
+    if err == "Git command failed" {
+        first_err_line(&o.stdout)
+    } else {
+        err
+    }
+}
+
+fn run_git_cherry_pick(root: &Path, sha: &str) -> (bool, String) {
+    let s = sha.trim();
+    if !is_valid_sha(s) {
+        return (false, "Invalid commit SHA".to_string());
+    }
+    if detect_in_progress_op(root).is_some() {
+        return (false, "Finish or abort the active operation first".to_string());
+    }
+    match run_git_noninteractive(root, &["cherry-pick", "--", s]) {
+        Ok(o) if o.status.success() => {
+            let short = &s[..s.len().min(7)];
+            (true, format!("Cherry-picked {short}"))
+        }
+        Ok(o) => {
+            let conflicts = count_unresolved_conflicts(root);
+            if conflicts > 0 || detect_in_progress_op(root) == Some(GitInProgressOp::CherryPick) {
+                (
+                    false,
+                    format!("Cherry-pick paused on {conflicts} conflict(s) — resolve to continue"),
+                )
+            } else {
+                (false, output_err_message(&o))
+            }
+        }
+        Err(e) => (false, e),
+    }
+}
+
+fn run_git_reset(root: &Path, sha: &str, mode: GitResetMode) -> (bool, String) {
+    let s = sha.trim();
+    if !is_valid_rev_arg(s) {
+        return (false, "Invalid reset target".to_string());
+    }
+    let mode_label = match mode {
+        GitResetMode::Soft => "soft",
+        GitResetMode::Mixed => "mixed",
+        GitResetMode::Hard => "hard",
+    };
+    match run_git_noninteractive(root, &["reset", mode.as_flag(), s]) {
+        Ok(o) if o.status.success() => {
+            let short = if is_valid_sha(s) {
+                &s[..s.len().min(7)]
+            } else {
+                s
+            };
+            (true, format!("Reset ({mode_label}) to {short}"))
+        }
+        Ok(o) => (false, output_err_message(&o)),
+        Err(e) => (false, e),
+    }
+}
+
+fn parse_submodule_status(output: &str) -> Vec<GitSubmoduleInfo> {
+    let mut out = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let mut chars = line.chars();
+        let Some(state_char) = chars.next() else {
+            continue;
+        };
+        if !matches!(state_char, ' ' | '-' | '+' | 'U') {
+            continue;
+        }
+        let rest = chars.as_str();
+        let Some((sha, tail)) = rest.split_once(' ') else {
+            continue;
+        };
+        let sha = sha.trim();
+        if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let tail = tail.trim_end();
+        if tail.is_empty() {
+            continue;
+        }
+        let (path, description) = if let Some(no_paren) = tail.strip_suffix(')') {
+            if let Some(idx) = no_paren.rfind(" (") {
+                (no_paren[..idx].to_string(), no_paren[idx + 2..].to_string())
+            } else {
+                (tail.to_string(), String::new())
+            }
+        } else {
+            (tail.to_string(), String::new())
+        };
+        out.push(GitSubmoduleInfo {
+            path,
+            sha: sha.to_string(),
+            state_char,
+            dirty: false,
+            description,
+        });
+    }
+    out
+}
+
+fn load_submodules(root: &Path) -> Vec<GitSubmoduleInfo> {
+    let Ok(out) = git_cmd()
+        .arg("-C")
+        .arg(root)
+        .args(["submodule", "status", "--recursive"])
+        .creation_flags_no_window()
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut subs = parse_submodule_status(&String::from_utf8_lossy(&out.stdout));
+    for sub in &mut subs {
+        if sub.state_char == '-' {
+            continue;
+        }
+        let sub_dir = root.join(&sub.path);
+        if !sub_dir.is_dir() {
+            continue;
+        }
+        if let Ok(st) = git_cmd()
+            .arg("-C")
+            .arg(&sub_dir)
+            .args(["status", "--porcelain"])
+            .creation_flags_no_window()
+            .output()
+        {
+            if st.status.success()
+                && String::from_utf8_lossy(&st.stdout)
+                    .lines()
+                    .any(|l| !l.trim().is_empty())
+            {
+                sub.dirty = true;
+            }
+        }
+    }
+    subs
+}
+
+fn run_git_submodule_update(
+    root: &Path,
+    init: bool,
+    recursive: bool,
+    path: Option<&str>,
+    askpass: &AskpassContext,
+) -> (bool, String) {
+    let mut args: Vec<&str> = vec!["submodule", "update"];
+    if init {
+        args.push("--init");
+    }
+    if recursive {
+        args.push("--recursive");
+    }
+    let clean_path = path.map(str::trim).filter(|p| !p.is_empty());
+    if let Some(p) = clean_path {
+        if p.starts_with('-') || p.contains('\0') {
+            return (false, "Invalid submodule path".to_string());
+        }
+        args.push("--");
+        args.push(p);
+    }
+    let ok_msg = match clean_path {
+        Some(p) => format!("Updated submodule {p}"),
+        None => "Updated submodules".to_string(),
+    };
+    run_git_action_net(root, &args, &ok_msg, askpass)
+}
+
+fn parse_blame_porcelain(raw: &str) -> Vec<GitBlameLine> {
+    let mut out = Vec::new();
+    let mut meta_cache: HashMap<String, (String, i64, String)> = HashMap::new();
+
+    let mut cur_sha = String::new();
+    let mut cur_line_no: u32 = 0;
+    let mut cur_author = String::new();
+    let mut cur_ts: i64 = 0;
+    let mut cur_summary = String::new();
+
+    for raw_line in raw.split('\n') {
+        if let Some(content) = raw_line.strip_prefix('\t') {
+            if !cur_sha.is_empty() {
+                if cur_author.is_empty() || cur_summary.is_empty() {
+                    if let Some((ca, cts, cs)) = meta_cache.get(&cur_sha) {
+                        if cur_author.is_empty() {
+                            cur_author = ca.clone();
+                        }
+                        if cur_ts == 0 {
+                            cur_ts = *cts;
+                        }
+                        if cur_summary.is_empty() {
+                            cur_summary = cs.clone();
+                        }
+                    }
+                } else {
+                    meta_cache.insert(
+                        cur_sha.clone(),
+                        (cur_author.clone(), cur_ts, cur_summary.clone()),
+                    );
+                }
+                let text = content.strip_suffix('\r').unwrap_or(content).to_string();
+                let line_no = if cur_line_no > 0 {
+                    cur_line_no
+                } else {
+                    (out.len() + 1) as u32
+                };
+                let short_sha: String = cur_sha.chars().take(7).collect();
+                out.push(GitBlameLine {
+                    line_no,
+                    sha: std::mem::take(&mut cur_sha),
+                    short_sha,
+                    author: std::mem::take(&mut cur_author),
+                    timestamp: cur_ts,
+                    summary: std::mem::take(&mut cur_summary),
+                    text,
+                });
+                cur_line_no = 0;
+                cur_ts = 0;
+            }
+            continue;
+        }
+
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+
+        if cur_sha.is_empty() {
+            let mut parts = line.split_whitespace();
+            let Some(sha) = parts.next() else {
+                continue;
+            };
+            let _orig = parts.next();
+            let final_ln = parts.next().and_then(|s| s.parse::<u32>().ok());
+            if sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Some(ln) = final_ln {
+                    cur_sha = sha.to_string();
+                    cur_line_no = ln;
+                    cur_author.clear();
+                    cur_ts = 0;
+                    cur_summary.clear();
+                }
+            }
+            continue;
+        }
+
+        if let Some(val) = line.strip_prefix("author ") {
+            cur_author = val.to_string();
+        } else if let Some(val) = line.strip_prefix("author-time ") {
+            cur_ts = val.trim().parse::<i64>().unwrap_or(0);
+        } else if let Some(val) = line.strip_prefix("summary ") {
+            cur_summary = val.to_string();
+        }
+    }
+
+    out
+}
+
+fn load_blame(root: &Path, path: &Path) -> Result<Vec<GitBlameLine>, String> {
+    let rel = strip_prefix_ci(path, root).unwrap_or(path);
+    let out = git_cmd()
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "core.quotepath=false", "blame", "--line-porcelain", "--"])
+        .arg(rel)
+        .creation_flags_no_window()
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(output_err_message(&out));
+    }
+    Ok(parse_blame_porcelain(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn load_interactive_rebase(root: &Path, onto_sha: &str) -> Result<Vec<GitRebaseTodoEntry>, String> {
+    let onto = onto_sha.trim();
+    if !is_valid_rev_arg(onto) {
+        return Err("Invalid base commit".to_string());
+    }
+    let range = format!("{onto}..HEAD");
+    let out = git_cmd()
+        .arg("-C")
+        .arg(root)
+        .args(["log", "--reverse", "--format=%H%x09%s", &range])
+        .creation_flags_no_window()
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(output_err_message(&out));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((sha, summary)) = trimmed.split_once('\t') else {
+            continue;
+        };
+        let sha = sha.trim();
+        if sha.is_empty() {
+            continue;
+        }
+        entries.push(GitRebaseTodoEntry {
+            action: GitRebaseTodoAction::Pick,
+            sha: sha.to_string(),
+            summary: summary.to_string(),
+        });
+    }
+    Ok(entries)
+}
+
+fn serialize_rebase_todo(entries: &[GitRebaseTodoEntry]) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        let sha = entry.sha.trim();
+        let summary = entry.summary.replace(['\r', '\n'], " ");
+        out.push_str(entry.action.as_str());
+        out.push(' ');
+        out.push_str(sha);
+        if !summary.is_empty() {
+            out.push(' ');
+            out.push_str(&summary);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn run_interactive_rebase(
+    root: &Path,
+    onto_sha: &str,
+    entries: &[GitRebaseTodoEntry],
+) -> (bool, String) {
+    let onto = onto_sha.trim();
+    if !is_valid_rev_arg(onto) {
+        return (false, "Invalid base commit".to_string());
+    }
+    if entries.is_empty() {
+        return (false, "No commits selected for interactive rebase".to_string());
+    }
+    if entries.iter().any(|e| !is_valid_sha(&e.sha)) {
+        return (false, "Invalid commit SHA in rebase plan".to_string());
+    }
+    if detect_in_progress_op(root).is_some() {
+        return (false, "Finish or abort the active operation first".to_string());
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return (false, e.to_string()),
+    };
+
+    let todo_text = serialize_rebase_todo(entries);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let todo_path = std::env::temp_dir().join(format!(
+        "velum_rebase_todo_{}_{}.txt",
+        std::process::id(),
+        seq
+    ));
+    if let Err(e) = std::fs::write(&todo_path, todo_text.as_bytes()) {
+        return (false, format!("Failed to prepare rebase plan: {e}"));
+    }
+    let _todo_guard = TempFileGuard {
+        path: todo_path.clone(),
+    };
+
+    let exe_posix = exe.to_string_lossy().replace('\\', "/").replace('"', "\\\"");
+    let seq_editor = format!("\"{exe_posix}\" --velum-git-seq-editor");
+
+    let mut cmd = git_cmd();
+    cmd.arg("-C")
+        .arg(root)
+        .args(["rebase", "-i", "--", onto])
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", &seq_editor)
+        .env("VELUM_GIT_SEQ_TODO_FILE", &todo_path);
+    if todo_text.len() <= 24_000 {
+        cmd.env("VELUM_GIT_SEQ_TODO", &todo_text);
+    }
+
+    match cmd.creation_flags_no_window().output() {
+        Ok(o) if o.status.success() => (true, "Completed interactive rebase".to_string()),
+        Ok(o) => {
+            let conflicts = count_unresolved_conflicts(root);
+            if conflicts > 0 {
+                (
+                    false,
+                    format!("Interactive rebase stopped on {conflicts} conflict(s) — resolve to continue"),
+                )
+            } else if detect_in_progress_op(root) == Some(GitInProgressOp::Rebase) {
+                (
+                    true,
+                    "Interactive rebase paused — amend or continue when ready".to_string(),
+                )
+            } else {
+                (false, output_err_message(&o))
+            }
+        }
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+pub fn run_seq_editor_cli() -> i32 {
+    let Some(target_path) = std::env::args_os()
+        .skip(1)
+        .find(|a| a.to_string_lossy() != "--velum-git-seq-editor")
+    else {
+        return 1;
+    };
+    let content = std::env::var("VELUM_GIT_SEQ_TODO_FILE")
+        .ok()
+        .and_then(|p| std::fs::read(&p).ok())
+        .or_else(|| std::env::var("VELUM_GIT_SEQ_TODO").ok().map(|s| s.into_bytes()));
+    let Some(bytes) = content else {
+        return 1;
+    };
+    if std::fs::write(target_path, bytes).is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
+#[derive(Clone)]
+struct AskpassContext {
+    waiters: Arc<Mutex<HashMap<u64, Sender<Option<String>>>>>,
+    next_id: Arc<AtomicU64>,
+    evt_tx: Sender<GitEvent>,
+}
+
+struct AskpassGuard {
+    addr: String,
+    token: String,
+    cmd_wrapper_path: Option<PathBuf>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl AskpassGuard {
+    fn start(ctx: &AskpassContext) -> Option<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        let addr = format!("127.0.0.1:{port}");
+
+        let seq = ASKPASS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mix_a = ts ^ ((std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mix_b = seq.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ ts.rotate_left(17);
+        let token = format!("{mix_a:016x}{mix_b:016x}");
+
+        let cmd_wrapper_path = std::env::current_exe().ok().and_then(|exe| {
+            let p = std::env::temp_dir().join(format!(
+                "velum_askpass_{}_{}.cmd",
+                std::process::id(),
+                seq
+            ));
+            let content = format!("@echo off\r\n\"{}\" --velum-git-askpass %*\r\n", exe.to_string_lossy());
+            std::fs::write(&p, content).ok().map(|_| p)
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let expected_token = token.clone();
+        let waiters = ctx.waiters.clone();
+        let next_id = ctx.next_id.clone();
+        let evt_tx = ctx.evt_tx.clone();
+
+        let thread = thread::spawn(move || {
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let _ = (&mut stream).take(8192).read_to_end(&mut buf);
+                let text = String::from_utf8_lossy(&buf);
+                let Some((req_token, prompt)) = text.split_once('\n') else {
+                    continue;
+                };
+                if req_token.trim() != expected_token {
+                    continue;
+                }
+
+                let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                let (resp_tx, resp_rx) = crossbeam_channel::bounded::<Option<String>>(1);
+                if let Ok(mut map) = waiters.lock() {
+                    map.insert(req_id, resp_tx);
+                }
+                let _ = evt_tx.send(GitEvent::AskpassRequested {
+                    id: req_id,
+                    prompt: prompt.to_string(),
+                });
+                post_wake();
+
+                let deadline = Instant::now() + Duration::from_secs(120);
+                let mut answer: Option<String> = None;
+                while Instant::now() < deadline && !stop_bg.load(Ordering::Acquire) {
+                    match resp_rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(val) => {
+                            answer = val;
+                            break;
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                if let Ok(mut map) = waiters.lock() {
+                    map.remove(&req_id);
+                }
+
+                if let Some(secret) = answer {
+                    let payload = format!("OK\n{secret}");
+                    let _ = stream.write_all(payload.as_bytes());
+                } else {
+                    let _ = stream.write_all(b"CANCEL\n");
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        Some(Self {
+            addr,
+            token,
+            cmd_wrapper_path,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn apply_env(&self, cmd: &mut Command) {
+        if let Some(ref wrapper) = self.cmd_wrapper_path {
+            cmd.env("GIT_ASKPASS", wrapper);
+            cmd.env("SSH_ASKPASS", wrapper);
+        }
+        cmd.env("SSH_ASKPASS_REQUIRE", "force");
+        cmd.env("DISPLAY", "velum:0");
+        cmd.env("VELUM_ASKPASS_ADDR", &self.addr);
+        cmd.env("VELUM_ASKPASS_TOKEN", &self.token);
+    }
+}
+
+impl Drop for AskpassGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(&self.addr);
+        if let Some(jh) = self.thread.take() {
+            let _ = jh.join();
+        }
+        if let Some(ref p) = self.cmd_wrapper_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+pub fn run_askpass_cli() -> i32 {
+    let Ok(addr) = std::env::var("VELUM_ASKPASS_ADDR") else {
+        return 1;
+    };
+    let Ok(token) = std::env::var("VELUM_ASKPASS_TOKEN") else {
+        return 1;
+    };
+    if addr.trim().is_empty() || token.trim().is_empty() {
+        return 1;
+    }
+    let prompt = std::env::args()
+        .skip(1)
+        .find(|a| a != "--velum-git-askpass")
+        .unwrap_or_default();
+    let Ok(mut stream) = TcpStream::connect(addr.trim()) else {
+        return 1;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(125)));
+    let clean_token = token.replace(['\r', '\n'], "");
+    let payload = format!("{clean_token}\n{prompt}");
+    if stream.write_all(payload.as_bytes()).is_err() {
+        return 1;
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut buf = Vec::new();
+    if (&mut stream).take(16384).read_to_end(&mut buf).is_err() {
+        return 1;
+    }
+    let resp = String::from_utf8_lossy(&buf);
+    let Some(secret) = resp.strip_prefix("OK\n") else {
+        return 1;
+    };
+    let secret = secret.strip_suffix('\r').unwrap_or(secret);
+    println!("{secret}");
+    let _ = std::io::stdout().flush();
+    0
 }

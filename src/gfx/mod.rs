@@ -19,10 +19,12 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_1_0,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH,
+    D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, D2D1_SVG_LENGTH, D2D1_SVG_LENGTH_UNITS_NUMBER,
+    D2D1_SVG_LENGTH_UNITS_PERCENTAGE, D2D1_SVG_VIEWBOX, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1PathGeometry,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1DeviceContext, ID2D1DeviceContext5, ID2D1Factory1, ID2D1Image, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -38,12 +40,13 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory,
-    IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
-    IDWriteTextLayout,
+    DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
+    IDWriteFontCollection1, IDWriteFontSetBuilder1, IDWriteInMemoryFontFileLoader,
+    IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -60,11 +63,12 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     GetDIBits, GetObjectW, HBITMAP,
 };
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder, IWICBitmapSource,
-    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnLoad,
+    IWICImagingFactory, IWICMetadataQueryReader, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
 use windows::core::{Interface, PCWSTR, w};
@@ -149,6 +153,161 @@ pub struct FontNames {
     pub has_fluent_icons: bool,
 }
 
+const MEASURE_CACHE_LIMIT: usize = 128;
+
+#[derive(Clone, Debug)]
+pub struct DecodedGifFrame {
+    pub bgra: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub delay_ms: u32,
+}
+
+pub fn clamp_gif_delay_ms(delay_ms: u32) -> u32 {
+    if delay_ms == 0 {
+        100
+    } else {
+        delay_ms.max(20)
+    }
+}
+
+pub fn estimate_svg_dimensions(svg_bytes: &[u8]) -> Option<(f32, f32)> {
+    let raw = svg_bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(svg_bytes);
+    let max_scan = raw.len().min(8192);
+    let mut end = max_scan;
+    while end > 0 && std::str::from_utf8(&raw[..end]).is_err() {
+        end -= 1;
+    }
+    let header = std::str::from_utf8(&raw[..end]).ok()?;
+    let lower = header.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut svg_start = None;
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"<svg" {
+            let next = bytes.get(i + 4).copied();
+            if matches!(next, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>')) {
+                svg_start = Some(i + 4);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let tag_start = svg_start?;
+    let rest = &header[tag_start..];
+    let mut in_quote: Option<u8> = None;
+    let mut tag_end = None;
+    for (idx, &b) in rest.as_bytes().iter().enumerate() {
+        match in_quote {
+            Some(q) if b == q => in_quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => in_quote = Some(b),
+            None if b == b'>' => {
+                tag_end = Some(idx);
+                break;
+            }
+            None => {}
+        }
+    }
+    let attrs = &rest[..tag_end?];
+    let attrs_lower = &lower[tag_start..tag_start + tag_end?];
+
+    let width = extract_svg_attr(attrs, attrs_lower, "width").and_then(parse_svg_length_px);
+    let height = extract_svg_attr(attrs, attrs_lower, "height").and_then(parse_svg_length_px);
+    let viewbox = extract_svg_attr(attrs, attrs_lower, "viewbox").and_then(parse_svg_viewbox);
+
+    match (width, height) {
+        (Some(w), Some(h)) => Some((w, h)),
+        _ => viewbox,
+    }
+}
+
+pub fn fit_svg_dimensions(svg_bytes: &[u8], max_w: u32, max_h: u32) -> (u32, u32) {
+    if max_w == 0 || max_h == 0 {
+        return (0, 0);
+    }
+    match estimate_svg_dimensions(svg_bytes) {
+        Some((sw, sh)) if sw > 0.0 && sh > 0.0 => {
+            let scale = (max_w as f32 / sw).min(max_h as f32 / sh);
+            let out_w = ((sw * scale).round() as u32).clamp(1, max_w);
+            let out_h = ((sh * scale).round() as u32).clamp(1, max_h);
+            (out_w, out_h)
+        }
+        _ => (max_w, max_h),
+    }
+}
+
+fn extract_svg_attr<'a>(attrs: &'a str, attrs_lower: &str, name: &str) -> Option<&'a str> {
+    let bytes = attrs_lower.as_bytes();
+    let nbytes = name.as_bytes();
+    let mut pos = 0;
+    while pos + nbytes.len() < bytes.len() {
+        let rel = attrs_lower[pos..].find(name)?;
+        let idx = pos + rel;
+        let prev_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+        let mut cursor = idx + nbytes.len();
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if prev_ok && bytes.get(cursor) == Some(&b'=') {
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if let Some(&q @ (b'"' | b'\'')) = bytes.get(cursor) {
+                let val_start = cursor + 1;
+                if let Some(val_rel_end) = attrs[val_start..].find(q as char) {
+                    return Some(&attrs[val_start..val_start + val_rel_end]);
+                }
+                return None;
+            }
+        }
+        pos = idx + nbytes.len();
+    }
+    None
+}
+
+fn parse_svg_length_px(raw: &str) -> Option<f32> {
+    let s = raw.trim();
+    if s.is_empty() || s.ends_with('%') {
+        return None;
+    }
+    let split_idx = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '+' || c == '-'))
+        .unwrap_or(s.len());
+    let num: f32 = s[..split_idx].parse().ok()?;
+    if !num.is_finite() || num <= 0.0 {
+        return None;
+    }
+    let unit = s[split_idx..].trim().to_ascii_lowercase();
+    let factor = match unit.as_str() {
+        "" | "px" => 1.0,
+        "in" => 96.0,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "em" | "rem" => 16.0,
+        _ => return None,
+    };
+    Some(num * factor)
+}
+
+fn parse_svg_viewbox(raw: &str) -> Option<(f32, f32)> {
+    let mut parts = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|p| !p.is_empty());
+    let _x: f32 = parts.next()?.parse().ok()?;
+    let _y: f32 = parts.next()?.parse().ok()?;
+    let w: f32 = parts.next()?.parse().ok()?;
+    let h: f32 = parts.next()?.parse().ok()?;
+    if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
 struct MeasureCacheBucket {
     active: HashMap<String, f32>,
     prev: HashMap<String, f32>,
@@ -167,10 +326,17 @@ impl MeasureCacheBucket {
     }
 
     fn insert(&mut self, text: &str, width: f32) {
-        if self.active.len() >= 512 {
+        if self.active.len() >= MEASURE_CACHE_LIMIT {
             self.prev = std::mem::take(&mut self.active);
         }
         self.active.insert(text.to_string(), width);
+    }
+
+    fn clear(&mut self) {
+        self.active.clear();
+        self.prev.clear();
+        self.active.shrink_to_fit();
+        self.prev.shrink_to_fit();
     }
 }
 
@@ -674,10 +840,22 @@ impl Renderer {
         self.waitable_enabled = waitable_enabled;
         self._d2d_device = d2d_device;
         self.d2d_ctx = d2d_ctx;
-        self.fade_brushes.borrow_mut().clear();
+        self.clear_text_caches();
         self.transform_stack.borrow_mut().clear();
         self.device_generation = self.device_generation.wrapping_add(1);
         true
+    }
+
+    pub fn clear_text_caches(&self) {
+        for bucket in self.measure_buckets.borrow_mut().iter_mut() {
+            bucket.clear();
+        }
+        let mut fades = self.fade_brushes.borrow_mut();
+        fades.clear();
+        fades.shrink_to_fit();
+        let mut wide = self.wide_buf.borrow_mut();
+        wide.clear();
+        wide.shrink_to(128);
     }
 
     pub fn begin_draw(&self, clear: Color) {
@@ -1869,6 +2047,433 @@ impl Renderer {
         }
     }
 
+    pub fn decode_animated_gif_from_path(
+        path: &Path,
+        max_dim: u32,
+        max_frames: usize,
+    ) -> Option<(Vec<DecodedGifFrame>, u32, u32)> {
+        decode_animated_gif_from_path(path, max_dim, max_frames)
+    }
+
+    pub fn render_svg_to_bitmap(
+        &self,
+        svg_bytes: &[u8],
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<ID2D1Bitmap1> {
+        if svg_bytes.is_empty() || target_w == 0 || target_h == 0 {
+            return None;
+        }
+        if svg_bytes.len() > u32::MAX as usize {
+            return None;
+        }
+        unsafe {
+            let ctx5: ID2D1DeviceContext5 = self.d2d_ctx.cast().ok()?;
+            let stream = SHCreateMemStream(Some(svg_bytes))?;
+            let viewport = D2D_SIZE_F {
+                width: target_w as f32,
+                height: target_h as f32,
+            };
+            let svg_doc = ctx5.CreateSvgDocument(&stream, viewport).ok()?;
+            if let Ok(root) = svg_doc.GetRoot() {
+                let mut has_vb = root.IsAttributeSpecified(w!("viewBox"), None).as_bool();
+                if has_vb {
+                    let mut vb = D2D1_SVG_VIEWBOX::default();
+                    if root
+                        .GetAttributeValue2(
+                            w!("viewBox"),
+                            D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX,
+                            &mut vb as *mut _ as *mut _,
+                            std::mem::size_of::<D2D1_SVG_VIEWBOX>() as u32,
+                        )
+                        .is_err()
+                        || vb.width <= 0.0
+                        || vb.height <= 0.0
+                    {
+                        has_vb = false;
+                    }
+                }
+                if !has_vb {
+                    let mut w_len = D2D1_SVG_LENGTH::default();
+                    let mut h_len = D2D1_SVG_LENGTH::default();
+                    let got_w = root.IsAttributeSpecified(w!("width"), None).as_bool()
+                        && root
+                            .GetAttributeValue2(
+                                w!("width"),
+                                D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH,
+                                &mut w_len as *mut _ as *mut _,
+                                std::mem::size_of::<D2D1_SVG_LENGTH>() as u32,
+                            )
+                            .is_ok()
+                        && w_len.units == D2D1_SVG_LENGTH_UNITS_NUMBER
+                        && w_len.value > 0.0;
+                    let got_h = root.IsAttributeSpecified(w!("height"), None).as_bool()
+                        && root
+                            .GetAttributeValue2(
+                                w!("height"),
+                                D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH,
+                                &mut h_len as *mut _ as *mut _,
+                                std::mem::size_of::<D2D1_SVG_LENGTH>() as u32,
+                            )
+                            .is_ok()
+                        && h_len.units == D2D1_SVG_LENGTH_UNITS_NUMBER
+                        && h_len.value > 0.0;
+                    let fallback = if got_w && got_h {
+                        Some((w_len.value, h_len.value))
+                    } else {
+                        estimate_svg_dimensions(svg_bytes)
+                    };
+                    if let Some((vw, vh)) = fallback {
+                        let vb = D2D1_SVG_VIEWBOX {
+                            x: 0.0,
+                            y: 0.0,
+                            width: vw,
+                            height: vh,
+                        };
+                        let _ = root.SetAttributeValue2(
+                            w!("viewBox"),
+                            D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX,
+                            &vb as *const _ as *const _,
+                            std::mem::size_of::<D2D1_SVG_VIEWBOX>() as u32,
+                        );
+                    }
+                }
+                let full_pct = D2D1_SVG_LENGTH {
+                    value: 100.0,
+                    units: D2D1_SVG_LENGTH_UNITS_PERCENTAGE,
+                };
+                let _ = root.SetAttributeValue2(
+                    w!("width"),
+                    D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH,
+                    &full_pct as *const _ as *const _,
+                    std::mem::size_of::<D2D1_SVG_LENGTH>() as u32,
+                );
+                let _ = root.SetAttributeValue2(
+                    w!("height"),
+                    D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH,
+                    &full_pct as *const _ as *const _,
+                    std::mem::size_of::<D2D1_SVG_LENGTH>() as u32,
+                );
+            }
+
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            let target_bmp = self
+                .d2d_ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: target_w,
+                        height: target_h,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+                .ok()?;
+
+            let prev_target: Option<ID2D1Image> = self.d2d_ctx.GetTarget().ok();
+            let mut prev_dpi_x = self.dpi;
+            let mut prev_dpi_y = self.dpi;
+            self.d2d_ctx.GetDpi(&mut prev_dpi_x, &mut prev_dpi_y);
+            let mut prev_transform = windows::Foundation::Numerics::Matrix3x2::default();
+            self.d2d_ctx.GetTransform(&mut prev_transform);
+
+            self.d2d_ctx.SetTarget(&target_bmp);
+            self.d2d_ctx.SetDpi(96.0, 96.0);
+            self.d2d_ctx
+                .SetTransform(&windows::Foundation::Numerics::Matrix3x2::identity());
+            self.d2d_ctx.BeginDraw();
+            self.d2d_ctx
+                .SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.d2d_ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            ctx5.DrawSvgDocument(&svg_doc);
+            let end_res = self.d2d_ctx.EndDraw(None, None);
+
+            self.d2d_ctx.SetTransform(&prev_transform);
+            self.d2d_ctx.SetDpi(prev_dpi_x, prev_dpi_y);
+            match prev_target {
+                Some(ref img) => self.d2d_ctx.SetTarget(img),
+                None => self.d2d_ctx.SetTarget(None),
+            }
+            end_res.ok()?;
+            Some(target_bmp)
+        }
+    }
+
+    pub fn render_font_specimen_bitmap(
+        &self,
+        font_bytes: &[u8],
+        font_label: &str,
+        width: u32,
+        height: u32,
+        is_dark: bool,
+    ) -> Option<ID2D1Bitmap1> {
+        if font_bytes.is_empty() || width == 0 || height == 0 {
+            return None;
+        }
+        if font_bytes.len() > u32::MAX as usize {
+            return None;
+        }
+        unsafe {
+            let factory5: IDWriteFactory5 = self.dwrite.cast().ok()?;
+            let loader: IDWriteInMemoryFontFileLoader = factory5.CreateInMemoryFontFileLoader().ok()?;
+            self.dwrite.RegisterFontFileLoader(&loader).ok()?;
+            let _loader_guard = FontLoaderGuard {
+                dwrite: &self.dwrite,
+                loader: loader.clone(),
+            };
+
+            let font_file = loader
+                .CreateInMemoryFontFileReference(
+                    &self.dwrite,
+                    font_bytes.as_ptr() as *const _,
+                    font_bytes.len() as u32,
+                    None::<&windows::core::IUnknown>,
+                )
+                .ok()?;
+            let builder: IDWriteFontSetBuilder1 = factory5.CreateFontSetBuilder().ok()?;
+            builder.AddFontFile(&font_file).ok()?;
+            let font_set = builder.CreateFontSet().ok()?;
+            let collection: IDWriteFontCollection1 =
+                factory5.CreateFontCollectionFromFontSet(&font_set).ok()?;
+            if collection.GetFontFamilyCount() == 0 {
+                return None;
+            }
+            let family = collection.GetFontFamily(0).ok()?;
+            let names = family.GetFamilyNames().ok()?;
+            if names.GetCount() == 0 {
+                return None;
+            }
+            let mut idx = 0u32;
+            let mut exists = false.into();
+            if names.FindLocaleName(w!("en-us"), &mut idx, &mut exists).is_err() || !exists.as_bool() {
+                idx = 0;
+            }
+            let name_len = names.GetStringLength(idx).ok()?;
+            let mut family_wide = vec![0u16; name_len as usize + 1];
+            names.GetString(idx, &mut family_wide).ok()?;
+            let coll_base: IDWriteFontCollection = collection.cast().ok()?;
+
+            let make_fmt = |size: f32, wrap| -> Option<IDWriteTextFormat> {
+                let fmt = self
+                    .dwrite
+                    .CreateTextFormat(
+                        PCWSTR(family_wide.as_ptr()),
+                        &coll_base,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        w!(""),
+                    )
+                    .ok()?;
+                let _ = fmt.SetWordWrapping(wrap);
+                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                Some(fmt)
+            };
+
+            let fmt_28 = make_fmt(28.0, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            if let Ok(ellipsis) = self.dwrite.CreateEllipsisTrimmingSign(&fmt_28) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt_28.SetTrimming(&trimming, Some(&ellipsis));
+            }
+            let fmt_16 = make_fmt(16.0, DWRITE_WORD_WRAPPING_WRAP)?;
+            let fmt_13 = make_fmt(13.0, DWRITE_WORD_WRAPPING_WRAP)?;
+
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            let target_bmp = self
+                .d2d_ctx
+                .CreateBitmap(
+                    D2D_SIZE_U { width, height },
+                    None,
+                    0,
+                    &props,
+                )
+                .ok()?;
+
+            let prev_target: Option<ID2D1Image> = self.d2d_ctx.GetTarget().ok();
+            let mut prev_dpi_x = self.dpi;
+            let mut prev_dpi_y = self.dpi;
+            self.d2d_ctx.GetDpi(&mut prev_dpi_x, &mut prev_dpi_y);
+            let mut prev_transform = windows::Foundation::Numerics::Matrix3x2::default();
+            self.d2d_ctx.GetTransform(&mut prev_transform);
+
+            let (primary, secondary, muted, divider) = if is_dark {
+                (
+                    D2D1_COLOR_F { r: 0.95, g: 0.96, b: 0.97, a: 1.0 },
+                    D2D1_COLOR_F { r: 0.72, g: 0.75, b: 0.80, a: 1.0 },
+                    D2D1_COLOR_F { r: 0.49, g: 0.52, b: 0.58, a: 1.0 },
+                    D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+                )
+            } else {
+                (
+                    D2D1_COLOR_F { r: 0.08, g: 0.09, b: 0.12, a: 1.0 },
+                    D2D1_COLOR_F { r: 0.25, g: 0.27, b: 0.33, a: 1.0 },
+                    D2D1_COLOR_F { r: 0.41, g: 0.44, b: 0.50, a: 1.0 },
+                    D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.10 },
+                )
+            };
+
+            let w = width as f32;
+            let h = height as f32;
+            let pad = 16.0_f32.min(w * 0.1);
+            let right = (w - pad).max(pad + 1.0);
+
+            self.d2d_ctx.SetTarget(&target_bmp);
+            self.d2d_ctx.SetDpi(96.0, 96.0);
+            self.d2d_ctx
+                .SetTransform(&windows::Foundation::Numerics::Matrix3x2::identity());
+            self.d2d_ctx.BeginDraw();
+            self.d2d_ctx
+                .SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.d2d_ctx
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.d2d_ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+
+            let y0 = if h >= 96.0 {
+                if let Some(lbl_fmt) = self.get_font(FontKey::Ui12) {
+                    self.apply_font_state(
+                        FontKey::Ui12,
+                        &lbl_fmt,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        DWRITE_WORD_WRAPPING_NO_WRAP,
+                    );
+                    let label_wide: Vec<u16> = if font_label.is_empty() {
+                        let trim_len = family_wide.iter().position(|&c| c == 0).unwrap_or(family_wide.len());
+                        family_wide[..trim_len].to_vec()
+                    } else {
+                        font_label.encode_utf16().collect()
+                    };
+                    if !label_wide.is_empty() {
+                        self.brush.SetColor(&muted);
+                        self.d2d_ctx.DrawText(
+                            &label_wide,
+                            &lbl_fmt,
+                            &D2D_RECT_F {
+                                left: pad,
+                                top: 10.0,
+                                right,
+                                bottom: 28.0,
+                            },
+                            &self.brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+                self.brush.SetColor(&divider);
+                self.d2d_ctx.DrawLine(
+                    D2D_POINT_2F { x: pad, y: 34.0 },
+                    D2D_POINT_2F { x: right, y: 34.0 },
+                    &self.brush,
+                    1.0,
+                    None,
+                );
+                44.0
+            } else {
+                8.0
+            };
+
+            let line1: Vec<u16> = "AaBbCc 0123456789".encode_utf16().collect();
+            let line2: Vec<u16> = "The quick brown fox jumps over the lazy dog".encode_utf16().collect();
+            let line3: Vec<u16> = "!@#$%^&*()_+-=[]{}|;:',.<>/? ".encode_utf16().collect();
+
+            if y0 < h {
+                self.brush.SetColor(&primary);
+                self.d2d_ctx.DrawText(
+                    &line1,
+                    &fmt_28,
+                    &D2D_RECT_F {
+                        left: pad,
+                        top: y0,
+                        right,
+                        bottom: (y0 + 38.0).min(h),
+                    },
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            let y1 = y0 + 44.0;
+            if y1 < h {
+                self.brush.SetColor(&primary);
+                self.d2d_ctx.DrawText(
+                    &line2,
+                    &fmt_16,
+                    &D2D_RECT_F {
+                        left: pad,
+                        top: y1,
+                        right,
+                        bottom: (y1 + 52.0).min(h),
+                    },
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            let y2 = y1 + 58.0;
+            if y2 < h {
+                self.brush.SetColor(&secondary);
+                self.d2d_ctx.DrawText(
+                    &line3,
+                    &fmt_13,
+                    &D2D_RECT_F {
+                        left: pad,
+                        top: y2,
+                        right,
+                        bottom: (h - 8.0).max(y2 + 1.0),
+                    },
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            let end_res = self.d2d_ctx.EndDraw(None, None);
+            self.d2d_ctx.SetTransform(&prev_transform);
+            self.d2d_ctx.SetDpi(prev_dpi_x, prev_dpi_y);
+            match prev_target {
+                Some(ref img) => self.d2d_ctx.SetTarget(img),
+                None => self.d2d_ctx.SetTarget(None),
+            }
+            end_res.ok()?;
+            Some(target_bmp)
+        }
+    }
+
     pub fn create_bitmap_from_hbitmap(&self, hbmp: HBITMAP) -> Option<ID2D1Bitmap1> {
         unsafe {
             let mut bm = BITMAP::default();
@@ -2556,6 +3161,276 @@ fn bind_swapchain_target(
     }
 }
 
+struct FontLoaderGuard<'a> {
+    dwrite: &'a IDWriteFactory,
+    loader: IDWriteInMemoryFontFileLoader,
+}
+
+impl Drop for FontLoaderGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.dwrite.UnregisterFontFileLoader(&self.loader);
+        }
+    }
+}
+
+#[repr(C)]
+struct RawPropVariant {
+    vt: u16,
+    reserved1: u16,
+    reserved2: u16,
+    reserved3: u16,
+    data: [u64; 2],
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn PropVariantClear(pvar: *mut RawPropVariant) -> windows::core::HRESULT;
+}
+
+unsafe fn wic_meta_u32(reader: &IWICMetadataQueryReader, query: PCWSTR) -> Option<u32> {
+    unsafe {
+        let mut prop = RawPropVariant {
+            vt: 0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            data: [0; 2],
+        };
+        let raw = reader.as_raw();
+        let vtbl = *(raw as *const *const usize);
+        let get_metadata: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            PCWSTR,
+            *mut RawPropVariant,
+        ) -> windows::core::HRESULT = std::mem::transmute(*vtbl.add(5));
+        let hr = get_metadata(raw, query, &mut prop);
+        if hr.is_err() {
+            let _ = PropVariantClear(&mut prop);
+            return None;
+        }
+        let val = match prop.vt {
+            16 => Some((prop.data[0] as u8 as i8).max(0) as u32),
+            17 => Some(prop.data[0] as u8 as u32),
+            2 => Some((prop.data[0] as u16 as i16).max(0) as u32),
+            18 => Some(prop.data[0] as u16 as u32),
+            3 | 22 => Some((prop.data[0] as i32).max(0) as u32),
+            19 | 23 => Some(prop.data[0] as u32),
+            _ => None,
+        };
+        let _ = PropVariantClear(&mut prop);
+        val
+    }
+}
+
+pub fn decode_animated_gif_from_path(
+    path: &Path,
+    max_dim: u32,
+    max_frames: usize,
+) -> Option<(Vec<DecodedGifFrame>, u32, u32)> {
+    if max_frames == 0 {
+        return None;
+    }
+    let max_dim = max_dim.max(1);
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wide = to_wide_null(&path.to_string_lossy());
+        let decoder = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .ok()?;
+        let frame_count = decoder.GetFrameCount().ok()?;
+        if frame_count <= 1 {
+            return None;
+        }
+
+        let mut screen_w = 0u32;
+        let mut screen_h = 0u32;
+        if let Ok(global_reader) = decoder.GetMetadataQueryReader() {
+            screen_w = wic_meta_u32(&global_reader, w!("/logscrdesc/Width")).unwrap_or(0);
+            screen_h = wic_meta_u32(&global_reader, w!("/logscrdesc/Height")).unwrap_or(0);
+        }
+        if screen_w == 0 || screen_h == 0 {
+            let f0 = decoder.GetFrame(0).ok()?;
+            f0.GetSize(&mut screen_w, &mut screen_h).ok()?;
+        }
+        if screen_w == 0 || screen_h == 0 {
+            return None;
+        }
+
+        let (out_w, out_h) = if screen_w > max_dim || screen_h > max_dim {
+            let scale = (max_dim as f32 / screen_w as f32).min(max_dim as f32 / screen_h as f32);
+            (
+                ((screen_w as f32 * scale).round() as u32).max(1),
+                ((screen_h as f32 * scale).round() as u32).max(1),
+            )
+        } else {
+            (screen_w, screen_h)
+        };
+
+        let canvas_px = (screen_w as usize).checked_mul(screen_h as usize)?;
+        let use_full_canvas = canvas_px <= 4096 * 4096;
+        let (comp_w, comp_h) = if use_full_canvas {
+            (screen_w, screen_h)
+        } else {
+            (out_w, out_h)
+        };
+        let comp_stride = comp_w.checked_mul(4)?;
+        let comp_len = (comp_stride as usize).checked_mul(comp_h as usize)?;
+        let mut canvas = vec![0u8; comp_len];
+        let mut prev_canvas: Option<Vec<u8>> = None;
+
+        let count = (frame_count as usize).min(max_frames);
+        let mut frames = Vec::with_capacity(count);
+
+        for i in 0..count {
+            let frame = decoder.GetFrame(i as u32).ok()?;
+            let mut fw = 0u32;
+            let mut fh = 0u32;
+            frame.GetSize(&mut fw, &mut fh).ok()?;
+            if fw == 0 || fh == 0 {
+                continue;
+            }
+
+            let mut left = 0u32;
+            let mut top = 0u32;
+            let mut meta_w = fw;
+            let mut meta_h = fh;
+            let mut delay_ms = 100u32;
+            let mut disposal = 0u32;
+            if let Ok(reader) = frame.GetMetadataQueryReader() {
+                left = wic_meta_u32(&reader, w!("/imgdesc/Left")).unwrap_or(0);
+                top = wic_meta_u32(&reader, w!("/imgdesc/Top")).unwrap_or(0);
+                meta_w = wic_meta_u32(&reader, w!("/imgdesc/Width")).unwrap_or(fw).max(1);
+                meta_h = wic_meta_u32(&reader, w!("/imgdesc/Height")).unwrap_or(fh).max(1);
+                delay_ms = wic_meta_u32(&reader, w!("/grctlext/Delay"))
+                    .map(|cs| clamp_gif_delay_ms(cs.saturating_mul(10)))
+                    .unwrap_or(100);
+                disposal = wic_meta_u32(&reader, w!("/grctlext/Disposal")).unwrap_or(0);
+            }
+
+            let (dst_left, dst_top, dst_fw, dst_fh, source): (u32, u32, u32, u32, IWICBitmapSource) =
+                if use_full_canvas {
+                    (left, top, fw.min(meta_w), fh.min(meta_h), frame.cast().ok()?)
+                } else {
+                    let sx = comp_w as f32 / screen_w as f32;
+                    let sy = comp_h as f32 / screen_h as f32;
+                    let dl = ((left as f32 * sx).round() as u32).min(comp_w);
+                    let dt = ((top as f32 * sy).round() as u32).min(comp_h);
+                    let dw = ((fw.min(meta_w) as f32 * sx).round() as u32).max(1);
+                    let dh = ((fh.min(meta_h) as f32 * sy).round() as u32).max(1);
+                    let scaler = wic.CreateBitmapScaler().ok()?;
+                    scaler
+                        .Initialize(&frame, dw, dh, WICBitmapInterpolationModeFant)
+                        .ok()?;
+                    (dl, dt, dw, dh, scaler.cast().ok()?)
+                };
+
+            let mut src_w = 0u32;
+            let mut src_h = 0u32;
+            source.GetSize(&mut src_w, &mut src_h).ok()?;
+            let copy_w = src_w.min(dst_fw);
+            let copy_h = src_h.min(dst_fh);
+
+            let converter = wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &source,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+            let sub_stride = src_w.checked_mul(4)?;
+            let mut sub_buf = vec![0u8; (sub_stride as usize).checked_mul(src_h as usize)?];
+            converter.CopyPixels(std::ptr::null(), sub_stride, &mut sub_buf).ok()?;
+
+            if disposal == 3 {
+                prev_canvas = Some(canvas.clone());
+            }
+
+            let draw_w = copy_w.min(comp_w.saturating_sub(dst_left));
+            let draw_h = copy_h.min(comp_h.saturating_sub(dst_top));
+            for sy in 0..draw_h {
+                let s_row = (sy as usize) * (sub_stride as usize);
+                let d_row = ((dst_top + sy) as usize) * (comp_stride as usize)
+                    + (dst_left as usize) * 4;
+                for sx in 0..draw_w {
+                    let s_off = s_row + (sx as usize) * 4;
+                    let d_off = d_row + (sx as usize) * 4;
+                    let sa = sub_buf[s_off + 3];
+                    if sa == 255 {
+                        canvas[d_off..d_off + 4].copy_from_slice(&sub_buf[s_off..s_off + 4]);
+                    } else if sa > 0 {
+                        let inv_a = 255 - sa as u32;
+                        for c in 0..4 {
+                            let bg = ((canvas[d_off + c] as u32 * inv_a + 127) / 255) as u8;
+                            canvas[d_off + c] = sub_buf[s_off + c].saturating_add(bg);
+                        }
+                    }
+                }
+            }
+
+            let frame_bgra = if out_w == comp_w && out_h == comp_h {
+                canvas.clone()
+            } else {
+                let wic_bmp = wic
+                    .CreateBitmapFromMemory(
+                        comp_w,
+                        comp_h,
+                        &GUID_WICPixelFormat32bppPBGRA,
+                        comp_stride,
+                        &canvas,
+                    )
+                    .ok()?;
+                let scaler = wic.CreateBitmapScaler().ok()?;
+                scaler
+                    .Initialize(&wic_bmp, out_w, out_h, WICBitmapInterpolationModeFant)
+                    .ok()?;
+                let out_stride = out_w.checked_mul(4)?;
+                let mut scaled = vec![0u8; (out_stride as usize).checked_mul(out_h as usize)?];
+                scaler.CopyPixels(std::ptr::null(), out_stride, &mut scaled).ok()?;
+                scaled
+            };
+
+            frames.push(DecodedGifFrame {
+                bgra: frame_bgra,
+                width: out_w,
+                height: out_h,
+                delay_ms,
+            });
+
+            if disposal == 2 {
+                for sy in 0..draw_h {
+                    let d_row = ((dst_top + sy) as usize) * (comp_stride as usize)
+                        + (dst_left as usize) * 4;
+                    let end = d_row + (draw_w as usize) * 4;
+                    canvas[d_row..end].fill(0);
+                }
+            } else if disposal == 3 {
+                if let Some(prev) = prev_canvas.take() {
+                    canvas = prev;
+                }
+            } else {
+                prev_canvas = None;
+            }
+        }
+
+        if frames.is_empty() {
+            None
+        } else {
+            Some((frames, out_w, out_h))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2590,5 +3465,63 @@ mod tests {
 
         let centered_small = make_rgba(256, 256, 98, 98, 157, 157);
         assert!(crop_jumbo_corner_icon(&centered_small, 256, 256).is_none());
+    }
+
+    #[test]
+    fn clamp_gif_delay_ms_enforces_default_and_minimum() {
+        assert_eq!(clamp_gif_delay_ms(0), 100);
+        assert_eq!(clamp_gif_delay_ms(1), 20);
+        assert_eq!(clamp_gif_delay_ms(10), 20);
+        assert_eq!(clamp_gif_delay_ms(19), 20);
+        assert_eq!(clamp_gif_delay_ms(20), 20);
+        assert_eq!(clamp_gif_delay_ms(50), 50);
+        assert_eq!(clamp_gif_delay_ms(250), 250);
+    }
+
+    #[test]
+    fn svg_dimension_estimation_handles_attrs_and_viewbox() {
+        let with_px = br#"<svg width="240" height="120" viewBox="0 0 24 12"></svg>"#;
+        assert_eq!(estimate_svg_dimensions(with_px), Some((240.0, 120.0)));
+        assert_eq!(fit_svg_dimensions(with_px, 512, 512), (512, 256));
+
+        let pct_with_vb = br#"<svg width="100%" height="100%" viewBox="0 0 80 40"></svg>"#;
+        assert_eq!(estimate_svg_dimensions(pct_with_vb), Some((80.0, 40.0)));
+        assert_eq!(fit_svg_dimensions(pct_with_vb, 200, 200), (200, 100));
+
+        let inches = br#"<svg width="2in" height="1in"></svg>"#;
+        assert_eq!(estimate_svg_dimensions(inches), Some((192.0, 96.0)));
+
+        let invalid = br#"<not-svg width="10" height="10"/>"#;
+        assert_eq!(estimate_svg_dimensions(invalid), None);
+        assert_eq!(fit_svg_dimensions(invalid, 320, 240), (320, 240));
+    }
+
+    #[test]
+    fn measure_cache_bucket_caps_at_limit_and_clears() {
+        let mut bucket = MeasureCacheBucket::new();
+        for i in 0..MEASURE_CACHE_LIMIT {
+            bucket.insert(&format!("item-{i}"), i as f32);
+        }
+        assert_eq!(bucket.active.len(), MEASURE_CACHE_LIMIT);
+        assert_eq!(bucket.prev.len(), 0);
+        assert_eq!(bucket.get("item-0"), Some(0.0));
+
+        bucket.insert("overflow-1", 999.0);
+        assert_eq!(bucket.active.len(), 1);
+        assert_eq!(bucket.prev.len(), MEASURE_CACHE_LIMIT);
+        assert_eq!(bucket.get("item-0"), Some(0.0));
+        assert_eq!(bucket.get("overflow-1"), Some(999.0));
+
+        for i in 0..MEASURE_CACHE_LIMIT {
+            bucket.insert(&format!("next-{i}"), i as f32);
+        }
+        assert_eq!(bucket.get("item-0"), None);
+        assert!(bucket.active.len() <= MEASURE_CACHE_LIMIT);
+        assert!(bucket.prev.len() <= MEASURE_CACHE_LIMIT);
+
+        bucket.clear();
+        assert!(bucket.active.is_empty());
+        assert!(bucket.prev.is_empty());
+        assert_eq!(bucket.get("overflow-1"), None);
     }
 }

@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW,
@@ -1302,6 +1305,846 @@ pub fn resolve_archive_address(raw: &str) -> Option<ArchiveLocation> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    Zip,
+    SevenZip,
+    Tar,
+    TarGz,
+    TarXz,
+    TarZst,
+    TarBz2,
+}
+
+impl ArchiveFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::SevenZip => "7z",
+            Self::Tar => "tar",
+            Self::TarGz => "tar.gz",
+            Self::TarXz => "tar.xz",
+            Self::TarZst => "tar.zst",
+            Self::TarBz2 => "tar.bz2",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Zip => "ZIP (.zip)",
+            Self::SevenZip => "7-Zip (.7z)",
+            Self::Tar => "TAR (.tar)",
+            Self::TarGz => "TAR.GZ (.tar.gz)",
+            Self::TarXz => "TAR.XZ (.tar.xz)",
+            Self::TarZst => "TAR.ZST (.tar.zst)",
+            Self::TarBz2 => "TAR.BZ2 (.tar.bz2)",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ArchiveCompressOpts {
+    pub format: ArchiveFormat,
+    pub store_only: bool,
+    pub password: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArchiveProgress {
+    pub completed_items: u64,
+    pub total_items: u64,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub current_item: String,
+}
+
+fn tar_exe_path() -> &'static Path {
+    let sys_tar = Path::new(r"C:\Windows\System32\tar.exe");
+    if sys_tar.is_file() {
+        sys_tar
+    } else {
+        Path::new("tar.exe")
+    }
+}
+
+fn collect_source_stats(
+    sources: &[PathBuf],
+    base_dir: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<(u64, u64, HashMap<String, u64>), String> {
+    let mut total_items = 0u64;
+    let mut total_bytes = 0u64;
+    let mut size_map = HashMap::new();
+    let mut stack: Vec<PathBuf> = sources.to_vec();
+
+    while let Some(path) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_string());
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&path) {
+                for ent in rd.flatten() {
+                    stack.push(ent.path());
+                }
+            }
+        } else {
+            let sz = meta.len();
+            total_items += 1;
+            total_bytes = total_bytes.saturating_add(sz);
+            let rel_key = base_dir
+                .and_then(|b| path.strip_prefix(b).ok())
+                .map(|r| normalize_inner_path(&r.to_string_lossy()).to_ascii_lowercase())
+                .unwrap_or_else(|| {
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default()
+                });
+            if !rel_key.is_empty() {
+                size_map.insert(rel_key, sz);
+            }
+        }
+    }
+
+    Ok((total_items, total_bytes, size_map))
+}
+
+fn common_parent_dir(sources: &[PathBuf]) -> Option<PathBuf> {
+    let first_parent = sources.first()?.parent()?.to_path_buf();
+    if sources
+        .iter()
+        .all(|p| p.parent().is_some_and(|par| par == first_parent))
+    {
+        Some(first_parent)
+    } else {
+        None
+    }
+}
+
+fn parse_7z_progress_segment(seg: &str) -> Option<(u64, Option<u64>, String)> {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let pct_pos = trimmed.find('%')?;
+    let num_str = trimmed[..pct_pos].trim();
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pct = num_str.parse::<u64>().ok()?.min(100);
+    let after_pct = trimmed[pct_pos + 1..].trim();
+    if after_pct.is_empty() {
+        return Some((pct, None, String::new()));
+    }
+    if let Some((left, right)) = after_pct.split_once(" - ") {
+        let items = left.trim().parse::<u64>().ok();
+        return Some((pct, items, right.trim().to_string()));
+    }
+    Some((pct, None, after_pct.to_string()))
+}
+
+enum StreamChunk {
+    OutLine(String),
+    ErrLine(String),
+    OutClosed,
+    ErrClosed,
+}
+
+fn spawn_line_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    tx: crossbeam_channel::Sender<StreamChunk>,
+    is_err: bool,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut raw_all = Vec::new();
+        let mut line_buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw_all.len() < 32 * 1024 {
+                        let take = (32 * 1024 - raw_all.len()).min(n);
+                        raw_all.extend_from_slice(&chunk[..take]);
+                    }
+                    for &b in &chunk[..n] {
+                        if b == b'\n' || b == b'\r' {
+                            if !line_buf.is_empty() {
+                                let s = String::from_utf8_lossy(&line_buf).to_string();
+                                line_buf.clear();
+                                let msg = if is_err {
+                                    StreamChunk::ErrLine(s)
+                                } else {
+                                    StreamChunk::OutLine(s)
+                                };
+                                let _ = tx.send(msg);
+                            }
+                        } else {
+                            line_buf.push(b);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !line_buf.is_empty() {
+            let s = String::from_utf8_lossy(&line_buf).to_string();
+            let msg = if is_err {
+                StreamChunk::ErrLine(s)
+            } else {
+                StreamChunk::OutLine(s)
+            };
+            let _ = tx.send(msg);
+        }
+        let _ = tx.send(if is_err {
+            StreamChunk::ErrClosed
+        } else {
+            StreamChunk::OutClosed
+        });
+        String::from_utf8_lossy(&raw_all).to_string()
+    })
+}
+
+fn run_command_with_progress(
+    mut cmd: Command,
+    cancel: &AtomicBool,
+    fallback_err: &str,
+    on_line: &mut dyn FnMut(bool, &str),
+) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".to_string());
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags_no_window()
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|s| spawn_line_reader(s, tx.clone(), false));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|s| spawn_line_reader(s, tx.clone(), true));
+    drop(tx);
+
+    let mut open_streams = out_handle.is_some() as u8 + err_handle.is_some() as u8;
+    let mut exit_status = None;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = out_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = err_handle {
+                let _ = h.join();
+            }
+            return Err("Cancelled".to_string());
+        }
+
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(StreamChunk::OutLine(line)) => on_line(false, &line),
+            Ok(StreamChunk::ErrLine(line)) => on_line(true, &line),
+            Ok(StreamChunk::OutClosed) | Ok(StreamChunk::ErrClosed) => {
+                open_streams = open_streams.saturating_sub(1);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                open_streams = 0;
+            }
+        }
+
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                StreamChunk::OutLine(line) => on_line(false, &line),
+                StreamChunk::ErrLine(line) => on_line(true, &line),
+                StreamChunk::OutClosed | StreamChunk::ErrClosed => {
+                    open_streams = open_streams.saturating_sub(1);
+                }
+            }
+        }
+
+        if exit_status.is_none() {
+            if let Ok(Some(st)) = child.try_wait() {
+                exit_status = Some(st);
+            }
+        }
+        if exit_status.is_some() && open_streams == 0 {
+            break;
+        }
+    }
+
+    let status = match exit_status {
+        Some(st) => st,
+        None => child.wait().map_err(|e| e.to_string())?,
+    };
+    let stdout_tail = out_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_tail = err_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format_tool_error(
+            stderr_tail.as_bytes(),
+            stdout_tail.as_bytes(),
+            fallback_err,
+        ))
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn write_temp_list_file(dir: &Path, lines: &[String]) -> Result<PathBuf, String> {
+    use std::sync::atomic::AtomicU64;
+    static LIST_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = LIST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let list_path = dir.join(format!(".velum_list_{}_{}.txt", std::process::id(), seq));
+    let body = lines.join("\n");
+    std::fs::write(&list_path, body.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(list_path)
+}
+
+fn make_temp_archive_path(dest: &Path) -> PathBuf {
+    use std::sync::atomic::AtomicU64;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive");
+    parent.join(format!(".{name}.{}_{}.velum_tmp", std::process::id(), seq))
+}
+
+fn commit_temp_archive(tmp_path: &Path, dest: &Path) -> Result<(), String> {
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    std::fs::rename(tmp_path, dest).map_err(|e| e.to_string())
+}
+
+pub fn compress_archive_with_progress(
+    sources: &[PathBuf],
+    dest: &Path,
+    opts: &ArchiveCompressOpts,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(ArchiveProgress),
+) -> Result<(), String> {
+    if sources.is_empty() {
+        return Err("No items selected".to_string());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".to_string());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let password = opts.password.as_deref().filter(|p| !p.is_empty());
+    if password.is_some() && !matches!(opts.format, ArchiveFormat::Zip | ArchiveFormat::SevenZip) {
+        return Err("Password protection is only supported for ZIP and 7-Zip archives".to_string());
+    }
+    if password.is_some() && find_7z_exe().is_none() {
+        return Err("Password-protected archives require 7-Zip installed".to_string());
+    }
+
+    let base_dir = common_parent_dir(sources);
+    let (total_items, total_bytes, size_map) =
+        collect_source_stats(sources, base_dir.as_deref(), cancel)?;
+
+    let mut progress = ArchiveProgress {
+        completed_items: 0,
+        total_items,
+        completed_bytes: 0,
+        total_bytes,
+        current_item: String::new(),
+    };
+    on_progress(progress.clone());
+
+    let abs_dest = if dest.is_absolute() {
+        dest.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|c| c.join(dest))
+            .unwrap_or_else(|_| dest.to_path_buf())
+    };
+    let tmp_dest = make_temp_archive_path(&abs_dest);
+    let _ = std::fs::remove_file(&tmp_dest);
+    let mut tmp_guard = TempFileGuard::new(tmp_dest.clone());
+
+    let use_7z = matches!(opts.format, ArchiveFormat::Zip | ArchiveFormat::SevenZip)
+        && find_7z_exe().is_some();
+
+    if use_7z {
+        let exe = find_7z_exe().ok_or_else(|| "7-Zip not found".to_string())?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("a")
+            .arg("-y")
+            .arg("-bsp1")
+            .arg("-scsUTF-8")
+            .arg(match opts.format {
+                ArchiveFormat::Zip => "-tzip",
+                ArchiveFormat::SevenZip => "-t7z",
+                ArchiveFormat::Tar => "-ttar",
+                ArchiveFormat::TarGz => "-tgzip",
+                ArchiveFormat::TarXz => "-txz",
+                ArchiveFormat::TarZst => "-tzstd",
+                ArchiveFormat::TarBz2 => "-tbzip2",
+            })
+            .arg(if opts.store_only { "-mx=0" } else { "-mx=5" });
+        if let Some(pw) = password {
+            cmd.arg(format!("-p{pw}"));
+            if opts.format == ArchiveFormat::SevenZip {
+                cmd.arg("-mhe=on");
+            }
+        }
+        let list_entries: Vec<String> = if let Some(ref b) = base_dir {
+            cmd.current_dir(b);
+            sources
+                .iter()
+                .filter_map(|p| p.strip_prefix(b).ok())
+                .map(|r| r.to_string_lossy().to_string())
+                .collect()
+        } else {
+            sources
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect()
+        };
+        let list_dir = abs_dest.parent().unwrap_or_else(|| Path::new("."));
+        let list_path = write_temp_list_file(list_dir, &list_entries)?;
+        let _list_guard = TempFileGuard::new(list_path.clone());
+        cmd.arg(format!("-i@{}", list_path.to_string_lossy()))
+            .arg("--")
+            .arg(&tmp_dest);
+
+        run_command_with_progress(cmd, cancel, "7-Zip compression failed", &mut |is_err, line| {
+            if !is_err {
+                if let Some((pct, items_opt, item_name)) = parse_7z_progress_segment(line) {
+                    progress.completed_bytes = total_bytes.saturating_mul(pct) / 100;
+                    if let Some(done_items) = items_opt {
+                        progress.completed_items = done_items.min(total_items.max(done_items));
+                    } else if total_items > 0 {
+                        progress.completed_items = total_items.saturating_mul(pct) / 100;
+                    }
+                    if !item_name.is_empty() {
+                        progress.current_item = item_name;
+                    }
+                    on_progress(progress.clone());
+                }
+            }
+        })?;
+    } else {
+        let mut cmd = Command::new(tar_exe_path());
+        cmd.arg("-cv");
+        match opts.format {
+            ArchiveFormat::Zip => {
+                cmd.arg("--format=zip");
+                if opts.store_only {
+                    cmd.args(["--options", "zip:compression=store"]);
+                }
+            }
+            ArchiveFormat::SevenZip => {
+                cmd.arg("--format=7zip");
+                if opts.store_only {
+                    cmd.args(["--options", "7zip:compression=store"]);
+                }
+            }
+            ArchiveFormat::Tar => {}
+            ArchiveFormat::TarGz => {
+                cmd.arg("-z");
+            }
+            ArchiveFormat::TarXz => {
+                cmd.arg("-J");
+            }
+            ArchiveFormat::TarZst => {
+                cmd.arg("--zstd");
+            }
+            ArchiveFormat::TarBz2 => {
+                cmd.arg("-j");
+            }
+        }
+        cmd.arg("-f").arg(&tmp_dest);
+
+        let list_dir = abs_dest.parent().unwrap_or_else(|| Path::new("."));
+        let mut _list_guard_opt: Option<TempFileGuard> = None;
+        if let Some(ref b) = base_dir {
+            let names: Vec<String> = sources
+                .iter()
+                .filter_map(|p| p.strip_prefix(b).ok())
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .collect();
+            let list_path = write_temp_list_file(list_dir, &names)?;
+            _list_guard_opt = Some(TempFileGuard::new(list_path.clone()));
+            cmd.arg("-C").arg(b).arg("-T").arg(list_path);
+        } else {
+            for src in sources {
+                if let (Some(par), Some(name)) = (src.parent(), src.file_name()) {
+                    cmd.arg("-C").arg(par).arg(name);
+                } else {
+                    cmd.arg(src);
+                }
+            }
+        }
+
+        let mut seen_bytes = 0u64;
+        run_command_with_progress(cmd, cancel, "Archive creation failed", &mut |is_err, line| {
+            if is_err {
+                if let Some(raw_item) = line.strip_prefix("a ") {
+                    let norm = normalize_inner_path(raw_item);
+                    if norm.is_empty() {
+                        return;
+                    }
+                    let key = norm.to_ascii_lowercase();
+                    if let Some(&sz) = size_map.get(&key) {
+                        seen_bytes = seen_bytes.saturating_add(sz).min(total_bytes);
+                        progress.completed_items = progress.completed_items.saturating_add(1);
+                        progress.completed_bytes = seen_bytes;
+                    }
+                    progress.current_item = norm;
+                    on_progress(progress.clone());
+                }
+            }
+        })?;
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".to_string());
+    }
+    commit_temp_archive(&tmp_dest, &abs_dest)?;
+    tmp_guard.disarm();
+
+    progress.completed_items = total_items;
+    progress.completed_bytes = total_bytes;
+    on_progress(progress);
+    Ok(())
+}
+
+fn collect_extracted_paths(
+    dest_dir: &Path,
+    selected: Option<&[String]>,
+    tree: &[ArchiveEntry],
+) -> Vec<PathBuf> {
+    if let Some(rels) = selected {
+        let mut out = Vec::with_capacity(rels.len());
+        for rel in rels {
+            let cand = dest_dir.join(rel.replace('/', "\\"));
+            if cand.exists() {
+                out.push(cand);
+            } else {
+                let fallback = dest_dir.join(rel.rsplit('/').next().unwrap_or(rel));
+                if fallback.exists() {
+                    out.push(fallback);
+                }
+            }
+        }
+        return out;
+    }
+
+    let mut top_names: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for entry in tree {
+        if let Some(first) = entry.rel_path.split('/').next() {
+            if !first.is_empty() && top_names.insert(first.to_ascii_lowercase()) {
+                let cand = dest_dir.join(first);
+                if cand.exists() {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Ok(rd) = std::fs::read_dir(dest_dir) {
+            for ent in rd.flatten() {
+                out.push(ent.path());
+            }
+        }
+    }
+    out
+}
+
+pub fn extract_archive_with_progress(
+    archive_path: &Path,
+    selected_rels: Option<&[String]>,
+    dest_dir: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(ArchiveProgress),
+) -> Result<Vec<PathBuf>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".to_string());
+    }
+    if !archive_path.is_file() {
+        return Err("Archive file not found".to_string());
+    }
+    let clean_selected: Option<Vec<String>> = match selected_rels {
+        Some(items) => {
+            let cleaned: Vec<String> = items
+                .iter()
+                .map(|s| normalize_inner_path(s))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if cleaned.is_empty() {
+                return Err("No items selected".to_string());
+            }
+            Some(cleaned)
+        }
+        None => None,
+    };
+
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+
+    let tree = list_archive_tree(archive_path).unwrap_or_default();
+    let mut size_map = HashMap::new();
+    let mut total_items = 0u64;
+    let mut total_bytes = 0u64;
+
+    for e in &tree {
+        if e.is_dir {
+            continue;
+        }
+        let matches = match clean_selected.as_ref() {
+            None => true,
+            Some(sel) => sel.iter().any(|s| {
+                e.rel_path.eq_ignore_ascii_case(s)
+                    || e.rel_path
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{}/", s.to_ascii_lowercase()))
+            }),
+        };
+        if matches {
+            total_items += 1;
+            total_bytes = total_bytes.saturating_add(e.size);
+            size_map.insert(e.rel_path.to_ascii_lowercase(), e.size);
+        }
+    }
+
+    let mut progress = ArchiveProgress {
+        completed_items: 0,
+        total_items,
+        completed_bytes: 0,
+        total_bytes,
+        current_item: String::new(),
+    };
+    on_progress(progress.clone());
+
+    let ext = lower_ext(archive_path);
+    let mut ok = false;
+    let mut last_err = String::new();
+
+    if ext == "rar" {
+        if let Some(exe) = find_unrar_exe() {
+            let mut cmd = Command::new(exe);
+            let is_winrar = exe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("WinRAR.exe"))
+                .unwrap_or(false);
+            if is_winrar {
+                cmd.args(["x", "-ibck", "-y", "-p-", "--"]);
+            } else {
+                cmd.args(["x", "-y", "-p-", "--"]);
+            }
+            cmd.arg(archive_path);
+            if let Some(ref sel) = clean_selected {
+                for item in sel {
+                    cmd.arg(item.replace('/', "\\"));
+                }
+            }
+            cmd.arg(format!(
+                "{}\\",
+                dest_dir.to_string_lossy().trim_end_matches(['\\', '/'])
+            ));
+            match run_command_with_progress(cmd, cancel, "UnRAR extract failed", &mut |_, line| {
+                let t = line.trim();
+                if let Some(name) = t.strip_prefix("Extracting  ") {
+                    progress.completed_items = progress.completed_items.saturating_add(1);
+                    progress.current_item = normalize_inner_path(name);
+                    on_progress(progress.clone());
+                }
+            }) {
+                Ok(()) => ok = true,
+                Err(e) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(e);
+                    }
+                    last_err = e;
+                }
+            }
+        }
+    }
+
+    if !ok && !is_tar_stream(archive_path) {
+        if let Some(exe) = find_7z_exe() {
+            let mut cmd = Command::new(exe);
+            cmd.arg("x")
+                .arg("-y")
+                .arg("-p")
+                .arg("-bsp1")
+                .arg("-scsUTF-8")
+                .arg(format!("-o{}", dest_dir.to_string_lossy()));
+            if let Some(ref sel) = clean_selected {
+                for item in sel {
+                    cmd.arg(format!("-i!{item}"));
+                }
+            }
+            cmd.arg("--").arg(archive_path);
+            match run_command_with_progress(cmd, cancel, "7-Zip extract failed", &mut |is_err, line| {
+                if !is_err {
+                    if let Some((pct, items_opt, item_name)) = parse_7z_progress_segment(line) {
+                        progress.completed_bytes = total_bytes.saturating_mul(pct) / 100;
+                        if let Some(done_items) = items_opt {
+                            progress.completed_items = done_items.min(total_items.max(done_items));
+                        } else if total_items > 0 {
+                            progress.completed_items = total_items.saturating_mul(pct) / 100;
+                        }
+                        if !item_name.is_empty() {
+                            progress.current_item = item_name;
+                        }
+                        on_progress(progress.clone());
+                    }
+                }
+            }) {
+                Ok(()) => ok = true,
+                Err(e) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(e);
+                    }
+                    last_err = e;
+                }
+            }
+        }
+    }
+
+    if !ok {
+        let mut cmd = Command::new(tar_exe_path());
+        cmd.arg("-xvf").arg(archive_path).arg("-C").arg(dest_dir);
+        if let Some(ref sel) = clean_selected {
+            cmd.arg("--");
+            for item in sel {
+                cmd.arg(item);
+            }
+        }
+        let mut seen_bytes = 0u64;
+        match run_command_with_progress(cmd, cancel, "tar extract failed", &mut |is_err, line| {
+            if is_err {
+                if let Some(raw_item) = line.strip_prefix("x ") {
+                    let norm = normalize_inner_path(raw_item);
+                    if norm.is_empty() {
+                        return;
+                    }
+                    let key = norm.to_ascii_lowercase();
+                    if let Some(&sz) = size_map.get(&key) {
+                        seen_bytes = seen_bytes.saturating_add(sz).min(total_bytes);
+                        progress.completed_items = progress.completed_items.saturating_add(1);
+                        progress.completed_bytes = seen_bytes;
+                    }
+                    progress.current_item = norm;
+                    on_progress(progress.clone());
+                }
+            }
+        }) {
+            Ok(()) => ok = true,
+            Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(e);
+                }
+                if last_err.is_empty() {
+                    last_err = e;
+                }
+            }
+        }
+    }
+
+    if !ok && ext == "zip" && clean_selected.is_none() {
+        let ps_q = |s: &str| {
+            let mut o = String::with_capacity(s.len() + 4);
+            o.push('\'');
+            for ch in s.chars() {
+                match ch {
+                    '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                        o.push(ch);
+                        o.push(ch);
+                    }
+                    _ => o.push(ch),
+                }
+            }
+            o.push('\'');
+            o
+        };
+        let script = format!(
+            "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+            ps_q(&archive_path.to_string_lossy()),
+            ps_q(&dest_dir.to_string_lossy())
+        );
+        let encoded = super::ops::encode_powershell_command(&script);
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+        match run_command_with_progress(cmd, cancel, "Expand-Archive failed", &mut |_, _| {}) {
+            Ok(()) => ok = true,
+            Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(e);
+                }
+                if last_err.is_empty() {
+                    last_err = e;
+                }
+            }
+        }
+    }
+
+    if !ok {
+        return Err(if last_err.is_empty() {
+            "Failed to extract archive".to_string()
+        } else {
+            last_err
+        });
+    }
+
+    progress.completed_items = total_items;
+    progress.completed_bytes = total_bytes;
+    on_progress(progress);
+
+    let extracted = collect_extracted_paths(dest_dir, clean_selected.as_deref(), &tree);
+    if extracted.is_empty() && clean_selected.is_some() {
+        Err("Extracted item was not written to disk".to_string())
+    } else {
+        Ok(extracted)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1538,6 +2381,89 @@ mod tests {
         let out_custom = extract_all_with_mode(&rar_path, ExtractMode::Here, Some(&custom_dir)).unwrap();
         assert_eq!(out_custom, custom_dir);
         assert!(custom_dir.join("root.bin").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compresses_lists_extracts_and_cancels_with_progress() {
+        let base = std::env::temp_dir().join(format!("velum_arc_prog_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let sub = src.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(src.join("alpha.txt"), b"alpha payload 123").unwrap();
+        std::fs::write(sub.join("beta.txt"), b"beta payload 456789").unwrap();
+
+        let sources = vec![src.join("alpha.txt"), sub];
+        for (fmt, fname) in [
+            (ArchiveFormat::Zip, "out.zip"),
+            (ArchiveFormat::Tar, "out.tar"),
+            (ArchiveFormat::TarGz, "out.tar.gz"),
+        ] {
+            let arc_path = base.join(fname);
+            let cancel = AtomicBool::new(false);
+            let mut updates = Vec::new();
+            compress_archive_with_progress(
+                &sources,
+                &arc_path,
+                &ArchiveCompressOpts {
+                    format: fmt,
+                    store_only: false,
+                    password: None,
+                },
+                &cancel,
+                &mut |p| updates.push(p),
+            )
+            .unwrap();
+            assert!(arc_path.is_file());
+            assert!(!updates.is_empty());
+            assert_eq!(updates.last().unwrap().total_items, 2);
+            assert_eq!(updates.last().unwrap().completed_items, 2);
+
+            let tree = list_archive_tree(&arc_path).unwrap();
+            assert!(tree.iter().any(|e| e.rel_path == "alpha.txt"));
+            assert!(tree.iter().any(|e| e.rel_path == "sub/beta.txt"));
+
+            let out_dir = base.join(format!("ex_{}", fmt.extension().replace('.', "_")));
+            let mut ex_updates = Vec::new();
+            let extracted = extract_archive_with_progress(
+                &arc_path,
+                Some(&["sub/beta.txt".into()]),
+                &out_dir,
+                &cancel,
+                &mut |p| ex_updates.push(p),
+            )
+            .unwrap();
+            assert_eq!(extracted.len(), 1);
+            assert_eq!(std::fs::read(&extracted[0]).unwrap(), b"beta payload 456789");
+            assert!(!ex_updates.is_empty());
+        }
+
+        let cancelled_arc = base.join("cancelled.tar");
+        let cancel_flag = AtomicBool::new(true);
+        let res = compress_archive_with_progress(
+            &sources,
+            &cancelled_arc,
+            &ArchiveCompressOpts {
+                format: ArchiveFormat::Tar,
+                store_only: false,
+                password: None,
+            },
+            &cancel_flag,
+            &mut |_| {},
+        );
+        assert!(res.is_err());
+        assert!(!cancelled_arc.exists());
+
+        let ex_cancel = extract_archive_with_progress(
+            &base.join("out.tar"),
+            None,
+            &base.join("ex_cancelled"),
+            &cancel_flag,
+            &mut |_| {},
+        );
+        assert!(ex_cancel.is_err());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
