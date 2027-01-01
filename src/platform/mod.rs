@@ -1067,12 +1067,15 @@ fn run_window<H: WindowHandler + 'static>(
 
             let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                 as *mut WindowState<H>;
-            let want_vsync = !painted_in_loop
-                && if !ptr.is_null() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-                    (*ptr).handler.next_wakeup_ms().is_some_and(|ms| ms <= 16)
-                } else {
-                    false
-                };
+            let anim_active = if !ptr.is_null() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                (*ptr).handler.next_wakeup_ms().is_some_and(|ms| ms <= 16)
+            } else {
+                false
+            };
+            if painted_in_loop && anim_active {
+                continue;
+            }
+            let want_vsync = !painted_in_loop && anim_active;
 
             if want_vsync {
                 (*ptr).handler.before_vsync_frame();
@@ -1232,7 +1235,7 @@ fn sync_anim_timer_state<H: WindowHandler>(hwnd: HWND, state: &mut WindowState<H
             .handler
             .next_wakeup_ms()
             .filter(|&ms| vis || (state.is_spotlight && ms > 50))
-            .map(|ms| ms.max(16))
+            .map(|ms| ms.max(8))
     };
     unsafe {
         match (want, state.timer_ms) {
@@ -1539,7 +1542,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             }
             WM_TIMER => {
                 if wparam.0 == TIMER_ANIM_ID {
-                    if (*ptr).last_frame_at.elapsed().as_millis() >= 11 {
+                    if (*ptr).last_frame_at.elapsed().as_millis() >= 4 {
                         (*ptr).last_frame_at = std::time::Instant::now();
                         dispatch(PlatformEvent::AnimTick);
                         if IsWindowVisible(hwnd).as_bool() {

@@ -79,9 +79,10 @@ use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
     SHGSI_ICON, SHGSI_LARGEICON, SHGSI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList,
     SHGetKnownFolderItem, SHGetKnownFolderPath, SHGetStockIconInfo, SHIL_EXTRALARGE, SHIL_JUMBO,
-    SHSTOCKICONID, SHSTOCKICONINFO, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
-    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORADDRESSBAR, SIID_DRIVEFIXED, SIID_FOLDER,
-    SIID_RECYCLER, SIID_STUFFEDFOLDER, SIID_WORLD, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    SHQUERYRBINFO, SHQueryRecycleBinW, SHSTOCKICONID, SHSTOCKICONINFO,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEFORADDRESSBAR, SIID_DRIVEFIXED, SIID_FOLDER, SIID_RECYCLER,
+    SIID_RECYCLERFULL, SIID_STUFFEDFOLDER, SIID_WORLD, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
     SLGP_RAWPATH, ShellLink,
 };
 use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
@@ -2529,7 +2530,7 @@ impl FsEngine {
             });
         }
 
-        for _ in 0..2 {
+        for _ in 0..4 {
             let fast_rx = fast_icon_rx.clone();
             let evt_tx = evt_tx.clone();
             thread::spawn(move || {
@@ -2787,6 +2788,9 @@ impl FsEngine {
             | IconRequest::Ext { .. }
             | IconRequest::Stock { .. }
             | IconRequest::IconResource { .. }
+            | IconRequest::PathIconOnly { .. }
+            | IconRequest::RecycleBin { .. }
+            | IconRequest::ShellUri { .. }
             | IconRequest::PreloadCore => {
                 let _ = self.fast_icon_tx.send(req);
             }
@@ -6156,6 +6160,45 @@ unsafe fn query_stock_hicon_locked(
     }
 }
 
+fn extract_path_hicon(path: &Path, size_px: i32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    let wide = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let mut sfi = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX,
+        );
+        if res != 0 && sfi.iIcon >= 0 {
+            let _guard = SHELL_IMGLIST_LOCK.lock();
+            let jumbo = if size_px >= 96 {
+                SHGetImageList::<IImageList>(SHIL_JUMBO as i32).ok()
+            } else {
+                None
+            };
+            let xl = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok();
+            if let Some(hicon) =
+                extract_sys_image_list_icon_locked(sfi.iIcon, size_px, jumbo.as_ref(), xl.as_ref())
+            {
+                return Some(hicon);
+            }
+        }
+    }
+    None
+}
+
+fn extract_recycle_bin_fast_hicon(size_px: i32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    let is_full = unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() } && info.i64NumItems > 0;
+    let siid = if is_full { SIID_RECYCLERFULL } else { SIID_RECYCLER };
+    extract_stock_hicon(siid, size_px)
+}
+
 fn extract_shell_thumbnail_opts(path: &Path, size_px: i32, icon_only: bool) -> Option<HBITMAP> {
     let req = size_px.clamp(32, 256);
     unsafe {
@@ -6318,6 +6361,12 @@ fn process_icon_request(req: IconRequest, evt_tx: &Sender<FsEvent>) {
                     });
                     post_wake();
                 }
+            } else if let Some(hicon) = extract_path_hicon(&path, size_px) {
+                let _ = evt_tx.send(FsEvent::IconReady {
+                    key,
+                    payload: IconPayload::Icon(hicon.0 as isize),
+                });
+                post_wake();
             } else if let Some(hbmp) = extract_shell_thumbnail_opts(&path, size_px, true) {
                 let _ = evt_tx.send(FsEvent::IconReady {
                     key,
@@ -6365,13 +6414,19 @@ fn process_icon_request(req: IconRequest, evt_tx: &Sender<FsEvent>) {
             }
         }
         IconRequest::RecycleBin { key } => {
-            if let Some(hbmp) = extract_recycle_bin_thumbnail(64) {
+            if let Some(hicon) = extract_recycle_bin_fast_hicon(48) {
+                let _ = evt_tx.send(FsEvent::IconReady {
+                    key,
+                    payload: IconPayload::Icon(hicon.0 as isize),
+                });
+                post_wake();
+            } else if let Some(hbmp) = extract_recycle_bin_thumbnail(48) {
                 let _ = evt_tx.send(FsEvent::IconReady {
                     key,
                     payload: IconPayload::Bitmap(hbmp.0 as isize),
                 });
                 post_wake();
-            } else if let Some(hicon) = extract_stock_hicon(SIID_RECYCLER, 64) {
+            } else if let Some(hicon) = extract_stock_hicon(SIID_RECYCLER, 48) {
                 let _ = evt_tx.send(FsEvent::IconReady {
                     key,
                     payload: IconPayload::Icon(hicon.0 as isize),
@@ -6447,14 +6502,6 @@ pub fn preload_core_icons_stream(mut emit: impl FnMut(String, IconPayload)) {
         let _guard = SHELL_IMGLIST_LOCK.lock();
         unsafe {
             let xl = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok();
-            for ext in [
-                "md", "json", "rar", "7z", "iso", "jpeg", "webp", "mp3", "wav", "msi", "ps1",
-                "rs", "toml",
-            ] {
-                if let Some(h) = query_ext_hicon_locked(ext, 48, None, xl.as_ref()) {
-                    emit(format!("ext_sm:{ext}"), IconPayload::Icon(h.0 as isize));
-                }
-            }
             let jumbo = SHGetImageList::<IImageList>(SHIL_JUMBO as i32).ok();
             for (key, stuffed) in [("__folder_jumbo__", false), ("__folder_full_jumbo__", true)] {
                 if let Some(h) = query_folder_hicon_locked(256, stuffed, jumbo.as_ref(), xl.as_ref()) {

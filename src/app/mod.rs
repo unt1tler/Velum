@@ -128,6 +128,7 @@ pub struct VelumApp {
     pub active_modal: Option<ActiveModal>,
     pub preview: PreviewCache,
     pub icon_cache: HashMap<String, ID2D1Bitmap1>,
+    icon_aliases: HashMap<String, Vec<String>>,
     pub color_picker_sv: Option<(u16, ID2D1Bitmap1)>,
     pub color_picker_hue: Option<ID2D1Bitmap1>,
     pub git_avatars: HashMap<String, ID2D1Bitmap1>,
@@ -438,6 +439,7 @@ impl VelumApp {
             active_modal: None,
             preview: PreviewCache::default(),
             icon_cache: HashMap::new(),
+            icon_aliases: HashMap::new(),
             color_picker_sv: None,
             color_picker_hue: None,
             git_avatars: HashMap::new(),
@@ -825,6 +827,27 @@ impl VelumApp {
                 app.seed_pane_dir_sync(p_idx, &d);
             }
         }
+        let mut essential_keys: Vec<String> = vec![
+            "__folder_sm__".into(),
+            "stock:drive".into(),
+            "stock:network".into(),
+        ];
+        for (_, grp) in &app.sidebar_groups {
+            for item in grp {
+                if matches!(
+                    item.target,
+                    SidebarTarget::Path(_)
+                        | SidebarTarget::Home
+                        | SidebarTarget::RecycleBin
+                        | SidebarTarget::Network
+                ) {
+                    essential_keys.push(format!("nav:{}", item.id));
+                }
+            }
+        }
+        for d in &app.places.drives {
+            essential_keys.push(format!("drive:{}", d.id));
+        }
         let startup_entries: Vec<FileEntry> = app.panes[0]
             .visible_entries
             .iter()
@@ -834,13 +857,15 @@ impl VelumApp {
         for ent in &startup_entries {
             app.queue_entry_icon(ent, 48);
         }
-        let icon_wait_deadline = Instant::now() + Duration::from_millis(14);
+        let icon_wait_deadline = Instant::now() + Duration::from_millis(45);
         loop {
             let _ = app.drain_async_events();
-            if app.icon_cache.contains_key("__folder_sm__")
-                && app.icon_cache.contains_key("stock:drive")
-                && app.pending_icon_uploads.is_empty()
-            {
+            let all_ready = essential_keys.iter().all(|k| {
+                app.icon_cache.contains_key(k)
+                    || k.starts_with("nav:") && !app.requested_icons.contains(k.as_str())
+                    || k.starts_with("drive:") && !app.requested_icons.contains(k.as_str())
+            });
+            if all_ready && app.pending_icon_uploads.is_empty() {
                 break;
             }
             if Instant::now() >= icon_wait_deadline {
@@ -946,8 +971,24 @@ impl VelumApp {
         }
     }
 
+    fn request_path_icon_dedup(&mut self, key: String, path: PathBuf, path_keys: &mut HashMap<String, String>) {
+        let norm = path.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if let Some(primary) = path_keys.get(&norm) {
+            if let Some(bmp) = self.icon_cache.get(primary).cloned() {
+                self.icon_cache.insert(key, bmp);
+            } else {
+                self.requested_icons.insert(key.clone());
+                self.icon_aliases.entry(primary.clone()).or_default().push(key);
+            }
+            return;
+        }
+        path_keys.insert(norm, key.clone());
+        self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path, size_px: 48, is_dir: true });
+    }
+
     fn preload_shell_icons(&mut self) {
         self.ensure_installed_cloud_logos_loaded();
+        let mut path_keys: HashMap<String, String> = HashMap::new();
         for key in [
             "__folder_sm__",
             "__folder_jumbo__",
@@ -959,7 +1000,6 @@ impl VelumApp {
         ] {
             self.requested_icons.insert(key.into());
         }
-        self.fs.request_icon_req(IconRequest::PreloadCore);
 
         let items: Vec<(String, SidebarTarget)> = self
             .sidebar_groups
@@ -974,7 +1014,7 @@ impl VelumApp {
                     IconRequest::ShellUri {
                         key: key.clone(),
                         uri: "shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}".into(),
-                        size_px: 64,
+                        size_px: 48,
                     },
                 );
                 continue;
@@ -1003,7 +1043,7 @@ impl VelumApp {
                             continue;
                         }
                     }
-                    self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path: p, size_px: 64, is_dir: true });
+                    self.request_path_icon_dedup(key, p, &mut path_keys);
                 }
                 SidebarTarget::RecycleBin => {
                     self.request_icon_key(&key, IconRequest::RecycleBin { key: key.clone() });
@@ -1025,12 +1065,12 @@ impl VelumApp {
         ];
         for (key, path) in qa_dirs {
             if self.cached_is_dir(&path) {
-                self.request_icon_key(key, IconRequest::PathIconOnly { key: key.into(), path, size_px: 64, is_dir: true });
+                self.request_path_icon_dedup(key.into(), path, &mut path_keys);
             }
         }
         if let Some(ref repos) = self.places.repos.clone() {
             if self.cached_is_dir(repos) {
-                self.request_icon_key("qa:repos", IconRequest::PathIconOnly { key: "qa:repos".into(), path: repos.clone(), size_px: 64, is_dir: true });
+                self.request_path_icon_dedup("qa:repos".into(), repos.clone(), &mut path_keys);
             }
         }
         let drive_paths: Vec<(String, PathBuf)> = self
@@ -1040,8 +1080,10 @@ impl VelumApp {
             .map(|d| (format!("drive:{}", d.id), d.path.clone()))
             .collect();
         for (key, path) in drive_paths {
-            self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path, size_px: 64, is_dir: true });
+            self.request_path_icon_dedup(key, path, &mut path_keys);
         }
+
+        self.fs.request_icon_req(IconRequest::PreloadCore);
 
         for ext in ["txt", "ps1", "md", "zip"] {
             let key = format!("ext_lg:{ext}");
@@ -1061,11 +1103,11 @@ impl VelumApp {
         );
         let explorer_exe = win_root.join("explorer.exe");
         if explorer_exe.is_file() {
-            self.request_icon_key("app:explorer", IconRequest::PathIconOnly { key: "app:explorer".into(), path: explorer_exe, size_px: 64, is_dir: false });
+            self.request_icon_key("app:explorer", IconRequest::PathIconOnly { key: "app:explorer".into(), path: explorer_exe, size_px: 48, is_dir: false });
         }
         let ps_exe = win_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         if ps_exe.is_file() {
-            self.request_icon_key("app:powershell", IconRequest::PathIconOnly { key: "app:powershell".into(), path: ps_exe, size_px: 64, is_dir: false });
+            self.request_icon_key("app:powershell", IconRequest::PathIconOnly { key: "app:powershell".into(), path: ps_exe, size_px: 48, is_dir: false });
         }
     }
 
@@ -11523,7 +11565,7 @@ impl VelumApp {
             }
         }
         let mut uploaded = 0usize;
-        while uploaded < 64 {
+        while uploaded < 128 {
             let Some((key, payload)) = self.pending_icon_uploads.pop_front() else {
                 break;
             };
@@ -11537,43 +11579,32 @@ impl VelumApp {
     fn upload_icon_payload(&mut self, key: String, payload: IconPayload) {
         const MAX_THUMBS: usize = 480;
         let is_thumb = key.starts_with("thumb:");
-        let inserted = match payload {
+        let bmp = match payload {
             IconPayload::Bitmap(raw) => {
                 let h = HBITMAP(raw as *mut _);
-                let ok = if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h)) {
-                    self.icon_cache.insert(key.clone(), bmp);
-                    true
-                } else {
-                    false
-                };
+                let out = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h));
                 unsafe {
                     let _ = DeleteObject(h.into());
                 }
-                ok
+                out
             }
             IconPayload::Icon(raw) => {
                 let h = HICON(raw as *mut _);
-                let ok = if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hicon(h)) {
-                    self.icon_cache.insert(key.clone(), bmp);
-                    true
-                } else {
-                    false
-                };
+                let out = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hicon(h));
                 unsafe {
                     let _ = DestroyIcon(h);
                 }
-                ok
+                out
             }
-            IconPayload::File(path) => {
-                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&path, 32)) {
-                    self.icon_cache.insert(key.clone(), bmp);
-                    true
-                } else {
-                    false
+            IconPayload::File(path) => self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&path, 32)),
+        };
+        if let Some(bmp) = bmp {
+            if let Some(aliases) = self.icon_aliases.remove(&key) {
+                for alias in aliases {
+                    self.icon_cache.insert(alias, bmp.clone());
                 }
             }
-        };
-        if inserted {
+            self.icon_cache.insert(key.clone(), bmp);
             if is_thumb {
                 self.thumb_order.push_back(key);
                 while self.thumb_order.len() > MAX_THUMBS {
@@ -11657,7 +11688,7 @@ impl VelumApp {
         }
 
         let mut close_settings_done = false;
-        let k_indicator = 1.0 - (-26.0 * dt).exp();
+        let k_indicator = 1.0 - (-38.0 * dt).exp();
         if let (Some((sy, sh)), Some((ty, th))) = (self.sidebar_pill, self.sidebar_pill_target) {
             if (sy - ty).abs() > 0.25 || (sh - th).abs() > 0.25 {
                 self.sidebar_pill = Some((sy + (ty - sy) * k_indicator, sh + (th - sh) * k_indicator));
