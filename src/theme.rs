@@ -509,12 +509,13 @@ impl DefaultViewPreset {
 
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "list" => Self::List,
             "details" => Self::Details,
             "medium" => Self::MediumIcons,
             "large" => Self::LargeIcons,
             "tiles" => Self::Tiles,
             "columns" => Self::Columns,
-            _ => Self::List,
+            _ => Self::Details,
         }
     }
 }
@@ -771,6 +772,7 @@ pub struct AppSettings {
     pub restore_tabs_on_startup: bool,
     pub remember_window_bounds: bool,
     pub confirm_close_multiple_tabs: bool,
+    pub config_version: u32,
     pub default_view_mode: DefaultViewPreset,
     pub single_click_open: bool,
     pub double_click_up: bool,
@@ -837,7 +839,8 @@ impl Default for AppSettings {
             restore_tabs_on_startup: false,
             remember_window_bounds: true,
             confirm_close_multiple_tabs: false,
-            default_view_mode: DefaultViewPreset::List,
+            config_version: 2,
+            default_view_mode: DefaultViewPreset::Details,
             single_click_open: false,
             double_click_up: true,
             confirm_trash: false,
@@ -1051,6 +1054,7 @@ impl AppSettings {
 
     pub fn load_from_str(content: &str) -> Self {
         let mut s = Self::default();
+        let mut loaded_version = 1u32;
         let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         let push_unique_path = |list: &mut Vec<std::path::PathBuf>, raw: &str| {
             let trimmed_cr = raw.trim_end_matches('\r');
@@ -1113,6 +1117,11 @@ impl AppSettings {
                     "restore_tabs_on_startup" => s.restore_tabs_on_startup = parse_ini_bool(val, s.restore_tabs_on_startup),
                     "remember_window_bounds" => s.remember_window_bounds = parse_ini_bool(val, s.remember_window_bounds),
                     "confirm_close_multiple_tabs" => s.confirm_close_multiple_tabs = parse_ini_bool(val, s.confirm_close_multiple_tabs),
+                    "config_version" => {
+                        if let Ok(v) = val.parse::<u32>() {
+                            loaded_version = v;
+                        }
+                    }
                     "default_view_mode" => s.default_view_mode = DefaultViewPreset::parse(val),
                     "single_click_open" => s.single_click_open = parse_ini_bool(val, s.single_click_open),
                     "double_click_up" => s.double_click_up = parse_ini_bool(val, s.double_click_up),
@@ -1260,6 +1269,17 @@ impl AppSettings {
                 }
             }
         }
+        if loaded_version < 2 {
+            if s.default_view_mode == DefaultViewPreset::List {
+                s.default_view_mode = DefaultViewPreset::Details;
+            }
+            for pref in s.folder_views.values_mut() {
+                if pref.view_mode == ViewMode::List {
+                    pref.view_mode = ViewMode::Details;
+                }
+            }
+        }
+        s.config_version = 2;
         s
     }
 
@@ -1324,6 +1344,7 @@ impl AppSettings {
         let _ = writeln!(body, "restore_tabs_on_startup={}", u8::from(self.restore_tabs_on_startup));
         let _ = writeln!(body, "remember_window_bounds={}", u8::from(self.remember_window_bounds));
         let _ = writeln!(body, "confirm_close_multiple_tabs={}", u8::from(self.confirm_close_multiple_tabs));
+        let _ = writeln!(body, "config_version={}", self.config_version.max(2));
         let _ = writeln!(body, "default_view_mode={}", self.default_view_mode.serialize());
         let _ = writeln!(body, "single_click_open={}", u8::from(self.single_click_open));
         let _ = writeln!(body, "double_click_up={}", u8::from(self.double_click_up));
@@ -1877,6 +1898,11 @@ mod tests {
         assert_eq!(reloaded.saved_searches, settings.saved_searches);
         assert_eq!(reloaded.custom_shortcuts, settings.custom_shortcuts);
         assert_eq!(reloaded.custom_bangs, settings.custom_bangs);
+
+        let legacy_v1 = AppSettings::load_from_str("default_view_mode=list\n");
+        assert_eq!(legacy_v1.default_view_mode, DefaultViewPreset::Details);
+        let explicit_v2 = AppSettings::load_from_str("config_version=2\ndefault_view_mode=list\n");
+        assert_eq!(explicit_v2.default_view_mode, DefaultViewPreset::List);
 
         let mut capped = AppSettings::default();
         for idx in 0..450 {
