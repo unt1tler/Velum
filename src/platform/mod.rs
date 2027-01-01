@@ -12,10 +12,10 @@ use windows::Win32::Foundation::{
     HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE,
-    DWMSBT_TABBEDWINDOW, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush,
-    DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_NCRENDERING_POLICY,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFOHEADER, GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX,
@@ -565,9 +565,23 @@ impl Window {
 
     pub fn reveal_spotlight(&self) {
         unsafe {
+            let cloak: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_CLOAK,
+                &cloak as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(self.hwnd), None);
             let _ = DwmFlush();
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let uncloak: i32 = 0;
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_CLOAK,
+                &uncloak as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(Some(self.hwnd));
         }
@@ -854,6 +868,15 @@ fn run_window<H: WindowHandler + 'static>(
         };
 
         MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        if !is_spotlight {
+            let cloak: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                &cloak as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
 
         let dark: i32 = if is_windows_light_theme() { 0 } else { 1 };
         let _ = DwmSetWindowAttribute(
@@ -967,9 +990,16 @@ fn run_window<H: WindowHandler + 'static>(
                     as *mut WindowState<H>;
                 if !ptr.is_null() {
                     start_max = (*ptr).handler.initial_show_maximized();
-                    let paint_win = Window { hwnd, dpi: (*ptr).dpi };
-                    if (actual_dpi - init_dpi).abs() > 0.5 {
-                        (*ptr).handler.on_event(&paint_win, PlatformEvent::DpiChanged { dpi: actual_dpi });
+                }
+                let _ = ShowWindow(hwnd, if start_max { SW_SHOWMAXIMIZED } else { SW_SHOW });
+                let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                    as *mut WindowState<H>;
+                if !ptr.is_null() {
+                    let post_show_dpi = window_dpi_safe(hwnd);
+                    if (post_show_dpi - (*ptr).dpi).abs() > 0.5 {
+                        (*ptr).dpi = post_show_dpi;
+                        let dpi_win = Window { hwnd, dpi: post_show_dpi };
+                        (*ptr).handler.on_event(&dpi_win, PlatformEvent::DpiChanged { dpi: post_show_dpi });
                     }
                     let ptr_paint = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                         as *mut WindowState<H>;
@@ -984,7 +1014,14 @@ fn run_window<H: WindowHandler + 'static>(
                     }
                     let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
                 }
-                let _ = ShowWindow(hwnd, if start_max { SW_SHOWMAXIMIZED } else { SW_SHOW });
+                let _ = DwmFlush();
+                let uncloak: i32 = 0;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAK,
+                    &uncloak as *const i32 as *const _,
+                    std::mem::size_of::<i32>() as u32,
+                );
             }
             WindowMode::Spotlight { start_hidden } => {
                 if !start_hidden {

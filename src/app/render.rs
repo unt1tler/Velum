@@ -461,9 +461,6 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
             if active {
                 active_pill_seen = true;
                 app.sidebar_pill_target = Some((y, row_h));
-                if app.sidebar_pill.is_none() || !app.animations_enabled() {
-                    app.sidebar_pill = Some((y, row_h));
-                }
             }
             if y + row_h < items_rect.y || y > items_rect.y + items_rect.h {
                 y += row_h + 2.0;
@@ -9199,9 +9196,9 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     gfx.stroke_rounded_rect(card_r, 8.0, pal.border_subtle, 1.0);
 
                     let trig_w = 72.0_f32;
-                    let name_w = 110.0_f32.min((pw - 180.0).max(60.0));
+                    let name_w = (pw - 24.0 - trig_w - 8.0).max(60.0);
                     let add_w = 64.0_f32;
-                    let url_w = (pw - 28.0 - add_w - 8.0).max(80.0);
+                    let url_w = (pw - 24.0 - add_w - 8.0).max(80.0);
 
                     let r_trig = Rect::new(px + 12.0, cy + 10.0, trig_w, 28.0);
                     let r_name = Rect::new(r_trig.x + trig_w + 8.0, cy + 10.0, name_w, 28.0);

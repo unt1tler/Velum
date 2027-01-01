@@ -755,6 +755,55 @@ impl VelumApp {
         if !show_initial_setup && app.settings.spotlight_enabled {
             app.pending_spotlight_spawn = true;
         }
+        for p_idx in 0..app.panes.len() {
+            if p_idx == 1 && !app.dual_pane {
+                continue;
+            }
+            let can_seed = {
+                let p = &app.panes[p_idx];
+                !p.is_home_view
+                    && !p.is_recycle_view
+                    && !p.is_cloud_view
+                    && !p.is_network_view
+                    && !p.is_search_mode
+                    && p.ftp.is_none()
+                    && p.archive.is_none()
+                    && p.active_tag_view.is_none()
+                    && p.raw_entries.is_empty()
+                    && p.dir.is_dir()
+                    && {
+                        let s = p.dir.to_string_lossy();
+                        !s.starts_with("\\\\") && !s.contains("::")
+                    }
+            };
+            if can_seed {
+                let d = app.panes[p_idx].dir.clone();
+                app.seed_pane_dir_sync(p_idx, &d);
+            }
+        }
+        let startup_entries: Vec<FileEntry> = app.panes[0]
+            .visible_entries
+            .iter()
+            .take(28)
+            .cloned()
+            .collect();
+        for ent in &startup_entries {
+            app.queue_entry_icon(ent, 48);
+        }
+        let icon_wait_deadline = Instant::now() + Duration::from_millis(14);
+        loop {
+            let _ = app.drain_async_events();
+            if app.icon_cache.contains_key("__folder_sm__")
+                && app.icon_cache.contains_key("stock:drive")
+                && app.pending_icon_uploads.is_empty()
+            {
+                break;
+            }
+            if Instant::now() >= icon_wait_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         app
     }
 
@@ -3391,6 +3440,9 @@ impl VelumApp {
                             self.color_picker_sv = None;
                             self.color_picker_hue = None;
                             self.preview.image_bmp = None;
+                            self.preview.svg_bitmap = None;
+                            self.preview.font_bitmap = None;
+                            self.preview.gif_frames.clear();
                             self.preview.pdf_pages.clear();
                             self.preview.pdf_requested.clear();
                             for k in failed_keys {
@@ -3411,6 +3463,9 @@ impl VelumApp {
                             self.ensure_installed_cloud_logos_loaded();
                             if self.panes.iter().any(|p| p.is_cloud_view) {
                                 self.ensure_cloud_logos_loaded();
+                            }
+                            while let Some((key, payload)) = self.pending_icon_uploads.pop_front() {
+                                self.upload_icon_payload(key, payload);
                             }
                             if !self.icon_cache.contains_key("__folder_sm__")
                                 && !self.requested_icons.contains("__folder_sm__")
@@ -3447,6 +3502,9 @@ impl VelumApp {
                     }
                 }
                 self.preview.image_bmp = None;
+                self.preview.svg_bitmap = None;
+                self.preview.font_bitmap = None;
+                self.preview.gif_frames.clear();
                 self.preview.pdf_pages.clear();
                 self.preview.pdf_requested.clear();
                 self.gfx = Some(gfx);
@@ -4026,6 +4084,34 @@ impl VelumApp {
         }
     }
 
+    fn seed_pane_dir_sync(&mut self, pane_idx: usize, dir: &Path) {
+        self.apply_dir_sort_defaults(pane_idx, dir, false);
+        let entries = crate::fs::scan_directory_with_tags(
+            dir,
+            self.show_hidden,
+            self.settings.show_system_files,
+            &self.fs.tags,
+        );
+        self.panes[pane_idx].dir = dir.to_path_buf();
+        self.panes[pane_idx].raw_entries = entries;
+        self.panes[pane_idx].loading = false;
+        let select_target = self.pending_select_paths[pane_idx.min(1)].clone();
+        self.apply_filter_and_sort(pane_idx);
+        if let Some(target) = select_target {
+            let target_s = target.to_string_lossy().to_ascii_lowercase();
+            if let Some(idx) = self.panes[pane_idx]
+                .visible_entries
+                .iter()
+                .position(|e| e.path.to_string_lossy().to_ascii_lowercase() == target_s)
+            {
+                self.select_index(pane_idx, idx, Modifiers::default());
+            }
+        }
+        if self.panes[pane_idx].view_mode == ViewMode::Columns {
+            self.rebuild_miller_columns(pane_idx);
+        }
+    }
+
     fn load_pane_dir(&mut self, pane_idx: usize, dir: PathBuf, reset_scroll: bool) {
         self.apply_dir_sort_defaults(pane_idx, &dir, false);
         let gen_id = self.fs.request_dir(
@@ -4037,7 +4123,7 @@ impl VelumApp {
         let pane = &mut self.panes[pane_idx];
         pane.dir = dir.clone();
         pane.scan_gen = gen_id;
-        pane.loading = true;
+        pane.loading = reset_scroll || pane.raw_entries.is_empty();
         if reset_scroll {
             pane.scroll_y = 0.0;
             pane.target_scroll_y = 0.0;

@@ -2017,14 +2017,6 @@ impl SpotlightApp {
         }
         self.is_visible = true;
         self.refresh_theme(win);
-        let (w, h) = self.target_window_size();
-        self.visible_size = (w, h);
-        win.position_spotlight_hidden(w, h);
-        let win_dpi = Window {
-            hwnd: win.hwnd,
-            dpi: win.current_dpi(),
-        };
-        let win = &win_dpi;
         let was_started = self.runtime_started;
         self.ensure_runtime_started(win);
         if was_started
@@ -2049,6 +2041,14 @@ impl SpotlightApp {
         self.input.focus(false);
         self.results.clear();
         self.rebuild_results(win);
+        let (w, h) = self.target_window_size();
+        self.visible_size = (w, h);
+        win.position_spotlight_hidden(w, h);
+        let win_dpi = Window {
+            hwnd: win.hwnd,
+            dpi: win.current_dpi(),
+        };
+        let win = &win_dpi;
         self.selected_idx = 0;
         self.shell_h_anim = self.body_raw_height();
         self.sel_anim_rect = None;
