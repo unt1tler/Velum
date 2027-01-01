@@ -92,17 +92,17 @@ impl Palette {
             bg_input: Color::rgba(0, 0, 0, 0.045),
             bg_input_focus: Color::rgb(0xff, 0xff, 0xff),
             bg_hover: Color::rgba(0, 0, 0, 0.042),
-            bg_pressed: Color::rgba(0, 0, 0, 0.088),
-            bg_nav_active: Color::rgba(0, 0, 0, 0.072),
-            bg_selected: Color::rgba(0, 0, 0, 0.085),
+            bg_pressed: Color::rgba(0, 0, 0, 0.095),
+            bg_nav_active: Color::rgba(0, 0, 0, 0.095),
+            bg_selected: Color::rgba(0, 0, 0, 0.12),
             bg_grid_card: Color::rgba(0, 0, 0, 0.025),
-            bg_grid_selected: Color::rgba(0, 0, 0, 0.085),
+            bg_grid_selected: Color::rgba(0, 0, 0, 0.12),
             bg_toast: Color::rgb(0xff, 0xff, 0xff),
-            bg_modal_backdrop: Color::rgba(0, 0, 0, 0.22),
-            border_subtle: Color::rgba(0, 0, 0, 0.068),
+            bg_modal_backdrop: Color::rgba(0, 0, 0, 0.28),
+            border_subtle: Color::rgba(0, 0, 0, 0.085),
             border_row: Color::rgba(0, 0, 0, 0.032),
-            border_menu: Color::rgba(0, 0, 0, 0.10),
-            border_selected: Color::rgba(0, 0, 0, 0.20),
+            border_menu: Color::rgba(0, 0, 0, 0.12),
+            border_selected: Color::rgba(0, 0, 0, 0.28),
             border_focus: Color::rgba(0, 0, 0, 0.36),
             border_window: Color::rgba(0, 0, 0, 0.12),
             text_primary: Color::rgb(0x18, 0x18, 0x1b),
@@ -157,7 +157,8 @@ impl Palette {
     pub fn with_selection_accent(mut self, accent: SelectionAccent) -> Self {
         let (r, g, b) = accent.rgb();
         let is_near_white = r >= 235 && g >= 235 && b >= 235;
-        if matches!(accent, SelectionAccent::White) || is_near_white {
+        let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+        if matches!(accent, SelectionAccent::White) || is_near_white || (!self.is_dark && luma >= 215.0) {
             if self.is_dark {
                 self.bg_selected = Color::rgba(255, 255, 255, 0.12);
                 self.bg_grid_selected = Color::rgba(255, 255, 255, 0.12);
@@ -165,11 +166,11 @@ impl Palette {
                 self.border_focus = Color::rgba(255, 255, 255, 0.42);
                 self.selection_fill = Color::rgba(255, 255, 255, 0.20);
             } else {
-                self.bg_selected = Color::rgba(0, 0, 0, 0.085);
-                self.bg_grid_selected = Color::rgba(0, 0, 0, 0.085);
-                self.border_selected = Color::rgba(0, 0, 0, 0.20);
-                self.border_focus = Color::rgba(0, 0, 0, 0.36);
-                self.selection_fill = Color::rgba(0, 0, 0, 0.14);
+                self.bg_selected = Color::rgba(0, 0, 0, 0.12);
+                self.bg_grid_selected = Color::rgba(0, 0, 0, 0.12);
+                self.border_selected = Color::rgba(0, 0, 0, 0.28);
+                self.border_focus = Color::rgba(0, 0, 0, 0.42);
+                self.selection_fill = Color::rgba(0, 0, 0, 0.16);
             }
         } else if self.is_dark {
             self.bg_selected = Color::rgba(r, g, b, 0.22);
@@ -178,11 +179,11 @@ impl Palette {
             self.border_focus = Color::rgba(r, g, b, 0.72);
             self.selection_fill = Color::rgba(r, g, b, 0.28);
         } else {
-            self.bg_selected = Color::rgba(r, g, b, 0.14);
-            self.bg_grid_selected = Color::rgba(r, g, b, 0.13);
-            self.border_selected = Color::rgba(r, g, b, 0.38);
-            self.border_focus = Color::rgba(r, g, b, 0.65);
-            self.selection_fill = Color::rgba(r, g, b, 0.22);
+            self.bg_selected = Color::rgba(r, g, b, 0.22);
+            self.bg_grid_selected = Color::rgba(r, g, b, 0.20);
+            self.border_selected = Color::rgba(r, g, b, 0.48);
+            self.border_focus = Color::rgba(r, g, b, 0.72);
+            self.selection_fill = Color::rgba(r, g, b, 0.26);
         }
         self
     }

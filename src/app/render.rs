@@ -745,9 +745,12 @@ fn draw_tab_bar(
         ui_hovered(app, tr)
     });
 
-    gfx.push_clip(strip);
+    let plus_reserve = 34.0;
+    let max_tabs_x = (strip.x + strip.w - plus_reserve).max(strip.x);
+    let tabs_clip = Rect::new(strip.x, strip.y, (max_tabs_x - strip.x).max(0.0), strip.h);
+    gfx.push_clip(tabs_clip);
     gfx.draw_active_tab_shape(active_rect, 10.0, active_idx == 0, pal.bg_tab_active);
-    gfx.draw_active_tab_border(bar, active_rect, 10.0, active_idx == 0, pal.border_subtle, 1.0);
+    gfx.draw_active_tab_border(tabs_clip, active_rect, 10.0, active_idx == 0, pal.border_subtle, 1.0);
     let tab_drag_info = app
         .tab_drag
         .as_ref()
@@ -755,7 +758,7 @@ fn draw_tab_bar(
         .map(|td| (td.tab_id, td.insert_idx, td.tearoff));
     let mut x = strip.x;
     for i in 0..app.tabs.len() {
-        if x >= strip.x + strip.w {
+        if x >= max_tabs_x {
             break;
         }
         let tab_id = app.tabs[i].id;
@@ -952,13 +955,12 @@ fn draw_tab_bar(
         x += tab_w;
     }
 
-    let plus_overflow = x + 34.0 > strip.x + strip.w;
+    gfx.pop_clip();
+
+    gfx.push_clip(strip);
     let plus_x = (x + 8.0).min(strip.x + strip.w - 30.0).max(strip.x + 4.0);
     let plus_r = Rect::new(plus_x, bar.y + 7.0, 26.0, 26.0);
     if plus_r.x + plus_r.w <= strip.x + strip.w {
-        if plus_overflow {
-            gfx.fill_rect(Rect::new(plus_r.x - 4.0, bar.y, 34.0, bar.h), pal.bg_tab_bar);
-        }
         let plus_hov = ui_hovered(app, plus_r);
         let plus_press = ui_pressed(app, plus_r);
         if let Some(bg) = interactive_bg(plus_hov, plus_press, false, false, pal) {
@@ -996,6 +998,17 @@ fn draw_tab_bar(
         }
     }
     gfx.pop_clip();
+
+    if bar.x + bar.w > max_tabs_x {
+        gfx.draw_line(
+            max_tabs_x,
+            bar.y + bar.h - 0.5,
+            bar.x + bar.w,
+            bar.y + bar.h - 0.5,
+            pal.border_subtle,
+            1.0,
+        );
+    }
 
     let btn_w = win_ctrl.w / 3.0;
     let btns = [
@@ -7643,7 +7656,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             let scrim = if pal.is_dark {
                 Color::rgba(0, 0, 0, 0.64)
             } else {
-                Color::rgba(0, 0, 0, 0.36)
+                Color::rgba(0, 0, 0, 0.48)
             };
             (scrim, mul)
         }
@@ -8446,7 +8459,10 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     let hov = modal_hovered(app, row_r);
                     let press = modal_pressed(app, row_r);
                     if active {
-                        gfx.fill_rounded_rect(row_r, 6.0, pal.bg_nav_active);
+                        gfx.fill_rounded_rect(row_r, 6.0, pal.bg_selected);
+                        if !pal.is_dark {
+                            gfx.stroke_rounded_rect(row_r, 6.0, pal.border_selected, 1.0);
+                        }
                     } else if press {
                         gfx.fill_rounded_rect(row_r, 6.0, pal.bg_pressed);
                     } else if hov {
@@ -8763,7 +8779,14 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                                     }
                                 }
                             }
-                            gfx.fill_rounded_rect(Rect::new(pill_x, seg_bg.y, sw, 26.0), 6.0, pal.bg_selected);
+                            let pill_r = Rect::new(pill_x, seg_bg.y, sw, 26.0);
+                            gfx.fill_rounded_rect(pill_r, 6.0, pal.bg_selected);
+                            gfx.stroke_rounded_rect(
+                                pill_r,
+                                6.0,
+                                if pal.is_dark { pal.border_subtle } else { pal.border_selected },
+                                1.0,
+                            );
                             for (si, (olbl, active, act)) in opts.into_iter().enumerate() {
                                 let sr = Rect::new(seg_bg.x + si as f32 * (sw + gap), seg_bg.y, sw, 26.0);
                                 let s_hov = modal_hovered(app, sr);
