@@ -6453,15 +6453,13 @@ impl VelumApp {
 
     pub(crate) fn open_onboarding_modal(&mut self) {
         self.active_menu = None;
-        let first_run = !self.settings.setup_prompted;
-        self.active_modal = Some(ActiveModal::InitialSetup {
-            step: 0,
-            win_e: if first_run { true } else { self.settings.replace_win_e || ops::is_win_e_explorer_replaced() },
-            spotlight: if first_run { true } else { self.settings.spotlight_enabled },
-            spotlight_autostart: self.settings.spotlight_autostart,
-            spotlight_hotkey: self.settings.spotlight_hotkey.clone(),
-            recording_hotkey: false,
-        });
+        self.blur_text_inputs();
+        let win_e_replaced = if self.settings.setup_prompted {
+            ops::is_win_e_explorer_replaced()
+        } else {
+            false
+        };
+        self.active_modal = Some(build_initial_setup_modal(&self.settings, win_e_replaced));
         self.focus = FocusField::Modal;
     }
 
@@ -8769,68 +8767,29 @@ impl VelumApp {
                 self.open_onboarding_modal();
             }
             HitAction::InitialSetupStep(next_step) => {
-                if let Some(ActiveModal::InitialSetup {
-                    ref mut step,
-                    ref mut recording_hotkey,
-                    ..
-                }) = self.active_modal
-                {
-                    *step = next_step.min(2);
-                    *recording_hotkey = false;
-                }
+                apply_initial_setup_step(&mut self.active_modal, next_step);
             }
             HitAction::InitialSetupSetDefaultView(dv) => {
-                self.settings.default_view_mode = dv;
+                let active_idx = self.active_pane_idx;
+                let active_tid = self.active_tab_id;
+                let active_tab = self.tabs.iter_mut().find(|t| t.id == active_tid);
+                apply_default_view_preset_to_state(
+                    &mut self.settings,
+                    &mut self.panes,
+                    active_idx,
+                    active_tab,
+                    dv,
+                );
                 self.settings.save();
-                let mode = preset_to_view_mode(dv);
-                let idx = self.active_pane_idx;
-                self.panes[idx].view_mode = mode;
-                if idx == 0 {
-                    if let Some(tab) = self.active_tab_mut() {
-                        tab.view_mode = mode;
-                    }
-                }
             }
             HitAction::InitialSetupToggleWinE => {
-                if let Some(ActiveModal::InitialSetup {
-                    ref mut win_e,
-                    ref mut recording_hotkey,
-                    ..
-                }) = self.active_modal
-                {
-                    *win_e = !*win_e;
-                    *recording_hotkey = false;
-                }
+                apply_initial_setup_toggle_win_e(&mut self.active_modal);
             }
             HitAction::InitialSetupToggleSpotlight => {
-                if let Some(ActiveModal::InitialSetup {
-                    ref mut spotlight,
-                    ref mut spotlight_autostart,
-                    ref mut recording_hotkey,
-                    ..
-                }) = self.active_modal
-                {
-                    *spotlight = !*spotlight;
-                    *recording_hotkey = false;
-                    if !*spotlight {
-                        *spotlight_autostart = false;
-                    }
-                }
+                apply_initial_setup_toggle_spotlight(&mut self.active_modal);
             }
             HitAction::InitialSetupToggleSpotlightAutostart => {
-                if let Some(ActiveModal::InitialSetup {
-                    ref mut spotlight,
-                    ref mut spotlight_autostart,
-                    ref mut recording_hotkey,
-                    ..
-                }) = self.active_modal
-                {
-                    *spotlight_autostart = !*spotlight_autostart;
-                    *recording_hotkey = false;
-                    if *spotlight_autostart {
-                        *spotlight = true;
-                    }
-                }
+                apply_initial_setup_toggle_spotlight_autostart(&mut self.active_modal);
             }
             HitAction::InitialSetupDecision(accept) => {
                 let was_prompted = self.settings.setup_prompted;
@@ -14900,16 +14859,8 @@ impl VelumApp {
                         }
                         return;
                     }
-                    if vk == VK_RETURN {
-                        if *step < 2 {
-                            *step += 1;
-                        } else {
-                            self.handle_hit_action(HitAction::InitialSetupDecision(true), win, mods, MouseButton::Left);
-                        }
-                    } else if vk == VK_RIGHT && *step < 2 {
-                        *step += 1;
-                    } else if vk == VK_LEFT && *step > 0 {
-                        *step -= 1;
+                    if step_initial_setup_by_key(step, vk, VK_RETURN, VK_LEFT, VK_RIGHT) {
+                        self.handle_hit_action(HitAction::InitialSetupDecision(true), win, mods, MouseButton::Left);
                     }
                     return;
                 }
@@ -15941,6 +15892,117 @@ fn preset_to_view_mode(preset: theme::DefaultViewPreset) -> ViewMode {
     }
 }
 
+fn build_initial_setup_modal(settings: &theme::AppSettings, win_e_replaced: bool) -> ActiveModal {
+    let first_run = !settings.setup_prompted;
+    ActiveModal::InitialSetup {
+        step: 0,
+        win_e: if first_run { true } else { settings.replace_win_e || win_e_replaced },
+        spotlight: if first_run { true } else { settings.spotlight_enabled },
+        spotlight_autostart: settings.spotlight_autostart,
+        spotlight_hotkey: settings.spotlight_hotkey.clone(),
+        recording_hotkey: false,
+    }
+}
+
+fn apply_initial_setup_step(modal: &mut Option<ActiveModal>, next_step: u8) -> bool {
+    if let Some(ActiveModal::InitialSetup {
+        ref mut step,
+        ref mut recording_hotkey,
+        ..
+    }) = *modal
+    {
+        *step = next_step.min(2);
+        *recording_hotkey = false;
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_initial_setup_toggle_win_e(modal: &mut Option<ActiveModal>) {
+    if let Some(ActiveModal::InitialSetup {
+        ref mut win_e,
+        ref mut recording_hotkey,
+        ..
+    }) = *modal
+    {
+        *win_e = !*win_e;
+        *recording_hotkey = false;
+    }
+}
+
+fn apply_initial_setup_toggle_spotlight(modal: &mut Option<ActiveModal>) {
+    if let Some(ActiveModal::InitialSetup {
+        ref mut spotlight,
+        ref mut spotlight_autostart,
+        ref mut recording_hotkey,
+        ..
+    }) = *modal
+    {
+        *spotlight = !*spotlight;
+        *recording_hotkey = false;
+        if !*spotlight {
+            *spotlight_autostart = false;
+        }
+    }
+}
+
+fn apply_initial_setup_toggle_spotlight_autostart(modal: &mut Option<ActiveModal>) {
+    if let Some(ActiveModal::InitialSetup {
+        ref mut spotlight,
+        ref mut spotlight_autostart,
+        ref mut recording_hotkey,
+        ..
+    }) = *modal
+    {
+        *spotlight_autostart = !*spotlight_autostart;
+        *recording_hotkey = false;
+        if *spotlight_autostart {
+            *spotlight = true;
+        }
+    }
+}
+
+fn apply_default_view_preset_to_state(
+    settings: &mut theme::AppSettings,
+    panes: &mut [PaneState],
+    active_pane_idx: usize,
+    active_tab: Option<&mut TabState>,
+    dv: theme::DefaultViewPreset,
+) {
+    settings.default_view_mode = dv;
+    let mode = preset_to_view_mode(dv);
+    if let Some(pane) = panes.get_mut(active_pane_idx) {
+        pane.view_mode = mode;
+    }
+    if active_pane_idx == 0 {
+        if let Some(tab) = active_tab {
+            tab.view_mode = mode;
+        }
+    }
+}
+
+fn step_initial_setup_by_key(
+    step: &mut u8,
+    vk: u16,
+    vk_return: u16,
+    vk_left: u16,
+    vk_right: u16,
+) -> bool {
+    if vk == vk_return {
+        if *step < 2 {
+            *step += 1;
+        } else {
+            return true;
+        }
+    } else if vk == vk_right && *step < 2 {
+        *step += 1;
+    } else if vk == vk_left && *step > 0 {
+        *step -= 1;
+    }
+    false
+}
+
 fn launch_target_for_flags(
     is_home: bool,
     is_recycle: bool,
@@ -16326,5 +16388,126 @@ mod tests {
             launch_target_for_flags(false, false, false, false, &cwd),
             Some(cwd)
         );
+    }
+
+    #[test]
+    fn initial_setup_state_transitions_and_default_view_preset() {
+        let mut settings = theme::AppSettings::default();
+        assert!(!settings.setup_prompted);
+
+        let mut modal = Some(build_initial_setup_modal(&settings, false));
+        match modal {
+            Some(ActiveModal::InitialSetup {
+                step,
+                win_e,
+                spotlight,
+                spotlight_autostart,
+                recording_hotkey,
+                ..
+            }) => {
+                assert_eq!(step, 0);
+                assert!(win_e);
+                assert!(spotlight);
+                assert!(!spotlight_autostart);
+                assert!(!recording_hotkey);
+            }
+            _ => panic!("expected InitialSetup modal"),
+        }
+
+        if let Some(ActiveModal::InitialSetup { ref mut recording_hotkey, .. }) = modal {
+            *recording_hotkey = true;
+        }
+        assert!(apply_initial_setup_step(&mut modal, 1));
+        assert!(matches!(
+            modal,
+            Some(ActiveModal::InitialSetup { step: 1, recording_hotkey: false, .. })
+        ));
+        assert!(apply_initial_setup_step(&mut modal, 99));
+        assert!(matches!(
+            modal,
+            Some(ActiveModal::InitialSetup { step: 2, .. })
+        ));
+
+        if let Some(ActiveModal::InitialSetup { ref mut step, .. }) = modal {
+            assert!(!step_initial_setup_by_key(step, 0x25, 0x0D, 0x25, 0x27));
+            assert_eq!(*step, 1);
+            assert!(!step_initial_setup_by_key(step, 0x27, 0x0D, 0x25, 0x27));
+            assert_eq!(*step, 2);
+            assert!(step_initial_setup_by_key(step, 0x0D, 0x0D, 0x25, 0x27));
+        } else {
+            panic!("expected InitialSetup modal");
+        }
+
+        apply_initial_setup_toggle_win_e(&mut modal);
+        apply_initial_setup_toggle_spotlight_autostart(&mut modal);
+        assert!(matches!(
+            modal,
+            Some(ActiveModal::InitialSetup {
+                win_e: false,
+                spotlight: true,
+                spotlight_autostart: true,
+                ..
+            })
+        ));
+        apply_initial_setup_toggle_spotlight(&mut modal);
+        assert!(matches!(
+            modal,
+            Some(ActiveModal::InitialSetup {
+                spotlight: false,
+                spotlight_autostart: false,
+                ..
+            })
+        ));
+
+        let mut panes = vec![PaneState::new(0, PathBuf::new()), PaneState::new(1, PathBuf::new())];
+        let mut tab = TabState {
+            id: 1,
+            title: "Home".into(),
+            dir: PathBuf::new(),
+            active_tag_view: None,
+            is_home_view: true,
+            is_recycle_view: false,
+            is_network_view: false,
+            is_cloud_view: false,
+            network_container: None,
+            ftp: None,
+            archive: None,
+            view_mode: ViewMode::Details,
+            sort_by: SortBy::Name,
+            sort_asc: true,
+            group_by: GroupBy::None,
+            git_mode: false,
+            scroll_y: 0.0,
+            search_query: String::new(),
+            back: Vec::new(),
+            forward: Vec::new(),
+        };
+        apply_default_view_preset_to_state(
+            &mut settings,
+            &mut panes,
+            0,
+            Some(&mut tab),
+            theme::DefaultViewPreset::Columns,
+        );
+        assert_eq!(settings.default_view_mode, theme::DefaultViewPreset::Columns);
+        assert_eq!(panes[0].view_mode, ViewMode::Columns);
+        assert_eq!(tab.view_mode, ViewMode::Columns);
+
+        settings.setup_prompted = true;
+        settings.replace_win_e = false;
+        settings.spotlight_enabled = false;
+        settings.spotlight_autostart = false;
+        let reopened = build_initial_setup_modal(&settings, true);
+        assert!(matches!(
+            reopened,
+            ActiveModal::InitialSetup {
+                step: 0,
+                win_e: true,
+                spotlight: false,
+                spotlight_autostart: false,
+                recording_hotkey: false,
+                ..
+            }
+        ));
     }
 }

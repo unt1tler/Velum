@@ -28,10 +28,27 @@ jobs:
       - name: Run all tests
         run: cargo test --all-targets
 
-      - name: Build release binary
+      - name: Build release binaries
         env:
           RUSTFLAGS: -D warnings
-        run: cargo build --release
+        run: cargo build --release --bin velum --bin velum-setup
+
+      - name: Package VelumSetup smoke check
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath 'target\release\velum-setup.exe' -ArgumentList @('--pack', 'target\release\velum.exe', 'target\release\VelumSetup.exe') -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) {
+            throw "velum-setup --pack failed with exit code $($p.ExitCode)"
+          }
+          if (-not (Test-Path target\release\VelumSetup.exe)) {
+            throw "target\release\VelumSetup.exe was not created."
+          }
+
+      - name: Upload VelumSetup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VelumSetup
+          path: target/release/VelumSetup.exe
 
   check-arm64:
     runs-on: windows-latest

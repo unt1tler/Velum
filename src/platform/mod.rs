@@ -722,6 +722,7 @@ fn preferred_drop_effect_fmt() -> u32 {
 #[derive(Clone, Copy)]
 enum WindowMode {
     Normal,
+    Installer,
     Spotlight { start_hidden: bool },
 }
 
@@ -732,6 +733,15 @@ pub fn run_app<H: WindowHandler + 'static>(
     init_handler: impl FnOnce(&Window) -> H,
 ) {
     run_window(title, width, height, WindowMode::Normal, init_handler);
+}
+
+pub fn run_installer<H: WindowHandler + 'static>(
+    title: &str,
+    width: i32,
+    height: i32,
+    init_handler: impl FnOnce(&Window) -> H,
+) {
+    run_window(title, width, height, WindowMode::Installer, init_handler);
 }
 
 pub fn run_spotlight<H: WindowHandler + 'static>(
@@ -793,8 +803,11 @@ fn run_window<H: WindowHandler + 'static>(
             }
             return;
         };
+        let is_installer = matches!(mode, WindowMode::Installer);
         let class_name = if is_spotlight {
             w!("VelumSpotlightWindowClass")
+        } else if is_installer {
+            w!("VelumSetupWindowClass")
         } else {
             w!("VelumMainWindowClass")
         };
@@ -834,15 +847,49 @@ fn run_window<H: WindowHandler + 'static>(
         RegisterClassExW(&wc);
 
         let title_w = to_wide_null(title);
-        let (ex_style, win_style) = if is_spotlight {
+        let (ex_style, win_style, init_x, init_y, init_w, init_h) = if is_spotlight {
             (
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 WS_POPUP,
+                120,
+                80,
+                width,
+                height,
+            )
+        } else if is_installer {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(mon, &mut mi);
+            let wa = mi.rcWork;
+            let mut dpi_x = 96u32;
+            let mut dpi_y = 96u32;
+            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            let mdpi = (dpi_x.max(96)) as f32;
+            let scaled_w = ((width as f32) * (mdpi / 96.0)).round() as i32;
+            let scaled_h = ((height as f32) * (mdpi / 96.0)).round() as i32;
+            let cx = wa.left + ((wa.right - wa.left - scaled_w) / 2).max(0);
+            let cy = wa.top + ((wa.bottom - wa.top - scaled_h) / 2).max(0);
+            (
+                WS_EX_NOREDIRECTIONBITMAP,
+                WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
+                cx,
+                cy,
+                scaled_w,
+                scaled_h,
             )
         } else {
             (
                 WS_EX_NOREDIRECTIONBITMAP,
                 WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+                120,
+                80,
+                width,
+                height,
             )
         };
         let Ok(hwnd) = CreateWindowExW(
@@ -850,10 +897,10 @@ fn run_window<H: WindowHandler + 'static>(
             class_name,
             PCWSTR(title_w.as_ptr()),
             win_style,
-            120,
-            80,
-            width,
-            height,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
             None,
             None,
             Some(hinstance.into()),
@@ -879,7 +926,7 @@ fn run_window<H: WindowHandler + 'static>(
             );
         }
 
-        let dark: i32 = if is_windows_light_theme() { 0 } else { 1 };
+        let dark: i32 = if is_installer || !is_windows_light_theme() { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -985,12 +1032,14 @@ fn run_window<H: WindowHandler + 'static>(
         );
 
         match mode {
-            WindowMode::Normal => {
+            WindowMode::Normal | WindowMode::Installer => {
                 let mut start_max = false;
-                let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
-                    as *mut WindowState<H>;
-                if !ptr.is_null() {
-                    start_max = (*ptr).handler.initial_show_maximized();
+                if matches!(mode, WindowMode::Normal) {
+                    let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
+                        as *mut WindowState<H>;
+                    if !ptr.is_null() {
+                        start_max = (*ptr).handler.initial_show_maximized();
+                    }
                 }
                 let _ = ShowWindow(hwnd, if start_max { SW_SHOWMAXIMIZED } else { SW_SHOW });
                 let ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
@@ -1032,7 +1081,7 @@ fn run_window<H: WindowHandler + 'static>(
         }
 
         let _drop_target: Option<windows::Win32::System::Ole::IDropTarget> =
-            if !is_spotlight && ole_init_ok {
+            if matches!(mode, WindowMode::Normal) && ole_init_ok {
                 let dt: windows::Win32::System::Ole::IDropTarget =
                     ole_dnd::VelumDropTarget::new(WindowDropCallback::<H>::new(hwnd)).into();
                 let _ = RegisterDragDrop(hwnd, &dt);

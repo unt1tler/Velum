@@ -119,3 +119,49 @@ fn empty_path_env_exits_cleanly_without_hanging() {
         "test-secret-123"
     );
 }
+
+#[test]
+fn setup_pack_creates_valid_overlay_payload() {
+    let setup_bin = env!("CARGO_BIN_EXE_velum-setup");
+    let velum_bin = env!("CARGO_BIN_EXE_velum");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time")
+        .as_nanos();
+    let out_path = std::env::temp_dir().join(format!(
+        "velum_e2e_setup_pack_{}_{}.exe",
+        std::process::id(),
+        nanos
+    ));
+    let _ = std::fs::remove_file(&out_path);
+
+    let out = Command::new(setup_bin)
+        .arg("--pack")
+        .arg(velum_bin)
+        .arg(&out_path)
+        .output()
+        .expect("spawn velum-setup --pack");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "velum-setup --pack failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let setup_len = std::fs::metadata(setup_bin)
+        .expect("stat velum-setup")
+        .len();
+    let packed = std::fs::read(&out_path).expect("read packed installer");
+    let _ = std::fs::remove_file(&out_path);
+
+    assert!(
+        packed.len() as u64 > setup_len,
+        "packed size {} should exceed stub size {}",
+        packed.len(),
+        setup_len
+    );
+    assert!(
+        packed.ends_with(b"VLMPACK1"),
+        "packed installer should end with VLMPACK1 footer"
+    );
+}

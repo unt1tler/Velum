@@ -1,21 +1,11 @@
 #![windows_subsystem = "windows"]
 #![allow(dead_code)]
 
-mod app;
-mod crash;
-mod fs;
-mod ftp;
-mod gfx;
-mod git;
-mod layout;
-mod platform;
-mod spotlight;
-mod theme;
-
 use std::io::Write;
 use std::path::PathBuf;
 
-use crate::app::VelumApp;
+use velum::app::VelumApp;
+use velum::{app, crash, fs, gfx, git, platform, spotlight};
 
 fn main() {
     let mut is_spotlight = false;
