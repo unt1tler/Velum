@@ -8763,7 +8763,12 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                             let tx = seg_bg.x + active_pos as f32 * (sw + gap);
                             let pill_x = if slot < 8 {
                                 seg_target_x[slot] = tx;
-                                *seg_anim_x[slot].get_or_insert(tx)
+                                if !app.animations_enabled() {
+                                    seg_anim_x[slot] = Some(tx);
+                                    tx
+                                } else {
+                                    *seg_anim_x[slot].get_or_insert(tx)
+                                }
                             } else {
                                 tx
                             };
