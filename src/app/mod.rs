@@ -260,7 +260,7 @@ impl VelumApp {
         let gfx = Renderer::new_fast(win.hwnd, w_px, h_px, actual_dpi).expect("Direct2D initialization failed");
         let (hw_tx, hw_rx) = unbounded::<SendableD3DDevice>();
         let (mtp_tx, mtp_rx) = unbounded::<(bool, String, Option<PathBuf>, bool)>();
-        let show_initial_setup = !settings.setup_prompted && !actual_win_e;
+        let show_initial_setup = (!settings.setup_prompted && !actual_win_e) || platform::take_force_onboarding();
         let launch_path = platform::take_pending_launch_path().or_else(|| {
             std::env::args_os()
                 .skip(1)
@@ -789,14 +789,7 @@ impl VelumApp {
             };
         }
         if show_initial_setup {
-            app.active_modal = Some(ActiveModal::InitialSetup {
-                win_e: true,
-                spotlight: true,
-                spotlight_autostart: false,
-                spotlight_hotkey: app.settings.spotlight_hotkey.clone(),
-                recording_hotkey: false,
-            });
-            app.focus = FocusField::Modal;
+            app.open_onboarding_modal();
         }
         if !show_initial_setup && app.settings.spotlight_enabled {
             app.pending_spotlight_spawn = true;
@@ -6454,7 +6447,22 @@ impl VelumApp {
             PaletteCmd::GoRecycleBin => self.load_recycle_bin_view(self.active_pane_idx, true),
             PaletteCmd::GoCloudDrives => self.load_cloud_view(self.active_pane_idx, true),
             PaletteCmd::GoNetwork => self.load_network_view(self.active_pane_idx, None),
+            PaletteCmd::OpenOnboarding => self.open_onboarding_modal(),
         }
+    }
+
+    pub(crate) fn open_onboarding_modal(&mut self) {
+        self.active_menu = None;
+        let first_run = !self.settings.setup_prompted;
+        self.active_modal = Some(ActiveModal::InitialSetup {
+            step: 0,
+            win_e: if first_run { true } else { self.settings.replace_win_e || ops::is_win_e_explorer_replaced() },
+            spotlight: if first_run { true } else { self.settings.spotlight_enabled },
+            spotlight_autostart: self.settings.spotlight_autostart,
+            spotlight_hotkey: self.settings.spotlight_hotkey.clone(),
+            recording_hotkey: false,
+        });
+        self.focus = FocusField::Modal;
     }
 
     fn git_toast_key(root: &Path) -> String {
@@ -8757,6 +8765,32 @@ impl VelumApp {
                     _ => {}
                 }
             }
+            HitAction::OpenOnboarding => {
+                self.open_onboarding_modal();
+            }
+            HitAction::InitialSetupStep(next_step) => {
+                if let Some(ActiveModal::InitialSetup {
+                    ref mut step,
+                    ref mut recording_hotkey,
+                    ..
+                }) = self.active_modal
+                {
+                    *step = next_step.min(2);
+                    *recording_hotkey = false;
+                }
+            }
+            HitAction::InitialSetupSetDefaultView(dv) => {
+                self.settings.default_view_mode = dv;
+                self.settings.save();
+                let mode = preset_to_view_mode(dv);
+                let idx = self.active_pane_idx;
+                self.panes[idx].view_mode = mode;
+                if idx == 0 {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.view_mode = mode;
+                    }
+                }
+            }
             HitAction::InitialSetupToggleWinE => {
                 if let Some(ActiveModal::InitialSetup {
                     ref mut win_e,
@@ -8799,6 +8833,7 @@ impl VelumApp {
                 }
             }
             HitAction::InitialSetupDecision(accept) => {
+                let was_prompted = self.settings.setup_prompted;
                 let choices = match self.active_modal.take() {
                     Some(ActiveModal::InitialSetup {
                         win_e,
@@ -8818,6 +8853,9 @@ impl VelumApp {
                             Ok(()) => self.settings.replace_win_e = true,
                             Err(e) => self.show_toast(e),
                         }
+                    } else if was_prompted && self.settings.replace_win_e {
+                        let _ = ops::set_win_e_explorer_replaced(false);
+                        self.settings.replace_win_e = false;
                     } else {
                         self.settings.replace_win_e = false;
                     }
@@ -8843,17 +8881,19 @@ impl VelumApp {
                     }
                     self.settings.save();
                     let msg = match (self.settings.replace_win_e, self.settings.spotlight_enabled) {
-                        (true, true) => format!("Win+E and Spotlight ({hotkey}) enabled"),
-                        (true, false) => "Win+E shortcut now opens Velum".into(),
-                        (false, true) => format!("Global Spotlight ({hotkey}) enabled"),
-                        (false, false) => "Setup preferences saved".into(),
+                        (true, true) => format!("Velum ready · Win+E and Spotlight ({hotkey}) active"),
+                        (true, false) => "Velum ready · Win+E opens Velum".into(),
+                        (false, true) => format!("Velum ready · Spotlight ({hotkey}) active"),
+                        (false, false) => "Velum preferences saved".into(),
                     };
-                    self.show_toast(msg);
+                    self.show_toast_kind(ToastKind::Success, msg);
                 } else {
-                    self.settings.spotlight_enabled = false;
-                    self.settings.spotlight_autostart = false;
-                    let _ = platform::set_spotlight_autostart(false);
-                    platform::stop_spotlight_daemon();
+                    if !was_prompted {
+                        self.settings.spotlight_enabled = false;
+                        self.settings.spotlight_autostart = false;
+                        let _ = platform::set_spotlight_autostart(false);
+                        platform::stop_spotlight_daemon();
+                    }
                     self.settings.save();
                 }
             }
@@ -13501,9 +13541,12 @@ impl WindowHandler for VelumApp {
                             | HitAction::SettingsToggleSpotlightAutostart
                             | HitAction::SettingsToggleAnimations
                             | HitAction::SettingsToggleSpotlightAnimations
+                            | HitAction::InitialSetupStep(_)
+                            | HitAction::InitialSetupSetDefaultView(_)
                             | HitAction::InitialSetupToggleWinE
                             | HitAction::InitialSetupToggleSpotlight
                             | HitAction::InitialSetupToggleSpotlightAutostart
+                            | HitAction::OpenOnboarding
                             | HitAction::MenuToggleHidden
                             | HitAction::MenuToggleExtensions
                             | HitAction::MenuToggleFileSizes
@@ -14839,6 +14882,7 @@ impl VelumApp {
                     return;
                 }
                 Some(ActiveModal::InitialSetup {
+                    ref mut step,
                     ref mut spotlight_hotkey,
                     ref mut recording_hotkey,
                     ..
@@ -14857,7 +14901,15 @@ impl VelumApp {
                         return;
                     }
                     if vk == VK_RETURN {
-                        self.handle_hit_action(HitAction::InitialSetupDecision(true), win, mods, MouseButton::Left);
+                        if *step < 2 {
+                            *step += 1;
+                        } else {
+                            self.handle_hit_action(HitAction::InitialSetupDecision(true), win, mods, MouseButton::Left);
+                        }
+                    } else if vk == VK_RIGHT && *step < 2 {
+                        *step += 1;
+                    } else if vk == VK_LEFT && *step > 0 {
+                        *step -= 1;
                     }
                     return;
                 }

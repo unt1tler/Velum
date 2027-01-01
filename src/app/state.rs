@@ -879,6 +879,7 @@ pub enum ActiveModal {
         scroll_track: Rect,
     },
     InitialSetup {
+        step: u8,
         win_e: bool,
         spotlight: bool,
         spotlight_autostart: bool,
@@ -1097,6 +1098,9 @@ pub enum HitAction {
     SettingsToggleColorPicker,
     SettingsColorPickerSvStart,
     SettingsColorPickerHueStart,
+    OpenOnboarding,
+    InitialSetupStep(u8),
+    InitialSetupSetDefaultView(crate::theme::DefaultViewPreset),
     InitialSetupToggleWinE,
     InitialSetupToggleSpotlight,
     InitialSetupToggleSpotlightAutostart,
@@ -1431,6 +1435,7 @@ pub enum PaletteCmd {
     GitBlame,
     GitInteractiveRebase,
     DiffSearch,
+    OpenOnboarding,
 }
 
 pub const PALETTE_COMMANDS: &[PaletteEntry] = &[
@@ -1545,6 +1550,7 @@ pub const PALETTE_COMMANDS: &[PaletteEntry] = &[
     PaletteEntry { label: "Git: Blame file", shortcut: "", icon: crate::theme::icons::EYE, action: PaletteCmd::GitBlame },
     PaletteEntry { label: "Git: Interactive rebase...", shortcut: "", icon: crate::theme::icons::HISTORY, action: PaletteCmd::GitInteractiveRebase },
     PaletteEntry { label: "Diff: Search in diff", shortcut: "", icon: crate::theme::icons::SEARCH, action: PaletteCmd::DiffSearch },
+    PaletteEntry { label: "Open welcome onboarding guide", shortcut: "", icon: crate::theme::icons::INFO, action: PaletteCmd::OpenOnboarding },
 ];
 
 pub struct PreviewCache {

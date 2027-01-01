@@ -25,6 +25,7 @@ fn main() {
     let mut git_seq_editor = false;
     let mut restore_explorer = false;
     let mut repair_integration = false;
+    let mut force_onboarding = false;
     let mut launch_path: Option<PathBuf> = None;
 
     for arg in std::env::args_os().skip(1) {
@@ -36,6 +37,7 @@ fn main() {
             Some("--velum-git-seq-editor") => git_seq_editor = true,
             Some("--restore-explorer") => restore_explorer = true,
             Some("--repair-integration") => repair_integration = true,
+            Some("--onboarding") => force_onboarding = true,
             Some(s) if s.starts_with("--") => {}
             _ => {
                 if !arg.is_empty() && launch_path.is_none() {
@@ -83,6 +85,7 @@ fn main() {
             }
         }
         let _ = fs::ops::repair_win_e_if_stale();
+        platform::set_force_onboarding(force_onboarding);
         platform::set_pending_launch_path(launch_path);
         app::prewarm_startup();
         gfx::prewarm_gfx();

@@ -100,6 +100,7 @@ static WAKE_QUEUED: AtomicBool = AtomicBool::new(false);
 static SPOTLIGHT_TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static PENDING_LAUNCH_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static FORCE_ONBOARDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 unsafe fn enable_dpi_awareness() {
     unsafe {
@@ -2407,6 +2408,14 @@ pub fn set_pending_launch_path(path: Option<PathBuf>) {
 
 pub fn take_pending_launch_path() -> Option<PathBuf> {
     PENDING_LAUNCH_PATH.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+pub fn set_force_onboarding(flag: bool) {
+    FORCE_ONBOARDING.store(flag, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn take_force_onboarding() -> bool {
+    FORCE_ONBOARDING.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn encode_open_path_copydata(path: &Path) -> Option<Vec<u8>> {

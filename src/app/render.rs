@@ -2547,30 +2547,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
     let total_items = app.panes[pane_idx].visible_entries.len();
 
     if total_items == 0 {
-        if app.panes[pane_idx].is_network_view && !app.panes[pane_idx].loading {
-            draw_network_empty_state(app, gfx, body, pane_idx, pal);
-            return;
-        }
-        let msg = if app.panes[pane_idx].loading {
-            if app.panes[pane_idx].ftp.is_some() {
-                "Connecting to FTP server..."
-            } else if app.panes[pane_idx].is_search_mode {
-                if app.panes[pane_idx].is_home_view {
-                    "Searching This PC..."
-                } else {
-                    "Searching..."
-                }
-            } else {
-                "Loading..."
-            }
-        } else if app.panes[pane_idx].is_recycle_view {
-            "Recycle Bin is empty"
-        } else if app.panes[pane_idx].is_search_mode {
-            "No matching items found"
-        } else {
-            "This folder is empty"
-        };
-        gfx.draw_text(msg, body, FontKey::Ui13, pal.text_dim, TextAlign::Center);
+        draw_pane_empty_state(app, gfx, body, pane_idx, pal);
         return;
     }
 
@@ -2942,26 +2919,7 @@ fn draw_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 fn draw_compact_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pal: &Palette) {
     let total_items = app.panes[pane_idx].visible_entries.len();
     if total_items == 0 {
-        if app.panes[pane_idx].is_network_view && !app.panes[pane_idx].loading {
-            draw_network_empty_state(app, gfx, rect, pane_idx, pal);
-            return;
-        }
-        let msg = if app.panes[pane_idx].loading {
-            if app.panes[pane_idx].ftp.is_some() {
-                "Connecting to FTP server..."
-            } else if app.panes[pane_idx].is_search_mode {
-                "Searching..."
-            } else {
-                "Loading..."
-            }
-        } else if app.panes[pane_idx].is_recycle_view {
-            "Recycle Bin is empty"
-        } else if app.panes[pane_idx].is_search_mode {
-            "No matching items found"
-        } else {
-            "This folder is empty"
-        };
-        gfx.draw_text(msg, rect, FontKey::Ui13, pal.text_dim, TextAlign::Center);
+        draw_pane_empty_state(app, gfx, rect, pane_idx, pal);
         return;
     }
 
@@ -3132,19 +3090,40 @@ fn draw_compact_list_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_i
     }
 }
 
+fn draw_pane_empty_state(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pal: &Palette) {
+    if app.panes[pane_idx].is_network_view && !app.panes[pane_idx].loading {
+        draw_network_empty_state(app, gfx, rect, pane_idx, pal);
+        return;
+    }
+    let pane = &app.panes[pane_idx];
+    let (msg, hint): (&str, Option<&str>) = if pane.loading {
+        if pane.ftp.is_some() {
+            ("Connecting to FTP server...", None)
+        } else if pane.is_search_mode {
+            (if pane.is_home_view { "Searching This PC..." } else { "Searching..." }, None)
+        } else {
+            ("Loading...", None)
+        }
+    } else if pane.is_recycle_view {
+        ("Recycle Bin is empty", Some("Deleted files appear here until permanently removed"))
+    } else if pane.is_search_mode {
+        ("No matching items found", Some("Try a different name, wildcard, or regex search"))
+    } else {
+        ("This folder is empty", Some("Press Ctrl+Shift+N to create a folder or drag files here"))
+    };
+    if let Some(sub) = hint.filter(|_| rect.h >= 64.0) {
+        let cy = rect.y + (rect.h - 38.0) * 0.5;
+        gfx.draw_text(msg, Rect::new(rect.x + 12.0, cy, (rect.w - 24.0).max(40.0), 20.0), FontKey::Ui13, pal.text_dim, TextAlign::Center);
+        gfx.draw_text(sub, Rect::new(rect.x + 12.0, cy + 21.0, (rect.w - 24.0).max(40.0), 17.0), FontKey::Ui115, pal.text_muted, TextAlign::Center);
+    } else {
+        gfx.draw_text(msg, rect, FontKey::Ui13, pal.text_dim, TextAlign::Center);
+    }
+}
+
 fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pal: &Palette) {
     let entries_len = app.panes[pane_idx].visible_entries.len();
     if entries_len == 0 {
-        if app.panes[pane_idx].is_network_view && !app.panes[pane_idx].loading {
-            draw_network_empty_state(app, gfx, rect, pane_idx, pal);
-            return;
-        }
-        let msg = if app.panes[pane_idx].loading {
-            if app.panes[pane_idx].ftp.is_some() { "Connecting to FTP server..." } else { "Loading..." }
-        } else {
-            "This folder is empty"
-        };
-        gfx.draw_text(msg, rect, FontKey::Ui13, pal.text_dim, TextAlign::Center);
+        draw_pane_empty_state(app, gfx, rect, pane_idx, pal);
         return;
     }
 
@@ -3484,26 +3463,7 @@ fn draw_grid_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usiz
 fn draw_content_pane(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pane_idx: usize, pal: &Palette) {
     let entries_len = app.panes[pane_idx].visible_entries.len();
     if entries_len == 0 {
-        if app.panes[pane_idx].is_network_view && !app.panes[pane_idx].loading {
-            draw_network_empty_state(app, gfx, rect, pane_idx, pal);
-            return;
-        }
-        let msg = if app.panes[pane_idx].loading {
-            if app.panes[pane_idx].ftp.is_some() {
-                "Connecting to FTP server..."
-            } else if app.panes[pane_idx].is_search_mode {
-                "Searching..."
-            } else {
-                "Loading..."
-            }
-        } else if app.panes[pane_idx].is_recycle_view {
-            "Recycle Bin is empty"
-        } else if app.panes[pane_idx].is_search_mode {
-            "No matching items found"
-        } else {
-            "This folder is empty"
-        };
-        gfx.draw_text(msg, rect, FontKey::Ui13, pal.text_dim, TextAlign::Center);
+        draw_pane_empty_state(app, gfx, rect, pane_idx, pal);
         return;
     }
 
@@ -9278,7 +9238,7 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                     cy += custom_sc_entries.len() as f32 * sc_rh + 18.0;
                 }
 
-                if matches_q("Velum File Manager", "Native Rust + Direct2D file manager", "about version build") {
+                if matches_q("Velum File Manager", "Native Rust + Direct2D file manager", "about version build onboarding welcome") {
                     rendered_any = true;
                     draw_section_hdr(gfx, "About", &mut cy);
                     draw_card_rows(
@@ -9286,11 +9246,18 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         &mut cy,
                         seg_anim_x,
                         seg_target_x,
-                        vec![(
-                            "Velum File Manager",
-                            "Native Rust + Direct2D Windows explorer & launcher",
-                            RowControl::TextValue(concat!("v", env!("CARGO_PKG_VERSION"))),
-                        )],
+                        vec![
+                            (
+                                "Velum File Manager",
+                                "Native Rust + Direct2D Windows explorer & launcher",
+                                RowControl::TextValue(concat!("v", env!("CARGO_PKG_VERSION"))),
+                            ),
+                            (
+                                "Welcome guide",
+                                "Replay the quick 3-step onboarding and integration setup",
+                                RowControl::Button("Open", HitAction::OpenOnboarding),
+                            ),
+                        ],
                     );
                 }
 
@@ -9987,82 +9954,244 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
             push_hit(app, close_r, HitAction::ModalClose, CursorKind::Pointer, None);
         }
         ActiveModal::InitialSetup {
+            step,
             win_e,
             spotlight,
             spotlight_autostart,
             spotlight_hotkey,
             recording_hotkey,
         } => {
-            let mw = 476.0f32.min(win.w - 32.0);
-            let mh = 258.0;
-            let mr = draw_modal_shell(app, gfx, win, mw, mh, "Welcome to Velum", Some("Choose your system integrations"), pal);
+            use crate::theme::{DefaultViewPreset, RowDensity, ThemeMode};
 
-            let win_e_r = Rect::new(mr.x + 16.0, mr.y + 68.0, mw - 32.0, 32.0);
-            let we_hov = modal_hovered(app, win_e_r);
-            let we_press = modal_pressed(app, win_e_r);
-            if let Some(bg) = interactive_bg(we_hov, we_press, false, false, pal) {
-                gfx.fill_rounded_rect(win_e_r, 6.0, bg);
+            let cur_step = (*step).min(2);
+            let mw = 560.0f32.min((win.w - 28.0).max(320.0));
+            let mh = 392.0f32.min((win.h - 28.0).max(300.0));
+            let mt = modal_anim_t(app);
+            let dy = 6.0 * (1.0 - mt);
+            let mr = Rect::new(((win.w - mw) * 0.5).round(), ((win.h - mh) * 0.5 + dy).round(), mw, mh);
+
+            gfx.fill_rounded_rect(mr, 12.0, pal.bg_main.with_alpha(pal.bg_main.a * mt));
+            gfx.stroke_rounded_rect(mr, 12.0, pal.border_menu.with_alpha(pal.border_menu.a * mt), 1.0);
+            push_hit(app, mr, HitAction::Noop, CursorKind::Arrow, None);
+
+            let logo_r = Rect::new(mr.x + 20.0, mr.y + 18.0, 22.0, 22.0);
+            gfx.draw_velum_logo(logo_r, if pal.is_dark { Color::rgb(0xF3, 0xF3, 0xF3) } else { Color::rgb(0x18, 0x18, 0x1B) });
+
+            let (step_title, step_sub) = match cur_step {
+                0 => ("Welcome to Velum", "Fast native file management, Git workspace, and Spotlight for Windows"),
+                1 => ("Connect Windows", "Bind system shortcuts now — every option stays reversible in Settings"),
+                _ => ("Ready in seconds", "Three shortcuts that cover most daily workflows"),
+            };
+            let steps_total = 3usize;
+            let dot_gap = 6.0_f32;
+            let pill_w_active = 24.0_f32;
+            let pill_w_idle = 12.0_f32;
+            let close_r = Rect::new(mr.x + mr.w - 38.0, mr.y + 16.0, 24.0, 24.0);
+            let steps_w = pill_w_active + pill_w_idle * (steps_total - 1) as f32 + dot_gap * (steps_total - 1) as f32;
+            let mut sx = close_r.x - 14.0 - steps_w;
+            for idx in 0..steps_total {
+                let is_cur = idx as u8 == cur_step;
+                let w = if is_cur { pill_w_active } else { pill_w_idle };
+                let sr = Rect::new(sx, mr.y + 25.0, w, 6.0);
+                let fill = if is_cur {
+                    app.settings.selection_accent.swatch_color(pal.is_dark)
+                } else if (idx as u8) < cur_step {
+                    pal.text_secondary
+                } else {
+                    pal.border_menu
+                };
+                gfx.fill_rounded_rect(sr, 3.0, fill);
+                push_hit(app, Rect::new(sr.x - 3.0, sr.y - 6.0, sr.w + 6.0, 18.0), HitAction::InitialSetupStep(idx as u8), CursorKind::Pointer, None);
+                sx += w + dot_gap;
             }
-            draw_ui_checkbox(gfx, Rect::new(win_e_r.x + 6.0, win_e_r.y + 9.0, 14.0, 14.0), *win_e, we_hov || we_press, pal);
-            gfx.draw_text(
-                "Replace Windows File Explorer (Win + E)",
-                Rect::new(win_e_r.x + 28.0, win_e_r.y, win_e_r.w - 34.0, win_e_r.h),
-                FontKey::Ui125,
-                if we_hov || we_press || *win_e { pal.text_primary } else { pal.text_body },
-                TextAlign::Left,
-            );
-            push_hit(app, win_e_r, HitAction::InitialSetupToggleWinE, CursorKind::Pointer, None);
 
-            let sp_row_r = Rect::new(mr.x + 16.0, mr.y + 104.0, mw - 32.0, 32.0);
-            let sp_check_r = Rect::new(sp_row_r.x, sp_row_r.y, sp_row_r.w - 134.0, sp_row_r.h);
-            let sp_hov = modal_hovered(app, sp_check_r);
-            let sp_press = modal_pressed(app, sp_check_r);
-            if let Some(bg) = interactive_bg(sp_hov, sp_press, false, false, pal) {
-                gfx.fill_rounded_rect(sp_check_r, 6.0, bg);
+            let c_hov = modal_hovered(app, close_r);
+            let c_press = modal_pressed(app, close_r);
+            if let Some(bg) = interactive_bg(c_hov, c_press, false, false, pal) {
+                gfx.fill_rounded_rect(close_r, 6.0, bg);
             }
-            draw_ui_checkbox(gfx, Rect::new(sp_row_r.x + 6.0, sp_row_r.y + 9.0, 14.0, 14.0), *spotlight, sp_hov || sp_press, pal);
-            gfx.draw_text(
-                "Enable Global Spotlight Launcher",
-                Rect::new(sp_row_r.x + 28.0, sp_row_r.y, sp_check_r.w - 32.0, sp_row_r.h),
-                FontKey::Ui125,
-                if sp_hov || sp_press || *spotlight { pal.text_primary } else { pal.text_body },
-                TextAlign::Left,
-            );
-            push_hit(app, sp_check_r, HitAction::InitialSetupToggleSpotlight, CursorKind::Pointer, None);
+            gfx.draw_text(theme::icons::CLOSE, close_r, FontKey::Icon10, if c_hov || c_press { pal.text_primary } else { pal.text_muted }, TextAlign::Center);
+            push_hit(app, close_r, HitAction::InitialSetupDecision(false), CursorKind::Pointer, Some("Skip setup"));
 
-            let hk_pill = Rect::new(sp_row_r.x + sp_row_r.w - 128.0, sp_row_r.y + 4.0, 124.0, 24.0);
-            draw_hotkey_recorder_pill(app, gfx, hk_pill, spotlight_hotkey, *recording_hotkey, None, pal);
+            let title_max_w = (close_r.x - 14.0 - steps_w - (mr.x + 58.0)).max(120.0);
+            gfx.draw_text(step_title, Rect::new(mr.x + 52.0, mr.y + 15.0, title_max_w, 20.0), FontKey::Ui14Semi, pal.text_primary, TextAlign::Left);
+            gfx.draw_text(step_sub, Rect::new(mr.x + 52.0, mr.y + 37.0, mr.w - 76.0, 16.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+            gfx.draw_line(mr.x + 1.0, mr.y + 66.0, mr.x + mr.w - 1.0, mr.y + 66.0, pal.border_subtle, 1.0);
 
-            let auto_r = Rect::new(mr.x + 16.0, mr.y + 140.0, mw - 32.0, 32.0);
-            let auto_hov = modal_hovered(app, auto_r);
-            let auto_press = modal_pressed(app, auto_r);
-            if let Some(bg) = interactive_bg(auto_hov, auto_press, false, false, pal) {
-                gfx.fill_rounded_rect(auto_r, 6.0, bg);
+            let body_x = mr.x + 22.0;
+            let body_w = mr.w - 44.0;
+            let mut y = mr.y + 82.0;
+
+            let draw_seg_row = |app: &mut VelumApp,
+                                gfx: &Renderer,
+                                ry: f32,
+                                title: &str,
+                                sub: &str,
+                                opts: Vec<(&str, bool, HitAction)>| {
+                let rr = Rect::new(body_x, ry, body_w, 64.0);
+                gfx.fill_rounded_rect(rr, 8.0, pal.bg_grid_card);
+                gfx.stroke_rounded_rect(rr, 8.0, pal.border_subtle, 1.0);
+                let ctrl_w = (opts.len() as f32 * 72.0).min((body_w * 0.56).max(150.0));
+                let lbl_w = (body_w - ctrl_w - 30.0).max(80.0);
+                gfx.draw_text(title, Rect::new(rr.x + 14.0, rr.y + 12.0, lbl_w, 18.0), FontKey::Ui125, pal.text_primary, TextAlign::Left);
+                gfx.draw_text(sub, Rect::new(rr.x + 14.0, rr.y + 32.0, lbl_w, 16.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+                let n = opts.len().max(1);
+                let gap = 4.0_f32;
+                let ox0 = rr.x + rr.w - 12.0 - ctrl_w;
+                let oy = rr.y + (rr.h - 26.0) * 0.5;
+                let ow = (ctrl_w - gap * (n - 1) as f32) / n as f32;
+                for (i, (olbl, active, act)) in opts.into_iter().enumerate() {
+                    let sr = Rect::new(ox0 + i as f32 * (ow + gap), oy, ow, 26.0);
+                    let hov = modal_hovered(app, sr);
+                    let press = modal_pressed(app, sr);
+                    if active {
+                        gfx.fill_rounded_rect(sr, 6.0, pal.bg_selected);
+                        gfx.stroke_rounded_rect(sr, 6.0, if pal.is_dark { pal.border_subtle } else { pal.border_selected }, 1.0);
+                    } else if press {
+                        gfx.fill_rounded_rect(sr, 6.0, pal.bg_pressed);
+                    } else if hov {
+                        gfx.fill_rounded_rect(sr, 6.0, pal.bg_hover);
+                    }
+                    gfx.draw_text(olbl, sr, FontKey::Ui115, if active || hov || press { pal.text_primary } else { pal.text_muted }, TextAlign::Center);
+                    push_hit(app, sr, act, CursorKind::Pointer, None);
+                }
+            };
+
+            match cur_step {
+                0 => {
+                    draw_seg_row(
+                        app,
+                        gfx,
+                        y,
+                        "Theme",
+                        "Match Windows or force Dark / Light Mica live",
+                        vec![
+                            ("System", app.settings.theme_mode == ThemeMode::System, HitAction::SettingsSetThemeMode(ThemeMode::System)),
+                            ("Dark", app.settings.theme_mode == ThemeMode::Dark, HitAction::SettingsSetThemeMode(ThemeMode::Dark)),
+                            ("Light", app.settings.theme_mode == ThemeMode::Light, HitAction::SettingsSetThemeMode(ThemeMode::Light)),
+                        ],
+                    );
+                    y += 76.0;
+                    draw_seg_row(
+                        app,
+                        gfx,
+                        y,
+                        "Folder layout",
+                        "Default view preset when browsing folders",
+                        vec![
+                            ("Details", app.settings.default_view_mode == DefaultViewPreset::Details, HitAction::InitialSetupSetDefaultView(DefaultViewPreset::Details)),
+                            ("List", app.settings.default_view_mode == DefaultViewPreset::List, HitAction::InitialSetupSetDefaultView(DefaultViewPreset::List)),
+                            ("Tiles", app.settings.default_view_mode == DefaultViewPreset::Tiles, HitAction::InitialSetupSetDefaultView(DefaultViewPreset::Tiles)),
+                            ("Columns", app.settings.default_view_mode == DefaultViewPreset::Columns, HitAction::InitialSetupSetDefaultView(DefaultViewPreset::Columns)),
+                        ],
+                    );
+                    y += 76.0;
+                    draw_seg_row(
+                        app,
+                        gfx,
+                        y,
+                        "Row density",
+                        "Vertical padding across file lists",
+                        vec![
+                            ("Compact", app.settings.row_density == RowDensity::Compact, HitAction::SettingsSetRowDensity(RowDensity::Compact)),
+                            ("Default", app.settings.row_density == RowDensity::Default, HitAction::SettingsSetRowDensity(RowDensity::Default)),
+                            ("Relaxed", app.settings.row_density == RowDensity::Relaxed, HitAction::SettingsSetRowDensity(RowDensity::Relaxed)),
+                        ],
+                    );
+                }
+                1 => {
+                    let win_e_r = Rect::new(body_x, y, body_w, 64.0);
+                    let we_hov = modal_hovered(app, win_e_r);
+                    let we_press = modal_pressed(app, win_e_r);
+                    gfx.fill_rounded_rect(win_e_r, 8.0, if we_press { pal.bg_pressed } else if we_hov { pal.bg_hover } else { pal.bg_grid_card });
+                    gfx.stroke_rounded_rect(win_e_r, 8.0, if *win_e { pal.border_selected } else { pal.border_subtle }, 1.0);
+                    draw_ui_checkbox(gfx, Rect::new(win_e_r.x + 14.0, win_e_r.y + 15.0, 14.0, 14.0), *win_e, we_hov || we_press, pal);
+                    gfx.draw_text("Replace Windows File Explorer (Win + E)", Rect::new(win_e_r.x + 38.0, win_e_r.y + 12.0, win_e_r.w - 52.0, 18.0), FontKey::Ui125, pal.text_primary, TextAlign::Left);
+                    gfx.draw_text("Opens Velum on Win+E. Reversible anytime in Settings or --restore-explorer.", Rect::new(win_e_r.x + 38.0, win_e_r.y + 32.0, win_e_r.w - 52.0, 16.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+                    push_hit(app, win_e_r, HitAction::InitialSetupToggleWinE, CursorKind::Pointer, None);
+                    y += 76.0;
+
+                    let sp_r = Rect::new(body_x, y, body_w, 68.0);
+                    let sp_check_r = Rect::new(sp_r.x, sp_r.y, sp_r.w - 146.0, sp_r.h);
+                    let sp_hov = modal_hovered(app, sp_check_r);
+                    let sp_press = modal_pressed(app, sp_check_r);
+                    gfx.fill_rounded_rect(sp_r, 8.0, pal.bg_grid_card);
+                    gfx.stroke_rounded_rect(sp_r, 8.0, if *spotlight { pal.border_selected } else { pal.border_subtle }, 1.0);
+                    draw_ui_checkbox(gfx, Rect::new(sp_r.x + 14.0, sp_r.y + 15.0, 14.0, 14.0), *spotlight, sp_hov || sp_press, pal);
+                    gfx.draw_text("Enable Global Spotlight Launcher", Rect::new(sp_r.x + 38.0, sp_r.y + 12.0, sp_check_r.w - 44.0, 18.0), FontKey::Ui125, pal.text_primary, TextAlign::Left);
+                    gfx.draw_text("Click the shortcut pill to customize keybind", Rect::new(sp_r.x + 38.0, sp_r.y + 33.0, sp_check_r.w - 44.0, 16.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+                    push_hit(app, sp_check_r, HitAction::InitialSetupToggleSpotlight, CursorKind::Pointer, None);
+                    let hk_pill = Rect::new(sp_r.x + sp_r.w - 138.0, sp_r.y + 21.0, 124.0, 26.0);
+                    draw_hotkey_recorder_pill(app, gfx, hk_pill, spotlight_hotkey, *recording_hotkey, None, pal);
+                    y += 80.0;
+
+                    let auto_r = Rect::new(body_x, y, body_w, 60.0);
+                    let auto_hov = modal_hovered(app, auto_r);
+                    let auto_press = modal_pressed(app, auto_r);
+                    gfx.fill_rounded_rect(auto_r, 8.0, if auto_press { pal.bg_pressed } else if auto_hov { pal.bg_hover } else { pal.bg_grid_card });
+                    gfx.stroke_rounded_rect(auto_r, 8.0, if *spotlight_autostart { pal.border_selected } else { pal.border_subtle }, 1.0);
+                    draw_ui_checkbox(gfx, Rect::new(auto_r.x + 14.0, auto_r.y + 14.0, 14.0, 14.0), *spotlight_autostart, auto_hov || auto_press, pal);
+                    gfx.draw_text("Start Spotlight on Windows login", Rect::new(auto_r.x + 38.0, auto_r.y + 11.0, auto_r.w - 52.0, 18.0), FontKey::Ui125, pal.text_primary, TextAlign::Left);
+                    gfx.draw_text("Keeps instant launcher warm in background (<60ms invoke)", Rect::new(auto_r.x + 38.0, auto_r.y + 31.0, auto_r.w - 52.0, 16.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+                    push_hit(app, auto_r, HitAction::InitialSetupToggleSpotlightAutostart, CursorKind::Pointer, None);
+                }
+                _ => {
+                    let tips: &[(&str, &str, &str, &str)] = &[
+                        (theme::icons::SEARCH, "Command Palette & Instant Search", "Jump to commands, calculate units/dates/currencies, timers, and emojis.", "Ctrl+K"),
+                        (theme::icons::SPLIT, "Dual Pane, Tabs & Fast Transfers", "Side-by-side folders with Miller Columns, cut-fading, and speed graphs.", "Ctrl+\\"),
+                        (theme::icons::GIT_BRANCH, "Quick Preview, Archives & Git", "Inspect media/PDFs, browse .zip/.7z/.iso, and stage/diff/commit natively.", "Space"),
+                    ];
+                    for (ic, title, desc, keys) in tips {
+                        let cr = Rect::new(body_x, y, body_w, 68.0);
+                        gfx.fill_rounded_rect(cr, 8.0, pal.bg_grid_card);
+                        gfx.stroke_rounded_rect(cr, 8.0, pal.border_subtle, 1.0);
+                        gfx.draw_text(ic, Rect::new(cr.x + 14.0, cr.y + 13.0, 20.0, 20.0), FontKey::Icon14, theme::ACCENT_CYAN, TextAlign::Center);
+                        let kw = (gfx.measure_text(keys, FontKey::Mono11) + 16.0).max(52.0);
+                        let kr = Rect::new(cr.x + cr.w - 14.0 - kw, cr.y + 12.0, kw, 22.0);
+                        gfx.fill_rounded_rect(kr, 5.0, pal.bg_input);
+                        gfx.stroke_rounded_rect(kr, 5.0, pal.border_subtle, 1.0);
+                        gfx.draw_text(keys, kr, FontKey::Mono11, pal.text_primary, TextAlign::Center);
+                        gfx.draw_text(title, Rect::new(cr.x + 42.0, cr.y + 12.0, (kr.x - cr.x - 50.0).max(80.0), 18.0), FontKey::Ui125, pal.text_primary, TextAlign::Left);
+                        gfx.draw_text(desc, Rect::new(cr.x + 42.0, cr.y + 34.0, cr.w - 56.0, 18.0), FontKey::Ui115, pal.text_muted, TextAlign::Left);
+                        y += 78.0;
+                    }
+                }
             }
-            draw_ui_checkbox(gfx, Rect::new(auto_r.x + 6.0, auto_r.y + 9.0, 14.0, 14.0), *spotlight_autostart, auto_hov || auto_press, pal);
-            gfx.draw_text(
-                "Start Spotlight automatically on Windows login",
-                Rect::new(auto_r.x + 28.0, auto_r.y, auto_r.w - 34.0, auto_r.h),
-                FontKey::Ui125,
-                if auto_hov || auto_press || *spotlight_autostart { pal.text_primary } else { pal.text_body },
-                TextAlign::Left,
-            );
-            push_hit(app, auto_r, HitAction::InitialSetupToggleSpotlightAutostart, CursorKind::Pointer, None);
 
-            gfx.draw_text(
-                "Click the shortcut pill to customize keybind. Changeable anytime in Settings.",
-                Rect::new(mr.x + 20.0, mr.y + 180.0, mw - 40.0, 16.0),
-                FontKey::Ui115,
-                pal.text_muted,
-                TextAlign::Left,
-            );
-
-            let ok_r = Rect::new(mr.x + mr.w - 20.0 - 118.0, mr.y + mh - 46.0, 118.0, 28.0);
-            let skip_r = Rect::new(ok_r.x - 8.0 - 66.0, mr.y + mh - 46.0, 66.0, 28.0);
-            draw_ui_button(app, gfx, skip_r, "Skip", UiBtnVariant::Secondary, true, pal);
-            draw_ui_button(app, gfx, ok_r, "Save & Continue", UiBtnVariant::Primary, true, pal);
+            gfx.draw_line(mr.x + 1.0, mr.y + mh - 56.0, mr.x + mr.w - 1.0, mr.y + mh - 56.0, pal.border_subtle, 1.0);
+            let fy = mr.y + mh - 42.0;
+            let skip_r = Rect::new(mr.x + 20.0, fy, 64.0, 28.0);
+            draw_ui_button(app, gfx, skip_r, "Skip", UiBtnVariant::Ghost, true, pal);
             push_hit(app, skip_r, HitAction::InitialSetupDecision(false), CursorKind::Pointer, None);
-            push_hit(app, ok_r, HitAction::InitialSetupDecision(true), CursorKind::Pointer, None);
+
+            let primary_lbl = if cur_step == 2 { "Start Using Velum" } else { "Continue" };
+            let primary_w = if cur_step == 2 { 134.0 } else { 96.0 };
+            let ok_r = Rect::new(mr.x + mr.w - 20.0 - primary_w, fy, primary_w, 28.0);
+            draw_ui_button(
+                app,
+                gfx,
+                ok_r,
+                primary_lbl,
+                UiBtnVariant::Primary,
+                true,
+                pal,
+            );
+            push_hit(
+                app,
+                ok_r,
+                if cur_step == 2 {
+                    HitAction::InitialSetupDecision(true)
+                } else {
+                    HitAction::InitialSetupStep(cur_step + 1)
+                },
+                CursorKind::Pointer,
+                None,
+            );
+            if cur_step > 0 {
+                let back_r = Rect::new(ok_r.x - 8.0 - 68.0, fy, 68.0, 28.0);
+                draw_ui_button(app, gfx, back_r, "Back", UiBtnVariant::Secondary, true, pal);
+                push_hit(app, back_r, HitAction::InitialSetupStep(cur_step - 1), CursorKind::Pointer, None);
+            }
         }
         ActiveModal::SmbAuth { unc, user_input, pass_input, focus_field, error, .. } => {
             let mw = 420.0f32.min(win.w - 32.0);
