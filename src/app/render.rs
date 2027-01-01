@@ -9293,6 +9293,39 @@ fn draw_active_modal(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palett
                         )],
                     );
                 }
+
+                let mut diag_rows = Vec::new();
+                let crash_n = crate::crash::crash_report_count();
+                if matches_q("Crash reports", "Local minidumps and panic logs", "crash logs minidump diagnostics folder") {
+                    diag_rows.push((
+                        "Crash reports",
+                        if crash_n == 0 {
+                            "No unhandled crashes recorded locally"
+                        } else {
+                            "Local minidumps and logs stored in AppData"
+                        },
+                        RowControl::Button("Open Folder", HitAction::SettingsOpenCrashFolder),
+                    ));
+                }
+                if matches_q("Diagnostics bundle", "Export anonymized system info, settings, and logs", "diagnostics export bug report support") {
+                    diag_rows.push((
+                        "Diagnostics bundle",
+                        "Export redacted settings, OS/GPU info, and crash logs",
+                        RowControl::Button("Export", HitAction::SettingsExportDiagnostics),
+                    ));
+                }
+                if crash_n > 0 && matches_q("Clear crash logs", "Remove stored crash minidumps and logs", "clear delete crash dumps") {
+                    diag_rows.push((
+                        "Clear crash logs",
+                        "Delete stored minidumps and crash logs from disk",
+                        RowControl::Button("Clear", HitAction::SettingsClearCrashLogs),
+                    ));
+                }
+                if !diag_rows.is_empty() {
+                    rendered_any = true;
+                    draw_section_hdr(gfx, "Diagnostics", &mut cy);
+                    draw_card_rows(app, &mut cy, seg_anim_x, seg_target_x, diag_rows);
+                }
             }
 
             if searching && !rendered_any {

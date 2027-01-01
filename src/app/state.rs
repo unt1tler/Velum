@@ -677,6 +677,14 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
+    pub const ALL: &'static [Self] = &[
+        Self::Appearance,
+        Self::FilesBrowsing,
+        Self::LayoutNavigation,
+        Self::SpotlightSystem,
+        Self::ShortcutsAbout,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
@@ -1046,6 +1054,9 @@ pub enum HitAction {
     SettingsToggleSingleClickOpen,
     SettingsToggleConfirmPermDelete,
     SettingsOpenIni,
+    SettingsOpenCrashFolder,
+    SettingsExportDiagnostics,
+    SettingsClearCrashLogs,
     SettingsResetPins,
     SettingsResetDefaults,
     SettingsSetIconStyle(crate::theme::IconStyle),
@@ -2081,4 +2092,126 @@ pub fn build_sidebar_groups(places: &KnownPlaces, settings: &crate::theme::AppSe
         ("DRIVES", drives),
         ("TAGS", tags),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::filter_palette;
+
+    #[test]
+    fn palette_commands_integrity_and_filtering() {
+        assert!(!PALETTE_COMMANDS.is_empty());
+        let mut seen = HashSet::new();
+        for entry in PALETTE_COMMANDS {
+            assert!(!entry.label.trim().is_empty(), "empty palette label");
+            assert!(
+                !entry.label.chars().any(|c| c.is_control()),
+                "control char in palette label: {:?}",
+                entry.label
+            );
+            assert!(
+                !entry.shortcut.chars().any(|c| c.is_control()),
+                "control char in shortcut: {:?}",
+                entry.shortcut
+            );
+            assert!(seen.insert(entry.label), "duplicate palette label: {}", entry.label);
+        }
+
+        let all = filter_palette("");
+        assert_eq!(all.len(), PALETTE_COMMANDS.len());
+
+        let lower = filter_palette("split pane");
+        let upper = filter_palette("SPLIT PANE");
+        let mixed = filter_palette("SpLiT pAnE");
+        assert!(!lower.is_empty());
+        assert_eq!(lower, upper);
+        assert_eq!(lower, mixed);
+
+        for query in [
+            "مرحبا بالعالم",
+            "שלום עולם",
+            "日本語テスト",
+            "🦀🔥📁",
+            "\u{200F}\u{202B}settings\u{202C}",
+            "   ",
+            "zzzz_nonexistent_command_xyz",
+        ] {
+            let res = filter_palette(query);
+            for idx in res {
+                assert!(idx < PALETTE_COMMANDS.len());
+            }
+        }
+    }
+
+    #[test]
+    fn settings_categories_and_state_defaults() {
+        assert_eq!(SettingsCategory::ALL.len(), 5);
+        assert_eq!(SettingsCategory::ALL[0], SettingsCategory::Appearance);
+        assert_eq!(SettingsCategory::ALL[1], SettingsCategory::FilesBrowsing);
+        assert_eq!(SettingsCategory::ALL[2], SettingsCategory::LayoutNavigation);
+        assert_eq!(SettingsCategory::ALL[3], SettingsCategory::SpotlightSystem);
+        assert_eq!(SettingsCategory::ALL[4], SettingsCategory::ShortcutsAbout);
+
+        let mut labels = HashSet::new();
+        for &cat in SettingsCategory::ALL {
+            assert!(!cat.label().trim().is_empty());
+            assert!(!cat.subtitle().trim().is_empty());
+            assert!(labels.insert(cat.label()));
+        }
+
+        let git_tree = GitTreeState::default();
+        assert!(!git_tree.loading_history);
+        assert!(git_tree.entries.is_empty());
+        assert_eq!(git_tree.max_lanes, 1);
+        assert_eq!(git_tree.graph_scroll_y, 0.0);
+        assert_eq!(git_tree.diff_scroll_y, 0.0);
+        assert_eq!(git_tree.working_scroll_y, 0.0);
+
+        let pane = PaneState::new(0, PathBuf::from("C:\\"));
+        assert_eq!(pane.id, 0);
+        assert!(pane.selected.is_empty());
+        assert_eq!(pane.selected_bytes, 0);
+        assert!(pane.loading);
+        assert_eq!(pane.scroll_y, 0.0);
+        assert_eq!(pane.view_mode, ViewMode::List);
+        assert_eq!(pane.sort_by, SortBy::Name);
+        assert!(pane.sort_asc);
+
+        let modal = ActiveModal::CommandPalette {
+            input: TextInput::new("Type a command..."),
+            selected_idx: 0,
+            scroll_offset: 0,
+        };
+        if let ActiveModal::CommandPalette { input, selected_idx, scroll_offset } = modal {
+            assert_eq!(selected_idx, 0);
+            assert_eq!(scroll_offset, 0);
+            assert!(input.text.is_empty());
+            assert_eq!(input.cursor, 0);
+        } else {
+            panic!("unexpected modal variant");
+        }
+
+        let targets = [
+            SettingsKbdTarget {
+                action: HitAction::SettingsToggleTheme,
+                left_action: None,
+                right_action: None,
+                scroll_range: None,
+                is_text_input: false,
+            },
+            SettingsKbdTarget {
+                action: HitAction::SettingsFocusSearch,
+                left_action: None,
+                right_action: None,
+                scroll_range: Some((0.0, 400.0)),
+                is_text_input: true,
+            },
+        ];
+        let mut focus_idx: usize = 0;
+        focus_idx = (focus_idx + 1).min(targets.len().saturating_sub(1));
+        assert_eq!(focus_idx, 1);
+        focus_idx = focus_idx.saturating_sub(1);
+        assert_eq!(focus_idx, 0);
+    }
 }

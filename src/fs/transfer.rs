@@ -1154,83 +1154,165 @@ where
     }
 }
 
-fn fast_move_same_vol_win32(src: &Path, dst: &Path) -> Result<(), u32> {
-    let ok = with_two_wide(src, dst, |ws, wd| unsafe {
-        MoveFileExW(ws, wd, MOVE_FILE_FLAGS(0))
-    });
-    if ok.is_ok() {
-        Ok(())
-    } else {
-        Err(unsafe { GetLastError().0 })
-    }
+const TRANSIENT_LOCK_BACKOFF_MS: [u64; 5] = [2, 6, 15, 30, 60];
+
+#[inline]
+pub(crate) fn is_transient_lock_err(code: u32) -> bool {
+    matches!(code, 32 | 33)
 }
 
-fn fast_move_win32(src: &Path, dst: &Path, replace: bool) -> Result<(), String> {
-    if replace {
-        if let Some(a) = path_attrs(dst) {
-            if (a & FILE_ATTRIBUTE_READONLY.0) != 0 {
-                with_wide(dst, |wd| unsafe {
-                    let _ = SetFileAttributesW(wd, FILE_ATTRIBUTE_NORMAL);
-                });
+fn retry_transient_lock_with_backoff<T>(
+    cancel: Option<&AtomicBool>,
+    backoff_ms: &[u64],
+    mut op: impl FnMut() -> Result<T, u32>,
+) -> Result<T, u32> {
+    for &delay_ms in backoff_ms {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(code) if is_transient_lock_err(code) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(code);
+                }
+                if delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                }
             }
+            Err(code) => return Err(code),
         }
     }
+    op()
+}
+
+fn retry_transient_lock<T>(
+    cancel: Option<&AtomicBool>,
+    op: impl FnMut() -> Result<T, u32>,
+) -> Result<T, u32> {
+    retry_transient_lock_with_backoff(cancel, &TRANSIENT_LOCK_BACKOFF_MS, op)
+}
+
+fn fast_move_same_vol_win32(src: &Path, dst: &Path, cancel: Option<&AtomicBool>) -> Result<(), u32> {
+    retry_transient_lock(cancel, || {
+        let ok = with_two_wide(src, dst, |ws, wd| unsafe {
+            MoveFileExW(ws, wd, MOVE_FILE_FLAGS(0))
+        });
+        if ok.is_ok() {
+            Ok(())
+        } else {
+            Err(unsafe { GetLastError().0 })
+        }
+    })
+}
+
+fn fast_move_win32(
+    src: &Path,
+    dst: &Path,
+    replace: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
     let flags = if replace {
         MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED
     } else {
         MOVEFILE_COPY_ALLOWED
     };
-    let res = with_two_wide(src, dst, |ws, wd| unsafe { MoveFileExW(ws, wd, flags) });
-    if res.is_ok() {
-        Ok(())
-    } else {
-        let code = unsafe { GetLastError().0 };
-        Err(format!("Move failed (Win32 {code}): {}", src.display()))
-    }
+    retry_transient_lock(cancel, || {
+        if replace {
+            if let Some(a) = path_attrs(dst) {
+                if (a & FILE_ATTRIBUTE_READONLY.0) != 0 {
+                    with_wide(dst, |wd| unsafe {
+                        let _ = SetFileAttributesW(wd, FILE_ATTRIBUTE_NORMAL);
+                    });
+                }
+            }
+        }
+        let res = with_two_wide(src, dst, |ws, wd| unsafe { MoveFileExW(ws, wd, flags) });
+        if res.is_ok() {
+            Ok(())
+        } else {
+            Err(unsafe { GetLastError().0 })
+        }
+    })
+    .map_err(|code| format!("Move failed (Win32 {code}): {}", src.display()))
 }
 
 #[inline]
-fn fast_delete_file_win32(path: &Path, attrs: u32) -> Result<(), String> {
-    let deleted = with_wide(path, |wp| unsafe {
-        if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
-            let _ = SetFileAttributesW(wp, FILE_ATTRIBUTE_NORMAL);
-        }
-        if DeleteFileW(wp).is_ok() {
-            return Ok(());
-        }
-        let code = GetLastError().0;
-        if code == 5 {
-            let _ = SetFileAttributesW(wp, FILE_ATTRIBUTE_NORMAL);
+fn fast_delete_file_win32(
+    path: &Path,
+    attrs: u32,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let deleted = retry_transient_lock(cancel, || {
+        with_wide(path, |wp| unsafe {
+            if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+                let _ = SetFileAttributesW(wp, FILE_ATTRIBUTE_NORMAL);
+            }
             if DeleteFileW(wp).is_ok() {
                 return Ok(());
             }
-            return Err(GetLastError().0);
-        }
-        Err(code)
+            let code = GetLastError().0;
+            if code == 5 {
+                let _ = SetFileAttributesW(wp, FILE_ATTRIBUTE_NORMAL);
+                if DeleteFileW(wp).is_ok() {
+                    return Ok(());
+                }
+                return Err(GetLastError().0);
+            }
+            Err(code)
+        })
     });
     deleted.map_err(|code| format!("Delete failed (Win32 {code}): {}", path.display()))
 }
 
 #[inline]
-fn fast_remove_empty_dir_win32(path: &Path) -> Result<(), String> {
-    let removed = with_wide(path, |wp| unsafe {
-        if RemoveDirectoryW(wp).is_ok() {
-            return Ok(());
-        }
-        let code = GetLastError().0;
-        if code == 5 {
-            let _ = SetFileAttributesW(wp, FILE_ATTRIBUTE_DIRECTORY);
+fn fast_remove_empty_dir_win32(path: &Path, cancel: Option<&AtomicBool>) -> Result<(), String> {
+    let removed = retry_transient_lock(cancel, || {
+        with_wide(path, |wp| unsafe {
             if RemoveDirectoryW(wp).is_ok() {
                 return Ok(());
             }
-            return Err(GetLastError().0);
-        }
-        Err(code)
+            let code = GetLastError().0;
+            if code == 5 {
+                let _ = SetFileAttributesW(wp, FILE_ATTRIBUTE_DIRECTORY);
+                if RemoveDirectoryW(wp).is_ok() {
+                    return Ok(());
+                }
+                return Err(GetLastError().0);
+            }
+            Err(code)
+        })
     });
     removed.map_err(|code| format!("Remove folder failed (Win32 {code}): {}", path.display()))
 }
 
-fn create_dst_file_flags(dst: &Path, replace_existing: bool, flags: u32) -> Result<HANDLE, u32> {
+fn open_src_file_flags(
+    src: &Path,
+    flags: windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+    cancel: Option<&AtomicBool>,
+) -> Result<HANDLE, u32> {
+    retry_transient_lock(cancel, || {
+        let res = with_wide(src, |ws| unsafe {
+            CreateFileW(
+                ws,
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                flags,
+                None,
+            )
+        });
+        match res {
+            Ok(h) if h != INVALID_HANDLE_VALUE => Ok(h),
+            _ => Err(unsafe { GetLastError().0 }),
+        }
+    })
+}
+
+fn create_dst_file_flags(
+    dst: &Path,
+    replace_existing: bool,
+    flags: u32,
+    cancel: Option<&AtomicBool>,
+) -> Result<HANDLE, u32> {
     let open_once = || {
         with_wide(dst, |wd| unsafe {
             CreateFileW(
@@ -1244,24 +1326,29 @@ fn create_dst_file_flags(dst: &Path, replace_existing: bool, flags: u32) -> Resu
             )
         })
     };
-    if let Ok(dh) = open_once() {
-        if dh != INVALID_HANDLE_VALUE {
-            return Ok(dh);
-        }
-    }
-    let code = unsafe { GetLastError().0 };
-    if code == 5 && (replace_existing || path_attrs(dst).is_some_and(|a| (a & FILE_ATTRIBUTE_READONLY.0) != 0)) {
-        with_wide(dst, |wd| unsafe {
-            let _ = SetFileAttributesW(wd, FILE_ATTRIBUTE_NORMAL);
-        });
+    retry_transient_lock(cancel, || {
         if let Ok(dh) = open_once() {
             if dh != INVALID_HANDLE_VALUE {
                 return Ok(dh);
             }
         }
-        return Err(unsafe { GetLastError().0 });
-    }
-    Err(code)
+        let code = unsafe { GetLastError().0 };
+        if code == 5
+            && (replace_existing
+                || path_attrs(dst).is_some_and(|a| (a & FILE_ATTRIBUTE_READONLY.0) != 0))
+        {
+            with_wide(dst, |wd| unsafe {
+                let _ = SetFileAttributesW(wd, FILE_ATTRIBUTE_NORMAL);
+            });
+            if let Ok(dh) = open_once() {
+                if dh != INVALID_HANDLE_VALUE {
+                    return Ok(dh);
+                }
+            }
+            return Err(unsafe { GetLastError().0 });
+        }
+        Err(code)
+    })
 }
 
 #[inline]
@@ -1395,22 +1482,10 @@ fn try_refs_block_clone(
     cluster_size: u64,
     shared: &JobShared,
 ) -> Option<Result<(), String>> {
-    let sh = with_wide(src, |ws| unsafe {
-        CreateFileW(
-            ws,
-            GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            Default::default(),
-            None,
-        )
-    })
-    .ok()
-    .filter(|&h| h != INVALID_HANDLE_VALUE)?;
+    let sh = open_src_file_flags(src, Default::default(), Some(&shared.cancelled)).ok()?;
     let _sg = HandleGuard(sh);
 
-    let dh = create_dst_file_flags(dst, true, FILE_ATTRIBUTE_NORMAL.0).ok()?;
+    let dh = create_dst_file_flags(dst, true, FILE_ATTRIBUTE_NORMAL.0, Some(&shared.cancelled)).ok()?;
     let _dg = HandleGuard(dh);
 
     if (attrs & FILE_ATTRIBUTE_SPARSE_FILE.0) != 0 {
@@ -1449,7 +1524,7 @@ fn try_refs_block_clone(
     .is_err()
     {
         drop(_dg);
-        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
         return None;
     }
 
@@ -1467,7 +1542,7 @@ fn try_refs_block_clone(
     while off < size {
         if !shared.wait_if_paused() {
             drop(_dg);
-            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
             return Some(Err("Cancelled".to_string()));
         }
         let rem = size - off;
@@ -1495,7 +1570,7 @@ fn try_refs_block_clone(
         .is_err()
         {
             drop(_dg);
-            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
             return None;
         }
         off += step_raw;
@@ -1585,18 +1660,12 @@ fn copy_file_overlapped_nobuf(
         return Err("Cancelled".to_string());
     }
 
-    let sh = match with_wide(src, |ws| unsafe {
-        CreateFileW(
-            ws,
-            GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
-            None,
-        )
-    }) {
-        Ok(h) if h != INVALID_HANDLE_VALUE => h,
+    let sh = match open_src_file_flags(
+        src,
+        FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+        Some(&shared.cancelled),
+    ) {
+        Ok(h) => h,
         _ => return copy_file_ex_with_progress(src, dst, size, shared),
     };
     let _sg = HandleGuard(sh);
@@ -1605,6 +1674,7 @@ fn copy_file_overlapped_nobuf(
         dst,
         true,
         FILE_ATTRIBUTE_NORMAL.0 | FILE_FLAG_OVERLAPPED.0 | FILE_FLAG_NO_BUFFERING.0,
+        Some(&shared.cancelled),
     ) {
         Ok(h) => h,
         Err(_) => {
@@ -1652,7 +1722,7 @@ fn copy_file_overlapped_nobuf(
     {
         let code = unsafe { GetLastError().0 };
         drop(_dg);
-        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
         return Err(format!("Preallocation failed (Win32 {code}): {}", dst.display()));
     }
 
@@ -1685,7 +1755,7 @@ fn copy_file_overlapped_nobuf(
         Ok(p) if !p.is_invalid() => p,
         _ => {
             drop(_dg);
-            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
             return copy_file_ex_with_progress(src, dst, size, shared);
         }
     };
@@ -1693,7 +1763,7 @@ fn copy_file_overlapped_nobuf(
     if unsafe { CreateIoCompletionPort(dh, Some(iocp), 1, 1) }.is_err() {
         drop(_ig);
         drop(_dg);
-        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
         return copy_file_ex_with_progress(src, dst, size, shared);
     }
 
@@ -1705,7 +1775,7 @@ fn copy_file_overlapped_nobuf(
     if raw_ptr.is_null() {
         drop(_ig);
         drop(_dg);
-        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
         return copy_file_ex_with_progress(src, dst, size, shared);
     }
     let _vbuf = VirtualBufGuard(raw_ptr);
@@ -1907,7 +1977,7 @@ fn copy_file_overlapped_nobuf(
         drop(_ig);
         drop(_dg);
         drop(_vbuf);
-        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
         return Err(e);
     }
 
@@ -1929,7 +1999,7 @@ fn copy_file_overlapped_nobuf(
             drop(_ig);
             drop(_dg);
             drop(_vbuf);
-            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
             return Err(format!("EOF truncate failed (Win32 {code}): {}", dst.display()));
         }
     }
@@ -1963,7 +2033,7 @@ unsafe extern "system" fn copy_ex_progress_cb(
     }
     let ctx = unsafe { &*(lp_data as *const CopyExCtx<'_>) };
     let cur = total_transferred.max(0) as u64;
-    let prev = ctx.prev_reported.swap(cur, Ordering::Relaxed);
+    let prev = ctx.prev_reported.fetch_max(cur, Ordering::Relaxed);
     if cur > prev {
         ctx.shared.completed_bytes.fetch_add(cur - prev, Ordering::Relaxed);
     }
@@ -1986,30 +2056,40 @@ fn copy_file_ex_with_progress(
         shared,
         prev_reported: AtomicU64::new(0),
     };
-    let mut cancel = BOOL(0);
-    let ok = with_two_wide(src, dst, |ws, wd| unsafe {
-        CopyFileExW(
-            ws,
-            wd,
-            Some(Some(copy_ex_progress_cb)),
-            Some(&ctx as *const _ as *const c_void),
-            Some(&mut cancel),
-            COPYFILE_FLAGS(0),
-        )
-        .is_ok()
-    });
-    if ok {
-        let reported = ctx.prev_reported.load(Ordering::Relaxed);
-        if size > reported {
-            shared.completed_bytes.fetch_add(size - reported, Ordering::Relaxed);
+    let res = retry_transient_lock(Some(&shared.cancelled), || {
+        let mut cancel = BOOL(0);
+        let ok = with_two_wide(src, dst, |ws, wd| unsafe {
+            CopyFileExW(
+                ws,
+                wd,
+                Some(Some(copy_ex_progress_cb)),
+                Some(&ctx as *const _ as *const c_void),
+                Some(&mut cancel),
+                COPYFILE_FLAGS(0),
+            )
+            .is_ok()
+        });
+        if ok {
+            Ok(())
+        } else if shared.cancelled.load(Ordering::Relaxed) {
+            Err(1223)
+        } else {
+            Err(unsafe { GetLastError().0 })
         }
-        Ok(())
-    } else if shared.cancelled.load(Ordering::Relaxed) {
-        let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
-        Err("Cancelled".to_string())
-    } else {
-        let code = unsafe { GetLastError().0 };
-        Err(format!("Copy failed (Win32 {code}): {}", src.display()))
+    });
+    match res {
+        Ok(()) => {
+            let reported = ctx.prev_reported.load(Ordering::Relaxed);
+            if size > reported {
+                shared.completed_bytes.fetch_add(size - reported, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        Err(_) if shared.cancelled.load(Ordering::Relaxed) => {
+            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
+            Err("Cancelled".to_string())
+        }
+        Err(code) => Err(format!("Copy failed (Win32 {code}): {}", src.display())),
     }
 }
 
@@ -2036,18 +2116,8 @@ fn copy_file_small_cached(
         return copy_file_ex_with_progress(src, dst, size, shared);
     }
 
-    let sh = match with_wide(src, |ws| unsafe {
-        CreateFileW(
-            ws,
-            GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_SEQUENTIAL_SCAN,
-            None,
-        )
-    }) {
-        Ok(h) if h != INVALID_HANDLE_VALUE => h,
+    let sh = match open_src_file_flags(src, FILE_FLAG_SEQUENTIAL_SCAN, Some(&shared.cancelled)) {
+        Ok(h) => h,
         _ => return copy_file_ex_with_progress(src, dst, size, shared),
     };
     let _sg = HandleGuard(sh);
@@ -2056,6 +2126,7 @@ fn copy_file_small_cached(
         dst,
         replace_existing,
         FILE_ATTRIBUTE_NORMAL.0 | FILE_FLAG_SEQUENTIAL_SCAN.0,
+        Some(&shared.cancelled),
     ) {
         Ok(h) => h,
         Err(_) => {
@@ -2083,7 +2154,7 @@ fn copy_file_small_cached(
             {
                 let code = unsafe { GetLastError().0 };
                 drop(_dg);
-                let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+                let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
                 return Err(format!("Preallocation failed (Win32 {code}): {}", dst.display()));
             }
         }
@@ -2137,7 +2208,7 @@ fn copy_file_small_cached(
 
         if let Err(e) = stream_res {
             drop(_dg);
-            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+            let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, None);
             return Err(e);
         }
     }
@@ -2237,13 +2308,13 @@ fn copy_one_item_smart(
     match copy_res {
         Ok(()) => {
             if safe_replace_tmp {
-                fast_move_win32(&write_target, dst, true)?;
+                fast_move_win32(&write_target, dst, true, Some(&shared.cancelled))?;
             }
             Ok(())
         }
         Err(e) => {
             if safe_replace_tmp {
-                let _ = fast_delete_file_win32(&write_target, FILE_ATTRIBUTE_NORMAL.0);
+                let _ = fast_delete_file_win32(&write_target, FILE_ATTRIBUTE_NORMAL.0, None);
             }
             Err(e)
         }
@@ -2778,7 +2849,7 @@ fn execute_streaming_copy(
                         continue;
                     }
                     Some(ConflictChoice::Replace) => {
-                        let _ = fast_delete_file_win32(&target_top, FILE_ATTRIBUTE_NORMAL.0);
+                        let _ = fast_delete_file_win32(&target_top, FILE_ATTRIBUTE_NORMAL.0, Some(&shared.cancelled));
                         (target_top, true)
                     }
                     None => break,
@@ -2956,7 +3027,7 @@ fn execute_streaming_copy(
     let cancelled = shared.cancelled.load(Ordering::Relaxed);
     if cancelled {
         for d in created_dirs_rollback.into_iter().rev() {
-            let _ = fast_remove_empty_dir_win32(&d);
+            let _ = fast_remove_empty_dir_win32(&d, None);
         }
     }
 
@@ -3008,7 +3079,7 @@ fn execute_same_volume_move_recursive(
         if let Some(s_name) = src.file_name().and_then(|s| s.to_str()) {
             shared.set_current_throttled(s_name);
         }
-        match fast_move_win32(src, dst, false) {
+        match fast_move_win32(src, dst, false, Some(&shared.cancelled)) {
             Ok(()) => {
                 shared.succeeded.fetch_add(1, Ordering::Relaxed);
                 shared.completed_items.fetch_add(1, Ordering::Relaxed);
@@ -3058,7 +3129,7 @@ fn execute_same_volume_move_recursive(
             any_left = true;
         });
         if !any_left {
-            if fast_remove_empty_dir_win32(src).is_ok() && !had_children {
+            if fast_remove_empty_dir_win32(src, Some(&shared.cancelled)).is_ok() && !had_children {
                 shared.succeeded.fetch_add(1, Ordering::Relaxed);
                 shared.completed_items.fetch_add(1, Ordering::Relaxed);
             }
@@ -3083,11 +3154,11 @@ fn execute_same_volume_move_recursive(
     ) {
         Some(ConflictChoice::Replace) => {
             if dst_is_dir && !src_is_dir {
-                let _ = remove_tree_fast_sync(dst);
+                let _ = remove_tree_fast_sync(dst, Some(&shared.cancelled));
             } else if !dst_is_dir && src_is_dir {
-                let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0);
+                let _ = fast_delete_file_win32(dst, FILE_ATTRIBUTE_NORMAL.0, Some(&shared.cancelled));
             }
-            match fast_move_win32(src, dst, true) {
+            match fast_move_win32(src, dst, true, Some(&shared.cancelled)) {
                 Ok(()) => {
                     shared.succeeded.fetch_add(1, Ordering::Relaxed);
                     shared.completed_items.fetch_add(1, Ordering::Relaxed);
@@ -3110,7 +3181,7 @@ fn execute_same_volume_move_recursive(
             let parent = dst.parent().unwrap_or_else(|| Path::new(""));
             let sname = src.file_name().and_then(|s| s.to_str()).unwrap_or("Item");
             let keep = unique_keep_both_path(parent, sname, src_is_dir);
-            match fast_move_win32(src, &keep, false) {
+            match fast_move_win32(src, &keep, false, Some(&shared.cancelled)) {
                 Ok(()) => {
                     shared.succeeded.fetch_add(1, Ordering::Relaxed);
                     shared.completed_items.fetch_add(1, Ordering::Relaxed);
@@ -3152,7 +3223,7 @@ fn execute_same_volume_moves_fast(
         if let Some(s_name) = src.file_name().and_then(|s| s.to_str()) {
             shared.set_current_throttled(s_name);
         }
-        match fast_move_same_vol_win32(&src, &dst) {
+        match fast_move_same_vol_win32(&src, &dst, Some(&shared.cancelled)) {
             Ok(()) => {
                 shared.succeeded.fetch_add(1, Ordering::Relaxed);
                 shared.completed_items.fetch_add(1, Ordering::Relaxed);
@@ -3172,15 +3243,15 @@ fn execute_same_volume_moves_fast(
     fallback_conflicts
 }
 
-fn remove_tree_fast_sync(root: &Path) -> Result<(), String> {
+fn remove_tree_fast_sync(root: &Path, cancel: Option<&AtomicBool>) -> Result<(), String> {
     let Some(root_attrs) = path_attrs(root) else {
         return Ok(());
     };
     if (root_attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0 || (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
         if (root_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-            return fast_remove_empty_dir_win32(root);
+            return fast_remove_empty_dir_win32(root, cancel);
         }
-        return fast_delete_file_win32(root, root_attrs);
+        return fast_delete_file_win32(root, root_attrs, cancel);
     }
 
     let mut dirs = Vec::new();
@@ -3198,7 +3269,7 @@ fn remove_tree_fast_sync(root: &Path) -> Result<(), String> {
                 subdirs.push(name);
             } else {
                 let fp = cur_path.join(name);
-                let _ = fast_delete_file_win32(&fp, attrs);
+                let _ = fast_delete_file_win32(&fp, attrs, cancel);
             }
         });
         for sub in subdirs {
@@ -3211,7 +3282,7 @@ fn remove_tree_fast_sync(root: &Path) -> Result<(), String> {
 
     dirs.sort_by(|a, b| b.depth.cmp(&a.depth));
     for d in dirs {
-        fast_remove_empty_dir_win32(&d.path)?;
+        fast_remove_empty_dir_win32(&d.path, cancel)?;
     }
     Ok(())
 }
@@ -3231,7 +3302,7 @@ fn execute_parallel_permanent_delete(
                 let sz = stat_size_and_filetime(s).0;
                 shared.total_items.store(1, Ordering::Relaxed);
                 shared.total_bytes.store(sz, Ordering::Relaxed);
-                match fast_delete_file_win32(s, a) {
+                match fast_delete_file_win32(s, a, Some(&shared.cancelled)) {
                     Ok(()) => {
                         shared.succeeded.fetch_add(1, Ordering::Relaxed);
                         shared.completed_bytes.fetch_add(sz, Ordering::Relaxed);
@@ -3239,7 +3310,7 @@ fn execute_parallel_permanent_delete(
                     Err(e) => shared.push_error(e),
                 }
             } else {
-                match fast_delete_file_win32(s, a) {
+                match fast_delete_file_win32(s, a, Some(&shared.cancelled)) {
                     Ok(()) => {}
                     Err(e) => shared.push_error(e),
                 }
@@ -3270,7 +3341,7 @@ fn execute_parallel_permanent_delete(
                     if let Some(s) = fp.file_name().and_then(|x| x.to_str()) {
                         sh.set_current_throttled(s);
                     }
-                    match fast_delete_file_win32(&fp, item.attrs) {
+                    match fast_delete_file_win32(&fp, item.attrs, Some(&sh.cancelled)) {
                         Ok(()) => {
                             if track_bytes {
                                 sh.succeeded.fetch_add(1, Ordering::Relaxed);
@@ -3435,7 +3506,7 @@ fn execute_parallel_permanent_delete(
                 if !shared.wait_if_paused() {
                     break;
                 }
-                if let Err(e) = fast_remove_empty_dir_win32(&d) {
+                if let Err(e) = fast_remove_empty_dir_win32(&d, Some(&shared.cancelled)) {
                     shared.push_error(e);
                 } else if track_bytes {
                     shared.succeeded.fetch_add(1, Ordering::Relaxed);
@@ -3464,7 +3535,7 @@ fn execute_parallel_permanent_delete(
                     }
                     let end = (start + 8).min(total);
                     for d in &lv[start..end] {
-                        if let Err(e) = fast_remove_empty_dir_win32(d) {
+                        if let Err(e) = fast_remove_empty_dir_win32(d, Some(&sh.cancelled)) {
                             sh.push_error(e);
                         } else if track_bytes {
                             sh.succeeded.fetch_add(1, Ordering::Relaxed);
@@ -3874,7 +3945,7 @@ fn execute_move_pairs_undo(
                 && cross_res.first().is_some_and(|o| o.is_some())
                 && path_attrs(&orig_src).is_some()
             {
-                let _ = remove_tree_fast_sync(&moved_dst);
+                let _ = remove_tree_fast_sync(&moved_dst, Some(&shared.cancelled));
             }
         }
     }
@@ -4218,5 +4289,60 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transient_lock_err_and_retry_behavior() {
+        assert!(is_transient_lock_err(32));
+        assert!(is_transient_lock_err(33));
+        assert!(!is_transient_lock_err(5));
+        assert!(!is_transient_lock_err(2));
+        assert!(!is_transient_lock_err(183));
+        assert_eq!(TRANSIENT_LOCK_BACKOFF_MS, [2, 6, 15, 30, 60]);
+
+        let cancel = AtomicBool::new(false);
+        let mut attempts = 0usize;
+        let res = retry_transient_lock(Some(&cancel), || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(if attempts == 1 { 32 } else { 33 })
+            } else {
+                Ok("acquired")
+            }
+        });
+        assert_eq!(res, Ok("acquired"));
+        assert_eq!(attempts, 3);
+
+        let mut non_transient_attempts = 0usize;
+        let err_perm = retry_transient_lock::<()>(Some(&cancel), || {
+            non_transient_attempts += 1;
+            Err(5)
+        });
+        assert_eq!(err_perm, Err(5));
+        assert_eq!(non_transient_attempts, 1);
+
+        let cancel_mid = AtomicBool::new(false);
+        let mut cancel_attempts = 0usize;
+        let err_cancel = retry_transient_lock::<()>(Some(&cancel_mid), || {
+            cancel_attempts += 1;
+            if cancel_attempts == 2 {
+                cancel_mid.store(true, Ordering::Relaxed);
+            }
+            Err(32)
+        });
+        assert_eq!(err_cancel, Err(32));
+        assert_eq!(cancel_attempts, 2);
+
+        let mut exhausted_attempts = 0usize;
+        let err_exhausted = retry_transient_lock_with_backoff::<()>(
+            Some(&cancel),
+            &[1, 1, 1, 1, 1],
+            || {
+                exhausted_attempts += 1;
+                Err(33)
+            },
+        );
+        assert_eq!(err_exhausted, Err(33));
+        assert_eq!(exhausted_attempts, 6);
     }
 }

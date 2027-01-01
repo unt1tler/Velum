@@ -492,3 +492,163 @@ impl ShellLayoutEngine {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_rect_valid(r: Rect, label: &str) {
+        assert!(r.x.is_finite() && r.y.is_finite(), "{label} origin not finite: {r:?}");
+        assert!(r.w.is_finite() && r.h.is_finite(), "{label} size not finite: {r:?}");
+        assert!(r.w >= 0.0 && r.h >= 0.0, "{label} negative dims: {r:?}");
+    }
+
+    fn assert_inside(inner: Rect, outer: Rect, inner_name: &str, outer_name: &str) {
+        assert!(
+            inner.x + 0.5 >= outer.x
+                && inner.y + 0.5 >= outer.y
+                && inner.x + inner.w <= outer.x + outer.w + 0.5
+                && inner.y + inner.h <= outer.y + outer.h + 0.5,
+            "{inner_name} ({inner:?}) escapes {outer_name} ({outer:?})"
+        );
+    }
+
+    #[test]
+    fn multi_dpi_and_responsive_layout_matrix() {
+        let mut engine = ShellLayoutEngine::new();
+
+        let viewports: &[(f32, f32)] = &[
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+            (1536.0, 864.0),
+            (960.0, 640.0),
+            (640.0, 480.0),
+            (480.0, 400.0),
+            (3440.0, 1440.0),
+        ];
+        let sidebar_widths = [theme::SIDEBAR_WIDTH_COLLAPSED, theme::SIDEBAR_WIDTH_OPEN];
+        let bools = [false, true];
+
+        for &(win_w, win_h) in viewports {
+            for &sidebar_w in &sidebar_widths {
+                for &dual_pane in &bools {
+                    for &split_vertical in &bools {
+                        for &preview_open in &bools {
+                            for &show_status_bar in &bools {
+                                let layout = engine.compute(
+                                    win_w,
+                                    win_h,
+                                    sidebar_w,
+                                    dual_pane,
+                                    split_vertical,
+                                    0.5,
+                                    preview_open,
+                                    show_status_bar,
+                                );
+
+                                assert_rect_valid(layout.window, "window");
+                                assert_rect_valid(layout.sidebar, "sidebar");
+                                assert_rect_valid(layout.main_col, "main_col");
+                                assert_rect_valid(layout.tab_bar, "tab_bar");
+                                assert_rect_valid(layout.tab_strip, "tab_strip");
+                                assert_rect_valid(layout.win_controls, "win_controls");
+                                assert_rect_valid(layout.toolbar, "toolbar");
+                                assert_rect_valid(layout.nav_btns, "nav_btns");
+                                assert_rect_valid(layout.address_bar, "address_bar");
+                                assert_rect_valid(layout.search_box, "search_box");
+                                assert_rect_valid(layout.subtoolbar, "subtoolbar");
+                                assert_rect_valid(layout.workspace, "workspace");
+                                assert_rect_valid(layout.pane_primary, "pane_primary");
+                                assert_rect_valid(layout.status_bar, "status_bar");
+
+                                assert!(
+                                    layout.tab_strip.x + layout.tab_strip.w <= layout.win_controls.x + 0.5,
+                                    "tab_strip overlaps win_controls at {win_w}x{win_h}"
+                                );
+                                assert!(
+                                    layout.win_controls.x + layout.win_controls.w <= layout.tab_bar.x + layout.tab_bar.w + 0.5,
+                                    "win_controls overflows tab_bar at {win_w}x{win_h}"
+                                );
+                                assert_inside(layout.tab_strip, layout.tab_bar, "tab_strip", "tab_bar");
+                                assert_inside(layout.win_controls, layout.tab_bar, "win_controls", "tab_bar");
+
+                                assert!(
+                                    layout.nav_btns.x + layout.nav_btns.w <= layout.address_bar.x + 0.5,
+                                    "nav_btns overlaps address_bar at {win_w}x{win_h}"
+                                );
+                                assert!(
+                                    layout.address_bar.x + layout.address_bar.w <= layout.search_box.x + 0.5,
+                                    "address_bar overlaps search_box at {win_w}x{win_h}"
+                                );
+                                assert_inside(layout.nav_btns, layout.toolbar, "nav_btns", "toolbar");
+                                assert_inside(layout.address_bar, layout.toolbar, "address_bar", "toolbar");
+                                assert_inside(layout.search_box, layout.toolbar, "search_box", "toolbar");
+
+                                assert_inside(layout.pane_primary, layout.workspace, "pane_primary", "workspace");
+
+                                if dual_pane {
+                                    let div = layout.split_divider.expect("split_divider present");
+                                    let sec = layout.pane_secondary.expect("pane_secondary present");
+                                    assert_rect_valid(div, "split_divider");
+                                    assert_rect_valid(sec, "pane_secondary");
+                                    assert_inside(div, layout.workspace, "split_divider", "workspace");
+                                    assert_inside(sec, layout.workspace, "pane_secondary", "workspace");
+                                    if split_vertical {
+                                        assert!(layout.pane_primary.x + layout.pane_primary.w <= div.x + 0.5);
+                                        assert!(div.x + div.w <= sec.x + 0.5);
+                                    } else {
+                                        assert!(layout.pane_primary.y + layout.pane_primary.h <= div.y + 0.5);
+                                        assert!(div.y + div.h <= sec.y + 0.5);
+                                    }
+                                } else {
+                                    assert!(layout.split_divider.is_none());
+                                    assert!(layout.pane_secondary.is_none());
+                                }
+
+                                if let Some(prev) = layout.preview_pane {
+                                    assert_rect_valid(prev, "preview_pane");
+                                    assert_inside(prev, layout.workspace, "preview_pane", "workspace");
+                                    assert!(
+                                        layout.pane_primary.x + layout.pane_primary.w <= prev.x + 0.5,
+                                        "pane_primary overlaps preview_pane at {win_w}x{win_h}"
+                                    );
+                                    if let Some(sec) = layout.pane_secondary {
+                                        assert!(
+                                            sec.x + sec.w <= prev.x + 0.5,
+                                            "pane_secondary overlaps preview_pane at {win_w}x{win_h}"
+                                        );
+                                    }
+                                }
+
+                                if show_status_bar {
+                                    assert!((layout.status_bar.h - theme::STATUS_BAR_HEIGHT).abs() <= 0.5);
+                                    assert!((layout.status_bar.y + layout.status_bar.h - win_h).abs() <= 0.5);
+                                } else {
+                                    assert!(layout.status_bar.h <= 0.5);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn responsive_sidebar_and_cache_consistency() {
+        let mut engine = ShellLayoutEngine::new();
+        let narrow = engine.compute(480.0, 400.0, theme::SIDEBAR_WIDTH_OPEN, false, true, 0.5, true, true);
+        assert_eq!(narrow.sidebar.w, 0.0);
+        assert!(narrow.preview_pane.is_none());
+
+        let medium = engine.compute(640.0, 480.0, theme::SIDEBAR_WIDTH_OPEN, false, true, 0.5, true, true);
+        assert_eq!(medium.sidebar.w, theme::SIDEBAR_WIDTH_COLLAPSED);
+
+        let wide_first = engine.compute(1920.0, 1080.0, theme::SIDEBAR_WIDTH_OPEN, true, true, 0.35, true, true);
+        let wide_cached = engine.compute(1920.0, 1080.0, theme::SIDEBAR_WIDTH_OPEN, true, true, 0.35, true, true);
+        assert_eq!(wide_first.sidebar.w, theme::SIDEBAR_WIDTH_OPEN);
+        assert!(wide_first.preview_pane.is_some());
+        assert_eq!(wide_first.pane_primary.w, wide_cached.pane_primary.w);
+        assert_eq!(wide_first.pane_secondary.map(|r| r.w), wide_cached.pane_secondary.map(|r| r.w));
+    }
+}

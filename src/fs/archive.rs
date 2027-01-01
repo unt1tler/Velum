@@ -514,13 +514,41 @@ fn format_tool_error(stderr: &[u8], stdout: &[u8], fallback: &str) -> String {
     }
 }
 
+fn format_program_spawn_error(program: &std::ffi::OsStr, err: &std::io::Error) -> String {
+    let name = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("External tool")
+        .to_ascii_lowercase();
+    let (label, hint) = if name.contains("7z") {
+        ("7-Zip (7z.exe)", "Install 7-Zip to handle this archive format.")
+    } else if name.contains("unrar") || name.contains("winrar") {
+        ("WinRAR / UnRAR", "Install WinRAR or 7-Zip to handle RAR archives.")
+    } else if name.contains("tar") {
+        (
+            "Windows bsdtar (tar.exe)",
+            "Ensure C:\\Windows\\System32\\tar.exe is available or install 7-Zip.",
+        )
+    } else if name.contains("powershell") || name.contains("pwsh") {
+        (
+            "PowerShell",
+            "Install 7-Zip or ensure Windows PowerShell is available.",
+        )
+    } else if name.contains("git") {
+        ("Git (git.exe)", "Install Git for Windows to use Git features.")
+    } else {
+        ("External archive tool", "Install 7-Zip to handle this archive.")
+    };
+    super::ops::format_tool_spawn_error(label, hint, err)
+}
+
 fn run_7z_list(exe: &Path, archive: &Path) -> Result<Vec<ArchiveEntry>, String> {
     let out = Command::new(exe)
         .args(["l", "-slt", "-ba", "-p"])
         .arg(archive)
         .creation_flags_no_window()
         .output()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format_program_spawn_error(exe.as_os_str(), &e))?;
     if out.status.success() {
         Ok(parse_7z_slt_output(&String::from_utf8_lossy(&out.stdout)))
     } else {
@@ -534,7 +562,7 @@ fn run_unrar_list(exe: &Path, archive: &Path) -> Result<Vec<ArchiveEntry>, Strin
         .arg(archive)
         .creation_flags_no_window()
         .output()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format_program_spawn_error(exe.as_os_str(), &e))?;
     if out.status.success() {
         Ok(parse_unrar_l_output(&String::from_utf8_lossy(&out.stdout)))
     } else {
@@ -543,12 +571,13 @@ fn run_unrar_list(exe: &Path, archive: &Path) -> Result<Vec<ArchiveEntry>, Strin
 }
 
 fn run_tar_list(archive: &Path) -> Result<Vec<ArchiveEntry>, String> {
-    let out = Command::new("tar.exe")
+    let tar = tar_exe_path();
+    let out = Command::new(tar)
         .arg("-tvf")
         .arg(archive)
         .creation_flags_no_window()
         .output()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format_program_spawn_error(tar.as_os_str(), &e))?;
     if out.status.success() {
         Ok(parse_tar_tvf_output(&String::from_utf8_lossy(&out.stdout)))
     } else {
@@ -628,6 +657,8 @@ pub fn list_archive_tree(archive: &Path) -> Result<Vec<ArchiveEntry>, String> {
         Err(e) => {
             if matches!(ext.as_str(), "iso" | "img" | "vhd" | "vhdx") && find_7z_exe().is_none() {
                 Err("Install 7-Zip or right-click -> Mount to browse this image".to_string())
+            } else if ext == "7z" && find_7z_exe().is_none() {
+                Err(format!("7-Zip (7z.exe) is required for full .7z support ({e})"))
             } else {
                 Err(e)
             }
@@ -886,11 +917,13 @@ pub fn extract_items_to_dir(
                 cmd.arg(item.replace('/', "\\"));
             }
             cmd.arg(format!("{}\\", dest_dir.to_string_lossy().trim_end_matches(['\\', '/'])));
-            if let Ok(out) = cmd.creation_flags_no_window().output() {
-                if out.status.success() {
-                    ok = true;
-                } else {
+            match cmd.creation_flags_no_window().output() {
+                Ok(out) if out.status.success() => ok = true,
+                Ok(out) => {
                     last_err = format_tool_error(&out.stderr, &out.stdout, "UnRAR extract failed");
+                }
+                Err(e) => {
+                    last_err = format_program_spawn_error(exe.as_os_str(), &e);
                 }
             }
         }
@@ -908,29 +941,36 @@ pub fn extract_items_to_dir(
                 cmd.arg(format!("-i!{item}"));
             }
             cmd.arg("--").arg(archive);
-            if let Ok(out) = cmd.creation_flags_no_window().output() {
-                if out.status.success() {
-                    ok = true;
-                } else {
+            match cmd.creation_flags_no_window().output() {
+                Ok(out) if out.status.success() => ok = true,
+                Ok(out) => {
                     last_err = format_tool_error(&out.stderr, &out.stdout, "7-Zip extract failed");
+                }
+                Err(e) => {
+                    last_err = format_program_spawn_error(exe.as_os_str(), &e);
                 }
             }
         }
     }
 
     if !ok {
-        let mut cmd = Command::new("tar.exe");
+        let tar = tar_exe_path();
+        let mut cmd = Command::new(tar);
         cmd.arg("-xf").arg(archive).arg("-C").arg(dest_dir).arg("--");
         for item in &clean {
             cmd.arg(item);
         }
-        if let Ok(out) = cmd.creation_flags_no_window().output() {
-            if out.status.success() {
-                ok = true;
-            } else {
+        match cmd.creation_flags_no_window().output() {
+            Ok(out) if out.status.success() => ok = true,
+            Ok(out) => {
                 let err = format_tool_error(&out.stderr, &out.stdout, "Extract failed");
                 if last_err.is_empty() {
                     last_err = err;
+                }
+            }
+            Err(e) => {
+                if last_err.is_empty() {
+                    last_err = format_program_spawn_error(tar.as_os_str(), &e);
                 }
             }
         }
@@ -1162,11 +1202,13 @@ pub fn extract_all_with_opts(
                 "{}\\",
                 target_dir.to_string_lossy().trim_end_matches(['\\', '/'])
             ));
-            if let Ok(out) = cmd.creation_flags_no_window().output() {
-                if out.status.success() {
-                    ok = true;
-                } else {
+            match cmd.creation_flags_no_window().output() {
+                Ok(out) if out.status.success() => ok = true,
+                Ok(out) => {
                     last_err = format_tool_error(&out.stderr, &out.stdout, "UnRAR extract failed");
+                }
+                Err(e) => {
+                    last_err = format_program_spawn_error(exe.as_os_str(), &e);
                 }
             }
         }
@@ -1174,7 +1216,7 @@ pub fn extract_all_with_opts(
 
     if !ok && !is_tar_stream(archive) {
         if let Some(exe) = find_7z_exe() {
-            if let Ok(out) = Command::new(exe)
+            match Command::new(exe)
                 .arg("x")
                 .arg("-y")
                 .arg("-p")
@@ -1185,75 +1227,90 @@ pub fn extract_all_with_opts(
                 .creation_flags_no_window()
                 .output()
             {
-                if out.status.success() {
-                    ok = true;
-                } else {
+                Ok(out) if out.status.success() => ok = true,
+                Ok(out) => {
                     last_err = format_tool_error(&out.stderr, &out.stdout, "7-Zip extract failed");
+                }
+                Err(e) => {
+                    last_err = format_program_spawn_error(exe.as_os_str(), &e);
                 }
             }
         }
     }
 
     if !ok {
-        let mut tar_cmd = Command::new("tar.exe");
+        let tar = tar_exe_path();
+        let mut tar_cmd = Command::new(tar);
         tar_cmd.arg("-xf").arg(archive);
         if !overwrite {
             tar_cmd.arg("-k");
         }
-        if let Ok(out) = tar_cmd
+        match tar_cmd
             .arg("-C")
             .arg(&target_dir)
             .creation_flags_no_window()
             .output()
         {
-            if out.status.success() {
-                ok = true;
-            } else if !overwrite {
+            Ok(out) if out.status.success() => ok = true,
+            Ok(out) if !overwrite => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                if stderr.contains("Already exists") && !stderr.contains("Error opening") && !stderr.contains("Truncated") {
+                if stderr.contains("Already exists")
+                    && !stderr.contains("Error opening")
+                    && !stderr.contains("Truncated")
+                {
                     ok = true;
                 } else if last_err.is_empty() {
                     last_err = format_tool_error(&out.stderr, &out.stdout, "tar extract failed");
                 }
-            } else if last_err.is_empty() {
-                last_err = format_tool_error(&out.stderr, &out.stdout, "tar extract failed");
+            }
+            Ok(out) => {
+                if last_err.is_empty() {
+                    last_err = format_tool_error(&out.stderr, &out.stdout, "tar extract failed");
+                }
+            }
+            Err(e) => {
+                if last_err.is_empty() {
+                    last_err = format_program_spawn_error(tar.as_os_str(), &e);
+                }
             }
         }
     }
 
     if !ok && ext == "zip" {
-        if !ok {
-            let ps_q = |s: &str| {
-                let mut o = String::with_capacity(s.len() + 4);
-                o.push('\'');
-                for ch in s.chars() {
-                    match ch {
-                        '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
-                            o.push(ch);
-                            o.push(ch);
-                        }
-                        _ => o.push(ch),
+        let ps_q = |s: &str| {
+            let mut o = String::with_capacity(s.len() + 4);
+            o.push('\'');
+            for ch in s.chars() {
+                match ch {
+                    '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                        o.push(ch);
+                        o.push(ch);
                     }
+                    _ => o.push(ch),
                 }
-                o.push('\'');
-                o
-            };
-            let force_flag = if overwrite { " -Force" } else { "" };
-            let script = format!(
-                "Expand-Archive -LiteralPath {} -DestinationPath {}{force_flag}",
-                ps_q(&archive.to_string_lossy()),
-                ps_q(&target_dir.to_string_lossy())
-            );
-            let encoded = super::ops::encode_powershell_command(&script);
-            if let Ok(out) = Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-                .creation_flags_no_window()
-                .output()
-            {
-                if out.status.success() {
-                    ok = true;
-                } else {
-                    last_err = format_tool_error(&out.stderr, &out.stdout, "Expand-Archive failed");
+            }
+            o.push('\'');
+            o
+        };
+        let force_flag = if overwrite { " -Force" } else { "" };
+        let script = format!(
+            "Expand-Archive -LiteralPath {} -DestinationPath {}{force_flag}",
+            ps_q(&archive.to_string_lossy()),
+            ps_q(&target_dir.to_string_lossy())
+        );
+        let encoded = super::ops::encode_powershell_command(&script);
+        match Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+            .creation_flags_no_window()
+            .output()
+        {
+            Ok(out) if out.status.success() => ok = true,
+            Ok(out) => {
+                last_err = format_tool_error(&out.stderr, &out.stdout, "Expand-Archive failed");
+            }
+            Err(e) => {
+                if last_err.is_empty() {
+                    last_err = format_program_spawn_error(std::ffi::OsStr::new("powershell.exe"), &e);
                 }
             }
         }
@@ -1517,12 +1574,13 @@ fn run_command_with_progress(
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".to_string());
     }
+    let program_name = cmd.get_program().to_os_string();
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags_no_window()
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format_program_spawn_error(&program_name, &e))?;
 
     let (tx, rx) = crossbeam_channel::unbounded();
     let out_handle = child
@@ -2465,5 +2523,22 @@ mod tests {
         assert!(ex_cancel.is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_optional_tools_produce_actionable_errors() {
+        let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+        for (exe, expected_substr) in [
+            ("7z.exe", "7-Zip"),
+            ("tar.exe", "tar.exe"),
+            ("UnRAR.exe", "WinRAR"),
+            ("powershell.exe", "PowerShell"),
+            ("git.exe", "Git"),
+        ] {
+            let msg = format_program_spawn_error(std::ffi::OsStr::new(exe), &not_found);
+            assert!(msg.contains(expected_substr), "unexpected message for {exe}: {msg}");
+            assert!(msg.contains("was not found"), "missing not-found text for {exe}: {msg}");
+            assert!(!msg.contains("os error 2"), "raw os error leaked for {exe}: {msg}");
+        }
     }
 }

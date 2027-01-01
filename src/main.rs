@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 mod app;
+mod crash;
 mod fs;
 mod ftp;
 mod gfx;
@@ -22,6 +23,8 @@ fn main() {
     let mut new_window = false;
     let mut git_askpass = false;
     let mut git_seq_editor = false;
+    let mut restore_explorer = false;
+    let mut repair_integration = false;
     let mut launch_path: Option<PathBuf> = None;
 
     for arg in std::env::args_os().skip(1) {
@@ -31,6 +34,8 @@ fn main() {
             Some("--new-window") => new_window = true,
             Some("--velum-git-askpass") => git_askpass = true,
             Some("--velum-git-seq-editor") => git_seq_editor = true,
+            Some("--restore-explorer") => restore_explorer = true,
+            Some("--repair-integration") => repair_integration = true,
             Some(s) if s.starts_with("--") => {}
             _ => {
                 if !arg.is_empty() && launch_path.is_none() {
@@ -51,6 +56,20 @@ fn main() {
         let _ = std::io::stdout().flush();
         std::process::exit(0);
     }
+    if restore_explorer {
+        let r1 = fs::ops::set_win_e_explorer_replaced(false);
+        let r2 = platform::set_spotlight_autostart(false);
+        if r1.is_ok() && r2.is_ok() {
+            std::process::exit(0);
+        }
+        std::process::exit(1);
+    }
+    if repair_integration {
+        let _ = fs::ops::repair_win_e_if_stale();
+        std::process::exit(0);
+    }
+
+    crash::init_crash_reporting(if is_spotlight { "spotlight" } else { "main" });
 
     if is_spotlight {
         spotlight::run_spotlight_app(start_hidden);
@@ -63,6 +82,7 @@ fn main() {
                 }
             }
         }
+        let _ = fs::ops::repair_win_e_if_stale();
         platform::set_pending_launch_path(launch_path);
         app::prewarm_startup();
         gfx::prewarm_gfx();

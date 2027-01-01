@@ -8426,6 +8426,32 @@ impl VelumApp {
             HitAction::SettingsOpenIni => {
                 self.execute_palette_cmd(PaletteCmd::OpenSettingsFile, win);
             }
+            HitAction::SettingsOpenCrashFolder => {
+                let dir = crate::crash::crash_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                self.navigate_to(self.active_pane_idx, dir, true);
+                self.active_modal = None;
+                self.focus = FocusField::Pane(self.active_pane_idx);
+            }
+            HitAction::SettingsExportDiagnostics => {
+                let ini = theme::AppSettings::file_path();
+                match crate::crash::export_diagnostics_bundle(Some(&ini)) {
+                    Ok(out) => {
+                        let parent = out.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| out.clone());
+                        if parent.is_dir() {
+                            let _ = ops::open_item(&parent);
+                        }
+                        self.show_toast_kind(ToastKind::Success, format!("Diagnostics saved to {}", out.display()));
+                    }
+                    Err(e) => self.show_toast_kind(ToastKind::Error, format!("Export failed: {e}")),
+                }
+            }
+            HitAction::SettingsClearCrashLogs => {
+                match crate::crash::clear_crash_reports() {
+                    Ok(n) => self.show_toast_kind(ToastKind::Success, format!("Cleared {n} crash file(s)")),
+                    Err(e) => self.show_toast_kind(ToastKind::Error, format!("Clear failed: {e}")),
+                }
+            }
             HitAction::SettingsResetPins => {
                 self.settings.hidden_qa_paths.clear();
                 self.settings.pinned_qa_paths.clear();
@@ -13447,6 +13473,9 @@ impl WindowHandler for VelumApp {
                             | HitAction::SettingsToggleFoldersFirst
                             | HitAction::SettingsToggleNaturalSort
                             | HitAction::SettingsOpenIni
+                            | HitAction::SettingsOpenCrashFolder
+                            | HitAction::SettingsExportDiagnostics
+                            | HitAction::SettingsClearCrashLogs
                             | HitAction::SettingsResetPins
                             | HitAction::SettingsResetDefaults
                             | HitAction::SettingsToggleColorPicker

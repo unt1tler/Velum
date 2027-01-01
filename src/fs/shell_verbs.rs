@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use parking_lot::RwLock;
 use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
@@ -58,6 +59,73 @@ pub struct ShellVerb {
     pub handler: ShellVerbHandler,
 }
 
+const COM_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1000);
+const COM_INVOKE_TIMEOUT: Duration = Duration::from_millis(2500);
+
+fn guid_to_u128(g: &GUID) -> u128 {
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&g.data1.to_be_bytes());
+    bytes[4..6].copy_from_slice(&g.data2.to_be_bytes());
+    bytes[6..8].copy_from_slice(&g.data3.to_be_bytes());
+    bytes[8..16].copy_from_slice(&g.data4);
+    u128::from_be_bytes(bytes)
+}
+
+struct BrokenClsidRegistry {
+    broken_clsids: RwLock<HashSet<u128>>,
+}
+
+impl BrokenClsidRegistry {
+    fn new() -> Self {
+        Self {
+            broken_clsids: RwLock::new(HashSet::new()),
+        }
+    }
+
+    fn is_broken(&self, clsid: &GUID) -> bool {
+        self.broken_clsids.read().contains(&guid_to_u128(clsid))
+    }
+
+    fn mark_broken(&self, clsid: &GUID) {
+        self.broken_clsids.write().insert(guid_to_u128(clsid));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.broken_clsids.read().len()
+    }
+}
+
+fn broken_clsid_registry() -> &'static BrokenClsidRegistry {
+    static BROKEN_CLSIDS: OnceLock<BrokenClsidRegistry> = OnceLock::new();
+    BROKEN_CLSIDS.get_or_init(BrokenClsidRegistry::new)
+}
+
+enum ComExecResult<T> {
+    Ok(T),
+    TimedOut,
+    Panicked,
+}
+
+fn run_bounded_sta<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> ComExecResult<T> {
+    let (tx, rx) = bounded(1);
+    std::thread::spawn(move || {
+        let _com = super::init_sta();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(val)) => ComExecResult::Ok(val),
+        Ok(Err(_)) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+            ComExecResult::Panicked
+        }
+        Err(crossbeam_channel::RecvTimeoutError::Timeout) => ComExecResult::TimedOut,
+    }
+}
+
 enum WorkerCmd {
     Invoke {
         handler: ShellVerbHandler,
@@ -78,14 +146,19 @@ impl ShellVerbEngine {
 
         std::thread::spawn(move || {
             let _com = super::init_sta();
-            let discovered = discover_all_shell_verbs();
+            let discovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                discover_all_shell_verbs()
+            }))
+            .unwrap_or_default();
             *cat_bg.write() = discovered;
             post_wake();
 
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     WorkerCmd::Invoke { handler, path } => {
-                        invoke_verb_sta(&handler, &path);
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            invoke_verb_sta(&handler, &path);
+                        }));
                     }
                 }
             }
@@ -114,10 +187,20 @@ impl ShellVerbEngine {
                     .map(|e| format!(".{}", e.to_ascii_lowercase())),
             ),
         };
+        let registry = broken_clsid_registry();
 
         let mut out: Vec<ShellVerb> = guard
             .iter()
             .filter(|v| {
+                if let ShellVerbHandler::ExplorerCommand {
+                    clsid,
+                    fallback_exe: None,
+                } = &v.handler
+                {
+                    if registry.is_broken(clsid) {
+                        return false;
+                    }
+                }
                 if (v.target_mask & need_mask) == 0 {
                     return false;
                 }
@@ -183,7 +266,130 @@ struct PackagedDecl {
     fallback_exe: Option<PathBuf>,
 }
 
+struct ProbeRequest {
+    clsid: GUID,
+    target_mask: u8,
+    extensions: Vec<String>,
+}
+
+struct ProbeResponse {
+    active_mask: u8,
+    title: Option<String>,
+    icon_spec: Option<String>,
+    clsid_failed: bool,
+}
+
+fn spawn_sta_probe_worker(
+    sample_dir: PathBuf,
+    sample_drive: PathBuf,
+    sample_file: PathBuf,
+) -> (Sender<ProbeRequest>, Receiver<ProbeResponse>) {
+    let (req_tx, req_rx) = bounded::<ProbeRequest>(1);
+    let (resp_tx, resp_rx) = bounded::<ProbeResponse>(1);
+    std::thread::spawn(move || {
+        let _com = super::init_sta();
+        let arr_dir = shell_item_array_for_path(&sample_dir);
+        let arr_drive = shell_item_array_for_path(&sample_drive);
+        let arr_file = shell_item_array_for_path(&sample_file);
+
+        while let Ok(req) = req_rx.recv() {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Ok(cmd): Result<IExplorerCommand, _> =
+                    (unsafe { CoCreateInstance(&req.clsid, None, CLSCTX_ALL) })
+                else {
+                    return ProbeResponse {
+                        active_mask: 0,
+                        title: None,
+                        icon_spec: None,
+                        clsid_failed: true,
+                    };
+                };
+
+                let mut active_mask = 0u8;
+                let mut best_arr: Option<&IShellItemArray> = None;
+
+                if (req.target_mask & VERB_DIR) != 0 {
+                    if let Some(ref arr) = arr_dir {
+                        if is_cmd_visible(&cmd, arr) {
+                            active_mask |= VERB_DIR;
+                            best_arr.get_or_insert(arr);
+                        }
+                    }
+                }
+                if (req.target_mask & VERB_BG) != 0 {
+                    if let Some(ref arr) = arr_dir {
+                        if is_cmd_visible(&cmd, arr) {
+                            active_mask |= VERB_BG;
+                            best_arr.get_or_insert(arr);
+                        }
+                    }
+                }
+                if (req.target_mask & VERB_DRIVE) != 0 {
+                    if let Some(ref arr) = arr_drive {
+                        if is_cmd_visible(&cmd, arr) {
+                            active_mask |= VERB_DRIVE;
+                            best_arr.get_or_insert(arr);
+                        }
+                    }
+                }
+                if (req.target_mask & VERB_FILE) != 0 {
+                    if !req.extensions.is_empty() && !req.extensions.iter().any(|e| e == "*") {
+                        active_mask |= VERB_FILE;
+                        if best_arr.is_none() {
+                            best_arr = arr_file.as_ref().or(arr_dir.as_ref());
+                        }
+                    } else if let Some(ref arr) = arr_file {
+                        if is_cmd_visible(&cmd, arr) {
+                            active_mask |= VERB_FILE;
+                            best_arr.get_or_insert(arr);
+                        }
+                    }
+                }
+
+                if active_mask == 0 {
+                    return ProbeResponse {
+                        active_mask: 0,
+                        title: None,
+                        icon_spec: None,
+                        clsid_failed: false,
+                    };
+                }
+
+                let probe_arr = best_arr.or(arr_dir.as_ref()).or(arr_file.as_ref());
+                let title = get_cmd_title(&cmd, probe_arr);
+                let icon_spec = if title.is_some() {
+                    get_cmd_icon(&cmd, probe_arr)
+                } else {
+                    None
+                };
+
+                ProbeResponse {
+                    active_mask,
+                    title,
+                    icon_spec,
+                    clsid_failed: false,
+                }
+            }));
+
+            let resp = outcome.unwrap_or(ProbeResponse {
+                active_mask: 0,
+                title: None,
+                icon_spec: None,
+                clsid_failed: true,
+            });
+            if resp_tx.send(resp).is_err() {
+                break;
+            }
+        }
+    });
+    (req_tx, resp_rx)
+}
+
 fn discover_packaged_explorer_verbs() -> Vec<ShellVerb> {
+    discover_packaged_explorer_verbs_with(broken_clsid_registry())
+}
+
+fn discover_packaged_explorer_verbs_with(registry: &BrokenClsidRegistry) -> Vec<ShellVerb> {
     let mut decls_by_clsid: HashMap<String, PackagedDecl> = HashMap::new();
 
     unsafe {
@@ -240,6 +446,10 @@ fn discover_packaged_explorer_verbs() -> Vec<ShellVerb> {
         }
     }
 
+    if decls_by_clsid.is_empty() {
+        return Vec::new();
+    }
+
     let win_root = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
         .map(PathBuf::from)
@@ -255,64 +465,50 @@ fn discover_packaged_explorer_verbs() -> Vec<ShellVerb> {
     let sample_drive = sys_drive;
     let sample_file = win_root.join(r"System32\notepad.exe");
 
-    let arr_dir = shell_item_array_for_path(&sample_dir);
-    let arr_drive = shell_item_array_for_path(&sample_drive);
-    let arr_file = shell_item_array_for_path(&sample_file);
+    let (mut req_tx, mut resp_rx) =
+        spawn_sta_probe_worker(sample_dir.clone(), sample_drive.clone(), sample_file.clone());
 
     let mut out = Vec::new();
     for (_clsid_key, decl) in decls_by_clsid {
-        let Ok(cmd): Result<IExplorerCommand, _> = (unsafe { CoCreateInstance(&decl.clsid, None, CLSCTX_ALL) }) else {
+        if registry.is_broken(&decl.clsid) {
             continue;
+        }
+
+        let req = ProbeRequest {
+            clsid: decl.clsid,
+            target_mask: decl.target_mask,
+            extensions: decl.extensions.clone(),
+        };
+        if req_tx.send(req).is_err() {
+            (req_tx, resp_rx) =
+                spawn_sta_probe_worker(sample_dir.clone(), sample_drive.clone(), sample_file.clone());
+            registry.mark_broken(&decl.clsid);
+            continue;
+        }
+
+        let resp = match resp_rx.recv_timeout(COM_DISCOVERY_TIMEOUT) {
+            Ok(r) => r,
+            Err(_) => {
+                registry.mark_broken(&decl.clsid);
+                (req_tx, resp_rx) = spawn_sta_probe_worker(
+                    sample_dir.clone(),
+                    sample_drive.clone(),
+                    sample_file.clone(),
+                );
+                continue;
+            }
         };
 
-        let mut active_mask = 0u8;
-        let mut best_arr: Option<&IShellItemArray> = None;
-
-        if (decl.target_mask & VERB_DIR) != 0 {
-            if let Some(ref arr) = arr_dir {
-                if is_cmd_visible(&cmd, arr) {
-                    active_mask |= VERB_DIR;
-                    best_arr.get_or_insert(arr);
-                }
-            }
-        }
-        if (decl.target_mask & VERB_BG) != 0 {
-            if let Some(ref arr) = arr_dir {
-                if is_cmd_visible(&cmd, arr) {
-                    active_mask |= VERB_BG;
-                    best_arr.get_or_insert(arr);
-                }
-            }
-        }
-        if (decl.target_mask & VERB_DRIVE) != 0 {
-            if let Some(ref arr) = arr_drive {
-                if is_cmd_visible(&cmd, arr) {
-                    active_mask |= VERB_DRIVE;
-                    best_arr.get_or_insert(arr);
-                }
-            }
-        }
-        if (decl.target_mask & VERB_FILE) != 0 {
-            if !decl.extensions.is_empty() && !decl.extensions.iter().any(|e| e == "*") {
-                active_mask |= VERB_FILE;
-                if best_arr.is_none() {
-                    best_arr = arr_file.as_ref().or(arr_dir.as_ref());
-                }
-            } else if let Some(ref arr) = arr_file {
-                if is_cmd_visible(&cmd, arr) {
-                    active_mask |= VERB_FILE;
-                    best_arr.get_or_insert(arr);
-                }
-            }
-        }
-
-        if active_mask == 0 {
+        if resp.clsid_failed {
+            registry.mark_broken(&decl.clsid);
             continue;
         }
 
-        let probe_arr = best_arr.or(arr_dir.as_ref()).or(arr_file.as_ref());
-        let raw_title = get_cmd_title(&cmd, probe_arr);
-        let Some(title) = raw_title else {
+        if resp.active_mask == 0 {
+            continue;
+        }
+
+        let Some(title) = resp.title else {
             continue;
         };
         let label = strip_mnemonic(&title);
@@ -320,7 +516,7 @@ fn discover_packaged_explorer_verbs() -> Vec<ShellVerb> {
             continue;
         }
 
-        let mut icon_spec = get_cmd_icon(&cmd, probe_arr);
+        let mut icon_spec = resp.icon_spec;
         if icon_spec.is_none() {
             icon_spec = decl
                 .fallback_logo
@@ -336,7 +532,7 @@ fn discover_packaged_explorer_verbs() -> Vec<ShellVerb> {
             label,
             icon_key,
             icon_spec,
-            target_mask: active_mask,
+            target_mask: resp.active_mask,
             extensions: decl.extensions,
             handler: ShellVerbHandler::ExplorerCommand {
                 clsid: decl.clsid,
@@ -691,23 +887,65 @@ fn get_cmd_icon(cmd: &IExplorerCommand, arr: Option<&IShellItemArray>) -> Option
     }
 }
 
+enum ComInvokeOutcome {
+    Invoked,
+    MissingPath,
+    ComFailed,
+}
+
 fn invoke_verb_sta(handler: &ShellVerbHandler, path: &Path) {
+    invoke_verb_sta_with(handler, path, broken_clsid_registry());
+}
+
+fn invoke_verb_sta_with(
+    handler: &ShellVerbHandler,
+    path: &Path,
+    registry: &BrokenClsidRegistry,
+) {
     match handler {
         ShellVerbHandler::ExplorerCommand { clsid, fallback_exe } => {
-            if let Some(arr) = shell_item_array_for_path(path) {
-                unsafe {
-                    if let Ok(cmd) = CoCreateInstance::<_, IExplorerCommand>(clsid, None, CLSCTX_ALL) {
-                        if cmd.Invoke(&arr, None).is_ok() {
-                            return;
+            if !path.exists() {
+                return;
+            }
+            if !registry.is_broken(clsid) {
+                let clsid_copy = *clsid;
+                let path_buf = path.to_path_buf();
+                match run_bounded_sta(COM_INVOKE_TIMEOUT, move || {
+                    let Some(arr) = shell_item_array_for_path(&path_buf) else {
+                        return ComInvokeOutcome::MissingPath;
+                    };
+                    unsafe {
+                        match CoCreateInstance::<_, IExplorerCommand>(&clsid_copy, None, CLSCTX_ALL) {
+                            Ok(cmd) => {
+                                if cmd.Invoke(&arr, None).is_ok() {
+                                    ComInvokeOutcome::Invoked
+                                } else {
+                                    ComInvokeOutcome::ComFailed
+                                }
+                            }
+                            Err(_) => ComInvokeOutcome::ComFailed,
                         }
+                    }
+                }) {
+                    ComExecResult::Ok(ComInvokeOutcome::Invoked)
+                    | ComExecResult::Ok(ComInvokeOutcome::MissingPath) => return,
+                    ComExecResult::Ok(ComInvokeOutcome::ComFailed)
+                    | ComExecResult::TimedOut
+                    | ComExecResult::Panicked => {
+                        registry.mark_broken(clsid);
                     }
                 }
             }
             if let Some(exe) = fallback_exe {
-                launch_exe_with_path(exe, path);
+                if exe.is_file() {
+                    launch_exe_with_path(exe, path);
+                }
             }
         }
         ShellVerbHandler::RegistryCommand { template } => {
+            if template.trim().is_empty() || !path.exists() {
+                return;
+            }
             launch_registry_command(template, path);
         }
     }
@@ -1015,5 +1253,64 @@ mod tests {
 
         let expanded = expand_cmd_placeholders(r#"app.exe "%V" %1"#, r#""C:\100%Visual\a%1.txt""#);
         assert_eq!(expanded, r#"app.exe "C:\100%Visual\a%1.txt" "C:\100%Visual\a%1.txt""#);
+    }
+
+    #[test]
+    fn broken_clsid_tracking_and_nonexistent_path_handler_safety() {
+        let registry = BrokenClsidRegistry::new();
+        let bogus_clsid = parse_guid("11111111-2222-3333-4444-555555555555").unwrap();
+        assert!(!registry.is_broken(&bogus_clsid));
+
+        let missing_path = std::env::temp_dir().join(format!(
+            "velum_missing_verb_target_{}_nonexistent.txt",
+            std::process::id()
+        ));
+        let handler_no_fallback = ShellVerbHandler::ExplorerCommand {
+            clsid: bogus_clsid,
+            fallback_exe: Some(PathBuf::from(r"C:\__velum_nonexistent__\missing_app.exe")),
+        };
+        invoke_verb_sta_with(&handler_no_fallback, &missing_path, &registry);
+        assert!(!registry.is_broken(&bogus_clsid));
+        assert_eq!(registry.len(), 0);
+
+        let dir = std::env::temp_dir().join(format!("velum_verb_safety_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real_file = dir.join("probe.txt");
+        std::fs::write(&real_file, b"ok").unwrap();
+
+        invoke_verb_sta_with(&handler_no_fallback, &real_file, &registry);
+        assert!(registry.is_broken(&bogus_clsid));
+        assert_eq!(registry.len(), 1);
+
+        invoke_verb_sta_with(&handler_no_fallback, &real_file, &registry);
+        assert_eq!(registry.len(), 1);
+
+        invoke_verb_sta_with(
+            &ShellVerbHandler::RegistryCommand {
+                template: String::new(),
+            },
+            &real_file,
+            &registry,
+        );
+        invoke_verb_sta_with(
+            &ShellVerbHandler::RegistryCommand {
+                template: r#""C:\__velum_nonexistent__\missing.exe" "%1""#.to_string(),
+            },
+            &missing_path,
+            &registry,
+        );
+
+        let panicked = run_bounded_sta(Duration::from_millis(500), || -> () {
+            panic!("simulated shell extension panic");
+        });
+        assert!(matches!(panicked, ComExecResult::Panicked));
+
+        let timed_out = run_bounded_sta(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_millis(120));
+        });
+        assert!(matches!(timed_out, ComExecResult::TimedOut));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

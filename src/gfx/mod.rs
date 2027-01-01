@@ -881,14 +881,16 @@ impl Renderer {
         unsafe {
             let hr_end = self.d2d_ctx.EndDraw(None, None);
             if hr_end.is_err() {
-                let _ = self.d3d_device.GetDeviceRemovedReason();
+                let reason = self.d3d_device.GetDeviceRemovedReason().err().map(|e| e.code().0).unwrap_or(0);
+                crate::crash::log_runtime_fault("gfx", &format!("EndDraw failed (hr=0x{:08X}, removed=0x{:08X}); recreating device", hr_end.unwrap_err().code().0 as u32, reason as u32));
                 self.recreate();
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
                 return;
             }
             let hr_pres = self.swapchain.Present(0, DXGI_PRESENT(0));
             if hr_pres == DXGI_ERROR_DEVICE_REMOVED || hr_pres == DXGI_ERROR_DEVICE_RESET {
-                let _ = self.d3d_device.GetDeviceRemovedReason();
+                let reason = self.d3d_device.GetDeviceRemovedReason().err().map(|e| e.code().0).unwrap_or(0);
+                crate::crash::log_runtime_fault("gfx", &format!("SwapChain Present device reset/removed (hr=0x{:08X}, reason=0x{:08X}); recreating device", hr_pres.0 as u32, reason as u32));
                 self.recreate();
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
                 return;

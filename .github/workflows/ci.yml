@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  check-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify comment-free Rust sources
+        shell: pwsh
+        run: |
+          $hits = Get-ChildItem -Path src,tests -Recurse -Filter *.rs | Select-String -Pattern '(^|\s)//|/\*|\*/'
+          if ($hits) {
+            $hits | Format-Table -AutoSize
+            throw "Found forbidden comments in Rust source files."
+          }
+
+      - name: Check all targets
+        run: cargo check --all-targets
+
+      - name: Run all tests
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo build --release
+
+  check-arm64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cross-check ARM64 Windows target
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          cargo check --target aarch64-pc-windows-msvc

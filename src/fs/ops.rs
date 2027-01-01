@@ -380,6 +380,18 @@ pub fn open_item(path: &Path) -> Result<(), String> {
     }
 }
 
+pub(crate) fn format_tool_spawn_error(tool: &str, hint: &str, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        if hint.is_empty() {
+            format!("{tool} was not found on this PC.")
+        } else {
+            format!("{tool} was not found. {hint}")
+        }
+    } else {
+        format!("Failed to launch {tool}: {err}")
+    }
+}
+
 pub fn open_in_editor(path: &Path, editor: crate::theme::TextEditorApp) -> Result<(), String> {
     use crate::theme::TextEditorApp;
     match editor {
@@ -388,7 +400,13 @@ pub fn open_in_editor(path: &Path, editor: crate::theme::TextEditorApp) -> Resul
             .arg(path)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("Failed to launch Notepad: {e}")),
+            .map_err(|e| {
+                format_tool_spawn_error(
+                    "Notepad (notepad.exe)",
+                    "Ensure Windows Notepad is installed or choose another editor in Settings.",
+                    &e,
+                )
+            }),
         TextEditorApp::VsCode => {
             if Command::new("code.cmd").arg(path).spawn().is_ok()
                 || Command::new("code").arg(path).spawn().is_ok()
@@ -432,7 +450,13 @@ pub fn open_in_editor(path: &Path, editor: crate::theme::TextEditorApp) -> Resul
                 .arg(path)
                 .spawn()
                 .map(|_| ())
-                .map_err(|_| "Notepad++ was not found on this PC".into())
+                .map_err(|e| {
+                    format_tool_spawn_error(
+                        "Notepad++",
+                        "Install Notepad++ or choose another editor in Settings.",
+                        &e,
+                    )
+                })
         }
     }
 }
@@ -873,19 +897,47 @@ pub fn open_terminal_at_with(dir: &Path, terminal: crate::theme::TerminalApp) ->
             if Command::new("wt.exe").arg("-d").arg(target).spawn().is_ok() {
                 return Ok(());
             }
-            Command::new("powershell.exe")
+            if Command::new("powershell.exe")
                 .arg("-NoExit")
                 .current_dir(target)
                 .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+            if Command::new("pwsh.exe")
+                .arg("-NoExit")
+                .current_dir(target)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+            Command::new("cmd.exe")
+                .arg("/K")
+                .current_dir(target)
+                .spawn()
                 .map(|_| ())
-                .map_err(|e| format!("Failed to open terminal: {e}"))
+                .map_err(|e| {
+                    format_tool_spawn_error(
+                        "A supported terminal (wt.exe / powershell.exe / cmd.exe)",
+                        "Install Windows Terminal or PowerShell 7.",
+                        &e,
+                    )
+                })
         }
         TerminalApp::WindowsTerminal => Command::new("wt.exe")
             .arg("-d")
             .arg(target)
             .spawn()
             .map(|_| ())
-            .map_err(|_| "Windows Terminal (wt.exe) was not found".into()),
+            .map_err(|e| {
+                format_tool_spawn_error(
+                    "Windows Terminal (wt.exe)",
+                    "Install Windows Terminal from Microsoft Store or switch terminal in Settings.",
+                    &e,
+                )
+            }),
         TerminalApp::PowerShell => {
             if Command::new("pwsh.exe")
                 .arg("-NoExit")
@@ -900,14 +952,26 @@ pub fn open_terminal_at_with(dir: &Path, terminal: crate::theme::TerminalApp) ->
                 .current_dir(target)
                 .spawn()
                 .map(|_| ())
-                .map_err(|e| format!("Failed to launch PowerShell: {e}"))
+                .map_err(|e| {
+                    format_tool_spawn_error(
+                        "PowerShell (pwsh.exe / powershell.exe)",
+                        "Install PowerShell 7 or switch terminal in Settings.",
+                        &e,
+                    )
+                })
         }
         TerminalApp::Cmd => Command::new("cmd.exe")
             .arg("/K")
             .current_dir(target)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("Failed to launch Command Prompt: {e}")),
+            .map_err(|e| {
+                format_tool_spawn_error(
+                    "Command Prompt (cmd.exe)",
+                    "Ensure cmd.exe is available on PATH.",
+                    &e,
+                )
+            }),
     }
 }
 
@@ -1548,20 +1612,26 @@ pub fn mount_disk_image(path: &Path) -> Result<Option<PathBuf>, String> {
         "$img = Mount-DiskImage -ImagePath '{escaped}' -PassThru; $vol = $img | Get-Volume | Select-Object -First 1 -ExpandProperty DriveLetter; if ($vol) {{ Write-Output $vol }}"
     );
     let encoded = encode_powershell_command(&script);
-    let out = Command::new("powershell.exe")
+    let ps_err = match Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .creation_flags_no_window()
         .output()
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        let letter = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .chars()
-            .next()
-            .filter(|c| c.is_ascii_alphabetic());
-        return Ok(letter.map(|c| PathBuf::from(format!("{}:\\", c.to_ascii_uppercase()))));
-    }
-    let ps_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    {
+        Ok(out) if out.status.success() => {
+            let letter = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .chars()
+                .next()
+                .filter(|c| c.is_ascii_alphabetic());
+            return Ok(letter.map(|c| PathBuf::from(format!("{}:\\", c.to_ascii_uppercase()))));
+        }
+        Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        Err(e) => format_tool_spawn_error(
+            "Windows PowerShell (powershell.exe)",
+            "Ensure Windows PowerShell is installed to mount disk images.",
+            &e,
+        ),
+    };
     let wide = to_wide_null(&path.to_string_lossy());
     unsafe {
         let mut sei = SHELLEXECUTEINFOW {
@@ -1721,11 +1791,68 @@ pub fn open_files_with_app(app_path: &Path, files: &[PathBuf]) -> Result<(), Str
 
 const WIN_E_CLSID_SUBKEY: &str = r"Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WinEStatus {
+    Disabled,
+    ActiveCurrent,
+    StaleOrMoved(PathBuf),
+}
+
 pub fn format_win_e_command(exe: &Path) -> String {
     format!("\"{}\"", exe.to_string_lossy())
 }
 
-pub fn is_win_e_explorer_replaced() -> bool {
+fn parse_win_e_command_exe(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim_end_matches('\0').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exe_str = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").trim()
+    } else if trimmed.to_ascii_lowercase().ends_with(".exe") {
+        trimmed
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("").trim()
+    };
+    if exe_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(exe_str))
+    }
+}
+
+fn normalize_exe_cmp(p: &Path) -> String {
+    let s = normalize_cmp_path(p);
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+fn classify_win_e_command(raw_cmd: Option<&str>, current_exe: Option<&Path>) -> WinEStatus {
+    let Some(raw) = raw_cmd else {
+        return WinEStatus::Disabled;
+    };
+    let Some(reg_path) = parse_win_e_command_exe(raw) else {
+        return WinEStatus::Disabled;
+    };
+    if !reg_path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("velum")
+    {
+        return WinEStatus::Disabled;
+    }
+    if let Some(cur) = current_exe {
+        if normalize_exe_cmp(&reg_path) == normalize_exe_cmp(cur) && reg_path.is_file() {
+            return WinEStatus::ActiveCurrent;
+        }
+    }
+    WinEStatus::StaleOrMoved(reg_path)
+}
+
+fn should_repair_win_e(status: &WinEStatus) -> bool {
+    matches!(status, WinEStatus::StaleOrMoved(old_path) if !old_path.is_file())
+}
+
+fn read_win_e_command_raw() -> Option<String> {
     let subkey = to_wide_null(&format!(r"{WIN_E_CLSID_SUBKEY}\shell\opennewwindow\command"));
     let mut buf = [0u16; 512];
     let mut cb = (buf.len() * 2) as u32;
@@ -1734,24 +1861,43 @@ pub fn is_win_e_explorer_replaced() -> bool {
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
             PCWSTR::null(),
-            RRF_RT_REG_SZ,
+            RRF_RT_REG_SZ | windows::Win32::System::Registry::RRF_RT_REG_EXPAND_SZ,
             None,
             Some(buf.as_mut_ptr() as *mut _),
             Some(&mut cb),
         )
     };
     if err != ERROR_SUCCESS {
-        return false;
+        return None;
     }
     let len = (cb as usize / 2).min(buf.len());
-    let raw = String::from_utf16_lossy(&buf[..len]);
-    let trimmed = raw.trim_end_matches('\0').trim();
-    let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
-        rest.split('"').next().unwrap_or("")
+    Some(
+        String::from_utf16_lossy(&buf[..len])
+            .trim_end_matches('\0')
+            .to_string(),
+    )
+}
+
+pub fn win_e_status() -> WinEStatus {
+    let raw = read_win_e_command_raw();
+    let cur = std::env::current_exe().ok();
+    classify_win_e_command(raw.as_deref(), cur.as_deref())
+}
+
+pub fn repair_win_e_if_stale() -> bool {
+    if should_repair_win_e(&win_e_status()) {
+        set_win_e_explorer_replaced(true).is_ok()
     } else {
-        trimmed.split_whitespace().next().unwrap_or("")
-    };
-    exe_part.to_ascii_lowercase().contains("velum") && Path::new(exe_part).is_file()
+        false
+    }
+}
+
+pub fn is_win_e_explorer_replaced() -> bool {
+    match win_e_status() {
+        WinEStatus::ActiveCurrent => true,
+        WinEStatus::StaleOrMoved(p) => p.is_file(),
+        WinEStatus::Disabled => false,
+    }
 }
 
 unsafe fn set_reg_sz_value(hkey: HKEY, name: PCWSTR, value: &str) -> Result<(), String> {
@@ -1876,6 +2022,56 @@ mod tests {
     fn win_e_command_quotes_executable_path() {
         let cmd = format_win_e_command(Path::new(r"C:\Program Files\Velum\velum.exe"));
         assert_eq!(cmd, r#""C:\Program Files\Velum\velum.exe""#);
+    }
+
+    #[test]
+    fn win_e_status_classifies_disabled_active_and_stale_without_registry_mutation() {
+        let cur_exe = std::env::current_exe().unwrap();
+        assert_eq!(classify_win_e_command(None, Some(&cur_exe)), WinEStatus::Disabled);
+        assert_eq!(classify_win_e_command(Some(""), Some(&cur_exe)), WinEStatus::Disabled);
+        assert_eq!(
+            classify_win_e_command(Some(r#""C:\Windows\explorer.exe""#), Some(&cur_exe)),
+            WinEStatus::Disabled
+        );
+
+        let active_cmd = format_win_e_command(&cur_exe);
+        assert_eq!(
+            classify_win_e_command(Some(&active_cmd), Some(&cur_exe)),
+            WinEStatus::ActiveCurrent
+        );
+        assert!(!should_repair_win_e(&WinEStatus::ActiveCurrent));
+        assert!(!should_repair_win_e(&WinEStatus::Disabled));
+
+        let missing_old = PathBuf::from(r"C:\__velum_missing_dir__\old\velum.exe");
+        let stale_cmd = format_win_e_command(&missing_old);
+        let stale_status = classify_win_e_command(Some(&stale_cmd), Some(&cur_exe));
+        assert_eq!(stale_status, WinEStatus::StaleOrMoved(missing_old));
+        assert!(should_repair_win_e(&stale_status));
+
+        let dir = std::env::temp_dir().join(format!("velum_wine_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let other_velum = dir.join("velum.exe");
+        std::fs::write(&other_velum, b"stub").unwrap();
+        let other_cmd = format_win_e_command(&other_velum);
+        let other_status = classify_win_e_command(Some(&other_cmd), Some(&cur_exe));
+        assert_eq!(other_status, WinEStatus::StaleOrMoved(other_velum));
+        assert!(!should_repair_win_e(&other_status));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_tool_errors_are_clear_and_actionable() {
+        let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let msg = format_tool_spawn_error(
+            "Windows Terminal (wt.exe)",
+            "Install Windows Terminal from Microsoft Store.",
+            &not_found,
+        );
+        assert!(msg.contains("wt.exe"));
+        assert!(msg.contains("was not found"));
+        assert!(msg.contains("Install Windows Terminal"));
+        assert!(!msg.contains("os error 2"));
     }
 
     #[test]
