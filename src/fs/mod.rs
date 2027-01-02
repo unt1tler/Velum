@@ -408,9 +408,17 @@ pub fn discover_places() -> KnownPlaces {
     ];
     let repos = repos_candidates.into_iter().find(|p| p.is_dir());
 
-    let mut drives = enumerate_drives();
-    let cloud_drives = discover_cloud_drives(&home, &drives);
-    for (idx, (name, parsing_path)) in enumerate_mtp_devices().into_iter().enumerate() {
+    let drives = enumerate_drives();
+    let (cloud_drives, mtp_devices) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| discover_cloud_drives(&home, &drives));
+        let h2 = s.spawn(enumerate_mtp_devices);
+        (
+            h1.join().unwrap_or_default(),
+            h2.join().unwrap_or_default(),
+        )
+    });
+    let mut drives = drives;
+    for (idx, (name, parsing_path)) in mtp_devices.into_iter().enumerate() {
         drives.push(DriveInfo {
             id: format!("mtp-{idx}"),
             label: name,
@@ -2128,7 +2136,11 @@ impl FsEngine {
                                 if scan_gen[pane_slot].load(Ordering::Relaxed) != gen_id {
                                     continue;
                                 }
-                                let drives = enumerate_drives();
+                                let drives = if places.drives.is_empty() {
+                                    enumerate_drives()
+                                } else {
+                                    places.drives.clone()
+                                };
                                 let recent = scan_recent_files(&places, &tags);
                                 if scan_gen[pane_slot].load(Ordering::Relaxed) == gen_id {
                                     let _ = evt_tx.send(FsEvent::HomeLoaded {

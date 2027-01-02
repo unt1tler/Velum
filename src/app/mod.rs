@@ -31,7 +31,6 @@ use crate::gfx::{FontKey, Renderer, SendableD3DDevice, spawn_hardware_device_war
 
 struct StartupPrewarm {
     places: KnownPlaces,
-    settings: theme::AppSettings,
     actual_win_e: bool,
 }
 
@@ -44,7 +43,6 @@ pub fn prewarm_startup() {
     if guard.is_none() {
         *guard = Some(std::thread::spawn(|| StartupPrewarm {
             places: discover_places(),
-            settings: theme::AppSettings::load(),
             actual_win_e: ops::is_win_e_explorer_replaced(),
         }));
     }
@@ -60,7 +58,6 @@ fn take_prewarm_startup() -> StartupPrewarm {
     }
     StartupPrewarm {
         places: discover_places(),
-        settings: theme::AppSettings::load(),
         actual_win_e: ops::is_win_e_explorer_replaced(),
     }
 }
@@ -353,11 +350,7 @@ impl VelumApp {
     pub fn new(win: &Window) -> Self {
         prewarm_startup();
         prewarm_icons();
-        let prewarm = take_prewarm_startup();
-        let places = prewarm.places;
-        let mut settings = prewarm.settings;
-        let actual_win_e = prewarm.actual_win_e;
-        settings.replace_win_e = actual_win_e;
+        let mut settings = theme::AppSettings::load();
         if settings.spotlight_autostart && !platform::is_spotlight_autostart_enabled() {
             settings.spotlight_autostart = false;
         }
@@ -369,8 +362,18 @@ impl VelumApp {
         let (w_px, h_px) = win.client_size_px();
         let (w_dip, h_dip) = win.client_size_dip();
         let gfx = Renderer::new_fast(win.hwnd, w_px, h_px, actual_dpi).expect("Direct2D initialization failed");
+        let fs = FsEngine::start();
+        let shell_verbs = ShellVerbEngine::new();
+        let shell_new_items = Vec::new();
+        let git = GitEngine::start();
+        let ftp = FtpEngine::start();
+        let prewarm = take_prewarm_startup();
+        let places = prewarm.places;
+        let actual_win_e = prewarm.actual_win_e;
+        settings.replace_win_e = actual_win_e;
         let (hw_tx, hw_rx) = unbounded::<SendableD3DDevice>();
         let (mtp_tx, mtp_rx) = unbounded::<(bool, String, Option<PathBuf>, bool)>();
+        let is_new_window = platform::take_new_window_mode();
         let show_initial_setup = (!settings.setup_prompted && !actual_win_e) || platform::take_force_onboarding();
         let launch_path = platform::take_pending_launch_path().or_else(|| {
             std::env::args_os()
@@ -401,18 +404,8 @@ impl VelumApp {
             }
             places.home.clone()
         });
-        let docs_dir = if places.documents.is_dir() {
-            places.documents.clone()
-        } else {
-            places.home.clone()
-        };
 
         let sidebar_groups = build_sidebar_groups(&places, &settings);
-        let fs = FsEngine::start();
-        let shell_verbs = ShellVerbEngine::new();
-        let shell_new_items = Vec::new();
-        let git = GitEngine::start();
-        let ftp = FtpEngine::start();
 
         let mut layout_engine = ShellLayoutEngine::new();
         let layout = layout_engine.compute(
@@ -428,56 +421,32 @@ impl VelumApp {
 
         let default_sort_by = preset_to_sort_by(settings.default_sort_by);
         let default_sort_asc = settings.default_sort_asc;
-        let tabs = vec![
-            TabState {
-                id: 1,
-                title: dir_title(&start_dir),
-                dir: start_dir.clone(),
-                active_tag_view: None,
-                is_home_view: false,
-                is_recycle_view: false,
-                is_network_view: false,
-                is_cloud_view: false,
-                network_container: None,
-                ftp: None,
-                archive: None,
-                view_mode: preset_to_view_mode(settings.default_view_mode),
-                sort_by: default_sort_by,
-                sort_asc: default_sort_asc,
-                group_by: GroupBy::None,
-                git_mode: false,
-                scroll_y: 0.0,
-                search_query: String::new(),
-                back: Vec::new(),
-                forward: Vec::new(),
-            },
-            TabState {
-                id: 2,
-                title: dir_title(&docs_dir),
-                dir: docs_dir.clone(),
-                active_tag_view: None,
-                is_home_view: false,
-                is_recycle_view: false,
-                is_network_view: false,
-                is_cloud_view: false,
-                network_container: None,
-                ftp: None,
-                archive: None,
-                view_mode: preset_to_view_mode(settings.default_view_mode),
-                sort_by: default_sort_by,
-                sort_asc: default_sort_asc,
-                group_by: GroupBy::None,
-                git_mode: false,
-                scroll_y: 0.0,
-                search_query: String::new(),
-                back: Vec::new(),
-                forward: Vec::new(),
-            },
-        ];
+        let tabs = vec![TabState {
+            id: 1,
+            title: dir_title(&start_dir),
+            dir: start_dir.clone(),
+            active_tag_view: None,
+            is_home_view: false,
+            is_recycle_view: false,
+            is_network_view: false,
+            is_cloud_view: false,
+            network_container: None,
+            ftp: None,
+            archive: None,
+            view_mode: preset_to_view_mode(settings.default_view_mode),
+            sort_by: default_sort_by,
+            sort_asc: default_sort_asc,
+            group_by: GroupBy::None,
+            git_mode: false,
+            scroll_y: 0.0,
+            search_query: String::new(),
+            back: Vec::new(),
+            forward: Vec::new(),
+        }];
 
         let panes = vec![
             PaneState::new(0, start_dir.clone()),
-            PaneState::new(1, docs_dir),
+            PaneState::new(1, start_dir),
         ];
 
         let win_light = platform::is_windows_light_theme();
@@ -521,7 +490,7 @@ impl VelumApp {
             sidebar_max_scroll: 0.0,
             tabs,
             active_tab_id: 1,
-            next_tab_id: 3,
+            next_tab_id: 2,
             panes,
             active_pane_idx: 0,
             dual_pane: false,
@@ -681,8 +650,11 @@ impl VelumApp {
             app.upload_icon_payload(key, payload);
         }
         app.preload_shell_icons();
-        let restored_tabs = app.settings.restore_tabs_on_startup
-            && !app.settings.saved_tabs.is_empty();
+        let restored_tabs = should_restore_tabs(
+            is_new_window,
+            app.settings.restore_tabs_on_startup,
+            !app.settings.saved_tabs.is_empty(),
+        );
         if restored_tabs {
             let saved = app.settings.saved_tabs.clone();
             let mut built_tabs = Vec::new();
@@ -16568,6 +16540,14 @@ fn launch_target_for_flags(
     }
 }
 
+fn should_restore_tabs(
+    is_new_window: bool,
+    restore_tabs_on_startup: bool,
+    has_saved_tabs: bool,
+) -> bool {
+    !is_new_window && restore_tabs_on_startup && has_saved_tabs
+}
+
 fn dir_title(dir: &Path) -> String {
     dir.file_name()
         .and_then(|s| s.to_str())
@@ -17052,5 +17032,13 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn new_window_skips_saved_tab_restoration() {
+        assert!(!should_restore_tabs(true, true, true));
+        assert!(!should_restore_tabs(true, true, false));
+        assert!(should_restore_tabs(false, true, true));
+        assert!(!should_restore_tabs(false, false, true));
     }
 }

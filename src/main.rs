@@ -76,6 +76,7 @@ fn main() {
         }
         let _ = fs::ops::repair_win_e_if_stale();
         platform::set_force_onboarding(force_onboarding);
+        platform::set_new_window_mode(new_window);
         platform::set_pending_launch_path(launch_path);
         app::prewarm_startup();
         app::prewarm_icons();

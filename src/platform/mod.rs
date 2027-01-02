@@ -101,6 +101,7 @@ static SPOTLIGHT_TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static PENDING_LAUNCH_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static FORCE_ONBOARDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NEW_WINDOW_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 unsafe fn enable_dpi_awareness() {
     unsafe {
@@ -2465,6 +2466,14 @@ pub fn set_force_onboarding(flag: bool) {
 
 pub fn take_force_onboarding() -> bool {
     FORCE_ONBOARDING.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_new_window_mode(flag: bool) {
+    NEW_WINDOW_MODE.store(flag, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn take_new_window_mode() -> bool {
+    NEW_WINDOW_MODE.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn encode_open_path_copydata(path: &Path) -> Option<Vec<u8>> {
