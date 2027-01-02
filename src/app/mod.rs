@@ -36,14 +36,22 @@ struct StartupPrewarm {
 
 static STARTUP_PREWARM: OnceLock<Mutex<Option<std::thread::JoinHandle<StartupPrewarm>>>> =
     OnceLock::new();
+static CACHED_FAST_PLACES: OnceLock<KnownPlaces> = OnceLock::new();
+static CACHED_DISK_ICONS: OnceLock<Vec<(String, u32, u32, Arc<[u8]>)>> = OnceLock::new();
 
 pub fn prewarm_startup() {
     let slot = STARTUP_PREWARM.get_or_init(|| Mutex::new(None));
     let mut guard = slot.lock();
     if guard.is_none() {
-        *guard = Some(std::thread::spawn(|| StartupPrewarm {
-            places: discover_places_fast(),
-            actual_win_e: ops::is_win_e_explorer_replaced(),
+        *guard = Some(std::thread::spawn(|| {
+            let _ = crate::fs::ops::repair_win_e_if_stale();
+            let places = CACHED_FAST_PLACES
+                .get_or_init(discover_places_fast)
+                .clone();
+            StartupPrewarm {
+                places,
+                actual_win_e: ops::is_win_e_explorer_replaced(),
+            }
         }));
     }
 }
@@ -56,8 +64,11 @@ fn take_prewarm_startup() -> StartupPrewarm {
             }
         }
     }
+    let places = CACHED_FAST_PLACES
+        .get_or_init(discover_places_fast)
+        .clone();
     StartupPrewarm {
-        places: discover_places_fast(),
+        places,
         actual_win_e: ops::is_win_e_explorer_replaced(),
     }
 }
@@ -75,7 +86,9 @@ pub fn prewarm_icons() {
     let mut guard = slot.lock();
     if guard.is_none() {
         *guard = Some(std::thread::spawn(|| {
-            let disk_icons = crate::fs::load_disk_icon_cache();
+            let disk_icons = CACHED_DISK_ICONS
+                .get_or_init(crate::fs::load_disk_icon_cache)
+                .clone();
             let has_core = disk_icons.iter().any(|(k, _, _, _)| k == "__folder_sm__");
             let core_icons = if has_core {
                 Vec::new()
@@ -95,7 +108,9 @@ fn take_prewarm_icons() -> IconPrewarm {
             }
         }
     }
-    let disk_icons = crate::fs::load_disk_icon_cache();
+    let disk_icons = CACHED_DISK_ICONS
+        .get_or_init(crate::fs::load_disk_icon_cache)
+        .clone();
     let has_core = disk_icons.iter().any(|(k, _, _, _)| k == "__folder_sm__");
     let core_icons = if has_core {
         Vec::new()
@@ -348,6 +363,17 @@ impl PaletteCmd {
 
 impl VelumApp {
     pub fn new(win: &Window) -> Self {
+        let is_new_window = platform::take_new_window_mode();
+        let launch_path = platform::take_pending_launch_path().or_else(|| {
+            std::env::args_os()
+                .skip(1)
+                .find(|s| !s.to_string_lossy().starts_with("--"))
+                .map(PathBuf::from)
+        });
+        Self::new_with_opts(win, launch_path, is_new_window)
+    }
+
+    pub fn new_with_opts(win: &Window, launch_path: Option<PathBuf>, is_new_window: bool) -> Self {
         prewarm_startup();
         prewarm_icons();
         let mut settings = theme::AppSettings::load();
@@ -373,14 +399,7 @@ impl VelumApp {
         settings.replace_win_e = actual_win_e;
         let (hw_tx, hw_rx) = unbounded::<SendableD3DDevice>();
         let (mtp_tx, mtp_rx) = unbounded::<(bool, String, Option<PathBuf>, bool)>();
-        let is_new_window = platform::take_new_window_mode();
         let show_initial_setup = (!settings.setup_prompted && !actual_win_e) || platform::take_force_onboarding();
-        let launch_path = platform::take_pending_launch_path().or_else(|| {
-            std::env::args_os()
-                .skip(1)
-                .find(|s| !s.to_string_lossy().starts_with("--"))
-                .map(PathBuf::from)
-        });
         let (cli_virtual, cli_dir, cli_select) = match launch_path {
             Some(ref p) => match p.to_string_lossy().as_ref() {
                 "velum://home" | "velum://recycle" | "velum://cloud" | "velum://network" => {
@@ -6767,7 +6786,9 @@ impl VelumApp {
             }
             PaletteCmd::NewWindow => {
                 let target = self.pane_launch_target(self.active_pane_idx);
-                let _ = platform::spawn_new_velum_window(target.as_deref());
+                platform::spawn_in_process_app_window("Velum", 1220, 760, move |w| {
+                    VelumApp::new_with_opts(w, target, true)
+                });
             }
             PaletteCmd::RedoAction => self.redo_last(),
             PaletteCmd::ToggleSearchRegex => self.handle_hit_action(HitAction::ToggleSearchRegex, win, Modifiers::default(), MouseButton::Left),
@@ -7165,12 +7186,16 @@ impl VelumApp {
             }
             HitAction::NewWindow => {
                 let target = self.pane_launch_target(self.active_pane_idx);
-                let _ = platform::spawn_new_velum_window(target.as_deref());
+                platform::spawn_in_process_app_window("Velum", 1220, 760, move |w| {
+                    VelumApp::new_with_opts(w, target, true)
+                });
             }
             HitAction::TearOffTab(tab_id) => {
                 if self.tabs.iter().any(|t| t.id == tab_id) {
                     let target = self.tab_launch_target_by_id(tab_id);
-                    let _ = platform::spawn_new_velum_window(target.as_deref());
+                    platform::spawn_in_process_app_window("Velum", 1220, 760, move |w| {
+                        VelumApp::new_with_opts(w, target, true)
+                    });
                     if self.tabs.len() > 1 {
                         self.handle_hit_action(HitAction::TabClose(tab_id), win, mods, MouseButton::Left);
                     }
@@ -7187,6 +7212,14 @@ impl VelumApp {
                 self.launch_cloud_client(name, provider, exe);
             }
             HitAction::BreadcrumbSegment(seg_idx) => {
+                if button == MouseButton::Right {
+                    self.active_menu = Some(ActiveMenu::AddressContext {
+                        x: self.mouse_x,
+                        y: self.mouse_y,
+                        editing: false,
+                    });
+                    return;
+                }
                 if self.active_pane().is_home_view {
                     self.load_home_view(self.active_pane_idx, false);
                 } else if self.active_pane().is_recycle_view {
@@ -7220,13 +7253,15 @@ impl VelumApp {
                 }
             }
             HitAction::AddressBarEdit => {
-                if button == MouseButton::Right && self.focus != FocusField::PathInput {
-                    self.active_menu = Some(ActiveMenu::ToolbarContext {
+                if button == MouseButton::Right {
+                    self.active_menu = Some(ActiveMenu::AddressContext {
                         x: self.mouse_x,
                         y: self.mouse_y,
+                        editing: self.focus == FocusField::PathInput,
                     });
                     return;
                 }
+                self.active_menu = None;
                 if self.focus == FocusField::PathInput {
                     if let Some(ref gfx) = self.gfx {
                         let ar = crate::gfx::Rect::new(
@@ -7238,7 +7273,6 @@ impl VelumApp {
                         self.path_input.on_mouse_down(gfx, FontKey::Ui12, ar, self.mouse_x, mods);
                     }
                 } else {
-                    self.active_menu = None;
                     let text = self
                         .active_pane()
                         .ftp
@@ -7262,6 +7296,52 @@ impl VelumApp {
                     .unwrap_or_else(|| self.active_pane().dir.to_string_lossy().to_string());
                 platform::set_clipboard_text(&s);
                 self.show_toast("Path copied to clipboard");
+            }
+            HitAction::AddressCutText => {
+                self.active_menu = None;
+                if let Some((s, e)) = self.path_input.selection_range() {
+                    let slice = self.path_input.text[s..e].to_string();
+                    platform::set_clipboard_text(&slice);
+                    self.path_input.insert_str("");
+                    self.update_address_autocomplete();
+                }
+            }
+            HitAction::AddressCopyText => {
+                self.active_menu = None;
+                if let Some((s, e)) = self.path_input.selection_range() {
+                    let slice = self.path_input.text[s..e].to_string();
+                    platform::set_clipboard_text(&slice);
+                }
+            }
+            HitAction::AddressSelectAll => {
+                self.active_menu = None;
+                self.focus = FocusField::PathInput;
+                self.path_input.focus(true);
+            }
+            HitAction::AddressPasteText => {
+                self.active_menu = None;
+                if let Some(clip) = platform::get_clipboard_text_or_single_path(1_048_576) {
+                    let clean: String = clip.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+                    if !clean.is_empty() {
+                        if self.focus != FocusField::PathInput {
+                            self.path_input.set_text("", false);
+                            self.focus = FocusField::PathInput;
+                        }
+                        self.path_input.insert_str(&clean);
+                        self.update_address_autocomplete();
+                    }
+                }
+            }
+            HitAction::AddressPasteAndGo => {
+                self.active_menu = None;
+                if let Some(clip) = platform::get_clipboard_text_or_single_path(1_048_576) {
+                    let raw = clip
+                        .chars()
+                        .collect::<String>();
+                    self.path_input.blur();
+                    self.focus = FocusField::Pane(self.active_pane_idx);
+                    self.navigate_address_string(raw);
+                }
             }
             HitAction::SearchBoxClick => {
                 if button != MouseButton::Left {
@@ -13907,7 +13987,16 @@ impl WindowHandler for VelumApp {
                     if !is_menu_hit {
                         self.active_menu = None;
                     }
-                    if !matches!(hit.action, HitAction::AddressBarEdit) && self.focus == FocusField::PathInput {
+                    if !matches!(
+                        hit.action,
+                        HitAction::AddressBarEdit
+                            | HitAction::AddressPasteText
+                            | HitAction::AddressPasteAndGo
+                            | HitAction::AddressCutText
+                            | HitAction::AddressCopyText
+                            | HitAction::AddressSelectAll
+                    ) && self.focus == FocusField::PathInput
+                    {
                         self.path_input.blur();
                         self.focus = FocusField::Pane(self.active_pane_idx);
                     }
@@ -14267,7 +14356,9 @@ impl WindowHandler for VelumApp {
                     if td.tearoff {
                         if self.tabs.iter().any(|t| t.id == td.tab_id) {
                             let target = self.tab_launch_target_by_id(td.tab_id);
-                            let _ = platform::spawn_new_velum_window(target.as_deref());
+                            platform::spawn_in_process_app_window("Velum", 1220, 760, move |w| {
+                                VelumApp::new_with_opts(w, target, true)
+                            });
                             if self.tabs.len() > 1 {
                                 self.handle_hit_action(HitAction::TabClose(td.tab_id), win, mods, MouseButton::Left);
                             }
@@ -14673,6 +14764,11 @@ impl WindowHandler for VelumApp {
                 self.open_path_in_new_tab(target_dir);
                 win.request_paint();
             }
+            PlatformEvent::SpawnNewWindow(target) => {
+                platform::spawn_in_process_app_window("Velum", 1220, 760, move |w| {
+                    VelumApp::new_with_opts(w, target, true)
+                });
+            }
             PlatformEvent::SpotlightToggle
             | PlatformEvent::SpotlightShow
             | PlatformEvent::WindowDeactivated => {}
@@ -14684,7 +14780,35 @@ impl WindowHandler for VelumApp {
     }
 }
 
+fn normalize_address_input(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| *c != '\r' && *c != '\n')
+        .collect::<String>()
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .to_string()
+}
+
 impl VelumApp {
+    fn navigate_address_string(&mut self, raw: String) {
+        let raw = normalize_address_input(&raw);
+        if let Some(cmd_query) = raw.strip_prefix('>') {
+            self.open_command_palette_with(cmd_query.trim());
+        } else if let Some(loc) = parse_ftp_url(&raw) {
+            let idx = self.active_pane_idx;
+            self.navigate_ftp(idx, loc, true);
+        } else if raw.starts_with("\\\\") {
+            self.connect_and_navigate_unc(&raw, None);
+        } else if let Some(arc) = crate::fs::archive::resolve_archive_address(&raw) {
+            let idx = self.active_pane_idx;
+            self.navigate_archive(idx, arc, true);
+        } else if !raw.is_empty() {
+            let idx = self.active_pane_idx;
+            self.navigate_to(idx, PathBuf::from(raw), true);
+        }
+    }
+
     fn pane_launch_target(&self, pane_idx: usize) -> Option<PathBuf> {
         let p = self.panes.get(pane_idx)?;
         launch_target_for_flags(
@@ -15529,23 +15653,10 @@ impl VelumApp {
             }
             if vk == VK_RETURN {
                 self.active_menu = None;
-                let raw = self.path_input.text.trim().to_string();
+                let raw = self.path_input.text.clone();
                 self.path_input.blur();
                 self.focus = FocusField::Pane(self.active_pane_idx);
-                if let Some(cmd_query) = raw.strip_prefix('>') {
-                    self.open_command_palette_with(cmd_query.trim());
-                } else if let Some(loc) = parse_ftp_url(&raw) {
-                    let idx = self.active_pane_idx;
-                    self.navigate_ftp(idx, loc, true);
-                } else if raw.starts_with("\\\\") {
-                    self.connect_and_navigate_unc(&raw, None);
-                } else if let Some(arc) = crate::fs::archive::resolve_archive_address(&raw) {
-                    let idx = self.active_pane_idx;
-                    self.navigate_archive(idx, arc, true);
-                } else if !raw.is_empty() {
-                    let idx = self.active_pane_idx;
-                    self.navigate_to(idx, PathBuf::from(raw), true);
-                }
+                self.navigate_address_string(raw);
                 return;
             }
             let (_, changed) = self.path_input.on_key_down(vk, mods);
@@ -17104,5 +17215,18 @@ mod tests {
         assert!(!should_restore_tabs(true, true, false));
         assert!(should_restore_tabs(false, true, true));
         assert!(!should_restore_tabs(false, false, true));
+    }
+
+    #[test]
+    fn address_input_normalization_strips_quotes_and_newlines() {
+        assert_eq!(
+            normalize_address_input("  \"C:\\Users\\Alice\\Downloads\" \r\n"),
+            "C:\\Users\\Alice\\Downloads"
+        );
+        assert_eq!(
+            normalize_address_input("\\\\server\\share\\folder"),
+            "\\\\server\\share\\folder"
+        );
+        assert_eq!(normalize_address_input("  \"\"  "), "");
     }
 }

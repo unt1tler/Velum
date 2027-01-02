@@ -146,6 +146,7 @@ pub enum TextAlign {
     Right,
 }
 
+#[derive(Clone)]
 pub struct FontNames {
     pub ui: Vec<u16>,
     pub mono: Vec<u16>,
@@ -416,6 +417,27 @@ struct SendableDWrite {
 }
 
 unsafe impl Send for SendableDWrite {}
+unsafe impl Sync for SendableDWrite {}
+
+static CACHED_DWRITE: OnceLock<SendableDWrite> = OnceLock::new();
+
+fn cached_dwrite() -> Option<(IDWriteFactory, FontNames)> {
+    if let Some(cached) = CACHED_DWRITE.get() {
+        return Some((cached.dwrite.clone(), cached.font_names.clone()));
+    }
+    let built = unsafe {
+        DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
+            .ok()
+            .map(|dw| {
+                let font_names = detect_fonts(&dw);
+                SendableDWrite { dwrite: dw, font_names }
+            })?
+    };
+    let _ = CACHED_DWRITE.set(built);
+    CACHED_DWRITE
+        .get()
+        .map(|c| (c.dwrite.clone(), c.font_names.clone()))
+}
 
 struct SendableD2DResources {
     d2d_factory: ID2D1Factory1,
@@ -425,6 +447,10 @@ struct SendableD2DResources {
     github_mark: ID2D1PathGeometry,
     youtube_play: ID2D1PathGeometry,
     dcomp_device: Option<IDCompositionDevice>,
+    bundle: Option<DeviceResourceBundle>,
+    bundle_w: u32,
+    bundle_h: u32,
+    brush: Option<ID2D1SolidColorBrush>,
 }
 
 unsafe impl Send for SendableD2DResources {}
@@ -455,13 +481,8 @@ pub fn prewarm_gfx() {
             .ok()
             .map(|(d, c)| SendableD3DDevice(d, c))
         });
-        let dwrite = std::thread::spawn(|| unsafe {
-            DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
-                .ok()
-                .map(|dw| {
-                    let font_names = detect_fonts(&dw);
-                    SendableDWrite { dwrite: dw, font_names }
-                })
+        let dwrite = std::thread::spawn(|| {
+            cached_dwrite().map(|(dwrite, font_names)| SendableDWrite { dwrite, font_names })
         });
         let d2d = std::thread::spawn(|| unsafe {
             let d2d_factory: ID2D1Factory1 =
@@ -486,6 +507,10 @@ pub fn prewarm_gfx() {
                 github_mark,
                 youtube_play,
                 dcomp_device,
+                bundle: None,
+                bundle_w: 1220,
+                bundle_h: 760,
+                brush: None,
             })
         });
         *guard = Some(GfxPrewarmHandles { d3d, dwrite, d2d });
@@ -493,11 +518,46 @@ pub fn prewarm_gfx() {
 }
 
 fn take_prewarm_gfx() -> Option<GfxPrewarm> {
-    GFX_PREWARM.get().and_then(|slot| slot.lock().take()).map(|h| GfxPrewarm {
-        d3d: h.d3d.join().ok().flatten(),
-        dwrite: h.dwrite.join().ok().flatten(),
-        d2d: h.d2d.join().ok().flatten(),
-    })
+    let out = GFX_PREWARM.get().and_then(|slot| slot.lock().take()).map(|h| {
+        let mut d2d = h.d2d.join().ok().flatten();
+        let mut d3d = h.d3d.join().ok().flatten();
+        let dwrite = h.dwrite.join().ok().flatten();
+        if let (Some(d2d_res), Some(SendableD3DDevice(dev, ctx))) = (d2d.as_mut(), d3d.take()) {
+            let allow_comp = d2d_res.dcomp_device.is_some();
+            if let Ok(bundle) = create_device_resources_from_d3d(
+                HWND::default(),
+                &d2d_res.d2d_factory,
+                dev,
+                ctx,
+                d2d_res.bundle_w,
+                d2d_res.bundle_h,
+                96.0,
+                allow_comp,
+            ) {
+                let brush = unsafe {
+                    bundle.7.cast::<ID2D1RenderTarget>().ok().and_then(|rt| {
+                        rt.CreateSolidColorBrush(
+                            &D2D1_COLOR_F {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 1.0,
+                            },
+                            None,
+                        )
+                        .ok()
+                    })
+                };
+                d2d_res.brush = brush;
+                d2d_res.bundle = Some(bundle);
+            }
+        }
+        GfxPrewarm { d3d, dwrite, d2d }
+    });
+    if out.is_some() {
+        prewarm_gfx();
+    }
+    out
 }
 
 pub fn spawn_hardware_device_warmup(on_ready: impl FnOnce(SendableD3DDevice) + Send + 'static) {
@@ -533,7 +593,19 @@ impl Renderer {
                 Some(p) => (p.d3d, p.dwrite, p.d2d),
                 None => (None, None, None),
             };
-            let (d2d_factory, pre_stroke, pre_spandrel, pre_logo, pre_gh, pre_yt, pre_dcomp) = match d2d_pre {
+            let (
+                d2d_factory,
+                pre_stroke,
+                pre_spandrel,
+                pre_logo,
+                pre_gh,
+                pre_yt,
+                pre_dcomp,
+                pre_bundle,
+                pre_bw,
+                pre_bh,
+                pre_brush,
+            ) = match d2d_pre {
                 Some(p) => (
                     p.d2d_factory,
                     Some(p.stroke_round),
@@ -542,6 +614,10 @@ impl Renderer {
                     Some(p.github_mark),
                     Some(p.youtube_play),
                     p.dcomp_device,
+                    p.bundle,
+                    p.bundle_w,
+                    p.bundle_h,
+                    p.brush,
                 ),
                 None => (
                     D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?,
@@ -551,15 +627,22 @@ impl Renderer {
                     None,
                     None,
                     None,
+                    None,
+                    width_px.max(1),
+                    height_px.max(1),
+                    None,
                 ),
             };
             let (dwrite, font_names) = match dw_pre {
                 Some(dw) => (dw.dwrite, dw.font_names),
-                None => {
-                    let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-                    let fnm = detect_fonts(&dw);
-                    (dw, fnm)
-                }
+                None => match cached_dwrite() {
+                    Some(pair) => pair,
+                    None => {
+                        let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+                        let fnm = detect_fonts(&dw);
+                        (dw, fnm)
+                    }
+                },
             };
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -567,7 +650,24 @@ impl Renderer {
             let dcomp_pair = bind_dcomp_hwnd(hwnd, pre_dcomp);
             let has_dcomp = dcomp_pair.is_some();
 
-            let res = if let Some(SendableD3DDevice(d3d_dev, d3d_ctx)) = d3d_pre {
+            let mut resized_needed = false;
+            let res = if let Some(bundle) = pre_bundle {
+                if bundle.5 && !has_dcomp {
+                    create_device_resources_from_d3d(
+                        hwnd,
+                        &d2d_factory,
+                        bundle.0,
+                        bundle.1,
+                        width_px.max(1),
+                        height_px.max(1),
+                        dpi,
+                        false,
+                    )?
+                } else {
+                    resized_needed = pre_bw != width_px.max(1) || pre_bh != height_px.max(1);
+                    bundle
+                }
+            } else if let Some(SendableD3DDevice(d3d_dev, d3d_ctx)) = d3d_pre {
                 create_device_resources_from_d3d(
                     hwnd,
                     &d2d_factory,
@@ -599,6 +699,28 @@ impl Renderer {
                 d2d_device,
                 d2d_ctx,
             ) = res;
+            if resized_needed {
+                d2d_ctx.SetTarget(None);
+                let flags = if waitable_enabled {
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32
+                } else {
+                    0
+                };
+                if swapchain
+                    .ResizeBuffers(
+                        2,
+                        width_px.max(1),
+                        height_px.max(1),
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(flags as i32),
+                    )
+                    .is_ok()
+                {
+                    bind_swapchain_target(&swapchain, &d2d_ctx, dpi)?;
+                }
+            } else if (dpi - 96.0).abs() > 0.1 {
+                d2d_ctx.SetDpi(dpi, dpi);
+            }
             let (dcomp_device, dcomp_target, dcomp_visual) = if is_composition {
                 match dcomp_pair {
                     Some((dev, tgt, vis)) => (Some(dev), Some(tgt), Some(vis)),
@@ -608,16 +730,21 @@ impl Renderer {
                 (None, None, None)
             };
 
-            let rt: ID2D1RenderTarget = d2d_ctx.cast()?;
-            let brush = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 1.0,
-                },
-                None,
-            )?;
+            let brush = match pre_brush {
+                Some(b) => b,
+                None => {
+                    let rt: ID2D1RenderTarget = d2d_ctx.cast()?;
+                    rt.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                        None,
+                    )?
+                }
+            };
 
             let stroke_round: ID2D1StrokeStyle = match pre_stroke {
                 Some(s) => s,

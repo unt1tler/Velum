@@ -95,9 +95,10 @@ const CF_DIB_U32: u32 = 8;
 const CF_UNICODETEXT_U32: u32 = 13;
 const CF_HDROP_U32: u32 = 15;
 const COPYDATA_VELUM_OPEN_PATH: usize = 0x5645_4C4D;
+const COPYDATA_VELUM_NEW_WINDOW: usize = 0x5645_4C4E;
 
-static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
-static WAKE_QUEUED: AtomicBool = AtomicBool::new(false);
+static LIVE_WINDOWS: Mutex<Vec<(isize, std::sync::Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+static CHILD_WINDOW_THREADS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 static SPOTLIGHT_TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static PENDING_LAUNCH_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -161,11 +162,13 @@ unsafe fn window_dpi_safe(hwnd: HWND) -> f32 {
 }
 
 pub fn post_wake() {
-    let raw = MAIN_HWND.load(Ordering::Relaxed);
-    if raw != 0 && WAKE_QUEUED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-        unsafe {
-            if PostMessageW(Some(HWND(raw as *mut _)), WM_VELUM_WAKE, WPARAM(0), LPARAM(0)).is_err() {
-                WAKE_QUEUED.store(false, Ordering::Release);
+    let windows = LIVE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    for (raw, flag) in windows.iter() {
+        if *raw != 0 && flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            unsafe {
+                if PostMessageW(Some(HWND(*raw as *mut _)), WM_VELUM_WAKE, WPARAM(0), LPARAM(0)).is_err() {
+                    flag.store(false, Ordering::Release);
+                }
             }
         }
     }
@@ -245,6 +248,7 @@ pub enum PlatformEvent {
     CloseRequested,
     ClipboardChanged,
     OpenPathInNewTab(PathBuf),
+    SpawnNewWindow(Option<PathBuf>),
 }
 
 pub trait WindowHandler {
@@ -690,6 +694,7 @@ struct WindowStateHeader {
 struct WindowState<H: WindowHandler> {
     dpi: f32,
     handler: H,
+    wake_queued: std::sync::Arc<AtomicBool>,
     timer_ms: Option<u32>,
     current_cursor: CursorKind,
     tracking_leave: bool,
@@ -737,6 +742,39 @@ pub fn run_app<H: WindowHandler + 'static>(
     init_handler: impl FnOnce(&Window) -> H,
 ) {
     run_window(title, width, height, WindowMode::Normal, init_handler);
+    join_child_windows();
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+}
+
+pub fn spawn_in_process_app_window<H: WindowHandler + 'static>(
+    title: &'static str,
+    width: i32,
+    height: i32,
+    init_handler: impl FnOnce(&Window) -> H + Send + 'static,
+) {
+    let handle = std::thread::spawn(move || {
+        run_window(title, width, height, WindowMode::Normal, init_handler);
+    });
+    let mut threads = CHILD_WINDOW_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    threads.retain(|h| !h.is_finished());
+    threads.push(handle);
+}
+
+fn join_child_windows() {
+    loop {
+        let batch = {
+            let mut threads = CHILD_WINDOW_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+            if threads.is_empty() {
+                break;
+            }
+            std::mem::take(&mut *threads)
+        };
+        for h in batch {
+            let _ = h.join();
+        }
+    }
 }
 
 pub fn run_installer<H: WindowHandler + 'static>(
@@ -746,6 +784,9 @@ pub fn run_installer<H: WindowHandler + 'static>(
     init_handler: impl FnOnce(&Window) -> H,
 ) {
     run_window(title, width, height, WindowMode::Installer, init_handler);
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
 }
 
 pub fn run_spotlight<H: WindowHandler + 'static>(
@@ -761,6 +802,9 @@ pub fn run_spotlight<H: WindowHandler + 'static>(
         WindowMode::Spotlight { start_hidden },
         init_handler,
     );
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
 }
 
 fn run_window<H: WindowHandler + 'static>(
@@ -919,7 +963,11 @@ fn run_window<H: WindowHandler + 'static>(
             return;
         };
 
-        MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        let wake_queued = std::sync::Arc::new(AtomicBool::new(false));
+        {
+            let mut wins = LIVE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+            wins.push((hwnd.0 as isize, wake_queued.clone()));
+        }
         if !is_spotlight {
             let cloak: i32 = 1;
             let _ = DwmSetWindowAttribute(
@@ -1014,6 +1062,7 @@ fn run_window<H: WindowHandler + 'static>(
         let mut state = Box::new(WindowState {
             dpi: actual_dpi,
             handler,
+            wake_queued,
             timer_ms: None,
             current_cursor: CursorKind::Arrow,
             tracking_leave: false,
@@ -1171,12 +1220,10 @@ fn run_window<H: WindowHandler + 'static>(
             DispatchMessageW(&msg);
         }
 
-        MAIN_HWND.store(0, Ordering::Relaxed);
         drop(_drop_target);
         if let Some(h) = _spotlight_mutex {
             let _ = CloseHandle(h);
         }
-        let _ = TerminateProcess(GetCurrentProcess(), 0);
         if ole_init_ok {
             OleUninitialize();
         }
@@ -1590,6 +1637,20 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                         resync_timer();
                         return LRESULT(1);
                     }
+                } else if cds.dwData == COPYDATA_VELUM_NEW_WINDOW && cds.cbData <= 65536 {
+                    let target = if cds.cbData > 0 && !cds.lpData.is_null() {
+                        let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                        let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+                        std::str::from_utf8(trimmed)
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                    } else {
+                        None
+                    };
+                    dispatch(PlatformEvent::SpawnNewWindow(target));
+                    resync_timer();
+                    return LRESULT(1);
                 }
                 return LRESULT(0);
             }
@@ -1608,7 +1669,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 return LRESULT(0);
             }
             WM_VELUM_WAKE => {
-                WAKE_QUEUED.store(false, Ordering::SeqCst);
+                (*ptr).wake_queued.store(false, Ordering::SeqCst);
                 dispatch(PlatformEvent::Wake);
                 resync_timer();
                 return LRESULT(0);
@@ -1902,7 +1963,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     let _ = RevokeDragDrop(hwnd);
                 }
                 let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
-                MAIN_HWND.store(0, Ordering::Relaxed);
+                {
+                    let mut wins = LIVE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+                    wins.retain(|(raw, _)| *raw != hwnd.0 as isize);
+                }
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
@@ -1918,8 +1982,15 @@ fn unpack_pos(lparam: LPARAM, scale: f32) -> (f32, f32) {
 }
 
 fn clipboard_owner() -> Option<HWND> {
-    let raw = MAIN_HWND.load(Ordering::Relaxed);
-    if raw == 0 { None } else { Some(HWND(raw as *mut _)) }
+    let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+    if !active.is_invalid() {
+        return Some(active);
+    }
+    let wins = LIVE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    wins.first()
+        .map(|(raw, _)| *raw)
+        .filter(|&r| r != 0)
+        .map(|r| HWND(r as *mut _))
 }
 
 pub fn set_clipboard_text(text: &str) {
@@ -1948,7 +2019,7 @@ pub fn set_clipboard_text(text: &str) {
 
 pub fn get_clipboard_text_capped(max_bytes: usize) -> Option<String> {
     unsafe {
-        if OpenClipboard(clipboard_owner()).is_err() {
+        if OpenClipboard(None).is_err() {
             return None;
         }
         if IsClipboardFormatAvailable(CF_UNICODETEXT_U32).is_err() {
@@ -1982,6 +2053,20 @@ pub fn get_clipboard_text_capped(max_bytes: usize) -> Option<String> {
 
 pub fn get_clipboard_text() -> Option<String> {
     get_clipboard_text_capped(usize::MAX)
+}
+
+pub fn get_clipboard_text_or_single_path(max_bytes: usize) -> Option<String> {
+    if let Some(txt) = get_clipboard_text_capped(max_bytes) {
+        if !txt.is_empty() {
+            return Some(txt);
+        }
+    }
+    get_clipboard_files().and_then(|(paths, _)| {
+        paths
+            .into_iter()
+            .next()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
 }
 
 pub fn set_clipboard_files(paths: &[PathBuf], is_cut: bool) {
@@ -2044,7 +2129,7 @@ pub fn clear_clipboard_if_seq(expected_seq: u32) -> bool {
 
 pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
     unsafe {
-        if OpenClipboard(clipboard_owner()).is_err() {
+        if OpenClipboard(None).is_err() {
             return None;
         }
         if IsClipboardFormatAvailable(CF_HDROP_U32).is_err() {
@@ -2547,6 +2632,45 @@ pub fn spawn_new_velum_window(path: Option<&Path>) -> bool {
         cmd.arg(p);
     }
     cmd.spawn().is_ok()
+}
+
+pub fn send_new_window_to_existing_velum(path: Option<&Path>) -> bool {
+    let mut payload = path
+        .and_then(|p| encode_open_path_copydata(p))
+        .unwrap_or_default();
+    let Ok(cb_data) = u32::try_from(payload.len()) else {
+        return false;
+    };
+    unsafe {
+        let Ok(existing) = FindWindowW(w!("VelumMainWindowClass"), None) else {
+            return false;
+        };
+        if existing.is_invalid() || !IsWindow(Some(existing)).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(existing, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let lp = if cb_data > 0 {
+            payload.as_mut_ptr() as *mut std::ffi::c_void
+        } else {
+            std::ptr::null_mut()
+        };
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_VELUM_NEW_WINDOW,
+            cbData: cb_data,
+            lpData: lp,
+        };
+        let res = SendMessageW(
+            existing,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
+        );
+        res.0 != 0
+    }
 }
 
 fn format_mci_open_command(path: &Path) -> Result<String, String> {

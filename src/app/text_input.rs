@@ -172,8 +172,14 @@ impl TextInput {
     pub fn insert_str(&mut self, s: &str) {
         self.delete_selection();
         let pos = self.clamp_cursor(self.cursor);
-        self.text.insert_str(pos, s);
-        self.cursor = pos + s.len();
+        if self.multiline {
+            self.text.insert_str(pos, s);
+            self.cursor = pos + s.len();
+        } else {
+            let clean: String = s.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+            self.text.insert_str(pos, &clean);
+            self.cursor = pos + clean.len();
+        }
         self.anchor = None;
         self.focused = true;
         self.last_blink = Instant::now();
@@ -235,7 +241,12 @@ impl TextInput {
                     return (true, false);
                 }
                 b'V' => {
-                    if let Some(clip) = platform::get_clipboard_text_capped(1_048_576) {
+                    let clip_opt = if self.multiline {
+                        platform::get_clipboard_text_capped(1_048_576)
+                    } else {
+                        platform::get_clipboard_text_or_single_path(1_048_576)
+                    };
+                    if let Some(clip) = clip_opt {
                         let clean: String = if self.multiline {
                             clip.replace("\r\n", "\n").replace('\r', "\n")
                         } else {
@@ -678,4 +689,18 @@ fn utf16_offset_to_byte(s: &str, utf16_pos: u32) -> usize {
         units += ch.len_utf16() as u32;
     }
     s.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextInput;
+
+    #[test]
+    fn single_line_insert_replaces_selection_and_strips_linebreaks() {
+        let mut input = TextInput::new("");
+        input.set_text("C:\\old\\path", true);
+        input.insert_str("C:\\Users\\Alice\\\r\nDownloads");
+        assert_eq!(input.text, "C:\\Users\\Alice\\Downloads");
+        assert!(input.selection_range().is_none());
+    }
 }

@@ -66,21 +66,24 @@ fn main() {
     if is_spotlight {
         spotlight::run_spotlight_app(start_hidden);
     } else {
-        if !new_window {
-            if let Some(ref path) = launch_path {
-                let s = path.to_string_lossy();
-                if !s.starts_with("velum://") && platform::send_path_to_existing_velum(path) {
-                    return;
-                }
+        if new_window {
+            if platform::send_new_window_to_existing_velum(launch_path.as_deref()) {
+                return;
             }
+        } else if let Some(ref path) = launch_path {
+            let s = path.to_string_lossy();
+            if !s.starts_with("velum://") && platform::send_path_to_existing_velum(path) {
+                return;
+            }
+        } else if platform::send_new_window_to_existing_velum(None) {
+            return;
         }
-        let _ = fs::ops::repair_win_e_if_stale();
         platform::set_force_onboarding(force_onboarding);
         platform::set_new_window_mode(new_window);
         platform::set_pending_launch_path(launch_path);
+        gfx::prewarm_gfx();
         app::prewarm_startup();
         app::prewarm_icons();
-        gfx::prewarm_gfx();
         platform::run_app("Velum", 1220, 760, VelumApp::new);
     }
 }

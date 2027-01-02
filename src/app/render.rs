@@ -6693,11 +6693,30 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
         }
         ActiveMenu::ToolbarContext { x, y } => {
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::LINK), None, "Copy current path", "", HitAction::CopyCurrentPath)));
+            items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::PASTE), None, "Paste and go", "", HitAction::AddressPasteAndGo)));
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::REFRESH), None, "Refresh", "F5", HitAction::NavRefresh)));
             items.push(MenuEntry::Row(term_row(app, "Open Terminal Here", "Ctrl+`", HitAction::CtxOpenTerminal)));
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::PLUS), None, "New Tab", "Ctrl+T", HitAction::TabNew)));
             items.push(MenuEntry::Sep);
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::GEAR), None, "Settings...", "Ctrl+,", HitAction::OpenSettingsModal)));
+            (*x, *y, 216.0, true)
+        }
+        ActiveMenu::AddressContext { x, y, editing } => {
+            if *editing {
+                let has_sel = app.path_input.selection_range().is_some();
+                if has_sel {
+                    items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::CUT), None, "Cut", "Ctrl+X", HitAction::AddressCutText)));
+                    items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::COPY), None, "Copy", "Ctrl+C", HitAction::AddressCopyText)));
+                }
+                items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::PASTE), None, "Paste", "Ctrl+V", HitAction::AddressPasteText)));
+                items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::CHEVRON_RIGHT), None, "Paste and go", "", HitAction::AddressPasteAndGo)));
+                items.push(MenuEntry::Sep);
+                items.push(MenuEntry::Row(MenuRow::simple(None, None, "Select all", "Ctrl+A", HitAction::AddressSelectAll)));
+            } else {
+                items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::LINK), None, "Copy current path", "", HitAction::CopyCurrentPath)));
+                items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::PASTE), None, "Paste and go", "", HitAction::AddressPasteAndGo)));
+                items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::RENAME), None, "Edit address", "Ctrl+L", HitAction::AddressBarEdit)));
+            }
             (*x, *y, 216.0, true)
         }
     };
