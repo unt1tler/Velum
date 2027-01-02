@@ -460,12 +460,12 @@ impl SetupApp {
             Screen::Step1Location => {
                 let logo_sz = 46.0;
                 gfx.draw_velum_logo(
-                    Rect::new((w - logo_sz) * 0.5, 58.0, logo_sz, logo_sz),
+                    Rect::new((w - logo_sz) * 0.5, 48.0, logo_sz, logo_sz),
                     Color::rgb(0xF4, 0xF4, 0xF5),
                 );
                 gfx.draw_text(
                     "Velum",
-                    Rect::new(PAD_X, 114.0, inner_w, 28.0),
+                    Rect::new(PAD_X, 102.0, inner_w, 26.0),
                     FontKey::Ui14Semi,
                     pal.text_primary,
                     TextAlign::Center,
@@ -473,13 +473,13 @@ impl SetupApp {
 
                 gfx.draw_text(
                     "Install location",
-                    Rect::new(PAD_X, 174.0, inner_w, 16.0),
+                    Rect::new(PAD_X, 162.0, inner_w, 16.0),
                     FontKey::Ui115,
                     pal.text_muted,
                     TextAlign::Left,
                 );
 
-                let box_r = Rect::new(PAD_X, 194.0, inner_w, 31.0);
+                let box_r = Rect::new(PAD_X, 182.0, inner_w, 31.0);
                 gfx.fill_rounded_rect(box_r, 6.0, pal.bg_input);
                 gfx.stroke_rounded_rect(box_r, 6.0, pal.border_subtle, 1.0);
 
@@ -514,7 +514,7 @@ impl SetupApp {
                     cursor: CursorKind::Pointer,
                 });
 
-                let btn_r = Rect::new(PAD_X, 240.0, inner_w, 30.0);
+                let btn_r = Rect::new(PAD_X, 228.0, inner_w, 30.0);
                 draw_button(
                     gfx,
                     btn_r,
@@ -534,14 +534,14 @@ impl SetupApp {
             Screen::Step2Toggles => {
                 gfx.draw_text(
                     "Preferences",
-                    Rect::new(PAD_X, 46.0, inner_w, 22.0),
+                    Rect::new(PAD_X, 40.0, inner_w, 22.0),
                     FontKey::Ui14Semi,
                     pal.text_primary,
                     TextAlign::Left,
                 );
                 gfx.draw_text(
                     "Choose optional Windows integrations",
-                    Rect::new(PAD_X, 70.0, inner_w, 16.0),
+                    Rect::new(PAD_X, 63.0, inner_w, 16.0),
                     FontKey::Ui115,
                     pal.text_muted,
                     TextAlign::Left,
@@ -553,8 +553,8 @@ impl SetupApp {
                     ("Create Start Menu & Desktop shortcuts", shortcuts_on, HitAction::ToggleShortcuts),
                     ("Launch Velum when finished", launch_after_on, HitAction::ToggleLaunchAfter),
                 ];
-                let row_h = 42.0;
-                let list_y = 100.0;
+                let row_h = 37.0;
+                let list_y = 90.0;
                 let list_r = Rect::new(PAD_X, list_y, inner_w, row_h * rows.len() as f32);
                 gfx.fill_rounded_rect(list_r, 8.0, pal.bg_grid_card);
                 gfx.stroke_rounded_rect(list_r, 8.0, pal.border_subtle, 1.0);
@@ -595,7 +595,7 @@ impl SetupApp {
                     });
                 }
 
-                let btn_r = Rect::new(PAD_X, 294.0, inner_w, 30.0);
+                let btn_r = Rect::new(PAD_X, 252.0, inner_w, 30.0);
                 let btn_lbl = if busy { "Installing..." } else { "Continue" };
                 draw_button(
                     gfx,
@@ -623,32 +623,32 @@ impl SetupApp {
             }
             Screen::Step3Done => {
                 let cx = w * 0.5;
-                let cy = 96.0;
-                gfx.fill_ellipse(cx, cy, 24.0, 24.0, Color::rgba(255, 255, 255, 0.08));
-                gfx.stroke_ellipse(cx, cy, 24.0, 24.0, Color::rgba(255, 255, 255, 0.20), 1.2);
+                let cy = 82.0;
+                gfx.fill_ellipse(cx, cy, 24.0, 24.0, Color::rgba(34, 197, 94, 0.16));
+                gfx.stroke_ellipse(cx, cy, 24.0, 24.0, Color::rgba(34, 197, 94, 0.45), 1.3);
                 draw_checkmark(
                     gfx,
                     Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0),
-                    Color::rgb(0xF4, 0xF4, 0xF5),
-                    2.0,
+                    Color::rgb(0x22, 0xC5, 0x5E),
+                    2.2,
                 );
 
                 gfx.draw_text(
                     "Successfully installed",
-                    Rect::new(PAD_X, 136.0, inner_w, 24.0),
+                    Rect::new(PAD_X, 118.0, inner_w, 24.0),
                     FontKey::Ui14Semi,
                     pal.text_primary,
                     TextAlign::Center,
                 );
                 gfx.draw_text(
                     &install_dir_str,
-                    Rect::new(PAD_X, 164.0, inner_w, 18.0),
+                    Rect::new(PAD_X, 144.0, inner_w, 18.0),
                     FontKey::Mono11,
                     pal.text_muted,
                     TextAlign::Center,
                 );
 
-                let launch_r = Rect::new(PAD_X, 226.0, inner_w, 30.0);
+                let launch_r = Rect::new(PAD_X, 196.0, inner_w, 30.0);
                 draw_button(
                     gfx,
                     launch_r,
@@ -665,7 +665,7 @@ impl SetupApp {
                     cursor: CursorKind::Pointer,
                 });
 
-                let close_r = Rect::new(PAD_X, 264.0, inner_w, 28.0);
+                let close_r = Rect::new(PAD_X, 234.0, inner_w, 28.0);
                 draw_button(
                     gfx,
                     close_r,
@@ -684,25 +684,25 @@ impl SetupApp {
             }
             Screen::UninstallConfirm => {
                 gfx.draw_velum_logo(
-                    Rect::new((w - 38.0) * 0.5, 52.0, 38.0, 38.0),
+                    Rect::new((w - 36.0) * 0.5, 42.0, 36.0, 36.0),
                     Color::rgb(0xF4, 0xF4, 0xF5),
                 );
                 gfx.draw_text(
                     "Uninstall Velum",
-                    Rect::new(PAD_X, 102.0, inner_w, 24.0),
+                    Rect::new(PAD_X, 88.0, inner_w, 24.0),
                     FontKey::Ui14Semi,
                     pal.text_primary,
                     TextAlign::Center,
                 );
                 gfx.draw_text(
                     &uninstall_dir_str,
-                    Rect::new(PAD_X, 128.0, inner_w, 18.0),
+                    Rect::new(PAD_X, 114.0, inner_w, 18.0),
                     FontKey::Mono11,
                     pal.text_muted,
                     TextAlign::Center,
                 );
 
-                let opt_r = Rect::new(PAD_X, 168.0, inner_w, 46.0);
+                let opt_r = Rect::new(PAD_X, 144.0, inner_w, 42.0);
                 gfx.fill_rounded_rect(opt_r, 8.0, pal.bg_grid_card);
                 gfx.stroke_rounded_rect(opt_r, 8.0, pal.border_subtle, 1.0);
                 let hov = is_hov(HitAction::ToggleRemoveUserData);
@@ -727,7 +727,7 @@ impl SetupApp {
                     cursor: CursorKind::Pointer,
                 });
 
-                let uninst_r = Rect::new(PAD_X, 240.0, inner_w, 30.0);
+                let uninst_r = Rect::new(PAD_X, 206.0, inner_w, 30.0);
                 draw_button(
                     gfx,
                     uninst_r,
@@ -744,7 +744,7 @@ impl SetupApp {
                     cursor: CursorKind::Pointer,
                 });
 
-                let cancel_r = Rect::new(PAD_X, 278.0, inner_w, 28.0);
+                let cancel_r = Rect::new(PAD_X, 244.0, inner_w, 28.0);
                 draw_button(
                     gfx,
                     cancel_r,
@@ -763,40 +763,40 @@ impl SetupApp {
             }
             Screen::Uninstalling => {
                 gfx.draw_velum_logo(
-                    Rect::new((w - 40.0) * 0.5, 112.0, 40.0, 40.0),
+                    Rect::new((w - 40.0) * 0.5, 92.0, 40.0, 40.0),
                     Color::rgb(0xF4, 0xF4, 0xF5),
                 );
                 gfx.draw_text(
                     "Removing Velum...",
-                    Rect::new(PAD_X, 166.0, inner_w, 22.0),
+                    Rect::new(PAD_X, 146.0, inner_w, 22.0),
                     FontKey::Ui14Semi,
                     pal.text_primary,
                     TextAlign::Center,
                 );
-                let track_r = Rect::new(PAD_X + 32.0, 206.0, inner_w - 64.0, 4.0);
+                let track_r = Rect::new(PAD_X + 32.0, 186.0, inner_w - 64.0, 4.0);
                 gfx.fill_rounded_rect(track_r, 2.0, Color::rgba(255, 255, 255, 0.08));
                 let fill_w = (track_r.w * display_progress).clamp(8.0, track_r.w);
                 gfx.fill_rounded_rect(Rect::new(track_r.x, track_r.y, fill_w, track_r.h), 2.0, Color::rgb(0xF4, 0xF4, 0xF5));
             }
             Screen::UninstallDone => {
                 let cx = w * 0.5;
-                let cy = 114.0;
-                gfx.fill_ellipse(cx, cy, 24.0, 24.0, Color::rgba(255, 255, 255, 0.08));
-                gfx.stroke_ellipse(cx, cy, 24.0, 24.0, Color::rgba(255, 255, 255, 0.20), 1.2);
+                let cy = 96.0;
+                gfx.fill_ellipse(cx, cy, 24.0, 24.0, Color::rgba(34, 197, 94, 0.16));
+                gfx.stroke_ellipse(cx, cy, 24.0, 24.0, Color::rgba(34, 197, 94, 0.45), 1.3);
                 draw_checkmark(
                     gfx,
                     Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0),
-                    Color::rgb(0xF4, 0xF4, 0xF5),
-                    2.0,
+                    Color::rgb(0x22, 0xC5, 0x5E),
+                    2.2,
                 );
                 gfx.draw_text(
                     "Successfully uninstalled",
-                    Rect::new(PAD_X, 154.0, inner_w, 24.0),
+                    Rect::new(PAD_X, 136.0, inner_w, 24.0),
                     FontKey::Ui14Semi,
                     pal.text_primary,
                     TextAlign::Center,
                 );
-                let close_r = Rect::new(PAD_X, 238.0, inner_w, 30.0);
+                let close_r = Rect::new(PAD_X, 210.0, inner_w, 30.0);
                 draw_button(
                     gfx,
                     close_r,
@@ -816,17 +816,17 @@ impl SetupApp {
             Screen::Error(err_msg) => {
                 gfx.draw_text(
                     if is_uninstall { "Uninstall failed" } else { "Installation failed" },
-                    Rect::new(PAD_X, 62.0, inner_w, 24.0),
+                    Rect::new(PAD_X, 48.0, inner_w, 24.0),
                     FontKey::Ui14Semi,
                     theme::ACCENT_RED,
                     TextAlign::Center,
                 );
-                let err_r = Rect::new(PAD_X, 102.0, inner_w, 134.0);
+                let err_r = Rect::new(PAD_X, 84.0, inner_w, 130.0);
                 gfx.fill_rounded_rect(err_r, 8.0, pal.bg_grid_card);
                 gfx.stroke_rounded_rect(err_r, 8.0, theme::ACCENT_RED.with_alpha(0.35), 1.0);
                 gfx.draw_text_wrapped(err_msg, err_r.inset(12.0, 10.0), FontKey::Ui12, pal.text_body);
 
-                let back_r = Rect::new(PAD_X, 256.0, inner_w, 30.0);
+                let back_r = Rect::new(PAD_X, 234.0, inner_w, 30.0);
                 draw_button(
                     gfx,
                     back_r,
@@ -1266,5 +1266,5 @@ fn main() {
     } else {
         "Velum Setup"
     };
-    platform::run_installer(title, 420, 360, move |win| SetupApp::new(win, mode));
+    platform::run_installer(title, 400, 308, move |win| SetupApp::new(win, mode));
 }
