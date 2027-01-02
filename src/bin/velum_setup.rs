@@ -58,7 +58,6 @@ enum HitAction {
     ToggleWinE,
     ToggleShortcuts,
     ToggleLaunchAfter,
-    LaunchNow,
     CloseDone,
     ToggleRemoveUserData,
     StartUninstall,
@@ -330,15 +329,6 @@ impl SetupApp {
             HitAction::ToggleLaunchAfter => {
                 self.install_opts.launch_after = !self.install_opts.launch_after;
                 win.request_paint();
-            }
-            HitAction::LaunchNow => {
-                let exe = self
-                    .files_ready
-                    .as_ref()
-                    .map(|(p, _)| p.clone())
-                    .unwrap_or_else(|| self.install_opts.install_dir.join("velum.exe"));
-                let _ = launch_installed_velum(&exe);
-                win.close();
             }
             HitAction::ToggleRemoveUserData => {
                 self.uninstall_opts.remove_user_data = !self.uninstall_opts.remove_user_data;
@@ -623,7 +613,7 @@ impl SetupApp {
             }
             Screen::Step3Done => {
                 let cx = w * 0.5;
-                let cy = 82.0;
+                let cy = 92.0;
                 gfx.fill_ellipse(cx, cy, 24.0, 24.0, Color::rgba(34, 197, 94, 0.16));
                 gfx.stroke_ellipse(cx, cy, 24.0, 24.0, Color::rgba(34, 197, 94, 0.45), 1.3);
                 draw_checkmark(
@@ -635,42 +625,25 @@ impl SetupApp {
 
                 gfx.draw_text(
                     "Successfully installed",
-                    Rect::new(PAD_X, 118.0, inner_w, 24.0),
+                    Rect::new(PAD_X, 130.0, inner_w, 24.0),
                     FontKey::Ui14Semi,
                     pal.text_primary,
                     TextAlign::Center,
                 );
                 gfx.draw_text(
                     &install_dir_str,
-                    Rect::new(PAD_X, 144.0, inner_w, 18.0),
+                    Rect::new(PAD_X, 158.0, inner_w, 18.0),
                     FontKey::Mono11,
                     pal.text_muted,
                     TextAlign::Center,
                 );
 
-                let launch_r = Rect::new(PAD_X, 196.0, inner_w, 30.0);
-                draw_button(
-                    gfx,
-                    launch_r,
-                    "Launch Velum",
-                    BtnVariant::Primary,
-                    true,
-                    is_hov(HitAction::LaunchNow),
-                    is_press(HitAction::LaunchNow),
-                    &pal,
-                );
-                next_hits.push(HitRegion {
-                    rect: launch_r,
-                    action: HitAction::LaunchNow,
-                    cursor: CursorKind::Pointer,
-                });
-
-                let close_r = Rect::new(PAD_X, 234.0, inner_w, 28.0);
+                let close_r = Rect::new(PAD_X, 212.0, inner_w, 30.0);
                 draw_button(
                     gfx,
                     close_r,
                     "Close",
-                    BtnVariant::Ghost,
+                    BtnVariant::Primary,
                     true,
                     is_hov(HitAction::CloseDone),
                     is_press(HitAction::CloseDone),
@@ -978,15 +951,15 @@ impl WindowHandler for SetupApp {
                     match self.screen {
                         Screen::Step1Location => self.begin_file_install(win),
                         Screen::Step2Toggles => self.finalize_install(win),
-                        Screen::Step3Done => self.execute_action(win, HitAction::LaunchNow),
                         Screen::UninstallConfirm => self.start_uninstall(win),
-                        Screen::UninstallDone | Screen::Error(_) => win.close(),
+                        Screen::Step3Done | Screen::UninstallDone | Screen::Error(_) => win.close(),
                         Screen::Uninstalling => {}
                     }
                 }
             }
             PlatformEvent::CloseRequested => {
                 if !matches!(self.screen, Screen::Uninstalling) {
+                    self.gfx = None;
                     win.destroy();
                 }
             }

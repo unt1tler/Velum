@@ -758,7 +758,23 @@ pub fn apply_install_integrations(
     }
     if opts.enable_spotlight_autostart {
         register_spotlight_autostart(installed_velum_exe)?;
+    } else {
+        let _ = delete_hkcu_run_value("VelumSpotlight");
     }
+
+    let mut settings = crate::theme::AppSettings::load();
+    settings.spotlight_enabled = opts.enable_spotlight_autostart;
+    settings.spotlight_autostart = opts.enable_spotlight_autostart;
+    settings.replace_win_e = opts.replace_win_e;
+    let _ = settings.save();
+
+    if opts.enable_spotlight_autostart && !cfg!(test) {
+        let _ = Command::new(installed_velum_exe)
+            .args(["--spotlight", "--hidden"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
