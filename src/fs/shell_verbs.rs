@@ -357,8 +357,7 @@ pub(crate) fn save_shell_verbs_cache_to(path: &Path, verbs: &[ShellVerb]) {
 
 impl ShellVerbEngine {
     pub fn new() -> Self {
-        let cached = load_shell_verbs_cache_from(&shell_verbs_cache_path());
-        let catalog = Arc::new(RwLock::new(cached));
+        let catalog = Arc::new(RwLock::new(Vec::new()));
         let (tx, rx) = unbounded::<WorkerCmd>();
         let cat_bg = Arc::clone(&catalog);
 
@@ -375,9 +374,12 @@ impl ShellVerbEngine {
             }
         });
 
-        let has_cached = !catalog.read().is_empty();
         std::thread::spawn(move || {
+            let cached = load_shell_verbs_cache_from(&shell_verbs_cache_path());
+            let has_cached = !cached.is_empty();
             if has_cached {
+                *cat_bg.write() = cached;
+                post_wake();
                 std::thread::sleep(std::time::Duration::from_millis(180));
             }
             let discovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

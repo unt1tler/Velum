@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use parking_lot::Mutex;
@@ -373,6 +374,7 @@ pub struct Renderer {
     transform_stack: RefCell<Vec<windows::Foundation::Numerics::Matrix3x2>>,
     pub font_names: FontNames,
     pub device_generation: u64,
+    is_hardware: bool,
     width_px: u32,
     height_px: u32,
     dpi: f32,
@@ -439,6 +441,64 @@ fn cached_dwrite() -> Option<(IDWriteFactory, FontNames)> {
         .map(|c| (c.dwrite.clone(), c.font_names.clone()))
 }
 
+struct SendableD2DStatics {
+    d2d_factory: ID2D1Factory1,
+    stroke_round: ID2D1StrokeStyle,
+    corner_spandrel: ID2D1PathGeometry,
+    velum_logo_body: ID2D1PathGeometry,
+    github_mark: ID2D1PathGeometry,
+    youtube_play: ID2D1PathGeometry,
+}
+
+unsafe impl Send for SendableD2DStatics {}
+unsafe impl Sync for SendableD2DStatics {}
+
+static CACHED_D2D_STATICS: OnceLock<SendableD2DStatics> = OnceLock::new();
+static PREWARM_TARGET_SIZE: AtomicU64 = AtomicU64::new((1220u64 << 32) | 760u64);
+
+fn set_prewarm_target_size(w_px: u32, h_px: u32) {
+    let packed = ((w_px.max(1) as u64) << 32) | (h_px.max(1) as u64);
+    PREWARM_TARGET_SIZE.store(packed, Ordering::Relaxed);
+}
+
+fn prewarm_target_size() -> (u32, u32) {
+    let packed = PREWARM_TARGET_SIZE.load(Ordering::Relaxed);
+    let w = ((packed >> 32) as u32).max(1);
+    let h = ((packed & 0xFFFF_FFFF) as u32).max(1);
+    (w, h)
+}
+
+fn cached_d2d_statics() -> Option<&'static SendableD2DStatics> {
+    if let Some(s) = CACHED_D2D_STATICS.get() {
+        return Some(s);
+    }
+    let built = unsafe {
+        let d2d_factory: ID2D1Factory1 =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None).ok()?;
+        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            ..Default::default()
+        };
+        let stroke_round: ID2D1StrokeStyle = d2d_factory.CreateStrokeStyle(&stroke_props, None).ok()?.into();
+        let corner_spandrel = build_unit_corner_spandrel(&d2d_factory).ok()?;
+        let velum_logo_body = build_velum_logo_body(&d2d_factory).ok()?;
+        let github_mark = build_github_mark(&d2d_factory).ok()?;
+        let youtube_play = build_unit_youtube_play(&d2d_factory).ok()?;
+        SendableD2DStatics {
+            d2d_factory,
+            stroke_round,
+            corner_spandrel,
+            velum_logo_body,
+            github_mark,
+            youtube_play,
+        }
+    };
+    let _ = CACHED_D2D_STATICS.set(built);
+    CACHED_D2D_STATICS.get()
+}
+
 struct SendableD2DResources {
     d2d_factory: ID2D1Factory1,
     stroke_round: ID2D1StrokeStyle,
@@ -451,6 +511,7 @@ struct SendableD2DResources {
     bundle_w: u32,
     bundle_h: u32,
     brush: Option<ID2D1SolidColorBrush>,
+    is_hardware: bool,
 }
 
 unsafe impl Send for SendableD2DResources {}
@@ -462,7 +523,6 @@ struct GfxPrewarm {
 }
 
 struct GfxPrewarmHandles {
-    d3d: std::thread::JoinHandle<Option<SendableD3DDevice>>,
     dwrite: std::thread::JoinHandle<Option<SendableDWrite>>,
     d2d: std::thread::JoinHandle<Option<SendableD2DResources>>,
 }
@@ -470,72 +530,62 @@ struct GfxPrewarmHandles {
 static GFX_PREWARM: OnceLock<Mutex<Option<GfxPrewarmHandles>>> = OnceLock::new();
 
 pub fn prewarm_gfx() {
+    prewarm_gfx_with_driver(false);
+}
+
+pub fn prewarm_next_window_gfx(prefer_hardware: bool) {
+    prewarm_gfx_with_driver(prefer_hardware);
+}
+
+fn prewarm_gfx_with_driver(prefer_hardware: bool) {
     let slot = GFX_PREWARM.get_or_init(|| Mutex::new(None));
     let mut guard = slot.lock();
     if guard.is_none() {
-        let d3d = std::thread::spawn(|| {
-            create_d3d_device_for_driver(
-                D3D_DRIVER_TYPE_WARP,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            )
-            .ok()
-            .map(|(d, c)| SendableD3DDevice(d, c))
-        });
+        let (target_w, target_h) = prewarm_target_size();
         let dwrite = std::thread::spawn(|| {
             cached_dwrite().map(|(dwrite, font_names)| SendableDWrite { dwrite, font_names })
         });
-        let d2d = std::thread::spawn(|| unsafe {
-            let d2d_factory: ID2D1Factory1 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None).ok()?;
-            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                ..Default::default()
-            };
-            let stroke_round: ID2D1StrokeStyle = d2d_factory.CreateStrokeStyle(&stroke_props, None).ok()?.into();
-            let corner_spandrel = build_unit_corner_spandrel(&d2d_factory).ok()?;
-            let velum_logo_body = build_velum_logo_body(&d2d_factory).ok()?;
-            let github_mark = build_github_mark(&d2d_factory).ok()?;
-            let youtube_play = build_unit_youtube_play(&d2d_factory).ok()?;
-            let dcomp_device = DCompositionCreateDevice(None::<&IDXGIDevice>).ok();
-            Some(SendableD2DResources {
-                d2d_factory,
-                stroke_round,
-                corner_spandrel,
-                velum_logo_body,
-                github_mark,
-                youtube_play,
-                dcomp_device,
-                bundle: None,
-                bundle_w: 1220,
-                bundle_h: 760,
-                brush: None,
-            })
+        let d3d = std::thread::spawn(move || {
+            if prefer_hardware {
+                match create_d3d_device_for_driver(
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                ) {
+                    Ok((d, c)) => Some((SendableD3DDevice(d, c), true)),
+                    Err(_) => create_d3d_device_for_driver(
+                        D3D_DRIVER_TYPE_WARP,
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    )
+                    .ok()
+                    .map(|(d, c)| (SendableD3DDevice(d, c), false)),
+                }
+            } else {
+                create_d3d_device_for_driver(
+                    D3D_DRIVER_TYPE_WARP,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                )
+                .ok()
+                .map(|(d, c)| (SendableD3DDevice(d, c), false))
+            }
         });
-        *guard = Some(GfxPrewarmHandles { d3d, dwrite, d2d });
-    }
-}
-
-fn take_prewarm_gfx() -> Option<GfxPrewarm> {
-    let out = GFX_PREWARM.get().and_then(|slot| slot.lock().take()).map(|h| {
-        let mut d2d = h.d2d.join().ok().flatten();
-        let mut d3d = h.d3d.join().ok().flatten();
-        let dwrite = h.dwrite.join().ok().flatten();
-        if let (Some(d2d_res), Some(SendableD3DDevice(dev, ctx))) = (d2d.as_mut(), d3d.take()) {
-            let allow_comp = d2d_res.dcomp_device.is_some();
-            if let Ok(bundle) = create_device_resources_from_d3d(
-                HWND::default(),
-                &d2d_res.d2d_factory,
-                dev,
-                ctx,
-                d2d_res.bundle_w,
-                d2d_res.bundle_h,
-                96.0,
-                allow_comp,
-            ) {
-                let brush = unsafe {
-                    bundle.7.cast::<ID2D1RenderTarget>().ok().and_then(|rt| {
+        let d2d = std::thread::spawn(move || unsafe {
+            let statics = cached_d2d_statics()?;
+            let dcomp_device = DCompositionCreateDevice(None::<&IDXGIDevice>).ok();
+            let allow_comp = dcomp_device.is_some();
+            let (bundle, brush, is_hardware) = if let Some((SendableD3DDevice(dev, ctx), is_hw)) =
+                d3d.join().ok().flatten()
+            {
+                if let Ok(b) = create_device_resources_from_d3d(
+                    HWND::default(),
+                    &statics.d2d_factory,
+                    dev,
+                    ctx,
+                    target_w,
+                    target_h,
+                    96.0,
+                    allow_comp,
+                ) {
+                    let br = b.7.cast::<ID2D1RenderTarget>().ok().and_then(|rt| {
                         rt.CreateSolidColorBrush(
                             &D2D1_COLOR_F {
                                 r: 1.0,
@@ -546,18 +596,39 @@ fn take_prewarm_gfx() -> Option<GfxPrewarm> {
                             None,
                         )
                         .ok()
-                    })
-                };
-                d2d_res.brush = brush;
-                d2d_res.bundle = Some(bundle);
-            }
-        }
-        GfxPrewarm { d3d, dwrite, d2d }
-    });
-    if out.is_some() {
-        prewarm_gfx();
+                    });
+                    (Some(b), br, is_hw)
+                } else {
+                    (None, None, false)
+                }
+            } else {
+                (None, None, false)
+            };
+            Some(SendableD2DResources {
+                d2d_factory: statics.d2d_factory.clone(),
+                stroke_round: statics.stroke_round.clone(),
+                corner_spandrel: statics.corner_spandrel.clone(),
+                velum_logo_body: statics.velum_logo_body.clone(),
+                github_mark: statics.github_mark.clone(),
+                youtube_play: statics.youtube_play.clone(),
+                dcomp_device,
+                bundle,
+                bundle_w: target_w,
+                bundle_h: target_h,
+                brush,
+                is_hardware,
+            })
+        });
+        *guard = Some(GfxPrewarmHandles { dwrite, d2d });
     }
-    out
+}
+
+fn take_prewarm_gfx() -> Option<GfxPrewarm> {
+    GFX_PREWARM.get().and_then(|slot| slot.lock().take()).map(|h| {
+        let d2d = h.d2d.join().ok().flatten();
+        let dwrite = h.dwrite.join().ok().flatten();
+        GfxPrewarm { d3d: None, dwrite, d2d }
+    })
 }
 
 pub fn spawn_hardware_device_warmup(on_ready: impl FnOnce(SendableD3DDevice) + Send + 'static) {
@@ -580,6 +651,10 @@ impl Renderer {
         Self::init_with_mode(hwnd, width_px, height_px, dpi, true)
     }
 
+    pub fn is_hardware(&self) -> bool {
+        self.is_hardware
+    }
+
     fn init_with_mode(
         hwnd: HWND,
         width_px: u32,
@@ -587,6 +662,7 @@ impl Renderer {
         dpi: f32,
         prefer_warp: bool,
     ) -> Result<Self, windows::core::Error> {
+        set_prewarm_target_size(width_px, height_px);
         unsafe {
             let prewarm = if prefer_warp { take_prewarm_gfx() } else { None };
             let (d3d_pre, dw_pre, d2d_pre) = match prewarm {
@@ -605,6 +681,7 @@ impl Renderer {
                 pre_bw,
                 pre_bh,
                 pre_brush,
+                pre_is_hw,
             ) = match d2d_pre {
                 Some(p) => (
                     p.d2d_factory,
@@ -618,20 +695,41 @@ impl Renderer {
                     p.bundle_w,
                     p.bundle_h,
                     p.brush,
+                    p.is_hardware,
                 ),
-                None => (
-                    D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    width_px.max(1),
-                    height_px.max(1),
-                    None,
-                ),
+                None => {
+                    if let Some(statics) = cached_d2d_statics() {
+                        (
+                            statics.d2d_factory.clone(),
+                            Some(statics.stroke_round.clone()),
+                            Some(statics.corner_spandrel.clone()),
+                            Some(statics.velum_logo_body.clone()),
+                            Some(statics.github_mark.clone()),
+                            Some(statics.youtube_play.clone()),
+                            None,
+                            None,
+                            width_px.max(1),
+                            height_px.max(1),
+                            None,
+                            false,
+                        )
+                    } else {
+                        (
+                            D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            width_px.max(1),
+                            height_px.max(1),
+                            None,
+                            false,
+                        )
+                    }
+                }
             };
             let (dwrite, font_names) = match dw_pre {
                 Some(dw) => (dw.dwrite, dw.font_names),
@@ -650,6 +748,7 @@ impl Renderer {
             let dcomp_pair = bind_dcomp_hwnd(hwnd, pre_dcomp);
             let has_dcomp = dcomp_pair.is_some();
 
+            let used_pre_bundle = pre_bundle.is_some();
             let mut resized_needed = false;
             let res = if let Some(bundle) = pre_bundle {
                 if bundle.5 && !has_dcomp {
@@ -807,6 +906,7 @@ impl Renderer {
                 transform_stack: RefCell::new(Vec::with_capacity(4)),
                 font_names,
                 device_generation: 0,
+                is_hardware: (used_pre_bundle && pre_is_hw) || (!prefer_warp && !used_pre_bundle),
                 width_px: width_px.max(1),
                 height_px: height_px.max(1),
                 dpi,
@@ -896,6 +996,7 @@ impl Renderer {
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) {
         let w = width_px.max(1);
         let h = height_px.max(1);
+        set_prewarm_target_size(w, h);
         self.dpi = dpi;
         if w == self.width_px && h == self.height_px {
             unsafe {
@@ -975,6 +1076,7 @@ impl Renderer {
             self.dcomp_device.is_some(),
         ) {
             if self.apply_device_resources(res) {
+                self.is_hardware = true;
                 return true;
             }
         }

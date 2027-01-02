@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use crate::app::state::{GroupBy, SortBy, ViewMode};
 
@@ -1036,6 +1037,69 @@ impl AppSettings {
         Self::load_from_path(&Self::file_path())
     }
 
+    pub fn prewarm_settings() {
+        let slot = SETTINGS_PREWARM.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            if guard.is_none() {
+                *guard = Some(std::thread::spawn(Self::load));
+            }
+        }
+    }
+
+    pub fn load_cached() -> Self {
+        if let Ok(guard) = CACHED_SETTINGS.get_or_init(|| Mutex::new(None)).lock() {
+            if let Some(ref s) = *guard {
+                return s.clone();
+            }
+        }
+        let loaded = if let Some(slot) = SETTINGS_PREWARM.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(handle) = guard.take() {
+                    handle.join().unwrap_or_else(|_| Self::load())
+                } else {
+                    Self::load()
+                }
+            } else {
+                Self::load()
+            }
+        } else {
+            Self::load()
+        };
+        if let Ok(mut guard) = CACHED_SETTINGS.get_or_init(|| Mutex::new(None)).lock() {
+            *guard = Some(loaded.clone());
+        }
+        loaded
+    }
+
+    pub fn cached_window_bounds() -> Option<(Option<i32>, Option<i32>, i32, i32)> {
+        if let Ok(guard) = CACHED_SETTINGS.get_or_init(|| Mutex::new(None)).lock() {
+            if let Some(ref s) = *guard {
+                if s.remember_window_bounds && s.win_x.is_some() {
+                    return Some((s.win_x, s.win_y, s.win_w, s.win_h));
+                }
+                return None;
+            }
+        }
+        if let Some(slot) = SETTINGS_PREWARM.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(handle) = guard.take() {
+                    if let Ok(loaded) = handle.join() {
+                        let out = if loaded.remember_window_bounds && loaded.win_x.is_some() {
+                            Some((loaded.win_x, loaded.win_y, loaded.win_w, loaded.win_h))
+                        } else {
+                            None
+                        };
+                        if let Ok(mut cg) = CACHED_SETTINGS.get_or_init(|| Mutex::new(None)).lock() {
+                            *cg = Some(loaded);
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn load_from_path(path: &std::path::Path) -> Self {
         let Ok(content) = std::fs::read_to_string(path) else {
             return Self::default();
@@ -1275,10 +1339,16 @@ impl AppSettings {
     }
 
     pub fn save(&self) {
+        if let Ok(mut guard) = CACHED_SETTINGS.get_or_init(|| Mutex::new(None)).lock() {
+            *guard = Some(self.clone());
+        }
         let _ = self.save_to_path(&Self::file_path());
     }
 
     pub fn save_checked(&self) -> Result<(), String> {
+        if let Ok(mut guard) = CACHED_SETTINGS.get_or_init(|| Mutex::new(None)).lock() {
+            *guard = Some(self.clone());
+        }
         self.save_to_path(&Self::file_path())
     }
 
@@ -1449,6 +1519,10 @@ impl AppSettings {
         Ok(())
     }
 }
+
+static CACHED_SETTINGS: OnceLock<Mutex<Option<AppSettings>>> = OnceLock::new();
+static SETTINGS_PREWARM: OnceLock<Mutex<Option<std::thread::JoinHandle<AppSettings>>>> =
+    OnceLock::new();
 
 pub const ACCENT_RED: Color = Color::rgb(0xef, 0x44, 0x44);
 pub const ACCENT_RED_BG: Color = Color::rgba(239, 68, 68, 0.15);

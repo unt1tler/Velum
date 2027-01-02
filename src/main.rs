@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use velum::app::VelumApp;
-use velum::{app, crash, fs, gfx, git, platform, spotlight};
+use velum::{app, crash, fs, gfx, git, platform, spotlight, theme};
 
 fn main() {
     let mut is_spotlight = false;
@@ -61,11 +61,7 @@ fn main() {
         std::process::exit(0);
     }
 
-    crash::init_crash_reporting(if is_spotlight { "spotlight" } else { "main" });
-
-    if is_spotlight {
-        spotlight::run_spotlight_app(start_hidden);
-    } else {
+    if !is_spotlight {
         if new_window {
             if platform::send_new_window_to_existing_velum(launch_path.as_deref()) {
                 return;
@@ -78,11 +74,20 @@ fn main() {
         } else if platform::send_new_window_to_existing_velum(None) {
             return;
         }
+    }
+
+    crash::init_crash_reporting(if is_spotlight { "spotlight" } else { "main" });
+
+    if is_spotlight {
+        spotlight::run_spotlight_app(start_hidden);
+    } else {
+        theme::AppSettings::prewarm_settings();
+        gfx::prewarm_gfx();
+        app::prewarm_startup();
+        app::prewarm_icons();
         platform::set_force_onboarding(force_onboarding);
         platform::set_new_window_mode(new_window);
         platform::set_pending_launch_path(launch_path);
-        gfx::prewarm_gfx();
-        app::prewarm_startup();
         app::prewarm_icons();
         platform::run_app("Velum", 1220, 760, VelumApp::new);
     }

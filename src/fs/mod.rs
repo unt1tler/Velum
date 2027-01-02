@@ -1775,6 +1775,7 @@ impl FsEngine {
             let index_cancel = index_cancel.clone();
             let index_deltas = index_deltas.clone();
             thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(400));
                 archive::cleanup_stale_archive_temp();
                 let drive_roots = || -> Vec<PathBuf> {
                     enumerate_drives()

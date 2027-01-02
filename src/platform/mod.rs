@@ -23,6 +23,9 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC, ScreenToClient, ValidateRect,
 };
 use windows::Win32::Media::Multimedia::mciSendStringW;
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, COPYDATASTRUCT, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -65,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYSMICON, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow, SetTimer, KillTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOACTIVATE,
     SWP_NOZORDER, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
     TranslateMessage, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
@@ -105,8 +108,10 @@ static PENDING_LAUNCH_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static FORCE_ONBOARDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NEW_WINDOW_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static DPI_AWARE_DONE: OnceLock<()> = OnceLock::new();
+
 unsafe fn enable_dpi_awareness() {
-    unsafe {
+    DPI_AWARE_DONE.get_or_init(|| unsafe {
         if let Ok(u32_mod) = GetModuleHandleW(w!("user32.dll")).or_else(|_| LoadLibraryW(w!("user32.dll"))) {
             if let Some(pfn) = GetProcAddress(u32_mod, windows::core::s!("SetProcessDpiAwarenessContext")) {
                 let func: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(pfn);
@@ -130,7 +135,7 @@ unsafe fn enable_dpi_awareness() {
                 let _ = func();
             }
         }
-    }
+    });
 }
 
 unsafe fn window_dpi_safe(hwnd: HWND) -> f32 {
@@ -354,7 +359,7 @@ impl Window {
         }
     }
 
-    pub fn restore_window_bounds(&mut self, x: Option<i32>, y: Option<i32>, w: i32, h: i32) {
+    fn clamp_bounds(x: Option<i32>, y: Option<i32>, w: i32, h: i32) -> (i32, i32, i32, i32) {
         let mut bw = w.clamp(480, 7680);
         let mut bh = h.clamp(360, 4320);
         let mut bx = x.unwrap_or(120);
@@ -379,6 +384,22 @@ impl Window {
                 bh = bh.min(max_h);
                 bx = bx.clamp(work.left, (work.right - bw).max(work.left));
                 by = by.clamp(work.top, (work.bottom - bh).max(work.top));
+            }
+        }
+        (bx, by, bw, bh)
+    }
+
+    pub fn restore_window_bounds(&mut self, x: Option<i32>, y: Option<i32>, w: i32, h: i32) {
+        let (bx, by, bw, bh) = Self::clamp_bounds(x, y, w, h);
+        unsafe {
+            let mut rc = RECT::default();
+            if GetWindowRect(self.hwnd, &mut rc).is_ok()
+                && rc.left == bx
+                && rc.top == by
+                && (rc.right - rc.left) == bw
+                && (rc.bottom - rc.top) == bh
+            {
+                return;
             }
             let _ = SetWindowPos(
                 self.hwnd,
@@ -817,7 +838,7 @@ fn run_window<H: WindowHandler + 'static>(
     let is_spotlight = matches!(mode, WindowMode::Spotlight { .. });
     unsafe {
         enable_dpi_awareness();
-        let ole_init_ok = OleInitialize(None).is_ok();
+        let co_init_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
 
         let _spotlight_mutex = if let WindowMode::Spotlight { start_hidden } = mode {
             let m = CreateMutexW(None, false, w!("Local\\VelumSpotlightSingleton")).ok();
@@ -832,8 +853,8 @@ fn run_window<H: WindowHandler + 'static>(
                 if let Some(h) = m {
                     let _ = CloseHandle(h);
                 }
-                if ole_init_ok {
-                    OleUninitialize();
+                if co_init_ok {
+                    CoUninitialize();
                 }
                 return;
             }
@@ -846,8 +867,8 @@ fn run_window<H: WindowHandler + 'static>(
             if let Some(h) = _spotlight_mutex {
                 let _ = CloseHandle(h);
             }
-            if ole_init_ok {
-                OleUninitialize();
+            if co_init_ok {
+                CoUninitialize();
             }
             return;
         };
@@ -860,39 +881,74 @@ fn run_window<H: WindowHandler + 'static>(
             w!("VelumMainWindowClass")
         };
 
-        let icon_big = LoadImageW(
-            Some(hinstance.into()),
-            PCWSTR(1 as *const u16),
-            IMAGE_ICON,
-            GetSystemMetrics(SM_CXICON),
-            GetSystemMetrics(SM_CYICON),
-            LR_SHARED,
-        )
-        .map(|h| HICON(h.0))
-        .unwrap_or_default();
-        let icon_sm = LoadImageW(
-            Some(hinstance.into()),
-            PCWSTR(1 as *const u16),
-            IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON),
-            GetSystemMetrics(SM_CYSMICON),
-            LR_SHARED,
-        )
-        .map(|h| HICON(h.0))
-        .unwrap_or_default();
+        static CACHED_ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+        static CACHED_CURSORS: OnceLock<[isize; 6]> = OnceLock::new();
+        static REGISTERED_CLASSES: Mutex<[bool; 3]> = Mutex::new([false; 3]);
 
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DBLCLKS,
-            lpfnWndProc: Some(wnd_proc::<H>),
-            hInstance: hinstance.into(),
-            hIcon: icon_big,
-            hIconSm: icon_sm,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
+        let (icon_big_raw, icon_sm_raw) = *CACHED_ICONS.get_or_init(|| {
+            let big = LoadImageW(
+                Some(hinstance.into()),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXICON),
+                GetSystemMetrics(SM_CYICON),
+                LR_SHARED,
+            )
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+            let sm = LoadImageW(
+                Some(hinstance.into()),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_SHARED,
+            )
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+            (big, sm)
+        });
+        let icon_big = HICON(icon_big_raw as *mut _);
+        let icon_sm = HICON(icon_sm_raw as *mut _);
+
+        let cursor_raw = *CACHED_CURSORS.get_or_init(|| {
+            [
+                LoadCursorW(None, IDC_ARROW).map(|c| c.0 as isize).unwrap_or(0),
+                LoadCursorW(None, IDC_HAND).map(|c| c.0 as isize).unwrap_or(0),
+                LoadCursorW(None, IDC_IBEAM).map(|c| c.0 as isize).unwrap_or(0),
+                LoadCursorW(None, IDC_SIZEWE).map(|c| c.0 as isize).unwrap_or(0),
+                LoadCursorW(None, IDC_SIZENS).map(|c| c.0 as isize).unwrap_or(0),
+                LoadCursorW(None, IDC_NO).map(|c| c.0 as isize).unwrap_or(0),
+            ]
+        });
+        let cursors = [
+            HCURSOR(cursor_raw[0] as *mut _),
+            HCURSOR(cursor_raw[1] as *mut _),
+            HCURSOR(cursor_raw[2] as *mut _),
+            HCURSOR(cursor_raw[3] as *mut _),
+            HCURSOR(cursor_raw[4] as *mut _),
+            HCURSOR(cursor_raw[5] as *mut _),
+        ];
+
+        let class_slot = if is_spotlight { 2 } else if is_installer { 1 } else { 0 };
+        {
+            let mut reg = REGISTERED_CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+            if !reg[class_slot] {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_DBLCLKS,
+                    lpfnWndProc: Some(wnd_proc::<H>),
+                    hInstance: hinstance.into(),
+                    hIcon: icon_big,
+                    hIconSm: icon_sm,
+                    hCursor: cursors[0],
+                    lpszClassName: class_name,
+                    ..Default::default()
+                };
+                RegisterClassExW(&wc);
+                reg[class_slot] = true;
+            }
+        }
 
         let title_w = to_wide_null(title);
         let (ex_style, win_style, init_x, init_y, init_w, init_h) = if is_spotlight {
@@ -931,13 +987,20 @@ fn run_window<H: WindowHandler + 'static>(
                 scaled_h,
             )
         } else {
+            let (bx, by, bw, bh) = if let Some((sx, sy, sw, sh)) =
+                crate::theme::AppSettings::cached_window_bounds()
+            {
+                Window::clamp_bounds(sx, sy, sw, sh)
+            } else {
+                (120, 80, width, height)
+            };
             (
                 WS_EX_NOREDIRECTIONBITMAP,
                 WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
-                120,
-                80,
-                width,
-                height,
+                bx,
+                by,
+                bw,
+                bh,
             )
         };
         let Ok(hwnd) = CreateWindowExW(
@@ -957,8 +1020,8 @@ fn run_window<H: WindowHandler + 'static>(
             if let Some(h) = _spotlight_mutex {
                 let _ = CloseHandle(h);
             }
-            if ole_init_ok {
-                OleUninitialize();
+            if co_init_ok {
+                CoUninitialize();
             }
             return;
         };
@@ -1023,7 +1086,6 @@ fn run_window<H: WindowHandler + 'static>(
             );
         }
 
-        let _ = AddClipboardFormatListener(hwnd);
         let mut startup_hotkey_err: Option<String> = None;
         if is_spotlight {
             let (lbl, ok) = register_configured_spotlight_hotkey(hwnd);
@@ -1050,15 +1112,6 @@ fn run_window<H: WindowHandler + 'static>(
         let handler = init_handler(&win);
         let actual_dpi = window_dpi_safe(hwnd);
 
-        let cursors = [
-            LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            LoadCursorW(None, IDC_HAND).unwrap_or_default(),
-            LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
-            LoadCursorW(None, IDC_SIZEWE).unwrap_or_default(),
-            LoadCursorW(None, IDC_SIZENS).unwrap_or_default(),
-            LoadCursorW(None, IDC_NO).unwrap_or_default(),
-        ];
-
         let mut state = Box::new(WindowState {
             dpi: actual_dpi,
             handler,
@@ -1073,16 +1126,6 @@ fn run_window<H: WindowHandler + 'static>(
         });
         state.dpi = actual_dpi;
         SetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA, Box::into_raw(state) as isize);
-
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
 
         match mode {
             WindowMode::Normal | WindowMode::Installer => {
@@ -1132,6 +1175,12 @@ fn run_window<H: WindowHandler + 'static>(
             }
         }
 
+        let ole_init_ok = if matches!(mode, WindowMode::Normal) {
+            OleInitialize(None).is_ok()
+        } else {
+            false
+        };
+        let _ = AddClipboardFormatListener(hwnd);
         let _drop_target: Option<windows::Win32::System::Ole::IDropTarget> =
             if matches!(mode, WindowMode::Normal) && ole_init_ok {
                 let dt: windows::Win32::System::Ole::IDropTarget =
@@ -1226,6 +1275,9 @@ fn run_window<H: WindowHandler + 'static>(
         }
         if ole_init_ok {
             OleUninitialize();
+        }
+        if co_init_ok {
+            CoUninitialize();
         }
     }
 }
@@ -1364,16 +1416,18 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             return LRESULT(0);
         }
 
-        if msg == WM_NCCALCSIZE && wparam.0 != 0 {
-            let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-            if IsZoomed(hwnd).as_bool() {
-                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                    params.rgrc[0] = mi.rcWork;
+        if msg == WM_NCCALCSIZE {
+            if wparam.0 != 0 {
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                if IsZoomed(hwnd).as_bool() {
+                    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        params.rgrc[0] = mi.rcWork;
+                    }
                 }
             }
             return LRESULT(0);
