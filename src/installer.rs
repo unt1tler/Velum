@@ -663,35 +663,36 @@ fn delete_hkcu_run_value(name: &str) -> Result<(), String> {
     }
 }
 
-pub fn run_install(
-    opts: &InstallOptions,
+pub fn install_files_step(
+    install_dir: &Path,
+    payload_override: Option<&Path>,
     on_progress: &mut dyn FnMut(InstallProgress),
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, PathBuf), String> {
     on_progress(InstallProgress {
-        fraction: 0.10,
+        fraction: 0.15,
         stage: "Stopping running Velum instances...".to_string(),
     });
     stop_running_velum();
 
     on_progress(InstallProgress {
-        fraction: 0.25,
+        fraction: 0.35,
         stage: "Preparing installation folder...".to_string(),
     });
-    if opts.install_dir.as_os_str().is_empty() {
+    if install_dir.as_os_str().is_empty() {
         return Err("Installation folder cannot be empty".to_string());
     }
-    std::fs::create_dir_all(&opts.install_dir)
+    std::fs::create_dir_all(install_dir)
         .map_err(|e| format!("Failed to create installation folder: {e}"))?;
 
     on_progress(InstallProgress {
-        fraction: 0.55,
-        stage: "Extracting Velum application...".to_string(),
+        fraction: 0.65,
+        stage: "Installing Velum files...".to_string(),
     });
-    let installed_velum_exe = opts.install_dir.join("velum.exe");
+    let installed_velum_exe = install_dir.join("velum.exe");
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Failed to locate current executable: {e}"))?;
 
-    if let Some(ref override_path) = opts.payload_override {
+    if let Some(override_path) = payload_override {
         if !override_path.is_file() {
             return Err(format!(
                 "Payload override not found: {}",
@@ -718,36 +719,45 @@ pub fn run_install(
         }
     }
 
-    let uninstall_exe = opts.install_dir.join("uninstall.exe");
+    let uninstall_exe = install_dir.join("uninstall.exe");
     if !paths_equal(&current_exe, &uninstall_exe) {
         strip_overlay_copy(&current_exe, &uninstall_exe)?;
     }
 
     on_progress(InstallProgress {
-        fraction: 0.78,
-        stage: "Creating shortcuts...".to_string(),
+        fraction: 0.85,
+        stage: "Files installed".to_string(),
+    });
+    Ok((installed_velum_exe, uninstall_exe))
+}
+
+pub fn apply_install_integrations(
+    opts: &InstallOptions,
+    installed_velum_exe: &Path,
+    uninstall_exe: &Path,
+    on_progress: &mut dyn FnMut(InstallProgress),
+) -> Result<(), String> {
+    on_progress(InstallProgress {
+        fraction: 0.90,
+        stage: "Creating shortcuts & Windows integrations...".to_string(),
     });
     if opts.create_start_menu_shortcut {
         if let Some(lnk) = start_menu_shortcut_path() {
-            create_shortcut_at(&lnk, &installed_velum_exe)?;
+            create_shortcut_at(&lnk, installed_velum_exe)?;
         }
     }
     if opts.create_desktop_shortcut {
         if let Some(lnk) = desktop_shortcut_path() {
-            create_shortcut_at(&lnk, &installed_velum_exe)?;
+            create_shortcut_at(&lnk, installed_velum_exe)?;
         }
     }
 
-    on_progress(InstallProgress {
-        fraction: 0.90,
-        stage: "Registering Windows Apps & integrations...".to_string(),
-    });
-    register_uninstall_entry(&opts.install_dir, &installed_velum_exe, &uninstall_exe)?;
+    register_uninstall_entry(&opts.install_dir, installed_velum_exe, uninstall_exe)?;
     if opts.replace_win_e {
-        register_win_e_integration(&installed_velum_exe)?;
+        register_win_e_integration(installed_velum_exe)?;
     }
     if opts.enable_spotlight_autostart {
-        register_spotlight_autostart(&installed_velum_exe)?;
+        register_spotlight_autostart(installed_velum_exe)?;
     }
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
@@ -755,8 +765,21 @@ pub fn run_install(
 
     on_progress(InstallProgress {
         fraction: 1.00,
-        stage: "Installation complete".to_string(),
+        stage: "Successfully installed".to_string(),
     });
+    Ok(())
+}
+
+pub fn run_install(
+    opts: &InstallOptions,
+    on_progress: &mut dyn FnMut(InstallProgress),
+) -> Result<PathBuf, String> {
+    let (installed_velum_exe, uninstall_exe) = install_files_step(
+        &opts.install_dir,
+        opts.payload_override.as_deref(),
+        on_progress,
+    )?;
+    apply_install_integrations(opts, &installed_velum_exe, &uninstall_exe, on_progress)?;
     Ok(installed_velum_exe)
 }
 
