@@ -1021,11 +1021,12 @@ fn draw_tab_bar(
     ];
     for (idx, (icon, action, is_close)) in btns.into_iter().enumerate() {
         let r = Rect::new(win_ctrl.x + idx as f32 * btn_w, win_ctrl.y, btn_w, win_ctrl.h);
+        let fill_r = Rect::new(r.x, r.y, r.w, (r.h - 1.0).max(0.0));
         let hov = ui_hovered(app, r);
         let press = ui_pressed(app, r);
         if press {
             gfx.fill_rect(
-                r,
+                fill_r,
                 if is_close {
                     Color::rgba(196, 15, 29, 0.96)
                 } else {
@@ -1034,7 +1035,7 @@ fn draw_tab_bar(
             );
         } else if hov {
             gfx.fill_rect(
-                r,
+                fill_r,
                 if is_close {
                     Color::rgba(232, 17, 35, 0.90)
                 } else {
@@ -1044,7 +1045,7 @@ fn draw_tab_bar(
         }
         gfx.draw_text(
             icon,
-            r,
+            fill_r,
             FontKey::Icon10,
             if (hov || press) && is_close {
                 Color::rgb(255, 255, 255)
