@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -61,14 +61,15 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-    GetDIBits, GetObjectW, HBITMAP,
+    GetDIBits, GetObjectW, HBITMAP, HDC,
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder, IWICBitmapSource,
     IWICImagingFactory, IWICMetadataQueryReader, WICBitmapDitherTypeNone,
-    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    WICBitmapInterpolationModeFant, WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
 use windows::core::{Interface, PCWSTR, w};
@@ -1993,9 +1994,7 @@ impl Renderer {
     }
 
     pub fn decode_image_bgra_from_path(path: &Path, max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
-        unsafe {
-            let wic: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        with_thread_wic(|wic| unsafe {
             let wide = to_wide_null(&path.to_string_lossy());
             let decoder = wic
                 .CreateDecoderFromFilename(
@@ -2005,48 +2004,21 @@ impl Renderer {
                     WICDecodeMetadataCacheOnLoad,
                 )
                 .ok()?;
-            let frame = decoder.GetFrame(0).ok()?;
-            let mut src_w = 0u32;
-            let mut src_h = 0u32;
-            frame.GetSize(&mut src_w, &mut src_h).ok()?;
-            if src_w == 0 || src_h == 0 {
-                return None;
-            }
-            let (out_w, out_h, source): (u32, u32, IWICBitmapSource) =
-                if src_w > max_dim || src_h > max_dim {
-                    let scale = (max_dim as f32 / src_w as f32).min(max_dim as f32 / src_h as f32);
-                    let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
-                    let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
-                    let scaler = wic.CreateBitmapScaler().ok()?;
-                    scaler
-                        .Initialize(
-                            &frame,
-                            dst_w,
-                            dst_h,
-                            windows::Win32::Graphics::Imaging::WICBitmapInterpolationModeFant,
-                        )
-                        .ok()?;
-                    (dst_w, dst_h, scaler.cast().ok()?)
-                } else {
-                    (src_w, src_h, frame.cast().ok()?)
-                };
-            let converter = wic.CreateFormatConverter().ok()?;
-            converter
-                .Initialize(
-                    &source,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone,
-                    None,
-                    0.0,
-                    WICBitmapPaletteTypeCustom,
-                )
-                .ok()?;
-            let stride = out_w.checked_mul(4)?;
-            let total = (stride as usize).checked_mul(out_h as usize)?;
-            let mut pixels = vec![0u8; total];
-            converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
-            Some((out_w, out_h, pixels))
+            decode_wic_decoder_to_bgra(wic, &decoder, max_dim)
+        })
+    }
+
+    pub fn decode_bytes_to_bgra(bytes: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+        if bytes.is_empty() {
+            return None;
         }
+        with_thread_wic(|wic| unsafe {
+            let stream: IStream = SHCreateMemStream(Some(bytes))?;
+            let decoder = wic
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+                .ok()?;
+            decode_wic_decoder_to_bgra(wic, &decoder, max_dim)
+        })
     }
 
     pub fn decode_animated_gif_from_path(
@@ -2477,152 +2449,13 @@ impl Renderer {
     }
 
     pub fn create_bitmap_from_hbitmap(&self, hbmp: HBITMAP) -> Option<ID2D1Bitmap1> {
-        unsafe {
-            let mut bm = BITMAP::default();
-            if GetObjectW(hbmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
-                return None;
-            }
-            let w = bm.bmWidth;
-            let h = bm.bmHeight.abs();
-            if w <= 0 || h <= 0 {
-                return None;
-            }
-
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-
-            let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
-            let hdc = CreateCompatibleDC(None);
-            if hdc.is_invalid() {
-                return None;
-            }
-            let res = GetDIBits(
-                hdc,
-                hbmp,
-                0,
-                h as u32,
-                Some(pixels.as_mut_ptr() as *mut _),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            );
-            let _ = DeleteDC(hdc);
-            if res == 0 {
-                return None;
-            }
-
-            let any_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
-            if !any_alpha {
-                for px in pixels.chunks_exact_mut(4) {
-                    px[3] = 255;
-                }
-            } else {
-                for px in pixels.chunks_exact_mut(4) {
-                    let a = px[3];
-                    if a == 0 {
-                        px[0] = 0;
-                        px[1] = 0;
-                        px[2] = 0;
-                    } else if a < 255 {
-                        let a16 = a as u32;
-                        px[0] = (((px[0] as u32 * a16 + 128) * 257) >> 16) as u8;
-                        px[1] = (((px[1] as u32 * a16 + 128) * 257) >> 16) as u8;
-                        px[2] = (((px[2] as u32 * a16 + 128) * 257) >> 16) as u8;
-                    }
-                }
-            }
-
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            };
-            self.d2d_ctx
-                .CreateBitmap(
-                    D2D_SIZE_U {
-                        width: w as u32,
-                        height: h as u32,
-                    },
-                    Some(pixels.as_ptr() as *const _),
-                    (w as u32) * 4,
-                    &props,
-                )
-                .ok()
-        }
+        let (w, h, pixels) = decode_hbitmap_to_bgra(hbmp)?;
+        self.create_bitmap_from_bgra(w, h, &pixels)
     }
 
     pub fn create_bitmap_from_hicon(&self, hicon: HICON) -> Option<ID2D1Bitmap1> {
-        unsafe {
-            let wic_bmp = self.wic.CreateBitmapFromHICON(hicon).ok()?;
-            let converter = self.wic.CreateFormatConverter().ok()?;
-            converter
-                .Initialize(
-                    &wic_bmp,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone,
-                    None,
-                    0.0,
-                    WICBitmapPaletteTypeCustom,
-                )
-                .ok()?;
-
-            let mut w = 0u32;
-            let mut h = 0u32;
-            if converter.GetSize(&mut w, &mut h).is_err() || w == 0 || h == 0 {
-                return None;
-            }
-
-            if w >= 128 && h >= 128 {
-                let stride = w * 4;
-                let mut pixels = vec![0u8; (stride * h) as usize];
-                if converter.CopyPixels(std::ptr::null(), stride, &mut pixels).is_ok() {
-                    let props = D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                        ..Default::default()
-                    };
-                    if let Some((cropped, side)) = crop_jumbo_corner_icon(&pixels, w, h) {
-                        return self
-                            .d2d_ctx
-                            .CreateBitmap(
-                                D2D_SIZE_U { width: side, height: side },
-                                Some(cropped.as_ptr() as *const _),
-                                side * 4,
-                                &props,
-                            )
-                            .ok();
-                    }
-                    return self
-                        .d2d_ctx
-                        .CreateBitmap(
-                            D2D_SIZE_U { width: w, height: h },
-                            Some(pixels.as_ptr() as *const _),
-                            stride,
-                            &props,
-                        )
-                        .ok();
-                }
-            }
-
-            self.d2d_ctx.CreateBitmapFromWicBitmap(&converter, None).ok()
-        }
+        let (w, h, pixels) = decode_hicon_to_bgra_with_wic(&self.wic, hicon)?;
+        self.create_bitmap_from_bgra(w, h, &pixels)
     }
 
     pub fn bitmap_size(bmp: &ID2D1Bitmap1) -> (f32, f32) {
@@ -2672,8 +2505,232 @@ impl Renderer {
     }
 }
 
+struct ThreadMemDc(Cell<isize>);
+
+impl Drop for ThreadMemDc {
+    fn drop(&mut self) {
+        let raw = self.0.get();
+        if raw != 0 {
+            unsafe {
+                let _ = DeleteDC(HDC(raw as *mut _));
+            }
+            self.0.set(0);
+        }
+    }
+}
+
+thread_local! {
+    static TL_WIC: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
+    static TL_MEM_DC: ThreadMemDc = const { ThreadMemDc(Cell::new(0)) };
+}
+
+fn with_thread_wic<R>(f: impl FnOnce(&IWICImagingFactory) -> Option<R>) -> Option<R> {
+    TL_WIC.with(|cell| {
+        if cell.borrow().is_none() {
+            let wic: IWICImagingFactory = unsafe {
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?
+            };
+            *cell.borrow_mut() = Some(wic);
+        }
+        let borrow = cell.borrow();
+        let wic = borrow.as_ref()?;
+        f(wic)
+    })
+}
+
+fn with_thread_mem_dc<R>(f: impl FnOnce(HDC) -> Option<R>) -> Option<R> {
+    TL_MEM_DC.with(|slot| {
+        let mut raw = slot.0.get();
+        if raw == 0 {
+            let hdc = unsafe { CreateCompatibleDC(None) };
+            if hdc.is_invalid() {
+                return None;
+            }
+            raw = hdc.0 as isize;
+            slot.0.set(raw);
+        }
+        f(HDC(raw as *mut _))
+    })
+}
+
+unsafe fn decode_wic_decoder_to_bgra(
+    wic: &IWICImagingFactory,
+    decoder: &IWICBitmapDecoder,
+    max_dim: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        frame.GetSize(&mut src_w, &mut src_h).ok()?;
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+        let (out_w, out_h, source): (u32, u32, IWICBitmapSource) =
+            if src_w > max_dim || src_h > max_dim {
+                let scale = (max_dim as f32 / src_w as f32).min(max_dim as f32 / src_h as f32);
+                let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
+                let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
+                let scaler = wic.CreateBitmapScaler().ok()?;
+                let mode = if max_dim <= 96 {
+                    WICBitmapInterpolationModeLinear
+                } else {
+                    WICBitmapInterpolationModeFant
+                };
+                scaler.Initialize(&frame, dst_w, dst_h, mode).ok()?;
+                (dst_w, dst_h, scaler.cast().ok()?)
+            } else {
+                (src_w, src_h, frame.cast().ok()?)
+            };
+        let converter = wic.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &source,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        let stride = out_w.checked_mul(4)?;
+        let total = (stride as usize).checked_mul(out_h as usize)?;
+        let mut pixels = vec![0u8; total];
+        converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+        Some((out_w, out_h, pixels))
+    }
+}
+
+pub fn decode_hbitmap_to_bgra(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let mut bm = BITMAP::default();
+        if GetObjectW(hbmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
+            return None;
+        }
+        let w = bm.bmWidth;
+        let h = bm.bmHeight.abs();
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        let res = with_thread_mem_dc(|hdc| {
+            let r = GetDIBits(
+                hdc,
+                hbmp,
+                0,
+                h as u32,
+                Some(pixels.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            Some(r)
+        })?;
+        if res == 0 {
+            return None;
+        }
+
+        let any_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+        if !any_alpha {
+            for px in pixels.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        } else {
+            for px in pixels.chunks_exact_mut(4) {
+                let a = px[3];
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else if a < 255 {
+                    let a16 = a as u32;
+                    px[0] = (((px[0] as u32 * a16 + 128) * 257) >> 16) as u8;
+                    px[1] = (((px[1] as u32 * a16 + 128) * 257) >> 16) as u8;
+                    px[2] = (((px[2] as u32 * a16 + 128) * 257) >> 16) as u8;
+                }
+            }
+        }
+
+        Some((w as u32, h as u32, pixels))
+    }
+}
+
+pub fn decode_hicon_to_bgra_with_wic(wic: &IWICImagingFactory, hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let wic_bmp = wic.CreateBitmapFromHICON(hicon).ok()?;
+        let converter = wic.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &wic_bmp,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+
+        let mut w = 0u32;
+        let mut h = 0u32;
+        if converter.GetSize(&mut w, &mut h).is_err() || w == 0 || h == 0 {
+            return None;
+        }
+
+        let stride = w * 4;
+        let mut pixels = vec![0u8; (stride * h) as usize];
+        converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+
+        if w >= 128 && h >= 128 {
+            if let Some((cropped, side)) = crop_jumbo_corner_icon(&pixels, w, h) {
+                return Some((side, side, cropped));
+            }
+        }
+        Some((w, h, pixels))
+    }
+}
+
+pub fn decode_hicon_to_bgra(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
+    with_thread_wic(|wic| decode_hicon_to_bgra_with_wic(wic, hicon))
+}
+
+pub fn decode_file_to_bgra(path: &Path, max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    Renderer::decode_image_bgra_from_path(path, max_dim)
+}
+
+pub fn decode_bytes_to_bgra(bytes: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    Renderer::decode_bytes_to_bgra(bytes, max_dim)
+}
+
 pub(crate) fn crop_jumbo_corner_icon(pixels: &[u8], w: u32, h: u32) -> Option<(Vec<u8>, u32)> {
     let stride = (w as usize) * 4;
+    let half_w = w / 2;
+    let half_h = h / 2;
+    let probes = [
+        (half_w, half_h),
+        (half_w, half_h / 2),
+        (half_w / 2, half_h),
+        (half_w + half_w / 2, half_h + half_h / 2),
+        (half_w.saturating_add(16).min(w - 1), half_h.saturating_add(16).min(h - 1)),
+    ];
+    for (px, py) in probes {
+        if pixels[(py as usize) * stride + (px as usize) * 4 + 3] > 4 {
+            return None;
+        }
+    }
+
     let mut min_x = w;
     let mut min_y = h;
     let mut max_x = 0u32;
@@ -2685,6 +2742,9 @@ pub(crate) fn crop_jumbo_corner_icon(pixels: &[u8], w: u32, h: u32) -> Option<(V
         for x in 0..w {
             let a = pixels[row_off + (x as usize) * 4 + 3];
             if a > 4 {
+                if x >= half_w || y >= half_h {
+                    return None;
+                }
                 found = true;
                 if x < min_x { min_x = x; }
                 if y < min_y { min_y = y; }
@@ -2694,7 +2754,7 @@ pub(crate) fn crop_jumbo_corner_icon(pixels: &[u8], w: u32, h: u32) -> Option<(V
         }
     }
 
-    if !found || min_x >= w / 6 || min_y >= h / 6 || max_x >= w / 2 || max_y >= h / 2 {
+    if !found || min_x >= w / 6 || min_y >= h / 6 {
         return None;
     }
 

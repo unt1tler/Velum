@@ -582,11 +582,34 @@ pub enum SidebarTarget {
 #[derive(Clone, Debug)]
 pub struct SidebarItem {
     pub id: String,
+    pub nav_key: String,
     pub label: String,
     pub icon: &'static str,
     pub indent: bool,
     pub dot_color: Option<crate::theme::Color>,
     pub target: SidebarTarget,
+}
+
+impl SidebarItem {
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        icon: &'static str,
+        dot_color: Option<crate::theme::Color>,
+        target: SidebarTarget,
+    ) -> Self {
+        let id = id.into();
+        let nav_key = format!("nav:{id}");
+        Self {
+            id,
+            nav_key,
+            label: label.into(),
+            icon,
+            indent: false,
+            dot_color,
+            target,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1925,54 +1948,12 @@ pub fn build_sidebar_groups(places: &KnownPlaces, settings: &crate::theme::AppSe
 
     let mut pinned = Vec::new();
     for item in [
-        SidebarItem {
-            id: "home".into(),
-            label: "Home".into(),
-            icon: icons::HOME,
-            indent: false,
-            dot_color: None,
-            target: SidebarTarget::Home,
-        },
-        SidebarItem {
-            id: "desktop".into(),
-            label: "Desktop".into(),
-            icon: icons::MONITOR,
-            indent: false,
-            dot_color: None,
-            target: SidebarTarget::Path(places.desktop.clone()),
-        },
-        SidebarItem {
-            id: "downloads".into(),
-            label: "Downloads".into(),
-            icon: icons::DOWNLOAD,
-            indent: false,
-            dot_color: None,
-            target: SidebarTarget::Path(places.downloads.clone()),
-        },
-        SidebarItem {
-            id: "documents".into(),
-            label: "Documents".into(),
-            icon: icons::DOCUMENT,
-            indent: false,
-            dot_color: None,
-            target: SidebarTarget::Path(places.documents.clone()),
-        },
-        SidebarItem {
-            id: "pictures".into(),
-            label: "Pictures".into(),
-            icon: icons::IMAGE,
-            indent: false,
-            dot_color: None,
-            target: SidebarTarget::Path(places.pictures.clone()),
-        },
-        SidebarItem {
-            id: "trash".into(),
-            label: "Recycle Bin".into(),
-            icon: icons::TRASH,
-            indent: false,
-            dot_color: None,
-            target: SidebarTarget::RecycleBin,
-        },
+        SidebarItem::new("home", "Home", icons::HOME, None, SidebarTarget::Home),
+        SidebarItem::new("desktop", "Desktop", icons::MONITOR, None, SidebarTarget::Path(places.desktop.clone())),
+        SidebarItem::new("downloads", "Downloads", icons::DOWNLOAD, None, SidebarTarget::Path(places.downloads.clone())),
+        SidebarItem::new("documents", "Documents", icons::DOCUMENT, None, SidebarTarget::Path(places.documents.clone())),
+        SidebarItem::new("pictures", "Pictures", icons::IMAGE, None, SidebarTarget::Path(places.pictures.clone())),
+        SidebarItem::new("trash", "Recycle Bin", icons::TRASH, None, SidebarTarget::RecycleBin),
     ] {
         if item.id == "home" || !is_hidden(&item.id) {
             pinned.push(item);
@@ -1989,14 +1970,13 @@ pub fn build_sidebar_groups(places: &KnownPlaces, settings: &crate::theme::AppSe
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| p.to_string_lossy().to_string());
-            pinned.push(SidebarItem {
-                id: format!("pin-sb-{idx}"),
+            pinned.push(SidebarItem::new(
+                format!("pin-sb-{idx}"),
                 label,
-                icon: icons::FOLDER,
-                indent: false,
-                dot_color: None,
-                target: SidebarTarget::Path(p.clone()),
-            });
+                icons::FOLDER,
+                None,
+                SidebarTarget::Path(p.clone()),
+            ));
         }
     }
 
@@ -2016,14 +1996,7 @@ pub fn build_sidebar_groups(places: &KnownPlaces, settings: &crate::theme::AppSe
                 || d.label.to_ascii_lowercase().starts_with("google drive");
             !is_cloud_mount && !is_hidden(&d.id)
         })
-        .map(|d| SidebarItem {
-            id: d.id.clone(),
-            label: d.label.clone(),
-            icon: icons::DRIVE,
-            indent: false,
-            dot_color: None,
-            target: SidebarTarget::Path(d.path.clone()),
-        })
+        .map(|d| SidebarItem::new(d.id.clone(), d.label.clone(), icons::DRIVE, None, SidebarTarget::Path(d.path.clone())))
         .collect();
 
     for (idx, info) in places.cloud_drives.iter().enumerate() {
@@ -2050,46 +2023,26 @@ pub fn build_sidebar_groups(places: &KnownPlaces, settings: &crate::theme::AppSe
             } else {
                 SidebarTarget::Path(info.path.clone())
             };
-            drives.push(SidebarItem {
-                id,
-                label: clean_label,
-                icon: icons::CLOUD,
-                indent: false,
-                dot_color: None,
-                target,
-            });
+            drives.push(SidebarItem::new(id, clean_label, icons::CLOUD, None, target));
         }
     }
     if !is_hidden("cloud") {
-        drives.push(SidebarItem {
-            id: "cloud".into(),
-            label: "Cloud Drives".into(),
-            icon: icons::CLOUD,
-            indent: false,
-            dot_color: None,
-            target: SidebarTarget::CloudRoot,
-        });
+        drives.push(SidebarItem::new("cloud", "Cloud Drives", icons::CLOUD, None, SidebarTarget::CloudRoot));
     }
     if !is_hidden("network") {
-        drives.push(SidebarItem {
-            id: "network".into(),
-            label: "Network".into(),
-            icon: icons::GLOBE,
-            indent: false,
-            dot_color: None,
-            target: SidebarTarget::Network,
-        });
+        drives.push(SidebarItem::new("network", "Network", icons::GLOBE, None, SidebarTarget::Network));
     }
 
     let tags = FileTag::ALL
         .iter()
-        .map(|&t| SidebarItem {
-            id: format!("tag-{}", t.name().to_ascii_lowercase()),
-            label: t.name().into(),
-            icon: icons::TAG,
-            indent: false,
-            dot_color: Some(t.color()),
-            target: SidebarTarget::Tag(t),
+        .map(|&t| {
+            SidebarItem::new(
+                format!("tag-{}", t.name().to_ascii_lowercase()),
+                t.name(),
+                icons::TAG,
+                Some(t.color()),
+                SidebarTarget::Tag(t),
+            )
         })
         .collect();
 

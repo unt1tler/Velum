@@ -4,26 +4,37 @@ pub mod eval;
 pub mod timers;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    IDWriteTextLayout,
+};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, SendInput,
     VIRTUAL_KEY, VK_CONTROL, VK_V,
 };
+use windows::Win32::UI::Shell::{
+    SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList,
+    SHIL_EXTRALARGE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetForegroundWindow, IsWindow, SetForegroundWindow,
 };
+use windows::core::w;
 
 use crate::app::text_input::TextInput;
 use crate::fs::search::{
@@ -39,9 +50,10 @@ use crate::platform::{
 use crate::theme::{self, AppSettings, Color, IconStyle, Palette};
 
 use apps::{
-    InstalledApp, ShellRunOutput, discover_installed_apps, execute_system_command,
+    InstalledApp, ShellRunOutput, discover_installed_apps_streaming, execute_system_command,
     extract_app_icon_payload, launch_in_windows_terminal, launch_installed_app,
-    launch_velum_at, open_url_in_browser, run_shell_command_captured,
+    launch_velum_at, load_apps_cache, normalize_icon_payload_to_bgra, open_url_in_browser,
+    run_shell_command_captured, save_apps_cache, stable_icon_key,
 };
 use emoji::search_emojis;
 use eval::{
@@ -227,30 +239,35 @@ fn write_bgra_bmp(path: &Path, w: u32, h: u32, bgra: &[u8]) -> std::io::Result<(
     Ok(())
 }
 
-fn bmp_matches_bgra(path: &Path, w: u32, h: u32, bgra: &[u8]) -> bool {
-    let row_bytes = (w as usize) * 4;
-    let img_bytes = row_bytes * (h as usize);
-    if w == 0 || h == 0 || bgra.len() < img_bytes {
-        return false;
+fn bmp_fnv1a_hash(path: &Path) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 54 {
+        return None;
     }
-    let Ok(bytes) = std::fs::read(path) else {
-        return false;
-    };
+    let w = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
+    let h = i32::from_le_bytes(bytes[22..26].try_into().ok()?).abs();
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let row_bytes = (w as usize).checked_mul(4)?;
+    let img_bytes = row_bytes.checked_mul(h as usize)?;
     if bytes.len() != 54 + img_bytes {
-        return false;
-    }
-    if &bytes[18..22] != (w as i32).to_le_bytes() || &bytes[22..26] != (h as i32).to_le_bytes() {
-        return false;
+        return None;
     }
     let pixels = &bytes[54..];
-    for (idx, y) in (0..h as usize).rev().enumerate() {
-        let bmp_off = idx * row_bytes;
-        let src_off = y * row_bytes;
-        if pixels[bmp_off..bmp_off + row_bytes] != bgra[src_off..src_off + row_bytes] {
-            return false;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in (w as u32).to_le_bytes().into_iter().chain((h as u32).to_le_bytes()) {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for y in (0..h as usize).rev() {
+        let off = y * row_bytes;
+        for &b in &pixels[off..off + row_bytes] {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
     }
-    true
+    Some(hash)
 }
 
 fn serialize_clipboard_tsv(items: &VecDeque<ClipHistoryItem>) -> String {
@@ -850,7 +867,7 @@ fn build_spotlight_layout(results: &[SpotlightResult]) -> SpotlightLayout {
 #[derive(Clone)]
 enum ResultAction {
     CopyText(String),
-    LaunchApp(usize),
+    LaunchApp(InstalledApp),
     OpenFile(PathBuf),
     OpenFolderInVelum(PathBuf),
     OpenUrl(String),
@@ -1019,12 +1036,314 @@ struct RenameState {
     error: Option<String>,
 }
 
+const MAX_SPOTLIGHT_ICONS: usize = 1024;
+const ICON_CACHE_PERSIST_LIMIT: usize = 128;
+const ICONS_CACHE_MAGIC: &[u8; 8] = b"VICO0001";
+const SPOTLIGHT_CORE_EXTS: &[&str] = &["", "txt", "png", "jpg", "pdf", "zip", "exe", "lnk", "mp4"];
+
+fn apps_cache_path() -> PathBuf {
+    velum_data_dir().join("spotlight_apps_v1.bin")
+}
+
+fn icons_cache_path() -> PathBuf {
+    velum_data_dir().join("spotlight_icons_v1.bin")
+}
+
+#[derive(Clone)]
+struct CpuIcon {
+    width: u32,
+    height: u32,
+    pixels: Arc<[u8]>,
+}
+
+fn load_icons_cache(path: &Path) -> Vec<(String, CpuIcon)> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    if bytes.len() < 12 || &bytes[0..8] != ICONS_CACHE_MAGIC {
+        return Vec::new();
+    }
+    let mut off = 8usize;
+    let read_u32 = |buf: &[u8], pos: &mut usize| -> Option<u32> {
+        let end = pos.checked_add(4)?;
+        let slice = buf.get(*pos..end)?;
+        *pos = end;
+        Some(u32::from_le_bytes(slice.try_into().ok()?))
+    };
+    let Some(raw_count) = read_u32(&bytes, &mut off) else {
+        return Vec::new();
+    };
+    let count = (raw_count as usize).min(MAX_SPOTLIGHT_ICONS);
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Some(klen) = read_u32(&bytes, &mut off) else {
+            break;
+        };
+        let Some(kend) = off.checked_add(klen as usize) else {
+            break;
+        };
+        let Some(kslice) = bytes.get(off..kend) else {
+            break;
+        };
+        let Ok(key) = std::str::from_utf8(kslice) else {
+            break;
+        };
+        off = kend;
+        let (Some(width), Some(height), Some(plen)) = (
+            read_u32(&bytes, &mut off),
+            read_u32(&bytes, &mut off),
+            read_u32(&bytes, &mut off),
+        ) else {
+            break;
+        };
+        if width == 0 || height == 0 || width > 256 || height > 256 {
+            break;
+        }
+        let Some(expected) = width.checked_mul(height).and_then(|v| v.checked_mul(4)) else {
+            break;
+        };
+        if plen != expected {
+            break;
+        }
+        let Some(pend) = off.checked_add(plen as usize) else {
+            break;
+        };
+        let Some(pslice) = bytes.get(off..pend) else {
+            break;
+        };
+        off = pend;
+        out.push((
+            key.to_string(),
+            CpuIcon {
+                width,
+                height,
+                pixels: Arc::from(pslice),
+            },
+        ));
+    }
+    out
+}
+
+fn save_icons_cache(path: &Path, items: &[(String, CpuIcon)]) {
+    if items.is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut buf = Vec::with_capacity(items.len() * 10_000 + 16);
+    buf.extend_from_slice(ICONS_CACHE_MAGIC);
+    let count = items.len().min(MAX_SPOTLIGHT_ICONS);
+    buf.extend_from_slice(&(count as u32).to_le_bytes());
+    for (key, icon) in items.iter().take(count) {
+        let kb = key.as_bytes();
+        buf.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+        buf.extend_from_slice(kb);
+        buf.extend_from_slice(&icon.width.to_le_bytes());
+        buf.extend_from_slice(&icon.height.to_le_bytes());
+        buf.extend_from_slice(&(icon.pixels.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&icon.pixels);
+    }
+    let tmp = path.with_extension("bin.tmp");
+    if let Ok(mut f) = std::fs::File::create(&tmp) {
+        if f.write_all(&buf).is_ok() {
+            let _ = f.flush();
+            drop(f);
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::write(path, &buf);
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return;
+        }
+    }
+    let _ = std::fs::write(path, &buf);
+}
+
+fn extract_spotlight_folder_icon_bgra() -> Option<IconPayload> {
+    unsafe {
+        let mut sfi = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            w!("folder"),
+            FILE_ATTRIBUTE_DIRECTORY,
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
+        );
+        if res != 0 {
+            if let Ok(xl) = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32) {
+                if let Ok(hicon) = xl.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0) {
+                    if !hicon.is_invalid() {
+                        let dec = crate::gfx::decode_hicon_to_bgra(hicon);
+                        let _ = DestroyIcon(hicon);
+                        if let Some((width, height, pixels)) = dec {
+                            return Some(IconPayload::Bgra {
+                                width,
+                                height,
+                                pixels: Arc::from(pixels),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    crate::fs::extract_path_icon_payload(&std::env::temp_dir(), 48, true)
+        .and_then(|p| normalize_icon_payload_to_bgra(p, 48))
+}
+
+fn seed_spotlight_core_icons(emit: &mut impl FnMut(String, IconPayload)) {
+    if let Some(payload) = extract_spotlight_folder_icon_bgra() {
+        emit("__folder_sm__".to_string(), payload);
+    }
+    for &ext in SPOTLIGHT_CORE_EXTS {
+        if let Some(raw) = crate::fs::extract_ext_icon_payload(ext, 48) {
+            if let Some(payload) = normalize_icon_payload_to_bgra(raw, 48) {
+                emit(format!("ext_sm:{ext}"), payload);
+            }
+        }
+    }
+}
+
+struct IconLruCache<V> {
+    map: HashMap<String, (V, u64)>,
+    order: VecDeque<(String, u64)>,
+    tick: u64,
+    non_core_count: usize,
+    cap: usize,
+}
+
+impl<V> IconLruCache<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(cap.min(1024)),
+            order: VecDeque::with_capacity(cap.min(1024)),
+            tick: 1,
+            non_core_count: 0,
+            cap,
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn get_touch(&mut self, key: &str) -> Option<&V> {
+        let stamp = self.tick;
+        self.tick = self.tick.saturating_add(1);
+        let entry = self.map.get_mut(key)?;
+        entry.1 = stamp;
+        if !key.starts_with("__") {
+            self.order.push_back((key.to_string(), stamp));
+            if self.order.len() > self.cap.saturating_mul(4) {
+                self.compact_order();
+            }
+        }
+        self.map.get(key).map(|e| &e.0)
+    }
+
+    fn insert(&mut self, key: String, val: V) -> Vec<String> {
+        let is_core = key.starts_with("__");
+        let stamp = self.tick;
+        self.tick = self.tick.saturating_add(1);
+        if self.map.insert(key.clone(), (val, stamp)).is_none() && !is_core {
+            self.non_core_count += 1;
+        }
+        if !is_core {
+            self.order.push_back((key, stamp));
+            if self.order.len() > self.cap.saturating_mul(4) {
+                self.compact_order();
+            }
+        }
+        let mut evicted = Vec::new();
+        while self.non_core_count > self.cap {
+            let Some((old_key, old_stamp)) = self.order.pop_front() else {
+                break;
+            };
+            if old_key.starts_with("__") {
+                continue;
+            }
+            if self.map.get(&old_key).is_some_and(|e| e.1 == old_stamp) {
+                self.map.remove(&old_key);
+                self.non_core_count = self.non_core_count.saturating_sub(1);
+                evicted.push(old_key);
+            }
+        }
+        evicted
+    }
+
+    fn remove(&mut self, key: &str) -> Option<V> {
+        let removed = self.map.remove(key).map(|e| e.0);
+        if removed.is_some() && !key.starts_with("__") {
+            self.non_core_count = self.non_core_count.saturating_sub(1);
+        }
+        removed
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.non_core_count = 0;
+    }
+
+    fn compact_order(&mut self) {
+        let mut active: Vec<(String, u64)> = self
+            .map
+            .iter()
+            .filter(|(k, _)| !k.starts_with("__"))
+            .map(|(k, (_, s))| (k.clone(), *s))
+            .collect();
+        active.sort_unstable_by_key(|(_, s)| *s);
+        self.order = active.into();
+    }
+}
+
+impl<V: Clone> IconLruCache<V> {
+    fn snapshot_for_persist(&self, max_items: usize) -> Vec<(String, V)> {
+        let mut out = Vec::with_capacity(max_items.min(self.map.len()));
+        for (k, (v, _)) in &self.map {
+            if k.starts_with("__") || k.starts_with("ext_sm:") {
+                out.push((k.clone(), v.clone()));
+            }
+        }
+        let mut rest: Vec<(&String, &V, u64)> = self
+            .map
+            .iter()
+            .filter(|(k, _)| !k.starts_with("__") && !k.starts_with("ext_sm:"))
+            .map(|(k, (v, s))| (k, v, *s))
+            .collect();
+        rest.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        for (k, v, _) in rest {
+            if out.len() >= max_items {
+                break;
+            }
+            out.push((k.clone(), v.clone()));
+        }
+        out
+    }
+}
+
 enum BgEvent {
-    AppsReady(Vec<InstalledApp>),
+    CachedAppsReady(Vec<InstalledApp>),
+    CachedIconsReady(Vec<(String, CpuIcon)>),
+    AppsReady { apps: Vec<InstalledApp>, is_final: bool },
     IndexReady { complete: bool },
     FxReady(FxRates),
-    FileResults { gen_id: u64, query: String, raw_hits: Vec<FileEntry> },
-    IconReady { key: String, payload: IconPayload },
+    FileResults {
+        gen_id: u64,
+        query: String,
+        ranked_hits: Vec<FileEntry>,
+        raw_hits: Vec<FileEntry>,
+    },
+    IconReady { key: String, payload: IconPayload, is_prewarm: bool },
+    IconFailed { key: String, is_prewarm: bool },
+    IconDropped { key: String, gen_id: u64 },
+    PreviewReady {
+        gen_id: u64,
+        path: PathBuf,
+        snippet: Option<String>,
+        bgra: Option<(u32, u32, Vec<u8>)>,
+    },
+    ClipHashesReady(Vec<(PathBuf, u64)>),
     ShellOutputReady { gen_id: u64, result: ShellRunOutput },
     ZipFinished { dest: PathBuf, ok: bool, err: Option<String> },
     HwDeviceReady(SendableD3DDevice),
@@ -1032,8 +1351,217 @@ enum BgEvent {
 
 enum IconJob {
     SeedCore,
-    App { key: String, app: InstalledApp },
-    Path { key: String, path: PathBuf, is_dir: bool, ext: String },
+    PrewarmApp { key: String, app: InstalledApp },
+    App { key: String, app: InstalledApp, gen_id: u64 },
+    Path { key: String, path: PathBuf, is_dir: bool, ext: String, gen_id: u64 },
+}
+
+impl IconJob {
+    fn key(&self) -> Option<&str> {
+        match self {
+            Self::SeedCore => None,
+            Self::PrewarmApp { key, .. }
+            | Self::App { key, .. }
+            | Self::Path { key, .. } => Some(key.as_str()),
+        }
+    }
+}
+
+struct IconQueueState {
+    urgent: Vec<IconJob>,
+    background: VecDeque<IconJob>,
+    closed: bool,
+}
+
+struct IconPool {
+    state: Arc<(Mutex<IconQueueState>, Condvar)>,
+}
+
+impl IconPool {
+    fn new(search_gen: Arc<AtomicU64>, tx: Sender<BgEvent>) -> Self {
+        let state = Arc::new((
+            Mutex::new(IconQueueState {
+                urgent: Vec::with_capacity(32),
+                background: VecDeque::with_capacity(64),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        for _ in 0..4 {
+            let st = state.clone();
+            let sgen = search_gen.clone();
+            let btx = tx.clone();
+            thread::spawn(move || {
+                let _com = crate::fs::init_sta();
+                loop {
+                    let job = {
+                        let (lock, cv) = &*st;
+                        let mut g = lock.lock();
+                        loop {
+                            if let Some(j) = g.urgent.pop() {
+                                break j;
+                            }
+                            if let Some(j) = g.background.pop_front() {
+                                break j;
+                            }
+                            if g.closed {
+                                return;
+                            }
+                            cv.wait(&mut g);
+                        }
+                    };
+                    match job {
+                        IconJob::SeedCore => {
+                            seed_spotlight_core_icons(&mut |key, payload| {
+                                let _ = btx.send(BgEvent::IconReady {
+                                    key,
+                                    payload,
+                                    is_prewarm: false,
+                                });
+                                post_wake();
+                            });
+                        }
+                        IconJob::PrewarmApp { key, app } => {
+                            if let Some(payload) = extract_app_icon_payload(&app, 48) {
+                                let _ = btx.send(BgEvent::IconReady {
+                                    key,
+                                    payload,
+                                    is_prewarm: true,
+                                });
+                            } else {
+                                let _ = btx.send(BgEvent::IconFailed {
+                                    key,
+                                    is_prewarm: true,
+                                });
+                            }
+                            post_wake();
+                        }
+                        IconJob::App { key, app, gen_id } => {
+                            if sgen.load(Ordering::Relaxed) != gen_id {
+                                let _ = btx.send(BgEvent::IconDropped { key, gen_id });
+                                post_wake();
+                                continue;
+                            }
+                            if let Some(payload) = extract_app_icon_payload(&app, 48) {
+                                let _ = btx.send(BgEvent::IconReady {
+                                    key,
+                                    payload,
+                                    is_prewarm: false,
+                                });
+                            } else {
+                                let _ = btx.send(BgEvent::IconFailed {
+                                    key,
+                                    is_prewarm: false,
+                                });
+                            }
+                            post_wake();
+                        }
+                        IconJob::Path { key, path, is_dir, ext, gen_id } => {
+                            if sgen.load(Ordering::Relaxed) != gen_id {
+                                let _ = btx.send(BgEvent::IconDropped { key, gen_id });
+                                post_wake();
+                                continue;
+                            }
+                            let raw = if matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url") {
+                                crate::fs::extract_path_icon_payload(&path, 48, is_dir)
+                                    .or_else(|| crate::fs::extract_ext_icon_payload(&ext, 48))
+                            } else {
+                                crate::fs::extract_ext_icon_payload(&ext, 48)
+                            };
+                            let bgra = raw.and_then(|p| normalize_icon_payload_to_bgra(p, 48));
+                            if let Some(payload) = bgra {
+                                let _ = btx.send(BgEvent::IconReady {
+                                    key,
+                                    payload,
+                                    is_prewarm: false,
+                                });
+                            } else {
+                                let _ = btx.send(BgEvent::IconFailed {
+                                    key,
+                                    is_prewarm: false,
+                                });
+                            }
+                            post_wake();
+                        }
+                    }
+                }
+            });
+        }
+        Self { state }
+    }
+
+    fn push_urgent(&self, job: IconJob) {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock();
+        if let Some(k) = job.key() {
+            g.urgent.retain(|existing| existing.key() != Some(k));
+        }
+        g.urgent.push(job);
+        cv.notify_one();
+    }
+
+    fn push_background(&self, job: IconJob) {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock();
+        g.background.push_back(job);
+        cv.notify_one();
+    }
+}
+
+impl Drop for IconPool {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock();
+        g.closed = true;
+        cv.notify_all();
+    }
+}
+
+fn draw_cached_single_line(
+    cache: &mut HashMap<(String, u8, u32, u32), IDWriteTextLayout>,
+    gfx: &Renderer,
+    text: &str,
+    rect: Rect,
+    font: FontKey,
+    align: TextAlign,
+    color: Color,
+) {
+    if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 || color.a <= 0.0 {
+        return;
+    }
+    let style_tag = ((font as u8) << 2)
+        | match align {
+            TextAlign::Left => 0,
+            TextAlign::Center => 1,
+            TextAlign::Right => 2,
+        };
+    let w_clamped = rect.w.max(1.0);
+    let h_clamped = rect.h.max(1.0);
+    let w_bits = w_clamped.to_bits();
+    let h_bits = h_clamped.to_bits();
+    if let Some(layout) = cache.get(&(text.to_string(), style_tag, w_bits, h_bits)) {
+        gfx.draw_text_layout(layout, rect.x, rect.y, color);
+        return;
+    }
+    let Some(layout) = gfx.create_single_line_layout(text, font) else {
+        gfx.draw_text(text, rect, font, color, align);
+        return;
+    };
+    unsafe {
+        let _ = layout.SetMaxWidth(w_clamped);
+        let _ = layout.SetMaxHeight(h_clamped);
+        let d_align = match align {
+            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        };
+        let _ = layout.SetTextAlignment(d_align);
+    }
+    gfx.draw_text_layout(&layout, rect.x, rect.y, color);
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert((text.to_string(), style_tag, w_bits, h_bits), layout);
 }
 
 pub fn run_spotlight_app(start_hidden: bool) {
@@ -1077,6 +1605,7 @@ pub struct SpotlightApp {
     last_index_at: Instant,
     index_rebuilding: Arc<AtomicBool>,
     search_gen: Arc<AtomicU64>,
+    last_query_for_gen: String,
     file_search_tx: Sender<(u64, String)>,
     cached_file_query: String,
     cached_file_hits: Vec<FileEntry>,
@@ -1088,16 +1617,23 @@ pub struct SpotlightApp {
     next_clip_id: u64,
     last_clip_seq: u32,
     last_clip_img_hash: Option<u64>,
-    frecency: FrecencyStore,
+    clip_img_hashes: HashMap<PathBuf, u64>,
+    frecency: Arc<RwLock<FrecencyStore>>,
 
-    icon_cache: HashMap<String, ID2D1Bitmap1>,
-    icon_order: VecDeque<String>,
+    icon_cache: IconLruCache<ID2D1Bitmap1>,
+    cpu_icon_cache: IconLruCache<CpuIcon>,
+    text_layouts: HashMap<(String, u8, u32, u32), IDWriteTextLayout>,
     cat_widths: HashMap<&'static str, f32>,
-    requested_icons: HashSet<String>,
+    requested_icons: HashMap<String, u64>,
+    prewarm_pending: usize,
+    prewarm_started: bool,
+    icons_cache_dirty: bool,
     home_dir: PathBuf,
-    icon_tx: Sender<IconJob>,
+    icon_pool: IconPool,
     bg_tx: Sender<BgEvent>,
     bg_rx: Receiver<BgEvent>,
+    preview_gen: Arc<AtomicU64>,
+    preview_tx: Sender<(u64, PathBuf, bool, u64)>,
     preview_cache: Option<PreviewData>,
     preview_anim: f32,
     preview_target: f32,
@@ -1118,14 +1654,24 @@ pub struct SpotlightApp {
     timer_store: SpotlightTimerStore,
     is_visible: bool,
     last_timer_tick_decisec: u64,
-    runtime_started: bool,
+    bg_services_started: bool,
+    hw_warmup_started: bool,
     last_theme_dark: bool,
+    last_win_light: bool,
+    last_settings_mtime: Option<SystemTime>,
 }
 
 impl SpotlightApp {
     fn new(win: &Window, start_hidden: bool) -> Self {
+        if start_hidden {
+            crate::gfx::prewarm_gfx();
+        }
+        let settings_mtime = std::fs::metadata(AppSettings::file_path())
+            .ok()
+            .and_then(|m| m.modified().ok());
         let mut settings = AppSettings::load();
-        let is_dark = settings.theme_mode.resolve_is_dark(platform::is_windows_light_theme());
+        let win_light = platform::is_windows_light_theme();
+        let is_dark = settings.theme_mode.resolve_is_dark(win_light);
         let palette = if is_dark {
             Palette::dark_mica()
         } else {
@@ -1142,13 +1688,17 @@ impl SpotlightApp {
         };
 
         let (bg_tx, bg_rx) = unbounded::<BgEvent>();
-        let (icon_tx, icon_rx) = unbounded::<IconJob>();
         let (file_search_tx, file_search_rx) = unbounded::<(u64, String)>();
+        let (preview_tx, preview_rx) = unbounded::<(u64, PathBuf, bool, u64)>();
         let pc_index: Arc<RwLock<Option<PcSearchIndex>>> = Arc::new(RwLock::new(None));
         let search_gen = Arc::new(AtomicU64::new(0));
+        let preview_gen = Arc::new(AtomicU64::new(0));
+        let frecency = Arc::new(RwLock::new(FrecencyStore::load_default()));
+        let icon_pool = IconPool::new(search_gen.clone(), bg_tx.clone());
 
         {
             let idx_lock = pc_index.clone();
+            let frec_lock = frecency.clone();
             let tx = bg_tx.clone();
             let sgen = search_gen.clone();
             thread::spawn(move || {
@@ -1166,10 +1716,22 @@ impl SpotlightApp {
                         let parsed = parse_query(raw_query.trim());
                         idx.query(&[], true, &parsed, 96, gen_id, &sgen)
                     };
+                    if sgen.load(Ordering::Relaxed) != gen_id {
+                        continue;
+                    }
+                    let ranked_hits = {
+                        let frec = frec_lock.read();
+                        filter_and_rank_file_hits(
+                            raw_hits.clone(),
+                            &raw_query,
+                            Some((&*frec, now_unix_secs())),
+                        )
+                    };
                     if sgen.load(Ordering::Relaxed) == gen_id {
                         let _ = tx.send(BgEvent::FileResults {
                             gen_id,
                             query: raw_query,
+                            ranked_hits,
                             raw_hits,
                         });
                         post_wake();
@@ -1178,31 +1740,53 @@ impl SpotlightApp {
             });
         }
 
-        for _ in 0..2 {
-            let rx = icon_rx.clone();
+        {
+            let pgen = preview_gen.clone();
             let tx = bg_tx.clone();
             thread::spawn(move || {
                 let _com = crate::fs::init_sta();
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        IconJob::SeedCore => {
-                            crate::fs::preload_core_icons_stream(|key, payload| {
-                                let _ = tx.send(BgEvent::IconReady { key, payload });
-                                post_wake();
-                            });
-                        }
-                        IconJob::App { key, app } => {
-                            if let Some(payload) = extract_app_icon_payload(&app, 48) {
-                                let _ = tx.send(BgEvent::IconReady { key, payload });
-                                post_wake();
+                while let Some((gen_id, path, is_dir, size)) =
+                    recv_debounced(&preview_rx, Duration::from_millis(8))
+                {
+                    if pgen.load(Ordering::Relaxed) != gen_id {
+                        continue;
+                    }
+                    let mut snippet = None;
+                    let mut bgra = None;
+                    if !is_dir && path.is_file() {
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif") {
+                            bgra = crate::gfx::decode_file_to_bgra(&path, 240);
+                        } else if size <= 256 * 1024 {
+                            use std::io::Read;
+                            if let Ok(f) = std::fs::File::open(&path) {
+                                let mut buf = [0u8; 2048];
+                                if let Ok(n) = f.take(2048).read(&mut buf) {
+                                    let slice = &buf[..n];
+                                    if !slice.contains(&0) {
+                                        if let Ok(text) = std::str::from_utf8(slice) {
+                                            let lines: Vec<&str> = text.lines().take(12).collect();
+                                            if !lines.is_empty() {
+                                                snippet = Some(lines.join("\n"));
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
-                        IconJob::Path { key, ext, .. } => {
-                            if let Some(payload) = crate::fs::extract_ext_icon_payload(&ext, 48) {
-                                let _ = tx.send(BgEvent::IconReady { key, payload });
-                                post_wake();
-                            }
-                        }
+                    }
+                    if pgen.load(Ordering::Relaxed) == gen_id {
+                        let _ = tx.send(BgEvent::PreviewReady {
+                            gen_id,
+                            path,
+                            snippet,
+                            bgra,
+                        });
+                        post_wake();
                     }
                 }
             });
@@ -1215,7 +1799,6 @@ impl SpotlightApp {
 
         let clipboard_path = clip_history_tsv_path();
         let (clipboard_history, next_clip_id) = load_clipboard_history(&clipboard_path);
-        let frecency = FrecencyStore::load_default();
 
         let mut app = Self {
             hwnd: win.hwnd,
@@ -1253,6 +1836,7 @@ impl SpotlightApp {
             last_index_at: Instant::now(),
             index_rebuilding: Arc::new(AtomicBool::new(false)),
             search_gen,
+            last_query_for_gen: String::new(),
             file_search_tx,
             cached_file_query: String::new(),
             cached_file_hits: Vec::new(),
@@ -1264,18 +1848,25 @@ impl SpotlightApp {
             next_clip_id,
             last_clip_seq: u32::MAX,
             last_clip_img_hash: None,
+            clip_img_hashes: HashMap::new(),
             frecency,
-            icon_cache: HashMap::new(),
-            icon_order: VecDeque::with_capacity(260),
+            icon_cache: IconLruCache::new(MAX_SPOTLIGHT_ICONS),
+            cpu_icon_cache: IconLruCache::new(MAX_SPOTLIGHT_ICONS),
+            text_layouts: HashMap::with_capacity(128),
             cat_widths: HashMap::new(),
-            requested_icons: HashSet::new(),
+            requested_icons: HashMap::new(),
+            prewarm_pending: 0,
+            prewarm_started: false,
+            icons_cache_dirty: false,
             home_dir: std::env::var_os("USERPROFILE")
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| crate::fs::discover_places().home),
-            icon_tx,
+            icon_pool,
             bg_tx,
             bg_rx,
+            preview_gen,
+            preview_tx,
             preview_cache: None,
             preview_anim: 0.0,
             preview_target: 0.0,
@@ -1296,74 +1887,61 @@ impl SpotlightApp {
             timer_store: SpotlightTimerStore::load_default(),
             is_visible: win.is_visible(),
             last_timer_tick_decisec: 0,
-            runtime_started: false,
+            bg_services_started: false,
+            hw_warmup_started: false,
             last_theme_dark: is_dark,
+            last_win_light: win_light,
+            last_settings_mtime: settings_mtime,
         };
+        app.start_background_services();
         if !start_hidden {
             app.ensure_runtime_started(win);
+            app.capture_clipboard();
         }
         app.input.steady_caret = !app.animations_enabled();
-        app.capture_clipboard();
         app.process_timers(win);
         app
     }
 
-    fn spawn_index_rebuild(&mut self) {
-        if self.index_rebuilding.swap(true, Ordering::AcqRel) {
+    fn start_background_services(&mut self) {
+        if self.bg_services_started {
             return;
         }
-        self.last_index_at = Instant::now();
-        let idx_lock = self.pc_index.clone();
-        let tx = self.bg_tx.clone();
-        let rebuilding = self.index_rebuilding.clone();
-        thread::spawn(move || {
-            let cancel = AtomicBool::new(false);
-            let roots: Vec<PathBuf> = enumerate_drives()
-                .into_iter()
-                .filter(|d| matches!(d.kind, crate::fs::DriveKind::Fixed | crate::fs::DriveKind::RamDisk))
-                .map(|d| d.path)
-                .collect();
-            let built = PcSearchIndex::build(&roots, true, &cancel);
-            if let Some(full) = built {
-                *idx_lock.write() = Some(full);
-                rebuilding.store(false, Ordering::Release);
-                let _ = tx.send(BgEvent::IndexReady { complete: true });
-                post_wake();
-            } else {
-                rebuilding.store(false, Ordering::Release);
-            }
-        });
-    }
+        self.bg_services_started = true;
 
-    fn ensure_runtime_started(&mut self, win: &Window) {
-        if self.gfx.is_none() {
-            let (cw, ch) = win.client_size_px();
-            self.gfx = Renderer::new_fast(win.hwnd, cw.max(1), ch.max(1), win.dpi).ok();
-            if self.gfx.is_some() {
-                let tx = self.bg_tx.clone();
-                spawn_hardware_device_warmup(move |dev| {
-                    let _ = tx.send(BgEvent::HwDeviceReady(dev));
-                    post_wake();
-                });
-            }
-        } else if !self.runtime_started {
+        {
             let tx = self.bg_tx.clone();
-            spawn_hardware_device_warmup(move |dev| {
-                let _ = tx.send(BgEvent::HwDeviceReady(dev));
-                post_wake();
+            thread::spawn(move || {
+                if let Some(cached_apps) = load_apps_cache(&apps_cache_path()) {
+                    if !cached_apps.is_empty() {
+                        let _ = tx.send(BgEvent::CachedAppsReady(cached_apps));
+                        post_wake();
+                    }
+                }
+                let cached_icons = load_icons_cache(&icons_cache_path());
+                if !cached_icons.is_empty() {
+                    let _ = tx.send(BgEvent::CachedIconsReady(cached_icons));
+                    post_wake();
+                }
             });
         }
-        if self.runtime_started {
-            return;
-        }
-        self.runtime_started = true;
+
         self.seed_core_icons();
 
         {
             let tx = self.bg_tx.clone();
             thread::spawn(move || {
-                let apps = discover_installed_apps();
-                let _ = tx.send(BgEvent::AppsReady(apps));
+                let final_apps = discover_installed_apps_streaming(|early| {
+                    let _ = tx.send(BgEvent::AppsReady {
+                        apps: early,
+                        is_final: false,
+                    });
+                    post_wake();
+                });
+                let _ = tx.send(BgEvent::AppsReady {
+                    apps: final_apps,
+                    is_final: true,
+                });
                 post_wake();
             });
         }
@@ -1379,58 +1957,168 @@ impl SpotlightApp {
                 }
             });
         }
+
+        let img_paths: Vec<PathBuf> = self
+            .clipboard_history
+            .iter()
+            .filter_map(|it| match &it.kind {
+                ClipHistoryKind::Image { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        if !img_paths.is_empty() {
+            let tx = self.bg_tx.clone();
+            thread::spawn(move || {
+                let mut hashes = Vec::with_capacity(img_paths.len());
+                for p in img_paths {
+                    if let Some(h) = bmp_fnv1a_hash(&p) {
+                        hashes.push((p, h));
+                    }
+                }
+                if !hashes.is_empty() {
+                    let _ = tx.send(BgEvent::ClipHashesReady(hashes));
+                    post_wake();
+                }
+            });
+        }
+    }
+
+    fn spawn_index_rebuild(&mut self) {
+        if self.index_rebuilding.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.last_index_at = Instant::now();
+        let idx_lock = self.pc_index.clone();
+        let tx = self.bg_tx.clone();
+        let rebuilding = self.index_rebuilding.clone();
+        let do_shallow_first = !self.index_complete && idx_lock.read().is_none();
+        thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let roots: Vec<PathBuf> = enumerate_drives()
+                .into_iter()
+                .filter(|d| matches!(d.kind, crate::fs::DriveKind::Fixed | crate::fs::DriveKind::RamDisk))
+                .map(|d| d.path)
+                .collect();
+            if do_shallow_first {
+                if let Some(shallow) = PcSearchIndex::build(&roots, false, &cancel) {
+                    *idx_lock.write() = Some(shallow);
+                    let _ = tx.send(BgEvent::IndexReady { complete: false });
+                    post_wake();
+                }
+            }
+            let built = PcSearchIndex::build(&roots, true, &cancel);
+            if let Some(full) = built {
+                *idx_lock.write() = Some(full);
+                rebuilding.store(false, Ordering::Release);
+                let _ = tx.send(BgEvent::IndexReady { complete: true });
+                post_wake();
+            } else {
+                rebuilding.store(false, Ordering::Release);
+            }
+        });
+    }
+
+    fn ensure_runtime_started(&mut self, win: &Window) {
+        self.start_background_services();
+        if self.gfx.is_none() {
+            let (cw, ch) = win.client_size_px();
+            self.gfx = Renderer::new_fast(win.hwnd, cw.max(1), ch.max(1), win.dpi).ok();
+        }
+        if self.gfx.is_some() && !self.hw_warmup_started {
+            self.hw_warmup_started = true;
+            let tx = self.bg_tx.clone();
+            spawn_hardware_device_warmup(move |dev| {
+                let _ = tx.send(BgEvent::HwDeviceReady(dev));
+                post_wake();
+            });
+        }
     }
 
     fn seed_core_icons(&mut self) {
-        let _ = self.icon_tx.send(IconJob::SeedCore);
+        self.icon_pool.push_background(IconJob::SeedCore);
+    }
+
+    fn prewarm_top_app_icons(&mut self) {
+        if self.prewarm_started || self.apps.is_empty() {
+            return;
+        }
+        self.prewarm_started = true;
+        let now_unix = now_unix_secs();
+        let mut ranked: Vec<(u32, usize)> = {
+            let frec = self.frecency.read();
+            self.apps
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (frec.boost(&FrecencyStore::app_key(&a.name), now_unix), i))
+                .collect()
+        };
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut queued = 0usize;
+        for (_, idx) in ranked.into_iter().take(40) {
+            let app = &self.apps[idx];
+            let key = stable_icon_key(app);
+            if self.cpu_icon_cache.contains(&key) || self.requested_icons.contains_key(&key) {
+                continue;
+            }
+            self.requested_icons.insert(key.clone(), 0);
+            self.icon_pool.push_background(IconJob::PrewarmApp {
+                key,
+                app: app.clone(),
+            });
+            queued += 1;
+        }
+        self.prewarm_pending = queued;
+        if queued == 0 && !icons_cache_path().is_file() {
+            self.persist_icons_cache_async();
+        }
+    }
+
+    fn persist_icons_cache_async(&mut self) {
+        let snapshot = self.cpu_icon_cache.snapshot_for_persist(ICON_CACHE_PERSIST_LIMIT);
+        if snapshot.is_empty() {
+            return;
+        }
+        self.icons_cache_dirty = false;
+        thread::spawn(move || {
+            save_icons_cache(&icons_cache_path(), &snapshot);
+        });
     }
 
     fn upload_icon(&mut self, key: String, payload: IconPayload) {
-        const MAX_SPOTLIGHT_ICONS: usize = 256;
-        let is_core = key.starts_with("__");
-        let inserted = match payload {
-            IconPayload::Bitmap(raw) => {
-                let h = HBITMAP(raw as *mut _);
-                let ok = if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h)) {
-                    self.icon_cache.insert(key.clone(), bmp);
-                    true
-                } else {
-                    false
-                };
-                unsafe {
-                    let _ = DeleteObject(h.into());
-                }
-                ok
-            }
-            IconPayload::Icon(raw) => {
-                let h = windows::Win32::UI::WindowsAndMessaging::HICON(raw as *mut _);
-                let ok = if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hicon(h)) {
-                    self.icon_cache.insert(key.clone(), bmp);
-                    true
-                } else {
-                    false
-                };
-                unsafe {
-                    let _ = DestroyIcon(h);
-                }
-                ok
-            }
-            IconPayload::File(path) => {
-                if let Some(bmp) = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&path, 48)) {
-                    self.icon_cache.insert(key.clone(), bmp);
-                    true
-                } else {
-                    false
-                }
-            }
+        let Some(IconPayload::Bgra { width, height, pixels }) =
+            normalize_icon_payload_to_bgra(payload, 48)
+        else {
+            self.requested_icons.remove(&key);
+            return;
         };
-        if inserted && !is_core {
-            self.icon_order.push_back(key);
-            while self.icon_order.len() > MAX_SPOTLIGHT_ICONS {
-                if let Some(old) = self.icon_order.pop_front() {
-                    self.icon_cache.remove(&old);
+
+        let cpu_evicted = self.cpu_icon_cache.insert(
+            key.clone(),
+            CpuIcon {
+                width,
+                height,
+                pixels: pixels.clone(),
+            },
+        );
+        for old in cpu_evicted {
+            self.icon_cache.remove(&old);
+            self.requested_icons.remove(&old);
+        }
+        self.icons_cache_dirty = true;
+
+        if let Some(ref gfx) = self.gfx {
+            let inserted = if let Some(bmp) = gfx.create_bitmap_from_bgra(width, height, &pixels) {
+                let evicted = self.icon_cache.insert(key.clone(), bmp);
+                for old in evicted {
                     self.requested_icons.remove(&old);
                 }
+                true
+            } else {
+                false
+            };
+            if !inserted {
+                self.cpu_icon_cache.remove(&key);
+                self.requested_icons.remove(&key);
             }
         }
     }
@@ -1466,6 +2154,7 @@ impl SpotlightApp {
         });
         let evicted = enforce_clipboard_order_and_cap(&mut self.clipboard_history, MAX_CLIP_HISTORY);
         for p in evicted {
+            self.clip_img_hashes.remove(&p);
             let _ = std::fs::remove_file(p);
         }
         save_clipboard_history(&self.clipboard_path, &self.clipboard_history);
@@ -1524,7 +2213,11 @@ impl SpotlightApp {
                 return;
             }
             if let Some(existing_idx) = self.clipboard_history.iter().position(|it| {
-                matches!(&it.kind, ClipHistoryKind::Image { path, w: ew, h: eh } if *ew == w && *eh == h && bmp_matches_bgra(path, w, h, &bgra))
+                matches!(
+                    &it.kind,
+                    ClipHistoryKind::Image { path, w: ew, h: eh }
+                        if *ew == w && *eh == h && self.clip_img_hashes.get(path) == Some(&hash)
+                )
             }) {
                 self.last_clip_img_hash = Some(hash);
                 if let Some(mut item) = self.clipboard_history.remove(existing_idx) {
@@ -1532,6 +2225,7 @@ impl SpotlightApp {
                     self.clipboard_history.push_front(item);
                     let evicted = enforce_clipboard_order_and_cap(&mut self.clipboard_history, MAX_CLIP_HISTORY);
                     for p in evicted {
+                        self.clip_img_hashes.remove(&p);
                         let _ = std::fs::remove_file(p);
                     }
                     save_clipboard_history(&self.clipboard_path, &self.clipboard_history);
@@ -1543,6 +2237,7 @@ impl SpotlightApp {
             let img_path = clip_images_dir().join(file_name);
             if write_bgra_bmp(&img_path, w, h, &bgra).is_ok() {
                 self.last_clip_img_hash = Some(hash);
+                self.clip_img_hashes.insert(img_path.clone(), hash);
                 let title = format!("Clipboard Image ({w}×{h})");
                 let preview = img_path.to_string_lossy().into_owned();
                 let search_low = format!("image screenshot {w}x{h}");
@@ -1567,14 +2262,23 @@ impl SpotlightApp {
         self.sel_anim_rect = self.sel_target_rect;
     }
 
-    fn refresh_theme(&mut self, win: &Window) {
+    fn refresh_theme(&mut self, win: &Window, force: bool) {
+        let settings_mtime = std::fs::metadata(AppSettings::file_path())
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let win_light = platform::is_windows_light_theme();
+        if !force && settings_mtime == self.last_settings_mtime && win_light == self.last_win_light {
+            return;
+        }
+        self.last_settings_mtime = settings_mtime;
+        self.last_win_light = win_light;
         self.settings = AppSettings::load();
         let anims_on = self.animations_enabled();
         self.input.steady_caret = !anims_on;
         if !anims_on {
             self.snap_all_animations();
         }
-        let is_dark = self.settings.theme_mode.resolve_is_dark(platform::is_windows_light_theme());
+        let is_dark = self.settings.theme_mode.resolve_is_dark(win_light);
         self.palette = if is_dark {
             Palette::dark_mica()
         } else {
@@ -2016,8 +2720,8 @@ impl SpotlightApp {
             self.prev_foreground_hwnd = fg;
         }
         self.is_visible = true;
-        self.refresh_theme(win);
-        let was_started = self.runtime_started;
+        self.refresh_theme(win, false);
+        let was_started = self.bg_services_started;
         self.ensure_runtime_started(win);
         if was_started
             && self.last_index_at.elapsed() >= INDEX_REFRESH_INTERVAL
@@ -2028,6 +2732,8 @@ impl SpotlightApp {
         self.capture_clipboard();
         self.process_timers(win);
         self.search_gen.fetch_add(1, Ordering::Relaxed);
+        self.preview_gen.fetch_add(1, Ordering::Relaxed);
+        self.last_query_for_gen.clear();
         self.shell_gen.fetch_add(1, Ordering::Relaxed);
         self.dispatched_file_query.clear();
         self.cached_file_query.clear();
@@ -2070,6 +2776,8 @@ impl SpotlightApp {
     fn hide_bar(&mut self, win: &Window) {
         self.is_visible = false;
         self.search_gen.fetch_add(1, Ordering::Relaxed);
+        self.preview_gen.fetch_add(1, Ordering::Relaxed);
+        self.last_query_for_gen.clear();
         self.shell_gen.fetch_add(1, Ordering::Relaxed);
         self.dispatched_file_query.clear();
         self.cached_file_query.clear();
@@ -2081,6 +2789,7 @@ impl SpotlightApp {
         self.input.blur();
         self.input.set_text("", false);
         self.results.clear();
+        self.text_layouts.clear();
         self.sync_layout();
         self.selected_idx = 0;
         self.shell_h_anim = self.body_raw_height();
@@ -2096,6 +2805,9 @@ impl SpotlightApp {
         self.preview_cache = None;
         self.shell_output = None;
         self.actions_menu = None;
+        if self.icons_cache_dirty {
+            self.persist_icons_cache_async();
+        }
         win.hide_window();
     }
 
@@ -2118,10 +2830,15 @@ impl SpotlightApp {
         self.actions_menu = None;
         self.hovered_row = None;
         let raw = self.input.text.trim();
+        let current_gen = if raw != self.last_query_for_gen {
+            self.last_query_for_gen = raw.to_string();
+            self.search_gen.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.search_gen.load(Ordering::Relaxed)
+        };
         let now_ms = now_epoch_ms();
         let mut out = Vec::with_capacity(24);
         if raw.is_empty() {
-            self.search_gen.fetch_add(1, Ordering::Relaxed);
             self.dispatched_file_query.clear();
             self.cached_file_query.clear();
             self.cached_file_hits.clear();
@@ -2234,24 +2951,32 @@ impl SpotlightApp {
 
         let now_unix = now_unix_secs();
         let mut app_scored: Vec<(u32, usize)> = Vec::new();
-        for (idx, app_item) in self.apps.iter().enumerate() {
-            self.utf_buf.clear();
-            let hay = Utf32Str::new(&app_item.name, &mut self.utf_buf);
-            if let Some(score) = pat.score(hay, &mut self.matcher) {
-                let boost = self.frecency.boost(&FrecencyStore::app_key(&app_item.name), now_unix);
-                let total = score.saturating_add(boost.min(75).saturating_mul(8));
-                app_scored.push((total, idx));
+        {
+            let frec = self.frecency.read();
+            for (idx, app_item) in self.apps.iter().enumerate() {
+                self.utf_buf.clear();
+                let hay = Utf32Str::new(&app_item.name, &mut self.utf_buf);
+                if let Some(score) = pat.score(hay, &mut self.matcher) {
+                    let boost = frec.boost(&FrecencyStore::app_key(&app_item.name), now_unix);
+                    let total = score.saturating_add(boost.min(75).saturating_mul(8));
+                    app_scored.push((total, idx));
+                }
             }
         }
         app_scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         for (_, idx) in app_scored.into_iter().take(5) {
             let app_item = &self.apps[idx];
-            let icon_key = format!("app:{idx}");
-            if self.requested_icons.insert(icon_key.clone()) {
-                let _ = self.icon_tx.send(IconJob::App {
-                    key: icon_key.clone(),
-                    app: app_item.clone(),
-                });
+            let icon_key = stable_icon_key(app_item);
+            if !self.icon_cache.contains(&icon_key) && !self.cpu_icon_cache.contains(&icon_key) {
+                let prev_gen = self.requested_icons.get(&icon_key).copied();
+                if prev_gen.is_none() || prev_gen.is_some_and(|g| g != 0 && g != current_gen) {
+                    self.requested_icons.insert(icon_key.clone(), current_gen);
+                    self.icon_pool.push_urgent(IconJob::App {
+                        key: icon_key.clone(),
+                        app: app_item.clone(),
+                        gen_id: current_gen,
+                    });
+                }
             }
             out.push(SpotlightResult {
                 title: app_item.name.clone(),
@@ -2261,7 +2986,7 @@ impl SpotlightApp {
                 vector_icon: ResultVectorIcon::None,
                 icon_key: Some(icon_key),
                 color: None,
-                action: ResultAction::LaunchApp(idx),
+                action: ResultAction::LaunchApp(app_item.clone()),
                 preview_path: app_item.path.clone(),
                 preview_is_dir: false,
                 preview_size: 0,
@@ -2344,7 +3069,7 @@ impl SpotlightApp {
                 best = best.max(s);
             }
             if best > 0 {
-                let boost = self.frecency.boost(&FrecencyStore::cmd_key(cmd.kind), now_unix);
+                let boost = self.frecency.read().boost(&FrecencyStore::cmd_key(cmd.kind), now_unix);
                 cmd_scored.push((best.saturating_add(boost.min(75).saturating_mul(8)), i));
             }
         }
@@ -2386,9 +3111,8 @@ impl SpotlightApp {
             });
         if want_files {
             if self.cached_file_query != raw && self.dispatched_file_query != raw {
-                let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
                 self.dispatched_file_query = raw.to_string();
-                let _ = self.file_search_tx.send((gen_id, raw.to_string()));
+                let _ = self.file_search_tx.send((current_gen, raw.to_string()));
             }
             let file_hits: Vec<FileEntry> = if self.cached_file_query == raw {
                 self.cached_file_hits.clone()
@@ -2415,7 +3139,8 @@ impl SpotlightApp {
                     }
                 }
                 if !narrowed.is_empty() {
-                    filter_and_rank_file_hits(narrowed, raw, Some((&self.frecency, now_unix)))
+                    let frec = self.frecency.read();
+                    filter_and_rank_file_hits(narrowed, raw, Some((&*frec, now_unix)))
                 } else {
                     let cq_low = self.cached_file_query.to_ascii_lowercase();
                     if !self.cached_file_hits.is_empty()
@@ -2434,14 +3159,24 @@ impl SpotlightApp {
                 let icon_key = if entry.is_dir {
                     Some("__folder_sm__".to_string())
                 } else {
-                    let k = format!("ext_sm:{}", entry.ext);
-                    if !self.icon_cache.contains_key(&k) && self.requested_icons.insert(k.clone()) {
-                        let _ = self.icon_tx.send(IconJob::Path {
-                            key: k.clone(),
-                            path: entry.path.clone(),
-                            is_dir: false,
-                            ext: entry.ext.clone(),
-                        });
+                    let ext_low = entry.ext.to_ascii_lowercase();
+                    let k = if matches!(ext_low.as_str(), "exe" | "lnk" | "ico" | "url") {
+                        format!("path:{}", entry.path.to_string_lossy().to_ascii_lowercase())
+                    } else {
+                        format!("ext_sm:{}", entry.ext)
+                    };
+                    if !self.icon_cache.contains(&k) && !self.cpu_icon_cache.contains(&k) {
+                        let prev_gen = self.requested_icons.get(&k).copied();
+                        if prev_gen.is_none() || prev_gen.is_some_and(|g| g != 0 && g != current_gen) {
+                            self.requested_icons.insert(k.clone(), current_gen);
+                            self.icon_pool.push_urgent(IconJob::Path {
+                                key: k.clone(),
+                                path: entry.path.clone(),
+                                is_dir: false,
+                                ext: ext_low,
+                                gen_id: current_gen,
+                            });
+                        }
                     }
                     Some(k)
                 };
@@ -2475,7 +3210,6 @@ impl SpotlightApp {
                 });
             }
         } else if !self.dispatched_file_query.is_empty() || !self.cached_file_query.is_empty() {
-            self.search_gen.fetch_add(1, Ordering::Relaxed);
             self.dispatched_file_query.clear();
             self.cached_file_query.clear();
             self.cached_file_hits.clear();
@@ -2653,55 +3387,32 @@ impl SpotlightApp {
 
     fn refresh_preview_cache(&mut self) {
         if !self.show_preview {
+            self.preview_gen.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let Some(res) = self.results.get(self.selected_idx) else {
+            self.preview_gen.fetch_add(1, Ordering::Relaxed);
             self.preview_cache = None;
             return;
         };
         let Some(ref p) = res.preview_path else {
+            self.preview_gen.fetch_add(1, Ordering::Relaxed);
             self.preview_cache = None;
             return;
         };
         if self.preview_cache.as_ref().is_some_and(|c| &c.path == p) {
             return;
         }
-        let mut snippet = None;
-        let mut image = None;
-        let mut image_attempted = false;
-        if !res.preview_is_dir && p.is_file() {
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif") {
-                image_attempted = true;
-                image = self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(p, 240));
-            } else if res.preview_size <= 256 * 1024 {
-                use std::io::Read;
-                if let Ok(f) = std::fs::File::open(p) {
-                    let mut buf = [0u8; 2048];
-                    if let Ok(n) = f.take(2048).read(&mut buf) {
-                        let slice = &buf[..n];
-                        if !slice.contains(&0) {
-                            if let Ok(text) = std::str::from_utf8(slice) {
-                                let lines: Vec<&str> = text.lines().take(12).collect();
-                                if !lines.is_empty() {
-                                    snippet = Some(lines.join("\n"));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let pgen = self.preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.preview_cache = Some(PreviewData {
             path: p.clone(),
-            snippet,
-            image,
-            image_attempted,
+            snippet: None,
+            image: None,
+            image_attempted: true,
         });
+        let _ = self
+            .preview_tx
+            .send((pgen, p.clone(), res.preview_is_dir, res.preview_size));
     }
 
     fn copy_clip_item_to_clipboard(&self, id: u64) {
@@ -2940,7 +3651,7 @@ impl SpotlightApp {
         let now_unix = now_unix_secs();
         if mods.ctrl {
             if let Some(ref p) = item.preview_path {
-                self.frecency.bump(&FrecencyStore::path_key(p), now_unix);
+                self.frecency.write().bump(&FrecencyStore::path_key(p), now_unix);
                 let target = if item.preview_is_dir {
                     p.as_path()
                 } else {
@@ -2956,20 +3667,18 @@ impl SpotlightApp {
                 platform::set_clipboard_text(&txt);
                 self.hide_bar(win);
             }
-            ResultAction::LaunchApp(idx) => {
-                if let Some(app_item) = self.apps.get(idx) {
-                    self.frecency.bump(&FrecencyStore::app_key(&app_item.name), now_unix);
-                    launch_installed_app(app_item);
-                }
+            ResultAction::LaunchApp(app_item) => {
+                self.frecency.write().bump(&FrecencyStore::app_key(&app_item.name), now_unix);
+                launch_installed_app(&app_item);
                 self.hide_bar(win);
             }
             ResultAction::OpenFolderInVelum(dir) => {
-                self.frecency.bump(&FrecencyStore::path_key(&dir), now_unix);
+                self.frecency.write().bump(&FrecencyStore::path_key(&dir), now_unix);
                 launch_velum_at(Some(&dir));
                 self.hide_bar(win);
             }
             ResultAction::OpenFile(path) => {
-                self.frecency.bump(&FrecencyStore::path_key(&path), now_unix);
+                self.frecency.write().bump(&FrecencyStore::path_key(&path), now_unix);
                 let _ = crate::fs::ops::open_item(&path);
                 self.hide_bar(win);
             }
@@ -2978,7 +3687,7 @@ impl SpotlightApp {
                 self.hide_bar(win);
             }
             ResultAction::RunCommand(cmd) => {
-                self.frecency.bump(&FrecencyStore::cmd_key(cmd), now_unix);
+                self.frecency.write().bump(&FrecencyStore::cmd_key(cmd), now_unix);
                 let prev = self.prev_foreground_hwnd;
                 self.hide_bar(win);
                 let _ = execute_system_command(cmd, self.hwnd, prev);
@@ -2993,7 +3702,7 @@ impl SpotlightApp {
                 launch_in_windows_terminal(&spec, &dir, as_admin);
             }
             ResultAction::RevealInVelum(p) => {
-                self.frecency.bump(&FrecencyStore::path_key(&p), now_unix);
+                self.frecency.write().bump(&FrecencyStore::path_key(&p), now_unix);
                 let target = if p.is_dir() {
                     p.clone()
                 } else {
@@ -3003,12 +3712,12 @@ impl SpotlightApp {
                 self.hide_bar(win);
             }
             ResultAction::RunAsAdmin(p) => {
-                self.frecency.bump(&FrecencyStore::path_key(&p), now_unix);
+                self.frecency.write().bump(&FrecencyStore::path_key(&p), now_unix);
                 self.hide_bar(win);
                 let _ = run_as_admin(&p, None);
             }
             ResultAction::OpenWith(p) => {
-                self.frecency.bump(&FrecencyStore::path_key(&p), now_unix);
+                self.frecency.write().bump(&FrecencyStore::path_key(&p), now_unix);
                 self.hide_bar(win);
                 crate::fs::ops::open_with_dialog(&p);
             }
@@ -3299,14 +4008,14 @@ impl SpotlightApp {
                     }
                 }
             }
-            ResultAction::LaunchApp(app_idx) => {
+            ResultAction::LaunchApp(app_item) => {
                 actions.push(mk(
                     format!("Open {}", target.title),
                     "Launch application".into(),
                     theme::icons::CHEVRON_RIGHT,
-                    ResultAction::LaunchApp(*app_idx),
+                    ResultAction::LaunchApp(app_item.clone()),
                 ));
-                if let Some(p) = self.apps.get(*app_idx).and_then(|a| a.path.clone()) {
+                if let Some(p) = app_item.path.clone() {
                     actions.push(mk(
                         "Run as Administrator".into(),
                         p.to_string_lossy().into(),
@@ -3675,13 +4384,11 @@ impl SpotlightApp {
             ResultAction::OpenFile(p) | ResultAction::OpenFolderInVelum(p) => {
                 platform::set_clipboard_text(&p.to_string_lossy());
             }
-            ResultAction::LaunchApp(idx) => {
-                if let Some(a) = self.apps.get(*idx) {
-                    if let Some(ref p) = a.path {
-                        platform::set_clipboard_text(&p.to_string_lossy());
-                    } else {
-                        platform::set_clipboard_text(&a.name);
-                    }
+            ResultAction::LaunchApp(app_item) => {
+                if let Some(ref p) = app_item.path {
+                    platform::set_clipboard_text(&p.to_string_lossy());
+                } else {
+                    platform::set_clipboard_text(&app_item.name);
                 }
             }
             ResultAction::RunCommand(_)
@@ -3725,12 +4432,51 @@ impl SpotlightApp {
     fn drain_bg(&mut self, win: &Window) {
         let mut need_rebuild = false;
         let mut need_paint = false;
+        let mut requeue_icons: Vec<String> = Vec::new();
         while let Ok(evt) = self.bg_rx.try_recv() {
             match evt {
-                BgEvent::AppsReady(apps) => {
-                    self.apps = apps;
-                    if !self.input.text.trim().is_empty() && self.rename_target.is_none() {
-                        need_rebuild = true;
+                BgEvent::CachedAppsReady(cached_apps) => {
+                    if self.apps.is_empty() {
+                        self.apps = cached_apps;
+                        if !self.input.text.trim().is_empty() && self.rename_target.is_none() {
+                            need_rebuild = true;
+                        }
+                    }
+                }
+                BgEvent::CachedIconsReady(cached_icons) => {
+                    for (key, cpu) in cached_icons {
+                        if !self.cpu_icon_cache.contains(&key) {
+                            let evicted = self.cpu_icon_cache.insert(key, cpu);
+                            for old in evicted {
+                                self.icon_cache.remove(&old);
+                                self.requested_icons.remove(&old);
+                            }
+                        }
+                    }
+                    if win.is_visible() {
+                        need_paint = true;
+                    }
+                }
+                BgEvent::AppsReady { apps, is_final } => {
+                    if !is_final {
+                        if self.apps.is_empty() {
+                            self.apps = apps;
+                            if !self.input.text.trim().is_empty() && self.rename_target.is_none() {
+                                need_rebuild = true;
+                            }
+                        }
+                    } else {
+                        let changed = self.apps != apps;
+                        if changed {
+                            self.apps = apps.clone();
+                            thread::spawn(move || {
+                                save_apps_cache(&apps_cache_path(), &apps);
+                            });
+                            if !self.input.text.trim().is_empty() && self.rename_target.is_none() {
+                                need_rebuild = true;
+                            }
+                        }
+                        self.prewarm_top_app_icons();
                     }
                 }
                 BgEvent::IndexReady { complete } => {
@@ -3738,7 +4484,7 @@ impl SpotlightApp {
                     self.last_index_at = Instant::now();
                     let q = self.input.text.trim();
                     if q.len() >= 2 && self.rename_target.is_none() {
-                        let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        let gen_id = self.search_gen.load(Ordering::Relaxed);
                         self.dispatched_file_query = q.to_string();
                         let _ = self.file_search_tx.send((gen_id, q.to_string()));
                     } else if win.is_visible() {
@@ -3754,25 +4500,69 @@ impl SpotlightApp {
                         need_rebuild = true;
                     }
                 }
-                BgEvent::FileResults { gen_id, query, raw_hits } => {
+                BgEvent::FileResults { gen_id, query, ranked_hits, raw_hits } => {
                     if self.search_gen.load(Ordering::Relaxed) == gen_id
                         && self.input.text.trim() == query.as_str()
                         && self.rename_target.is_none()
                     {
-                        let ranked = filter_and_rank_file_hits(
-                            raw_hits.clone(),
-                            &query,
-                            Some((&self.frecency, now_unix_secs())),
-                        );
-                        self.cached_file_hits = ranked;
+                        self.cached_file_hits = ranked_hits;
                         self.cached_raw_file_hits = raw_hits;
                         self.cached_file_query = query;
                         need_rebuild = true;
                     }
                 }
-                BgEvent::IconReady { key, payload } => {
+                BgEvent::IconReady { key, payload, is_prewarm } => {
                     self.upload_icon(key, payload);
+                    if is_prewarm && self.prewarm_pending > 0 {
+                        self.prewarm_pending -= 1;
+                        if self.prewarm_pending == 0 {
+                            self.persist_icons_cache_async();
+                        }
+                    }
                     need_paint = true;
+                }
+                BgEvent::IconFailed { key, is_prewarm } => {
+                    self.requested_icons.remove(&key);
+                    if is_prewarm && self.prewarm_pending > 0 {
+                        self.prewarm_pending -= 1;
+                        if self.prewarm_pending == 0 && self.icons_cache_dirty {
+                            self.persist_icons_cache_async();
+                        }
+                    }
+                }
+                BgEvent::IconDropped { key, gen_id } => {
+                    if self.requested_icons.get(&key) == Some(&gen_id) {
+                        self.requested_icons.remove(&key);
+                        if !self.cpu_icon_cache.contains(&key) {
+                            requeue_icons.push(key);
+                        }
+                    }
+                }
+                BgEvent::PreviewReady { gen_id, path, snippet, bgra } => {
+                    if self.preview_gen.load(Ordering::Relaxed) == gen_id
+                        && self.show_preview
+                        && self
+                            .results
+                            .get(self.selected_idx)
+                            .and_then(|r| r.preview_path.as_ref())
+                            == Some(&path)
+                    {
+                        let image = bgra.and_then(|(w, h, pixels)| {
+                            self.gfx.as_ref().and_then(|g| g.create_bitmap_from_bgra(w, h, &pixels))
+                        });
+                        self.preview_cache = Some(PreviewData {
+                            path,
+                            snippet,
+                            image,
+                            image_attempted: true,
+                        });
+                        need_paint = true;
+                    }
+                }
+                BgEvent::ClipHashesReady(hashes) => {
+                    for (p, h) in hashes {
+                        self.clip_img_hashes.insert(p, h);
+                    }
                 }
                 BgEvent::ShellOutputReady { gen_id, result } => {
                     if self.shell_gen.load(Ordering::Relaxed) == gen_id {
@@ -3826,6 +4616,46 @@ impl SpotlightApp {
                 }
             }
         }
+        if !requeue_icons.is_empty() && !need_rebuild {
+            let current_gen = self.search_gen.load(Ordering::Relaxed);
+            for key in requeue_icons {
+                if self.cpu_icon_cache.contains(&key) || self.requested_icons.contains_key(&key) {
+                    continue;
+                }
+                if let Some(res) = self
+                    .results
+                    .iter()
+                    .find(|r| r.icon_key.as_deref() == Some(key.as_str()))
+                {
+                    match &res.action {
+                        ResultAction::LaunchApp(app_item) => {
+                            self.requested_icons.insert(key.clone(), current_gen);
+                            self.icon_pool.push_urgent(IconJob::App {
+                                key,
+                                app: app_item.clone(),
+                                gen_id: current_gen,
+                            });
+                        }
+                        ResultAction::OpenFile(path) | ResultAction::OpenFolderInVelum(path) => {
+                            let ext = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|s| s.to_ascii_lowercase())
+                                .unwrap_or_default();
+                            self.requested_icons.insert(key.clone(), current_gen);
+                            self.icon_pool.push_urgent(IconJob::Path {
+                                key,
+                                path: path.clone(),
+                                is_dir: res.preview_is_dir,
+                                ext,
+                                gen_id: current_gen,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         if need_rebuild {
             if self.actions_menu.is_none() && self.rename_target.is_none() {
                 self.rebuild_results_inner(win, true);
@@ -3844,36 +4674,17 @@ impl SpotlightApp {
             return;
         };
         if let Some(hw) = self.pending_hw_device.take() {
-            let mut failed_keys: Vec<String> = Vec::new();
-            let mut preserved: Vec<(String, (u32, u32, Vec<u8>))> = Vec::new();
-            for (k, bmp) in &self.icon_cache {
-                if let Some(px) = gfx.read_bitmap_bgra(bmp) {
-                    preserved.push((k.clone(), px));
-                } else {
-                    failed_keys.push(k.clone());
-                }
-            }
             if gfx.install_hardware_device(hw) {
                 self.last_device_gen = gfx.device_generation;
                 self.icon_cache.clear();
+                self.text_layouts.clear();
                 self.preview_cache = None;
-                for k in failed_keys {
-                    self.requested_icons.remove(&k);
-                }
-                for (k, (w, h, bgra)) in preserved {
-                    if let Some(bmp) = gfx.create_bitmap_from_bgra(w, h, &bgra) {
-                        self.icon_cache.insert(k, bmp);
-                    } else {
-                        self.requested_icons.remove(&k);
-                    }
-                }
-                self.requested_icons.retain(|k| {
-                    !k.starts_with("thumb:") || self.icon_cache.contains_key(k)
-                });
-                self.icon_order.retain(|k| self.icon_cache.contains_key(k));
                 self.gfx = Some(gfx);
-                if !self.icon_cache.contains_key("__folder_sm__")
-                    && !self.requested_icons.contains("__folder_sm__")
+                if self.show_preview {
+                    self.refresh_preview_cache();
+                }
+                if !self.cpu_icon_cache.contains("__folder_sm__")
+                    && !self.requested_icons.contains_key("__folder_sm__")
                 {
                     self.seed_core_icons();
                 }
@@ -3884,11 +4695,17 @@ impl SpotlightApp {
         if gfx.device_generation != self.last_device_gen {
             self.last_device_gen = gfx.device_generation;
             self.icon_cache.clear();
-            self.icon_order.clear();
-            self.requested_icons.clear();
+            self.text_layouts.clear();
             self.preview_cache = None;
             self.gfx = Some(gfx);
-            self.seed_core_icons();
+            if self.show_preview {
+                self.refresh_preview_cache();
+            }
+            if !self.cpu_icon_cache.contains("__folder_sm__")
+                && !self.requested_icons.contains_key("__folder_sm__")
+            {
+                self.seed_core_icons();
+            }
             let Some(taken) = self.gfx.take() else { return; };
             gfx = taken;
         }
@@ -4085,24 +4902,28 @@ impl SpotlightApp {
                         if sy + GROUP_HDR_H < list_top || sy > list_bottom {
                             continue;
                         }
-                        gfx.draw_text(
+                        draw_cached_single_line(
+                            &mut self.text_layouts,
+                            &gfx,
                             label,
                             Rect::new(list_x + 16.0, sy + 2.0, list_w - 22.0 - row_right_pad, GROUP_HDR_H - 2.0),
                             FontKey::Ui115,
-                            pal.text_dim,
                             TextAlign::Left,
+                            pal.text_dim,
                         );
                         if label == "Emojis" {
                             let hint = "Click to copy";
                             let hint_w = (gfx.measure_text(hint, FontKey::Ui11) + 2.0).ceil();
                             let right_x = list_x + list_w - row_right_pad - 10.0;
                             let hint_x = (right_x - hint_w).max(list_x + 80.0);
-                            gfx.draw_text(
+                            draw_cached_single_line(
+                                &mut self.text_layouts,
+                                &gfx,
                                 hint,
                                 Rect::new(hint_x, sy + 2.0, right_x - hint_x, GROUP_HDR_H - 2.0),
                                 FontKey::Ui11,
-                                pal.text_dim,
                                 TextAlign::Right,
+                                pal.text_dim,
                             );
                             let active_emoji = self
                                 .hovered_row
@@ -4119,12 +4940,14 @@ impl SpotlightApp {
                                     let name_x = list_x + 16.0 + hdr_w + 8.0;
                                     let max_name_w = (hint_x - 8.0 - name_x).max(0.0);
                                     if max_name_w > 24.0 {
-                                        gfx.draw_text(
+                                        draw_cached_single_line(
+                                            &mut self.text_layouts,
+                                            &gfx,
                                             &item.title,
                                             Rect::new(name_x, sy + 2.0, max_name_w, GROUP_HDR_H - 2.0),
                                             FontKey::Ui11,
-                                            pal.text_muted,
                                             TextAlign::Left,
+                                            pal.text_muted,
                                         );
                                     }
                                 }
@@ -4155,12 +4978,14 @@ impl SpotlightApp {
                             if !selected && hovered {
                                 gfx.fill_rounded_rect(tile_r, 10.0, pal.bg_hover);
                             }
-                            gfx.draw_text(
+                            draw_cached_single_line(
+                                &mut self.text_layouts,
+                                &gfx,
                                 item.icon_glyph,
                                 tile_r,
                                 FontKey::Emoji36,
-                                pal.text_primary,
                                 TextAlign::Center,
+                                pal.text_primary,
                             );
                             if hit_y1 > hit_y0 + 2.0 {
                                 self.hits.push(HitBox {
@@ -4220,21 +5045,42 @@ impl SpotlightApp {
                                 ResultVectorIcon::None => {}
                             }
                         } else if self.settings.icon_style == IconStyle::Windows {
-                            let bmp = item
-                                .icon_key
-                                .as_ref()
-                                .and_then(|k| self.icon_cache.get(k));
-                            if let Some(b) = bmp {
-                                let (bw, bh) = Renderer::bitmap_size(b);
-                                let sc = (20.0 / bw.max(1.0)).min(20.0 / bh.max(1.0));
-                                let dw = bw * sc;
-                                let dh = bh * sc;
-                                gfx.draw_bitmap(
-                                    b,
-                                    Rect::new(icon_box.x + (24.0 - dw) * 0.5, icon_box.y + (24.0 - dh) * 0.5, dw, dh),
-                                    1.0,
-                                );
-                            } else {
+                            let mut drawn = false;
+                            if let Some(ref k) = item.icon_key {
+                                if let Some(b) = self.icon_cache.get_touch(k) {
+                                    let (bw, bh) = Renderer::bitmap_size(b);
+                                    let sc = (20.0 / bw.max(1.0)).min(20.0 / bh.max(1.0));
+                                    let dw = bw * sc;
+                                    let dh = bh * sc;
+                                    gfx.draw_bitmap(
+                                        b,
+                                        Rect::new(icon_box.x + (24.0 - dw) * 0.5, icon_box.y + (24.0 - dh) * 0.5, dw, dh),
+                                        1.0,
+                                    );
+                                    drawn = true;
+                                } else if let Some(cpu) = self.cpu_icon_cache.get_touch(k).cloned() {
+                                    if let Some(b) = gfx.create_bitmap_from_bgra(cpu.width, cpu.height, &cpu.pixels) {
+                                        let (bw, bh) = Renderer::bitmap_size(&b);
+                                        let sc = (20.0 / bw.max(1.0)).min(20.0 / bh.max(1.0));
+                                        let dw = bw * sc;
+                                        let dh = bh * sc;
+                                        gfx.draw_bitmap(
+                                            &b,
+                                            Rect::new(icon_box.x + (24.0 - dw) * 0.5, icon_box.y + (24.0 - dh) * 0.5, dw, dh),
+                                            1.0,
+                                        );
+                                        let evicted = self.icon_cache.insert(k.clone(), b);
+                                        for old in evicted {
+                                            self.requested_icons.remove(&old);
+                                        }
+                                        drawn = true;
+                                    } else {
+                                        self.cpu_icon_cache.remove(k);
+                                        self.requested_icons.remove(k);
+                                    }
+                                }
+                            }
+                            if !drawn {
                                 gfx.draw_text(
                                     item.icon_glyph,
                                     icon_box,
@@ -4258,26 +5104,32 @@ impl SpotlightApp {
                         });
                         let text_x = rr.x + 44.0;
                         let text_w = (rr.w - 44.0 - cat_w - 8.0).max(80.0);
-                        gfx.draw_text(
+                        draw_cached_single_line(
+                            &mut self.text_layouts,
+                            &gfx,
                             &item.title,
                             Rect::new(text_x, rr.y + 5.0, text_w, 18.0),
                             FontKey::Ui125Semi,
-                            if selected { pal.text_primary } else { pal.text_body },
                             TextAlign::Left,
+                            if selected { pal.text_primary } else { pal.text_body },
                         );
-                        gfx.draw_text(
+                        draw_cached_single_line(
+                            &mut self.text_layouts,
+                            &gfx,
                             &item.subtitle,
                             Rect::new(text_x, rr.y + 23.0, text_w, 15.0),
                             FontKey::Ui11,
-                            pal.text_muted,
                             TextAlign::Left,
+                            pal.text_muted,
                         );
-                        gfx.draw_text(
+                        draw_cached_single_line(
+                            &mut self.text_layouts,
+                            &gfx,
                             item.category,
                             Rect::new(rr.x + rr.w - cat_w - 10.0, rr.y, cat_w, rr.h),
                             FontKey::Ui11,
-                            pal.text_dim,
                             TextAlign::Right,
+                            pal.text_dim,
                         );
 
                         let hit_y0 = sy.max(list_top);
@@ -4701,7 +5553,7 @@ impl WindowHandler for SpotlightApp {
                 }
             }
             PlatformEvent::SystemThemeChanged { .. } => {
-                self.refresh_theme(win);
+                self.refresh_theme(win, true);
                 win.request_paint();
             }
             PlatformEvent::SpotlightToggle => {
@@ -5316,5 +6168,80 @@ mod tests {
 
         let (_, so_url, _) = match_custom_bang("!so async trait", &bangs).expect("!so bang");
         assert_eq!(so_url, "https://stackoverflow.com/search?q=async+trait");
+    }
+
+    #[test]
+    fn apps_and_icons_binary_cache_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("velum_spot_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let apps_path = dir.join("spotlight_apps_v1.bin");
+        let icons_path = dir.join("spotlight_icons_v1.bin");
+
+        let apps = vec![
+            InstalledApp {
+                name: "Visual Studio Code".into(),
+                subtitle: r"C:\Apps\Code.exe".into(),
+                aumid: None,
+                path: Some(PathBuf::from(r"C:\Apps\Code.exe")),
+            },
+            InstalledApp {
+                name: "Terminal".into(),
+                subtitle: "Windows Application".into(),
+                aumid: Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into()),
+                path: None,
+            },
+        ];
+        assert_eq!(stable_icon_key(&apps[0]), r"app:c:\apps\code.exe");
+        assert_eq!(
+            stable_icon_key(&apps[1]),
+            "app:microsoft.windowsterminal_8wekyb3d8bbwe!app"
+        );
+
+        save_apps_cache(&apps_path, &apps);
+        let loaded_apps = load_apps_cache(&apps_path).expect("apps cache");
+        assert_eq!(loaded_apps, apps);
+
+        let pixels: Arc<[u8]> = Arc::from(vec![0xAAu8; 4 * 4 * 4]);
+        let icons = vec![
+            (
+                "__folder_sm__".to_string(),
+                CpuIcon {
+                    width: 4,
+                    height: 4,
+                    pixels: pixels.clone(),
+                },
+            ),
+            (
+                stable_icon_key(&apps[0]),
+                CpuIcon {
+                    width: 4,
+                    height: 4,
+                    pixels: pixels.clone(),
+                },
+            ),
+        ];
+        save_icons_cache(&icons_path, &icons);
+        let loaded_icons = load_icons_cache(&icons_path);
+        assert_eq!(loaded_icons.len(), 2);
+        assert_eq!(loaded_icons[0].0, "__folder_sm__");
+        assert_eq!(loaded_icons[0].1.width, 4);
+        assert_eq!(loaded_icons[0].1.pixels.as_ref(), pixels.as_ref());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_lru_cache_evicts_least_recently_used_and_keeps_core() {
+        let mut lru = IconLruCache::new(2);
+        lru.insert("__folder_sm__".into(), 99);
+        lru.insert("a".into(), 1);
+        lru.insert("b".into(), 2);
+        assert_eq!(lru.get_touch("a"), Some(&1));
+        let evicted = lru.insert("c".into(), 3);
+        assert_eq!(evicted, vec!["b".to_string()]);
+        assert!(lru.contains("__folder_sm__"));
+        assert!(lru.contains("a"));
+        assert!(!lru.contains("b"));
+        assert!(lru.contains("c"));
     }
 }

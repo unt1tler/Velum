@@ -10,15 +10,15 @@ pub mod transfer;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, FreeLibrary, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH, PROPERTYKEY, SIZE, WAIT_OBJECT_0};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-use windows::Win32::Graphics::Gdi::HBITMAP;
+use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
 use windows::Win32::NetworkManagement::WNet::{
     NETRESOURCEW, RESOURCE_CONNECTED, RESOURCE_GLOBALNET, RESOURCE_REMEMBERED, RESOURCETYPE_DISK,
     RESOURCEUSAGE_CONTAINER, RESOURCEUSAGE_NONE, WNetAddConnection2W, WNetCloseEnum,
@@ -31,15 +31,15 @@ use windows::Win32::Storage::EnhancedStorage::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
     FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
-    FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesExW,
-    GetFileAttributesW, GetFileExInfoStandard, GetLogicalDriveStringsW, GetVolumeInformationW,
-    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReadDirectoryChangesW, WIN32_FILE_ATTRIBUTE_DATA,
-    WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_INFORMATION,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW,
+    GetDriveTypeW, GetFileAttributesExW, GetFileAttributesW, GetFileExInfoStandard,
+    GetLogicalDriveStringsW, GetVolumeInformationW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    ReadDirectoryChangesW, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -71,6 +71,7 @@ pub(crate) fn init_sta() -> ComGuard {
     unsafe { ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()) }
 }
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_Stream, FOLDERID_ComputerFolder, FOLDERID_Desktop, FOLDERID_Documents,
     FOLDERID_Downloads, FOLDERID_Music, FOLDERID_NetworkFolder, FOLDERID_Pictures,
@@ -1157,6 +1158,11 @@ pub enum IconPayload {
     Bitmap(isize),
     Icon(isize),
     File(PathBuf),
+    Bgra {
+        width: u32,
+        height: u32,
+        pixels: Arc<[u8]>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1617,7 +1623,9 @@ pub struct FsEngine {
     watch_tx: Sender<PathBuf>,
     watch_wake: isize,
     fast_icon_tx: Sender<IconRequest>,
-    icon_tx: Sender<IconRequest>,
+    slow_icon_tx: Sender<IconRequest>,
+    thumb_queue: Arc<(Mutex<(u64, VecDeque<(u64, IconRequest)>)>, Condvar)>,
+    thumb_shutdown: Arc<AtomicBool>,
     probe_tx: Sender<IconRequest>,
     folder_size_tx: Sender<FolderSizeCmd>,
     preview_tx: Sender<PreviewReq>,
@@ -1636,6 +1644,8 @@ impl Drop for FsEngine {
     fn drop(&mut self) {
         self.index_cancel.store(true, Ordering::Relaxed);
         self.search_gen.fetch_add(1, Ordering::Relaxed);
+        self.thumb_shutdown.store(true, Ordering::Release);
+        self.thumb_queue.1.notify_all();
         if self.watch_wake != 0 {
             unsafe {
                 let h = windows::Win32::Foundation::HANDLE(self.watch_wake as *mut _);
@@ -1651,7 +1661,12 @@ impl FsEngine {
         let (evt_tx, evt_rx) = unbounded::<FsEvent>();
         let (watch_tx, watch_rx) = unbounded::<PathBuf>();
         let (fast_icon_tx, fast_icon_rx) = unbounded::<IconRequest>();
-        let (icon_tx, icon_rx) = unbounded::<IconRequest>();
+        let (slow_icon_tx, slow_icon_rx) = unbounded::<IconRequest>();
+        let thumb_queue = Arc::new((
+            Mutex::new((0u64, VecDeque::<(u64, IconRequest)>::new())),
+            Condvar::new(),
+        ));
+        let thumb_shutdown = Arc::new(AtomicBool::new(false));
         let (probe_tx, probe_rx) = unbounded::<IconRequest>();
         let (fsize_tx, fsize_rx) = unbounded::<FolderSizeCmd>();
         let (preview_tx, preview_rx) = unbounded::<PreviewReq>();
@@ -2538,21 +2553,59 @@ impl FsEngine {
                 while let Ok(req) = fast_rx.recv() {
                     process_icon_request(req, &evt_tx);
                 }
+                clear_thread_imglists();
             });
         }
 
-        for _ in 0..2 {
-            let icon_rx = icon_rx.clone();
+        for _ in 0..3 {
+            let slow_rx = slow_icon_rx.clone();
             let evt_tx = evt_tx.clone();
             thread::spawn(move || {
                 let _com = init_sta();
-                while let Ok(req) = icon_rx.recv() {
+                while let Ok(req) = slow_rx.recv() {
                     process_icon_request(req, &evt_tx);
+                }
+                clear_thread_imglists();
+            });
+        }
+
+        for _ in 0..4 {
+            let tq = thumb_queue.clone();
+            let shutdown = thumb_shutdown.clone();
+            let evt_tx = evt_tx.clone();
+            thread::spawn(move || {
+                let _com = init_sta();
+                loop {
+                    let next = {
+                        let (ref lock, ref cv) = *tq;
+                        let mut guard = lock.lock();
+                        loop {
+                            if shutdown.load(Ordering::Acquire) {
+                                drop(guard);
+                                clear_thread_imglists();
+                                return;
+                            }
+                            if let Some((q_gen, req)) = guard.1.pop_front() {
+                                if q_gen != guard.0 {
+                                    continue;
+                                }
+                                break Some((q_gen, req));
+                            }
+                            cv.wait(&mut guard);
+                        }
+                    };
+                    if let Some((q_gen, req)) = next {
+                        if tq.0.lock().0 != q_gen {
+                            continue;
+                        }
+                        process_icon_request(req, &evt_tx);
+                    }
                 }
             });
         }
 
-        {
+        for _ in 0..3 {
+            let probe_rx = probe_rx.clone();
             let evt_tx = evt_tx.clone();
             thread::spawn(move || {
                 while let Ok(req) = probe_rx.recv() {
@@ -2630,7 +2683,9 @@ impl FsEngine {
             watch_tx,
             watch_wake,
             fast_icon_tx,
-            icon_tx,
+            slow_icon_tx,
+            thumb_queue,
+            thumb_shutdown,
             probe_tx,
             folder_size_tx: fsize_tx,
             preview_tx,
@@ -2782,23 +2837,51 @@ impl FsEngine {
         self.hash_queue.send(path);
     }
 
+    pub fn bump_thumb_generation(&self) -> u64 {
+        let mut guard = self.thumb_queue.0.lock();
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1.clear();
+        guard.0
+    }
+
+    pub fn request_icon_req_prioritized(&self, req: IconRequest, front: bool) {
+        match req {
+            IconRequest::Path { .. } => {
+                let mut guard = self.thumb_queue.0.lock();
+                let q_gen = guard.0;
+                if front {
+                    if guard.1.len() >= 4096 {
+                        guard.1.pop_back();
+                    }
+                    guard.1.push_front((q_gen, req));
+                } else if guard.1.len() < 4096 {
+                    guard.1.push_back((q_gen, req));
+                }
+                self.thumb_queue.1.notify_one();
+            }
+            other => self.request_icon_req(other),
+        }
+    }
+
     pub fn request_icon_req(&self, req: IconRequest) {
         match req {
             IconRequest::Folder { .. }
             | IconRequest::Ext { .. }
             | IconRequest::Stock { .. }
             | IconRequest::IconResource { .. }
-            | IconRequest::PathIconOnly { .. }
-            | IconRequest::RecycleBin { .. }
-            | IconRequest::ShellUri { .. }
             | IconRequest::PreloadCore => {
                 let _ = self.fast_icon_tx.send(req);
+            }
+            IconRequest::PathIconOnly { .. }
+            | IconRequest::RecycleBin { .. }
+            | IconRequest::ShellUri { .. } => {
+                let _ = self.slow_icon_tx.send(req);
             }
             IconRequest::DirProbeBatch { .. } => {
                 let _ = self.probe_tx.send(req);
             }
-            _ => {
-                let _ = self.icon_tx.send(req);
+            IconRequest::Path { .. } => {
+                self.request_icon_req_prioritized(req, true);
             }
         }
     }
@@ -5932,7 +6015,24 @@ fn render_pdf_doc_page(doc: &windows::Data::Pdf::PdfDocument, page_idx: u32) -> 
 }
 
 pub fn has_broken_desktop_ini_icon(dir: &Path) -> bool {
+    if dir.parent().is_none() {
+        return false;
+    }
+    let dir_w = to_wide_null(&dir.to_string_lossy());
+    let dir_attrs = unsafe { GetFileAttributesW(PCWSTR(dir_w.as_ptr())) };
+    if dir_attrs == INVALID_FILE_ATTRIBUTES
+        || (dir_attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0)) == 0
+    {
+        return false;
+    }
     let ini = dir.join("desktop.ini");
+    let ini_w = to_wide_null(&ini.to_string_lossy());
+    let ini_attrs = unsafe { GetFileAttributesW(PCWSTR(ini_w.as_ptr())) };
+    if ini_attrs == INVALID_FILE_ATTRIBUTES
+        || CloudSyncState::from_attrs(ini_attrs) == CloudSyncState::OnlineOnly
+    {
+        return false;
+    }
     let Ok(bytes) = std::fs::read(&ini) else {
         return false;
     };
@@ -5995,111 +6095,222 @@ fn expand_env_vars(input: &str) -> String {
     out
 }
 
-static SHELL_IMGLIST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
 pub fn folder_has_custom_icon(dir: &Path) -> bool {
+    if dir.parent().is_none() {
+        return false;
+    }
+    let dir_w = to_wide_null(&dir.to_string_lossy());
+    let dir_attrs = unsafe { GetFileAttributesW(PCWSTR(dir_w.as_ptr())) };
+    if dir_attrs == INVALID_FILE_ATTRIBUTES
+        || (dir_attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0)) == 0
+    {
+        return false;
+    }
     dir.join("desktop.ini").exists() && !has_broken_desktop_ini_icon(dir)
 }
 
-unsafe fn extract_sys_image_list_icon_locked(
+type IconIndexKey = (i32, u8);
+type CachedBgra = (u32, u32, Arc<[u8]>);
+
+fn icon_index_cache() -> &'static RwLock<HashMap<IconIndexKey, CachedBgra>> {
+    static CACHE: OnceLock<RwLock<HashMap<IconIndexKey, CachedBgra>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+struct ThreadImageLists {
+    xl: Option<IImageList>,
+    jumbo: Option<IImageList>,
+}
+
+thread_local! {
+    static THREAD_IMGLISTS: std::cell::RefCell<Option<ThreadImageLists>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn clear_thread_imglists() {
+    let _ = THREAD_IMGLISTS.try_with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            *b = None;
+        }
+    });
+}
+
+fn with_thread_imglists<R>(
+    f: impl FnOnce(Option<&IImageList>, Option<&IImageList>) -> Option<R>,
+) -> Option<R> {
+    THREAD_IMGLISTS.with(|cell| {
+        if cell.borrow().is_none() {
+            let (xl, jumbo) = unsafe {
+                (
+                    SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok(),
+                    SHGetImageList::<IImageList>(SHIL_JUMBO as i32).ok(),
+                )
+            };
+            *cell.borrow_mut() = Some(ThreadImageLists { xl, jumbo });
+        }
+        let borrow = cell.borrow();
+        let lists = borrow.as_ref()?;
+        f(lists.xl.as_ref(), lists.jumbo.as_ref())
+    })
+}
+
+fn icon_tier_for_size(size_px: i32) -> u8 {
+    if size_px >= 64 {
+        2
+    } else if size_px >= 40 {
+        1
+    } else {
+        0
+    }
+}
+
+fn decode_and_destroy_hicon(hicon: HICON) -> Option<CachedBgra> {
+    if hicon.is_invalid() {
+        return None;
+    }
+    let decoded = crate::gfx::decode_hicon_to_bgra(hicon);
+    unsafe {
+        let _ = DestroyIcon(hicon);
+    }
+    decoded.map(|(w, h, px)| (w, h, Arc::from(px)))
+}
+
+fn decode_and_delete_hbitmap(hbmp: HBITMAP) -> Option<CachedBgra> {
+    if hbmp.0.is_null() {
+        return None;
+    }
+    let decoded = crate::gfx::decode_hbitmap_to_bgra(hbmp);
+    unsafe {
+        let _ = DeleteObject(hbmp.into());
+    }
+    decoded.map(|(w, h, px)| (w, h, Arc::from(px)))
+}
+
+fn lookup_or_cache_iicon(
     sys_idx: i32,
-    size_px: i32,
-    jumbo: Option<&IImageList>,
-    xl: Option<&IImageList>,
-) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    tier: u8,
+    produce: impl FnOnce() -> Option<CachedBgra>,
+) -> Option<CachedBgra> {
+    if sys_idx >= 0 {
+        if let Some(hit) = icon_index_cache().read().get(&(sys_idx, tier)) {
+            return Some(hit.clone());
+        }
+    }
+    let produced = produce()?;
+    if sys_idx >= 0 {
+        let mut guard = icon_index_cache().write();
+        if let Some(hit) = guard.get(&(sys_idx, tier)) {
+            return Some(hit.clone());
+        }
+        if guard.len() < 4096 {
+            guard.insert((sys_idx, tier), produced.clone());
+        }
+    }
+    Some(produced)
+}
+
+fn bgra_payload((width, height, pixels): CachedBgra) -> IconPayload {
+    IconPayload::Bgra {
+        width,
+        height,
+        pixels,
+    }
+}
+
+fn extract_sys_image_list_bgra(sys_idx: i32, size_px: i32) -> Option<CachedBgra> {
     if sys_idx < 0 {
         return None;
     }
-    unsafe {
-        if size_px >= 64 {
-            if let Some(list) = jumbo {
-                if let Ok(hicon) = list.GetIcon(sys_idx, ILD_TRANSPARENT.0) {
-                    if !hicon.is_invalid() {
-                        return Some(hicon);
+    let tier = icon_tier_for_size(size_px);
+    if tier == 0 {
+        return None;
+    }
+    lookup_or_cache_iicon(sys_idx, tier, || {
+        with_thread_imglists(|xl, jumbo| unsafe {
+            if tier >= 2 {
+                if let Some(list) = jumbo {
+                    if let Ok(hicon) = list.GetIcon(sys_idx, ILD_TRANSPARENT.0) {
+                        if let Some(bgra) = decode_and_destroy_hicon(hicon) {
+                            return Some(bgra);
+                        }
                     }
                 }
             }
-        }
-        if let Some(list) = xl {
-            if let Ok(hicon) = list.GetIcon(sys_idx, ILD_TRANSPARENT.0) {
-                if !hicon.is_invalid() {
-                    return Some(hicon);
+            if let Some(list) = xl {
+                if let Ok(hicon) = list.GetIcon(sys_idx, ILD_TRANSPARENT.0) {
+                    if let Some(bgra) = decode_and_destroy_hicon(hicon) {
+                        return Some(bgra);
+                    }
                 }
             }
-        }
-    }
-    None
+            None
+        })
+    })
 }
 
-unsafe fn query_ext_hicon_locked(
-    ext: &str,
-    size_px: i32,
-    jumbo: Option<&IImageList>,
-    xl: Option<&IImageList>,
-) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+fn query_ext_bgra(ext: &str, size_px: i32) -> Option<CachedBgra> {
     let dummy = if ext.is_empty() {
         "file".to_string()
     } else {
         format!("file.{ext}")
     };
     let wide = to_wide_null(&dummy);
+    let tier = icon_tier_for_size(size_px);
     unsafe {
-        if size_px >= 40 {
-            let mut sfi = SHFILEINFOW::default();
-            let res = SHGetFileInfoW(
-                PCWSTR(wide.as_ptr()),
-                FILE_ATTRIBUTE_NORMAL,
-                Some(&mut sfi),
-                std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
-            );
-            if res != 0 {
-                if let Some(hicon) = extract_sys_image_list_icon_locked(sfi.iIcon, size_px, jumbo, xl) {
-                    return Some(hicon);
-                }
-            }
-        }
-        let mut sfi_icon = SHFILEINFOW::default();
+        let mut sfi = SHFILEINFOW::default();
         let res = SHGetFileInfoW(
             PCWSTR(wide.as_ptr()),
             FILE_ATTRIBUTE_NORMAL,
-            Some(&mut sfi_icon),
+            Some(&mut sfi),
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+            SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
         );
-        if res != 0 && !sfi_icon.hIcon.is_invalid() {
-            Some(sfi_icon.hIcon)
-        } else {
-            None
+        let sys_idx = if res != 0 { sfi.iIcon } else { -1 };
+        if tier >= 1 && sys_idx >= 0 {
+            if let Some(bgra) = extract_sys_image_list_bgra(sys_idx, size_px) {
+                return Some(bgra);
+            }
         }
+        lookup_or_cache_iicon(sys_idx, 0, || {
+            let mut sfi_icon = SHFILEINFOW::default();
+            let icon_res = SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut sfi_icon),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+            );
+            if icon_res != 0 {
+                decode_and_destroy_hicon(sfi_icon.hIcon)
+            } else {
+                None
+            }
+        })
     }
 }
 
-unsafe fn query_folder_hicon_locked(
-    size_px: i32,
-    stuffed: bool,
-    jumbo: Option<&IImageList>,
-    xl: Option<&IImageList>,
-) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+fn query_folder_bgra(size_px: i32, stuffed: bool) -> Option<CachedBgra> {
     if stuffed {
-        if let Some(hicon) = unsafe { query_stock_hicon_locked(SIID_STUFFEDFOLDER, size_px, jumbo, xl) } {
-            return Some(hicon);
+        if let Some(bgra) = query_stock_bgra(SIID_STUFFEDFOLDER, size_px) {
+            return Some(bgra);
         }
     }
     let wide = to_wide_null("folder");
+    let tier = icon_tier_for_size(size_px);
     unsafe {
-        if size_px >= 40 {
-            let mut sfi = SHFILEINFOW::default();
-            let res = SHGetFileInfoW(
-                PCWSTR(wide.as_ptr()),
-                FILE_ATTRIBUTE_DIRECTORY,
-                Some(&mut sfi),
-                std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
-            );
-            if res != 0 {
-                if let Some(hicon) = extract_sys_image_list_icon_locked(sfi.iIcon, size_px, jumbo, xl) {
-                    return Some(hicon);
+        let mut sfi = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_ATTRIBUTE_DIRECTORY,
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
+        );
+        let sys_idx = if res != 0 { sfi.iIcon } else { -1 };
+        if tier >= 1 {
+            if sys_idx >= 0 {
+                if let Some(bgra) = extract_sys_image_list_bgra(sys_idx, size_px) {
+                    return Some(bgra);
                 }
             }
             let mut sii = SHSTOCKICONINFO {
@@ -6107,96 +6318,149 @@ unsafe fn query_folder_hicon_locked(
                 ..Default::default()
             };
             if SHGetStockIconInfo(SIID_FOLDER, SHGSI_SYSICONINDEX, &mut sii).is_ok() {
-                if let Some(hicon) = extract_sys_image_list_icon_locked(sii.iSysImageIndex, size_px, jumbo, xl) {
-                    return Some(hicon);
+                if let Some(bgra) = extract_sys_image_list_bgra(sii.iSysImageIndex, size_px) {
+                    return Some(bgra);
                 }
             }
         }
-        let mut sfi = SHFILEINFOW::default();
-        let res = SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
-            FILE_ATTRIBUTE_DIRECTORY,
-            Some(&mut sfi),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
-        );
-        if res != 0 && !sfi.hIcon.is_invalid() {
-            Some(sfi.hIcon)
-        } else {
-            None
-        }
+        lookup_or_cache_iicon(sys_idx, 0, || {
+            let mut sfi_icon = SHFILEINFOW::default();
+            let icon_res = SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_ATTRIBUTE_DIRECTORY,
+                Some(&mut sfi_icon),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+            );
+            if icon_res != 0 {
+                decode_and_destroy_hicon(sfi_icon.hIcon)
+            } else {
+                None
+            }
+        })
     }
 }
 
-unsafe fn query_stock_hicon_locked(
-    siid: SHSTOCKICONID,
-    size_px: i32,
-    jumbo: Option<&IImageList>,
-    xl: Option<&IImageList>,
-) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+fn query_stock_bgra(siid: SHSTOCKICONID, size_px: i32) -> Option<CachedBgra> {
+    let tier = icon_tier_for_size(size_px);
     unsafe {
-        if size_px >= 40 {
-            let mut sii = SHSTOCKICONINFO {
-                cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
-                ..Default::default()
-            };
-            if SHGetStockIconInfo(siid, SHGSI_SYSICONINDEX, &mut sii).is_ok() {
-                if let Some(hicon) = extract_sys_image_list_icon_locked(sii.iSysImageIndex, size_px, jumbo, xl) {
-                    return Some(hicon);
-                }
-            }
-        }
-        let mut sii_icon = SHSTOCKICONINFO {
+        let mut sii = SHSTOCKICONINFO {
             cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
             ..Default::default()
         };
-        if SHGetStockIconInfo(siid, SHGSI_ICON | SHGSI_LARGEICON, &mut sii_icon).is_ok()
-            && !sii_icon.hIcon.is_invalid()
-        {
-            Some(sii_icon.hIcon)
+        let sys_idx = if SHGetStockIconInfo(siid, SHGSI_SYSICONINDEX, &mut sii).is_ok() {
+            sii.iSysImageIndex
         } else {
-            None
+            -1
+        };
+        if tier >= 1 && sys_idx >= 0 {
+            if let Some(bgra) = extract_sys_image_list_bgra(sys_idx, size_px) {
+                return Some(bgra);
+            }
         }
+        lookup_or_cache_iicon(sys_idx, 0, || {
+            let mut sii_icon = SHSTOCKICONINFO {
+                cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+                ..Default::default()
+            };
+            if SHGetStockIconInfo(siid, SHGSI_ICON | SHGSI_LARGEICON, &mut sii_icon).is_ok() {
+                decode_and_destroy_hicon(sii_icon.hIcon)
+            } else {
+                None
+            }
+        })
     }
 }
 
-fn extract_path_hicon(path: &Path, size_px: i32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+pub fn extract_path_icon_payload(path: &Path, size_px: i32, is_dir: bool) -> Option<IconPayload> {
+    let _com = init_sta();
+    if is_dir && has_broken_desktop_ini_icon(path) {
+        return query_folder_bgra(size_px, false).map(bgra_payload);
+    }
+
     let wide = to_wide_null(&path.to_string_lossy());
+    if is_dir && path.parent().is_none() {
+        let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+        if drive_type == 4 {
+            return extract_stock_payload(StockKind::Drive);
+        }
+    }
+
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    let online_only = attrs != INVALID_FILE_ATTRIBUTES
+        && CloudSyncState::from_attrs(attrs) == CloudSyncState::OnlineOnly;
+    let tier = icon_tier_for_size(size_px);
+
     unsafe {
         let mut sfi = SHFILEINFOW::default();
+        let (file_attrs, flags) = if online_only {
+            (
+                if is_dir {
+                    FILE_ATTRIBUTE_DIRECTORY
+                } else {
+                    FILE_ATTRIBUTE_NORMAL
+                },
+                SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
+            )
+        } else {
+            (
+                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                SHGFI_SYSICONINDEX,
+            )
+        };
         let res = SHGetFileInfoW(
             PCWSTR(wide.as_ptr()),
-            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+            file_attrs,
             Some(&mut sfi),
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_SYSICONINDEX,
+            flags,
         );
         if res != 0 && sfi.iIcon >= 0 {
-            let _guard = SHELL_IMGLIST_LOCK.lock();
-            let jumbo = if size_px >= 96 {
-                SHGetImageList::<IImageList>(SHIL_JUMBO as i32).ok()
-            } else {
-                None
-            };
-            let xl = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok();
-            if let Some(hicon) =
-                extract_sys_image_list_icon_locked(sfi.iIcon, size_px, jumbo.as_ref(), xl.as_ref())
-            {
-                return Some(hicon);
+            if tier >= 1 {
+                if let Some(bgra) = extract_sys_image_list_bgra(sfi.iIcon, size_px) {
+                    return Some(bgra_payload(bgra));
+                }
+            }
+            if let Some(bgra) = lookup_or_cache_iicon(sfi.iIcon, 0, || {
+                let mut sfi_icon = SHFILEINFOW::default();
+                let icon_flags = if online_only {
+                    SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES
+                } else {
+                    SHGFI_ICON | SHGFI_LARGEICON
+                };
+                let icon_res = SHGetFileInfoW(
+                    PCWSTR(wide.as_ptr()),
+                    file_attrs,
+                    Some(&mut sfi_icon),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    icon_flags,
+                );
+                if icon_res != 0 {
+                    decode_and_destroy_hicon(sfi_icon.hIcon)
+                } else {
+                    None
+                }
+            }) {
+                return Some(bgra_payload(bgra));
             }
         }
     }
-    None
-}
 
-fn extract_recycle_bin_fast_hicon(size_px: i32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
-    let mut info = SHQUERYRBINFO {
-        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
-        ..Default::default()
-    };
-    let is_full = unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() } && info.i64NumItems > 0;
-    let siid = if is_full { SIID_RECYCLERFULL } else { SIID_RECYCLER };
-    extract_stock_hicon(siid, size_px)
+    if online_only {
+        if is_dir {
+            return query_folder_bgra(size_px, false).map(bgra_payload);
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        return query_ext_bgra(&ext, size_px).map(bgra_payload);
+    }
+
+    extract_shell_thumbnail_opts(path, size_px, true)
+        .and_then(decode_and_delete_hbitmap)
+        .map(bgra_payload)
 }
 
 fn extract_shell_thumbnail_opts(path: &Path, size_px: i32, icon_only: bool) -> Option<HBITMAP> {
@@ -6239,87 +6503,42 @@ fn extract_recycle_bin_thumbnail(size_px: i32) -> Option<HBITMAP> {
     }
 }
 
-fn extract_ext_hicon(ext: &str, size_px: i32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
-    let _guard = SHELL_IMGLIST_LOCK.lock();
-    unsafe {
-        let jumbo = if size_px >= 64 {
-            SHGetImageList::<IImageList>(SHIL_JUMBO as i32).ok()
-        } else {
-            None
-        };
-        let xl = if size_px >= 40 {
-            SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok()
-        } else {
-            None
-        };
-        query_ext_hicon_locked(ext, size_px, jumbo.as_ref(), xl.as_ref())
-    }
-}
-
 pub fn extract_ext_icon_payload(ext: &str, size_px: i32) -> Option<IconPayload> {
-    extract_ext_hicon(ext, size_px).map(|h| IconPayload::Icon(h.0 as isize))
-}
-
-fn extract_folder_hicon(size_px: i32, stuffed: bool) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
-    let _guard = SHELL_IMGLIST_LOCK.lock();
-    unsafe {
-        let jumbo = if size_px >= 64 {
-            SHGetImageList::<IImageList>(SHIL_JUMBO as i32).ok()
-        } else {
-            None
-        };
-        let xl = if size_px >= 40 {
-            SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok()
-        } else {
-            None
-        };
-        query_folder_hicon_locked(size_px, stuffed, jumbo.as_ref(), xl.as_ref())
-    }
-}
-
-fn extract_stock_hicon(siid: SHSTOCKICONID, size_px: i32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
-    let _guard = SHELL_IMGLIST_LOCK.lock();
-    unsafe {
-        let jumbo = if size_px >= 64 {
-            SHGetImageList::<IImageList>(SHIL_JUMBO as i32).ok()
-        } else {
-            None
-        };
-        let xl = if size_px >= 40 {
-            SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok()
-        } else {
-            None
-        };
-        query_stock_hicon_locked(siid, size_px, jumbo.as_ref(), xl.as_ref())
-    }
+    let _com = init_sta();
+    query_ext_bgra(ext, size_px).map(bgra_payload)
 }
 
 fn extract_stock_payload(kind: StockKind) -> Option<IconPayload> {
     match kind {
         StockKind::Network => {
-            if let Some(hicon) = shell_verbs::extract_icon_spec_hicon(
+            if let Some(bgra) = shell_verbs::extract_icon_spec_bgra(
                 r"%SystemRoot%\System32\imageres.dll,-25",
                 64,
             ) {
-                Some(IconPayload::Icon(hicon.0 as isize))
-            } else if let Some(hbmp) = extract_shell_uri_thumbnail(
+                Some(bgra_payload(bgra))
+            } else if let Some(bgra) = extract_shell_uri_thumbnail(
                 "shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
                 64,
-            ) {
-                Some(IconPayload::Bitmap(hbmp.0 as isize))
+            )
+            .and_then(decode_and_delete_hbitmap)
+            {
+                Some(bgra_payload(bgra))
             } else {
-                extract_stock_hicon(SIID_WORLD, 64).map(|h| IconPayload::Icon(h.0 as isize))
+                query_stock_bgra(SIID_WORLD, 64).map(bgra_payload)
             }
         }
         StockKind::OneDrive => {
-            shell_verbs::extract_icon_spec_hicon(r"%SystemRoot%\System32\imageres.dll,-1043", 64)
+            shell_verbs::extract_icon_spec_bgra(r"%SystemRoot%\System32\imageres.dll,-1043", 64)
                 .or_else(|| {
-                    shell_verbs::extract_icon_spec_hicon(r"%SystemRoot%\System32\OneDrive.ico", 64)
+                    shell_verbs::extract_icon_spec_bgra(r"%SystemRoot%\System32\OneDrive.ico", 64)
                 })
                 .or_else(|| {
-                    shell_verbs::extract_icon_spec_hicon(r"%SystemRoot%\System32\imageres.dll,-1040", 64)
+                    shell_verbs::extract_icon_spec_bgra(
+                        r"%SystemRoot%\System32\imageres.dll,-1040",
+                        64,
+                    )
                 })
-                .map(|h| IconPayload::Icon(h.0 as isize))
+                .map(bgra_payload)
         }
         _ => {
             let siid = match kind {
@@ -6328,76 +6547,99 @@ fn extract_stock_payload(kind: StockKind) -> Option<IconPayload> {
                 StockKind::Recycle => SIID_RECYCLER,
                 StockKind::Network | StockKind::OneDrive => SIID_WORLD,
             };
-            extract_stock_hicon(siid, 64).map(|h| IconPayload::Icon(h.0 as isize))
+            query_stock_bgra(siid, 64).map(bgra_payload)
         }
     }
 }
 
 fn process_icon_request(req: IconRequest, evt_tx: &Sender<FsEvent>) {
     match req {
-        IconRequest::Path { key, path, size_px, is_dir } => {
+        IconRequest::Path {
+            key,
+            path,
+            size_px,
+            is_dir,
+        } => {
+            let wide = to_wide_null(&path.to_string_lossy());
+            let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+            if attrs != INVALID_FILE_ATTRIBUTES
+                && CloudSyncState::from_attrs(attrs) == CloudSyncState::OnlineOnly
+            {
+                return;
+            }
+            if is_dir && path.parent().is_none() {
+                let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+                let payload = if drive_type == 4 {
+                    extract_stock_payload(StockKind::Drive)
+                } else {
+                    extract_path_icon_payload(&path, size_px, true)
+                };
+                if let Some(payload) = payload {
+                    let _ = evt_tx.send(FsEvent::IconReady { key, payload });
+                    post_wake();
+                }
+                return;
+            }
             if is_dir && has_broken_desktop_ini_icon(&path) {
-                if let Some(hicon) = extract_folder_hicon(size_px, false) {
+                if let Some(bgra) = query_folder_bgra(size_px, false) {
                     let _ = evt_tx.send(FsEvent::IconReady {
                         key,
-                        payload: IconPayload::Icon(hicon.0 as isize),
+                        payload: bgra_payload(bgra),
                     });
                     post_wake();
                 }
-            } else if let Some(hbmp) = extract_shell_thumbnail_opts(&path, size_px, false) {
+            } else if is_dir && size_px <= 48 {
+                if let Some(payload) = extract_path_icon_payload(&path, size_px, true) {
+                    let _ = evt_tx.send(FsEvent::IconReady { key, payload });
+                    post_wake();
+                }
+            } else if let Some(bgra) =
+                extract_shell_thumbnail_opts(&path, size_px, false).and_then(decode_and_delete_hbitmap)
+            {
                 let _ = evt_tx.send(FsEvent::IconReady {
                     key,
-                    payload: IconPayload::Bitmap(hbmp.0 as isize),
+                    payload: bgra_payload(bgra),
                 });
                 post_wake();
             }
         }
-        IconRequest::PathIconOnly { key, path, size_px, is_dir } => {
-            if is_dir && has_broken_desktop_ini_icon(&path) {
-                if let Some(hicon) = extract_folder_hicon(size_px, false) {
-                    let _ = evt_tx.send(FsEvent::IconReady {
-                        key,
-                        payload: IconPayload::Icon(hicon.0 as isize),
-                    });
-                    post_wake();
-                }
-            } else if let Some(hicon) = extract_path_hicon(&path, size_px) {
-                let _ = evt_tx.send(FsEvent::IconReady {
-                    key,
-                    payload: IconPayload::Icon(hicon.0 as isize),
-                });
-                post_wake();
-            } else if let Some(hbmp) = extract_shell_thumbnail_opts(&path, size_px, true) {
-                let _ = evt_tx.send(FsEvent::IconReady {
-                    key,
-                    payload: IconPayload::Bitmap(hbmp.0 as isize),
-                });
+        IconRequest::PathIconOnly {
+            key,
+            path,
+            size_px,
+            is_dir,
+        } => {
+            if let Some(payload) = extract_path_icon_payload(&path, size_px, is_dir) {
+                let _ = evt_tx.send(FsEvent::IconReady { key, payload });
                 post_wake();
             }
         }
         IconRequest::ShellUri { key, uri, size_px } => {
-            if let Some(hbmp) = extract_shell_uri_thumbnail(&uri, size_px) {
+            if let Some(bgra) =
+                extract_shell_uri_thumbnail(&uri, size_px).and_then(decode_and_delete_hbitmap)
+            {
                 let _ = evt_tx.send(FsEvent::IconReady {
                     key,
-                    payload: IconPayload::Bitmap(hbmp.0 as isize),
+                    payload: bgra_payload(bgra),
                 });
                 post_wake();
             }
         }
         IconRequest::Ext { key, ext, size_px } => {
-            if let Some(hicon) = extract_ext_hicon(&ext, size_px) {
-                let _ = evt_tx.send(FsEvent::IconReady {
-                    key,
-                    payload: IconPayload::Icon(hicon.0 as isize),
-                });
+            if let Some(payload) = extract_ext_icon_payload(&ext, size_px) {
+                let _ = evt_tx.send(FsEvent::IconReady { key, payload });
                 post_wake();
             }
         }
-        IconRequest::Folder { key, size_px, stuffed } => {
-            if let Some(hicon) = extract_folder_hicon(size_px, stuffed) {
+        IconRequest::Folder {
+            key,
+            size_px,
+            stuffed,
+        } => {
+            if let Some(bgra) = query_folder_bgra(size_px, stuffed) {
                 let _ = evt_tx.send(FsEvent::IconReady {
                     key,
-                    payload: IconPayload::Icon(hicon.0 as isize),
+                    payload: bgra_payload(bgra),
                 });
                 post_wake();
             }
@@ -6414,24 +6656,29 @@ fn process_icon_request(req: IconRequest, evt_tx: &Sender<FsEvent>) {
             }
         }
         IconRequest::RecycleBin { key } => {
-            if let Some(hicon) = extract_recycle_bin_fast_hicon(48) {
+            if let Some(bgra) = query_stock_bgra(SIID_RECYCLER, 48) {
                 let _ = evt_tx.send(FsEvent::IconReady {
-                    key,
-                    payload: IconPayload::Icon(hicon.0 as isize),
+                    key: key.clone(),
+                    payload: bgra_payload(bgra),
                 });
                 post_wake();
-            } else if let Some(hbmp) = extract_recycle_bin_thumbnail(48) {
-                let _ = evt_tx.send(FsEvent::IconReady {
-                    key,
-                    payload: IconPayload::Bitmap(hbmp.0 as isize),
-                });
-                post_wake();
-            } else if let Some(hicon) = extract_stock_hicon(SIID_RECYCLER, 48) {
-                let _ = evt_tx.send(FsEvent::IconReady {
-                    key,
-                    payload: IconPayload::Icon(hicon.0 as isize),
-                });
-                post_wake();
+            }
+            let mut info = SHQUERYRBINFO {
+                cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+                ..Default::default()
+            };
+            let is_full =
+                unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() } && info.i64NumItems > 0;
+            if is_full {
+                if let Some(bgra) = query_stock_bgra(SIID_RECYCLERFULL, 48)
+                    .or_else(|| extract_recycle_bin_thumbnail(48).and_then(decode_and_delete_hbitmap))
+                {
+                    let _ = evt_tx.send(FsEvent::IconReady {
+                        key,
+                        payload: bgra_payload(bgra),
+                    });
+                    post_wake();
+                }
             }
         }
         IconRequest::Stock { key, kind } => {
@@ -6443,20 +6690,32 @@ fn process_icon_request(req: IconRequest, evt_tx: &Sender<FsEvent>) {
         IconRequest::IconResource { key, spec } => {
             let expanded = expand_env_vars(spec.trim().trim_matches('"')).replace('/', "\\");
             let p = PathBuf::from(&expanded);
-            let is_raster = p.extension()
+            let is_raster = p
+                .extension()
                 .and_then(|e| e.to_str())
-                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp"))
+                .map(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "webp" | "bmp"
+                    )
+                })
                 .unwrap_or(false);
             if is_raster && p.is_file() {
+                if let Some((width, height, px)) = crate::gfx::decode_file_to_bgra(&p, 64) {
+                    let _ = evt_tx.send(FsEvent::IconReady {
+                        key,
+                        payload: IconPayload::Bgra {
+                            width,
+                            height,
+                            pixels: Arc::from(px),
+                        },
+                    });
+                    post_wake();
+                }
+            } else if let Some(bgra) = shell_verbs::extract_icon_spec_bgra(&spec, 64) {
                 let _ = evt_tx.send(FsEvent::IconReady {
                     key,
-                    payload: IconPayload::File(p),
-                });
-                post_wake();
-            } else if let Some(hicon) = shell_verbs::extract_icon_spec_hicon(&spec, 64) {
-                let _ = evt_tx.send(FsEvent::IconReady {
-                    key,
-                    payload: IconPayload::Icon(hicon.0 as isize),
+                    payload: bgra_payload(bgra),
                 });
                 post_wake();
             }
@@ -6471,51 +6730,181 @@ fn process_icon_request(req: IconRequest, evt_tx: &Sender<FsEvent>) {
 }
 
 pub fn preload_core_icons_stream(mut emit: impl FnMut(String, IconPayload)) {
-    {
-        let _guard = SHELL_IMGLIST_LOCK.lock();
-        unsafe {
-            let xl = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok();
-            for (key, stuffed) in [("__folder_sm__", false), ("__folder_full_sm__", true)] {
-                if let Some(h) = query_folder_hicon_locked(48, stuffed, None, xl.as_ref()) {
-                    emit(key.to_string(), IconPayload::Icon(h.0 as isize));
-                }
-            }
-            if let Some(h) = query_stock_hicon_locked(SIID_DRIVEFIXED, 48, None, xl.as_ref()) {
-                emit("stock:drive".to_string(), IconPayload::Icon(h.0 as isize));
-            }
-            for ext in ["", "txt", "png", "jpg", "pdf", "zip", "exe", "lnk", "mp4"] {
-                if let Some(h) = query_ext_hicon_locked(ext, 48, None, xl.as_ref()) {
-                    emit(format!("ext_sm:{ext}"), IconPayload::Icon(h.0 as isize));
-                }
-            }
+    let _com = init_sta();
+    for (key, stuffed) in [("__folder_sm__", false), ("__folder_full_sm__", true)] {
+        if let Some(bgra) = query_folder_bgra(48, stuffed) {
+            emit(key.to_string(), bgra_payload(bgra));
         }
     }
-
+    if let Some(bgra) = query_stock_bgra(SIID_DRIVEFIXED, 48) {
+        emit("stock:drive".to_string(), bgra_payload(bgra));
+    }
+    if let Some(bgra) = query_stock_bgra(SIID_RECYCLER, 48) {
+        emit("stock:recycle".to_string(), bgra_payload(bgra));
+    }
+    for ext in [
+        "", "txt", "md", "pdf", "png", "jpg", "jpeg", "webp", "svg", "gif", "mp4", "mov", "mkv",
+        "mp3", "wav", "zip", "7z", "rar", "exe", "msi", "lnk", "ps1", "bat", "rs", "js", "ts",
+        "json", "toml", "py", "html", "css", "docx", "xlsx", "ini", "log", "dll",
+    ] {
+        if let Some(bgra) = query_ext_bgra(ext, 48) {
+            emit(format!("ext_sm:{ext}"), bgra_payload(bgra));
+        }
+    }
+    for (key, stuffed) in [("__folder_jumbo__", false), ("__folder_full_jumbo__", true)] {
+        if let Some(bgra) = query_folder_bgra(256, stuffed) {
+            emit(key.to_string(), bgra_payload(bgra));
+        }
+    }
     if let Some(p) = extract_stock_payload(StockKind::Network) {
         emit("stock:network".to_string(), p);
     }
     if let Some(p) = extract_stock_payload(StockKind::OneDrive) {
         emit("stock:onedrive".to_string(), p);
     }
+}
 
-    {
-        let _guard = SHELL_IMGLIST_LOCK.lock();
-        unsafe {
-            let xl = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok();
-            let jumbo = SHGetImageList::<IImageList>(SHIL_JUMBO as i32).ok();
-            for (key, stuffed) in [("__folder_jumbo__", false), ("__folder_full_jumbo__", true)] {
-                if let Some(h) = query_folder_hicon_locked(256, stuffed, jumbo.as_ref(), xl.as_ref()) {
-                    emit(key.to_string(), IconPayload::Icon(h.0 as isize));
-                }
-            }
+pub fn preload_core_icons_sync() -> Vec<(String, IconPayload)> {
+    let mut out = Vec::with_capacity(48);
+    preload_core_icons_stream(|k, p| out.push((k, p)));
+    out
+}
+
+const ICON_CACHE_MAGIC: &[u8; 8] = b"VLMCACH2";
+const ICON_CACHE_VERSION: u32 = 2;
+const ICON_CACHE_MAX_ENTRIES: usize = 220;
+const ICON_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn disk_icon_cache_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Velum")
+        .join("icon_cache_v2.bin")
+}
+
+pub(crate) fn load_disk_icon_cache_from(path: &Path) -> Vec<(String, u32, u32, Arc<[u8]>)> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if meta.len() < 16 || meta.len() > 16 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    if bytes.len() < 16 || &bytes[0..8] != ICON_CACHE_MAGIC {
+        return Vec::new();
+    }
+    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if version != ICON_CACHE_VERSION {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    if count > ICON_CACHE_MAX_ENTRIES {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 16usize;
+    for _ in 0..count {
+        let Some(klen_bytes) = bytes.get(pos..pos + 2) else {
+            return Vec::new();
+        };
+        let klen = u16::from_le_bytes([klen_bytes[0], klen_bytes[1]]) as usize;
+        pos += 2;
+        if klen == 0 || klen > 4096 {
+            return Vec::new();
+        }
+        let Some(k_slice) = bytes.get(pos..pos + klen) else {
+            return Vec::new();
+        };
+        let Ok(key) = std::str::from_utf8(k_slice) else {
+            return Vec::new();
+        };
+        pos += klen;
+
+        let Some(hdr) = bytes.get(pos..pos + 12) else {
+            return Vec::new();
+        };
+        let width = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let height = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let pix_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        pos += 12;
+
+        if width == 0 || height == 0 || width > 1024 || height > 1024 {
+            return Vec::new();
+        }
+        let expected_len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if pix_len != expected_len {
+            return Vec::new();
+        }
+        let Some(pix_slice) = bytes.get(pos..pos + pix_len) else {
+            return Vec::new();
+        };
+        pos += pix_len;
+
+        out.push((key.to_string(), width, height, Arc::from(pix_slice)));
+    }
+    out
+}
+
+pub(crate) fn save_disk_icon_cache_to(path: &Path, entries: Vec<(String, u32, u32, Arc<[u8]>)>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut valid_entries: Vec<(String, u32, u32, Arc<[u8]>)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total_bytes = 16usize;
+
+    for (key, width, height, pixels) in entries {
+        if valid_entries.len() >= ICON_CACHE_MAX_ENTRIES {
+            break;
+        }
+        if key.is_empty() || key.len() > 4096 || width == 0 || height == 0 || width > 1024 || height > 1024 {
+            continue;
+        }
+        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if pixels.len() != expected {
+            continue;
+        }
+        let entry_bytes = 2 + key.len() + 12 + pixels.len();
+        if total_bytes.saturating_add(entry_bytes) > ICON_CACHE_MAX_BYTES {
+            continue;
+        }
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        total_bytes += entry_bytes;
+        valid_entries.push((key, width, height, pixels));
+    }
+
+    let mut buf = Vec::with_capacity(total_bytes);
+    buf.extend_from_slice(ICON_CACHE_MAGIC);
+    buf.extend_from_slice(&ICON_CACHE_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(valid_entries.len() as u32).to_le_bytes());
+    for (key, width, height, pixels) in &valid_entries {
+        buf.extend_from_slice(&(key.len() as u16).to_le_bytes());
+        buf.extend_from_slice(key.as_bytes());
+        buf.extend_from_slice(&width.to_le_bytes());
+        buf.extend_from_slice(&height.to_le_bytes());
+        buf.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+        buf.extend_from_slice(pixels);
+    }
+
+    let tmp = path.with_extension("bin.tmp");
+    if std::fs::write(&tmp, &buf).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
 
-pub fn preload_core_icons_sync() -> Vec<(String, IconPayload)> {
-    let mut out = Vec::with_capacity(32);
-    preload_core_icons_stream(|k, p| out.push((k, p)));
-    out
+pub fn load_disk_icon_cache() -> Vec<(String, u32, u32, Arc<[u8]>)> {
+    load_disk_icon_cache_from(&disk_icon_cache_path())
+}
+
+pub fn save_disk_icon_cache(entries: Vec<(String, u32, u32, Arc<[u8]>)>) {
+    save_disk_icon_cache_to(&disk_icon_cache_path(), entries);
 }
 
 fn run_watcher_loop(
@@ -7443,39 +7832,16 @@ mod tests {
 
     #[test]
     fn folder_and_ext_icons_load() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
-        let h48 = extract_folder_hicon(48, false);
-        let h256 = extract_folder_hicon(256, false);
-        let hf48 = extract_folder_hicon(48, true);
-        let hf256 = extract_folder_hicon(256, true);
-        let e48 = extract_ext_hicon("txt", 48);
-        let e256 = extract_ext_hicon("zip", 256);
-        let count_alpha = |h: windows::Win32::UI::WindowsAndMessaging::HICON| -> (u32, u32, usize) {
-            unsafe {
-                let wic: windows::Win32::Graphics::Imaging::IWICImagingFactory = CoCreateInstance(
-                    &windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory,
-                    None,
-                    CLSCTX_INPROC_SERVER,
-                ).unwrap();
-                let bmp = wic.CreateBitmapFromHICON(h).unwrap();
-                let conv = wic.CreateFormatConverter().unwrap();
-                conv.Initialize(
-                    &bmp,
-                    &windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppPBGRA,
-                    windows::Win32::Graphics::Imaging::WICBitmapDitherTypeNone,
-                    None,
-                    0.0,
-                    windows::Win32::Graphics::Imaging::WICBitmapPaletteTypeCustom,
-                ).unwrap();
-                let (mut w, mut hp) = (0u32, 0u32);
-                conv.GetSize(&mut w, &mut hp).unwrap();
-                let mut px = vec![0u8; (w * hp * 4) as usize];
-                conv.CopyPixels(std::ptr::null(), w * 4, &mut px).unwrap();
-                let nz = px.chunks_exact(4).filter(|c| c[3] > 8).count();
-                (w, hp, nz)
-            }
+        let _com = init_sta();
+        let h48 = query_folder_bgra(48, false);
+        let h256 = query_folder_bgra(256, false);
+        let hf48 = query_folder_bgra(48, true);
+        let hf256 = query_folder_bgra(256, true);
+        let e48 = query_ext_bgra("txt", 48);
+        let e256 = query_ext_bgra("zip", 256);
+        let count_alpha = |(w, hp, px): CachedBgra| -> (u32, u32, usize) {
+            let nz = px.chunks_exact(4).filter(|c| c[3] > 8).count();
+            (w, hp, nz)
         };
         let s48 = h48.map(count_alpha);
         let s256 = h256.map(count_alpha);
@@ -7877,5 +8243,98 @@ mod tests {
         assert!(got_hex);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_icon_cache_roundtrip_and_corruption() {
+        let dir = std::env::temp_dir().join(format!("velum_icon_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_file = dir.join("icon_cache_v2.bin");
+
+        assert!(load_disk_icon_cache_from(&cache_file).is_empty());
+
+        let px1: Arc<[u8]> = Arc::from(vec![0xAAu8; 4 * 4 * 4]);
+        let px2: Arc<[u8]> = Arc::from(vec![0x55u8; 2 * 2 * 4]);
+        let bad_px: Arc<[u8]> = Arc::from(vec![0x11u8; 10]);
+
+        save_disk_icon_cache_to(
+            &cache_file,
+            vec![
+                ("ext_sm:txt".to_string(), 4, 4, Arc::clone(&px1)),
+                ("ext_sm:txt".to_string(), 4, 4, Arc::clone(&px1)),
+                ("bad:entry".to_string(), 4, 4, bad_px),
+                ("stock:drive".to_string(), 2, 2, Arc::clone(&px2)),
+            ],
+        );
+
+        let loaded = load_disk_icon_cache_from(&cache_file);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].0, "ext_sm:txt");
+        assert_eq!((loaded[0].1, loaded[0].2), (4, 4));
+        assert_eq!(&*loaded[0].3, &*px1);
+        assert_eq!(loaded[1].0, "stock:drive");
+        assert_eq!((loaded[1].1, loaded[1].2), (2, 2));
+        assert_eq!(&*loaded[1].3, &*px2);
+
+        std::fs::write(&cache_file, b"CORRUPT_MAGIC_BYTES").unwrap();
+        assert!(load_disk_icon_cache_from(&cache_file).is_empty());
+
+        let mut bad_dim = Vec::new();
+        bad_dim.extend_from_slice(ICON_CACHE_MAGIC);
+        bad_dim.extend_from_slice(&ICON_CACHE_VERSION.to_le_bytes());
+        bad_dim.extend_from_slice(&1u32.to_le_bytes());
+        bad_dim.extend_from_slice(&3u16.to_le_bytes());
+        bad_dim.extend_from_slice(b"abc");
+        bad_dim.extend_from_slice(&4u32.to_le_bytes());
+        bad_dim.extend_from_slice(&4u32.to_le_bytes());
+        bad_dim.extend_from_slice(&12u32.to_le_bytes());
+        bad_dim.extend_from_slice(&[0u8; 12]);
+        std::fs::write(&cache_file, &bad_dim).unwrap();
+        assert!(load_disk_icon_cache_from(&cache_file).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iicon_cache_shares_arc_and_dedups_extensions() {
+        let _com = init_sta();
+        let sentinel: Arc<[u8]> = Arc::from(vec![0xABu8; 16]);
+        let calls = AtomicUsize::new(0);
+        let first = lookup_or_cache_iicon(987_654, 1, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some((2, 2, Arc::clone(&sentinel)))
+        })
+        .unwrap();
+        let second = lookup_or_cache_iicon(987_654, 1, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some((2, 2, Arc::from(vec![0xCDu8; 16])))
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&first.2, &second.2));
+
+        let txt = extract_ext_icon_payload("txt", 48);
+        let ini = extract_ext_icon_payload("ini", 48);
+        if let (
+            Some(IconPayload::Bgra {
+                width: wt,
+                height: ht,
+                pixels: pt,
+            }),
+            Some(IconPayload::Bgra {
+                width: wi,
+                height: hi,
+                pixels: pi,
+            }),
+        ) = (txt, ini)
+        {
+            assert!(wt > 0 && ht > 0);
+            assert_eq!(pt.len(), (wt * ht * 4) as usize);
+            assert!(wi > 0 && hi > 0);
+            assert_eq!(pi.len(), (wi * hi * 4) as usize);
+        } else {
+            panic!("expected Bgra payload from extract_ext_icon_payload");
+        }
     }
 }

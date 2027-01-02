@@ -64,6 +64,107 @@ fn take_prewarm_startup() -> StartupPrewarm {
         actual_win_e: ops::is_win_e_explorer_replaced(),
     }
 }
+
+struct IconPrewarm {
+    disk_icons: Vec<(String, u32, u32, Arc<[u8]>)>,
+    core_icons: Vec<(String, IconPayload)>,
+}
+
+static ICON_PREWARM: OnceLock<Mutex<Option<std::thread::JoinHandle<IconPrewarm>>>> =
+    OnceLock::new();
+
+pub fn prewarm_icons() {
+    let slot = ICON_PREWARM.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock();
+    if guard.is_none() {
+        *guard = Some(std::thread::spawn(|| {
+            let disk_icons = crate::fs::load_disk_icon_cache();
+            let has_core = disk_icons.iter().any(|(k, _, _, _)| k == "__folder_sm__");
+            let core_icons = if has_core {
+                Vec::new()
+            } else {
+                crate::fs::preload_core_icons_sync()
+            };
+            IconPrewarm { disk_icons, core_icons }
+        }));
+    }
+}
+
+fn take_prewarm_icons() -> IconPrewarm {
+    if let Some(slot) = ICON_PREWARM.get() {
+        if let Some(handle) = slot.lock().take() {
+            if let Ok(res) = handle.join() {
+                return res;
+            }
+        }
+    }
+    let disk_icons = crate::fs::load_disk_icon_cache();
+    let has_core = disk_icons.iter().any(|(k, _, _, _)| k == "__folder_sm__");
+    let core_icons = if has_core {
+        Vec::new()
+    } else {
+        crate::fs::preload_core_icons_sync()
+    };
+    IconPrewarm { disk_icons, core_icons }
+}
+
+pub(crate) fn is_permanent_icon_key(k: &str) -> bool {
+    k.starts_with("__")
+        || k.starts_with("nav:")
+        || k.starts_with("qa:")
+        || k.starts_with("drive:")
+        || k.starts_with("stock:")
+        || k.starts_with("app:")
+        || k.starts_with("shellnew:")
+        || k.starts_with("cloud_logo:")
+        || matches!(
+            k,
+            "ext_lg:txt"
+                | "ext_lg:ps1"
+                | "ext_lg:md"
+                | "ext_lg:zip"
+                | "ext_lg:lnk"
+                | "ext_sm:"
+                | "ext_sm:txt"
+                | "ext_sm:png"
+                | "ext_sm:jpg"
+                | "ext_sm:pdf"
+                | "ext_sm:zip"
+                | "ext_sm:exe"
+                | "ext_sm:lnk"
+                | "ext_sm:mp4"
+        )
+}
+
+fn is_permanent_disk_cache_key(k: &str) -> bool {
+    k.starts_with("__")
+        || k.starts_with("stock:")
+        || k.starts_with("nav:")
+        || k.starts_with("qa:")
+        || k.starts_with("drive:")
+        || k.starts_with("ext_sm:")
+        || k.starts_with("ext_lg:")
+        || k.starts_with("app:")
+        || k.starts_with("shellnew:")
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum SpecialFolderHint {
+    Qa {
+        qa_key: &'static str,
+        nav_key: &'static str,
+    },
+    Cloud {
+        nav_key: String,
+        logo_light: Option<&'static str>,
+        logo_dark: Option<&'static str>,
+        is_onedrive: bool,
+    },
+    Drive {
+        drv_key: String,
+        nav_key: String,
+    },
+}
 use crate::git::{GitCommand, GitEngine, GitEvent};
 use crate::layout::{ShellLayout, ShellLayoutEngine};
 use crate::platform::{self, CursorKind, Modifiers, MouseButton, PlatformEvent, Window, WindowHandler};
@@ -86,6 +187,8 @@ pub struct VelumApp {
     pub places: KnownPlaces,
     pub cloud_key_cache: Vec<(String, String)>,
     pub drive_key_cache: Vec<(String, String, String)>,
+    pub(crate) special_folder_map: HashMap<String, SpecialFolderHint>,
+    pub(crate) special_probe_buf: std::cell::RefCell<String>,
     pub sidebar_groups: Vec<(&'static str, Vec<SidebarItem>)>,
     pub active_nav: String,
     pub sidebar_collapsed: bool,
@@ -128,6 +231,7 @@ pub struct VelumApp {
     pub active_modal: Option<ActiveModal>,
     pub preview: PreviewCache,
     pub icon_cache: HashMap<String, ID2D1Bitmap1>,
+    pub cpu_icon_cache: HashMap<String, (u32, u32, Arc<[u8]>)>,
     icon_aliases: HashMap<String, Vec<String>>,
     pub color_picker_sv: Option<(u16, ID2D1Bitmap1)>,
     pub color_picker_hue: Option<ID2D1Bitmap1>,
@@ -135,8 +239,14 @@ pub struct VelumApp {
     pub(crate) requested_icons: HashSet<String>,
     pub(crate) icon_probe_buf: std::cell::RefCell<String>,
     pending_icon_uploads: VecDeque<(String, IconPayload)>,
-    thumb_order: VecDeque<String>,
-    non_thumb_icon_order: VecDeque<String>,
+    thumb_order: VecDeque<(String, u64)>,
+    non_thumb_icon_order: VecDeque<(String, u64)>,
+    lru_tick: std::cell::Cell<u64>,
+    icon_lru_gen: std::cell::RefCell<HashMap<String, u64>>,
+    disk_cache_dirty: bool,
+    disk_cache_save_at: Option<Instant>,
+    pub(crate) menu_verb_cache_bg: Option<(PathBuf, usize, Vec<(String, String, String)>, Option<String>)>,
+    pub(crate) menu_verb_cache_target: Option<(u8, PathBuf, usize, Vec<(String, String, String)>)>,
     last_verb_catalog_len: usize,
     last_device_gen: u64,
     hw_device_rx: Option<Receiver<SendableD3DDevice>>,
@@ -242,6 +352,7 @@ impl PaletteCmd {
 impl VelumApp {
     pub fn new(win: &Window) -> Self {
         prewarm_startup();
+        prewarm_icons();
         let prewarm = take_prewarm_startup();
         let places = prewarm.places;
         let mut settings = prewarm.settings;
@@ -382,6 +493,7 @@ impl VelumApp {
 
         let cloud_key_cache = Self::build_cloud_key_cache(&places);
         let drive_key_cache = Self::build_drive_key_cache(&places);
+        let special_folder_map = Self::build_special_folder_map(&places);
 
         let mut app = Self {
             hwnd: win.hwnd,
@@ -397,6 +509,8 @@ impl VelumApp {
             places,
             cloud_key_cache,
             drive_key_cache,
+            special_folder_map,
+            special_probe_buf: std::cell::RefCell::new(String::with_capacity(128)),
             sidebar_groups,
             active_nav: "downloads".into(),
             sidebar_collapsed: false,
@@ -439,6 +553,7 @@ impl VelumApp {
             active_modal: None,
             preview: PreviewCache::default(),
             icon_cache: HashMap::new(),
+            cpu_icon_cache: HashMap::new(),
             icon_aliases: HashMap::new(),
             color_picker_sv: None,
             color_picker_hue: None,
@@ -446,8 +561,14 @@ impl VelumApp {
             requested_icons: HashSet::new(),
             icon_probe_buf: std::cell::RefCell::new(String::with_capacity(128)),
             pending_icon_uploads: VecDeque::new(),
-            thumb_order: VecDeque::with_capacity(240),
-            non_thumb_icon_order: VecDeque::with_capacity(256),
+            thumb_order: VecDeque::with_capacity(1024),
+            non_thumb_icon_order: VecDeque::with_capacity(512),
+            lru_tick: std::cell::Cell::new(0),
+            icon_lru_gen: std::cell::RefCell::new(HashMap::with_capacity(512)),
+            disk_cache_dirty: false,
+            disk_cache_save_at: None,
+            menu_verb_cache_bg: None,
+            menu_verb_cache_target: None,
             last_verb_catalog_len: 0,
             last_device_gen: 0,
             hw_device_rx: Some(hw_rx),
@@ -542,6 +663,23 @@ impl VelumApp {
         let default_vm = preset_to_view_mode(app.settings.default_view_mode);
         app.panes[0].view_mode = default_vm;
         app.panes[1].view_mode = default_vm;
+        let icon_prewarm = take_prewarm_icons();
+        if !icon_prewarm.disk_icons.is_empty() {
+            if let Some(ref gfx_ref) = app.gfx {
+                for (key, w, h, pixels) in icon_prewarm.disk_icons {
+                    if let Some(bmp) = gfx_ref.create_bitmap_from_bgra(w, h, &pixels) {
+                        app.icon_cache.insert(key.clone(), bmp);
+                        app.cpu_icon_cache.insert(key.clone(), (w, h, pixels));
+                        if key.starts_with("ext_sm:") || key.starts_with("ext_lg:") {
+                            app.requested_icons.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+        for (key, payload) in icon_prewarm.core_icons {
+            app.upload_icon_payload(key, payload);
+        }
         app.preload_shell_icons();
         let restored_tabs = app.settings.restore_tabs_on_startup
             && !app.settings.saved_tabs.is_empty();
@@ -820,52 +958,8 @@ impl VelumApp {
                 app.seed_pane_dir_sync(p_idx, &d);
             }
         }
-        let mut essential_keys: Vec<String> = vec![
-            "__folder_sm__".into(),
-            "stock:drive".into(),
-            "stock:network".into(),
-        ];
-        for (_, grp) in &app.sidebar_groups {
-            for item in grp {
-                if matches!(
-                    item.target,
-                    SidebarTarget::Path(_)
-                        | SidebarTarget::Home
-                        | SidebarTarget::RecycleBin
-                        | SidebarTarget::Network
-                ) {
-                    essential_keys.push(format!("nav:{}", item.id));
-                }
-            }
-        }
-        for d in &app.places.drives {
-            essential_keys.push(format!("drive:{}", d.id));
-        }
-        let startup_entries: Vec<FileEntry> = app.panes[0]
-            .visible_entries
-            .iter()
-            .take(28)
-            .cloned()
-            .collect();
-        for ent in &startup_entries {
-            app.queue_entry_icon(ent, 48);
-        }
-        let icon_wait_deadline = Instant::now() + Duration::from_millis(45);
-        loop {
-            let _ = app.drain_async_events();
-            let all_ready = essential_keys.iter().all(|k| {
-                app.icon_cache.contains_key(k)
-                    || k.starts_with("nav:") && !app.requested_icons.contains(k.as_str())
-                    || k.starts_with("drive:") && !app.requested_icons.contains(k.as_str())
-            });
-            if all_ready && app.pending_icon_uploads.is_empty() {
-                break;
-            }
-            if Instant::now() >= icon_wait_deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        app.flush_pending_viewport_requests();
+        let _ = app.drain_async_events();
         app
     }
 
@@ -900,15 +994,35 @@ impl VelumApp {
         let Some(ref gfx) = self.gfx else {
             return;
         };
-        if let Some(&(_, bytes)) = Self::CLOUD_LOGOS.iter().find(|&&(k, _)| k == key) {
-            if let Some(bmp) = gfx.load_bitmap_from_bytes(bytes, 96) {
+        if let Some((w, h, pixels)) = self.cpu_icon_cache.get(key) {
+            if let Some(bmp) = gfx.create_bitmap_from_bgra(*w, *h, pixels) {
                 self.icon_cache.insert(key.into(), bmp);
+            }
+            return;
+        }
+        if let Some(&(_, bytes)) = Self::CLOUD_LOGOS.iter().find(|&&(k, _)| k == key) {
+            if let Some((w, h, bgra)) = Renderer::decode_bytes_to_bgra(bytes, 96) {
+                let pixels: Arc<[u8]> = Arc::from(bgra);
+                if let Some(bmp) = gfx.create_bitmap_from_bgra(w, h, &pixels) {
+                    self.icon_cache.insert(key.into(), bmp);
+                }
+                self.cpu_icon_cache.insert(key.into(), (w, h, pixels));
             }
         }
     }
 
     fn ensure_installed_cloud_logos_loaded(&mut self) {
         let mut keys: Vec<&'static str> = Vec::new();
+        let mut push_key = |k: &'static str| {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+            if k == "cloud_logo:owncloud_light" && !keys.contains(&"cloud_logo:owncloud_dark") {
+                keys.push("cloud_logo:owncloud_dark");
+            } else if k == "cloud_logo:owncloud_dark" && !keys.contains(&"cloud_logo:owncloud_light") {
+                keys.push("cloud_logo:owncloud_light");
+            }
+        };
         for c in &self.places.cloud_drives {
             let k = match c.provider {
                 crate::fs::CloudProvider::OneDrive => Some("cloud_logo:onedrive"),
@@ -920,27 +1034,19 @@ impl VelumApp {
                 crate::fs::CloudProvider::Mega => Some("cloud_logo:mega"),
                 crate::fs::CloudProvider::Nextcloud => Some("cloud_logo:nextcloud"),
                 crate::fs::CloudProvider::PCloud => Some("cloud_logo:pcloud"),
-                crate::fs::CloudProvider::OwnCloud => Some(if self.palette.is_dark {
-                    "cloud_logo:owncloud_light"
-                } else {
-                    "cloud_logo:owncloud_dark"
-                }),
+                crate::fs::CloudProvider::OwnCloud => Some("cloud_logo:owncloud_light"),
                 crate::fs::CloudProvider::SynologyDrive => Some("cloud_logo:synology"),
                 crate::fs::CloudProvider::Other => {
                     render::cloud_logo_key(&c.name, self.palette.is_dark)
                 }
             };
             if let Some(key) = k {
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
+                push_key(key);
             }
         }
         for d in &self.places.drives {
             if let Some(key) = render::cloud_logo_key(&d.label, self.palette.is_dark) {
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
+                push_key(key);
             }
         }
         for key in keys {
@@ -952,15 +1058,8 @@ impl VelumApp {
         if self.icon_cache.contains_key("cloud_logo:oxdrive") {
             return;
         }
-        let Some(ref gfx) = self.gfx else {
-            return;
-        };
-        for &(key, bytes) in Self::CLOUD_LOGOS {
-            if !self.icon_cache.contains_key(key) {
-                if let Some(bmp) = gfx.load_bitmap_from_bytes(bytes, 96) {
-                    self.icon_cache.insert(key.into(), bmp);
-                }
-            }
+        for &(key, _) in Self::CLOUD_LOGOS {
+            self.ensure_cloud_logo_key(key);
         }
     }
 
@@ -993,14 +1092,18 @@ impl VelumApp {
         ] {
             self.requested_icons.insert(key.into());
         }
+        for ext in ["", "txt", "png", "jpg", "pdf", "zip", "exe", "lnk", "mp4"] {
+            self.requested_icons.insert(format!("ext_sm:{ext}"));
+        }
+        self.fs.request_icon_req_prioritized(IconRequest::PreloadCore, true);
 
-        let items: Vec<(String, SidebarTarget)> = self
+        let gdrive_covered = self.icon_cache.contains_key("cloud_logo:gdrive");
+        let items: Vec<(String, String, SidebarTarget)> = self
             .sidebar_groups
             .iter()
-            .flat_map(|(_, grp)| grp.iter().map(|i| (i.id.clone(), i.target.clone())))
+            .flat_map(|(_, grp)| grp.iter().map(|i| (i.id.clone(), i.nav_key.clone(), i.target.clone())))
             .collect();
-        for (id, target) in items {
-            let key = format!("nav:{id}");
+        for (id, key, target) in items {
             if id == "home" {
                 self.request_icon_key(
                     &key,
@@ -1022,17 +1125,11 @@ impl VelumApp {
                             .and_then(|s| s.parse::<usize>().ok())
                             .and_then(|i| self.places.cloud_drives.get(i))
                     }).flatten() {
-                        if cloud_info.provider == crate::fs::CloudProvider::OneDrive
-                            && crate::fs::has_broken_desktop_ini_icon(&p)
-                        {
-                            self.request_icon_key(&key, IconRequest::Stock { key: key.clone(), kind: StockKind::OneDrive });
+                        if cloud_info.provider == crate::fs::CloudProvider::GoogleDrive && gdrive_covered {
                             continue;
                         }
                         if let Some(spec) = cloud_info.icon_spec.clone() {
                             self.request_icon_key(&key, IconRequest::IconResource { key: key.clone(), spec });
-                            continue;
-                        }
-                        if crate::fs::has_broken_desktop_ini_icon(&p) {
                             continue;
                         }
                     }
@@ -1066,17 +1163,25 @@ impl VelumApp {
                 self.request_path_icon_dedup("qa:repos".into(), repos.clone(), &mut path_keys);
             }
         }
-        let drive_paths: Vec<(String, PathBuf)> = self
+        let drive_paths: Vec<(String, PathBuf, bool)> = self
             .places
             .drives
             .iter()
-            .map(|d| (format!("drive:{}", d.id), d.path.clone()))
+            .map(|d| {
+                let is_gd = gdrive_covered
+                    && (d.label.to_ascii_lowercase().starts_with("google drive")
+                        || self
+                            .cloud_drive_for_path(&d.path)
+                            .is_some_and(|(_, c)| c.provider == crate::fs::CloudProvider::GoogleDrive));
+                (format!("drive:{}", d.id), d.path.clone(), is_gd)
+            })
             .collect();
-        for (key, path) in drive_paths {
+        for (key, path, is_gd) in drive_paths {
+            if is_gd {
+                continue;
+            }
             self.request_path_icon_dedup(key, path, &mut path_keys);
         }
-
-        self.fs.request_icon_req(IconRequest::PreloadCore);
 
         for ext in ["txt", "ps1", "md", "zip"] {
             let key = format!("ext_lg:{ext}");
@@ -1177,6 +1282,10 @@ impl VelumApp {
     }
 
     pub(crate) fn flush_pending_viewport_requests(&mut self) {
+        self.flush_pending_viewport_requests_prioritized(false);
+    }
+
+    pub(crate) fn flush_pending_viewport_requests_prioritized(&mut self, front: bool) {
         let probes = {
             let mut p = self.pending_dir_probes.borrow_mut();
             if p.is_empty() {
@@ -1186,7 +1295,8 @@ impl VelumApp {
             }
         };
         if !probes.is_empty() {
-            self.fs.request_icon_req(IconRequest::DirProbeBatch { paths: probes });
+            self.fs
+                .request_icon_req_prioritized(IconRequest::DirProbeBatch { paths: probes }, front);
         }
 
         let fsizes = {
@@ -1210,7 +1320,20 @@ impl VelumApp {
         }
     }
 
+    pub(crate) fn touch_icon_lru(&self, key: &str) {
+        let mut gens = self.icon_lru_gen.borrow_mut();
+        if let Some(slot) = gens.get_mut(key) {
+            let t = self.lru_tick.get().wrapping_add(1);
+            self.lru_tick.set(t);
+            *slot = t;
+        }
+    }
+
     pub(crate) fn queue_entry_icon(&mut self, entry: &FileEntry, size_px: i32) {
+        self.queue_entry_icon_prioritized(entry, size_px, false);
+    }
+
+    pub(crate) fn queue_entry_icon_prioritized(&mut self, entry: &FileEntry, size_px: i32, front: bool) {
         if self.settings.icon_style == theme::IconStyle::Minimal {
             return;
         }
@@ -1221,8 +1344,8 @@ impl VelumApp {
             } else {
                 ("__folder_sm__", "__folder_full_sm__", 48)
             };
-            self.request_icon_key(fkey, IconRequest::Folder { key: fkey.into(), size_px: req_px, stuffed: false });
-            self.request_icon_key(full_key, IconRequest::Folder { key: full_key.into(), size_px: req_px, stuffed: true });
+            self.request_icon_key_prioritized(fkey, IconRequest::Folder { key: fkey.into(), size_px: req_px, stuffed: false }, front);
+            self.request_icon_key_prioritized(full_key, IconRequest::Folder { key: full_key.into(), size_px: req_px, stuffed: true }, front);
 
             let is_archive_item = self
                 .panes
@@ -1248,7 +1371,7 @@ impl VelumApp {
                 };
                 if !already_probed {
                     let tkey = self.icon_probe_buf.borrow().clone();
-                    self.request_icon_key(
+                    self.request_icon_key_prioritized(
                         &tkey,
                         IconRequest::Path {
                             key: tkey.clone(),
@@ -1256,6 +1379,7 @@ impl VelumApp {
                             size_px: 256,
                             is_dir: true,
                         },
+                        front,
                     );
                 }
             }
@@ -1268,13 +1392,14 @@ impl VelumApp {
             };
             if !sm_cached {
                 let sm_key = self.icon_probe_buf.borrow().clone();
-                self.request_icon_key(
+                self.request_icon_key_prioritized(
                     &sm_key,
                     IconRequest::Ext {
                         key: sm_key.clone(),
                         ext: entry.ext.clone(),
                         size_px: 48,
                     },
+                    front,
                 );
             }
             if size_px >= 64 {
@@ -1286,13 +1411,14 @@ impl VelumApp {
                 };
                 if !lg_cached {
                     let lg_key = self.icon_probe_buf.borrow().clone();
-                    self.request_icon_key(
+                    self.request_icon_key_prioritized(
                         &lg_key,
                         IconRequest::Ext {
                             key: lg_key.clone(),
                             ext: entry.ext.clone(),
                             size_px: 256,
                         },
+                        front,
                     );
                 }
             }
@@ -1304,24 +1430,47 @@ impl VelumApp {
                 && (matches!(entry.kind, FileKind::Image | FileKind::Video | FileKind::Pdf)
                     || matches!(ext_low, "svg" | "webp" | "avif" | "heic" | "psd"));
             let is_online_only = entry.cloud_state == crate::fs::CloudSyncState::OnlineOnly;
-            if !is_online_only && (is_app_icon || (size_px >= 64 && is_media_thumb)) {
-                let thumb_cached = {
-                    let mut buf = self.icon_probe_buf.borrow_mut();
-                    buf.clear();
-                    let _ = write!(&mut buf, "thumb:256:{}", entry.path.to_string_lossy());
-                    self.requested_icons.contains(buf.as_str())
-                };
-                if !thumb_cached {
-                    let tkey = self.icon_probe_buf.borrow().clone();
-                    self.request_icon_key(
-                        &tkey,
-                        IconRequest::Path {
-                            key: tkey.clone(),
-                            path: entry.path.clone(),
-                            size_px: 256,
-                            is_dir: false,
-                        },
-                    );
+            if !is_online_only {
+                if size_px < 64 && is_app_icon {
+                    let thumb_cached = {
+                        let mut buf = self.icon_probe_buf.borrow_mut();
+                        buf.clear();
+                        let _ = write!(&mut buf, "thumb:48:{}", entry.path.to_string_lossy());
+                        self.requested_icons.contains(buf.as_str())
+                    };
+                    if !thumb_cached {
+                        let tkey = self.icon_probe_buf.borrow().clone();
+                        self.request_icon_key_prioritized(
+                            &tkey,
+                            IconRequest::PathIconOnly {
+                                key: tkey.clone(),
+                                path: entry.path.clone(),
+                                size_px: 48,
+                                is_dir: false,
+                            },
+                            front,
+                        );
+                    }
+                } else if size_px >= 64 && (is_app_icon || is_media_thumb) {
+                    let thumb_cached = {
+                        let mut buf = self.icon_probe_buf.borrow_mut();
+                        buf.clear();
+                        let _ = write!(&mut buf, "thumb:256:{}", entry.path.to_string_lossy());
+                        self.requested_icons.contains(buf.as_str())
+                    };
+                    if !thumb_cached {
+                        let tkey = self.icon_probe_buf.borrow().clone();
+                        self.request_icon_key_prioritized(
+                            &tkey,
+                            IconRequest::Path {
+                                key: tkey.clone(),
+                                path: entry.path.clone(),
+                                size_px: 256,
+                                is_dir: false,
+                            },
+                            front,
+                        );
+                    }
                 }
             }
         }
@@ -1348,18 +1497,128 @@ impl VelumApp {
     }
 
     pub(crate) fn request_icon_key(&mut self, key: &str, req: IconRequest) {
+        self.request_icon_key_prioritized(key, req, false);
+    }
+
+    pub(crate) fn request_icon_key_prioritized(&mut self, key: &str, req: IconRequest, front: bool) {
         if !self.requested_icons.contains(key) {
             if self.requested_icons.len() >= 4096 {
                 self.requested_icons.retain(|k| {
-                    k.starts_with("__")
-                        || k.starts_with("nav:")
-                        || k.starts_with("qa:")
-                        || k.starts_with("drive:")
-                        || self.icon_cache.contains_key(k)
+                    is_permanent_icon_key(k) || self.icon_cache.contains_key(k)
                 });
             }
             self.requested_icons.insert(key.to_string());
-            self.fs.request_icon_req(req);
+            self.fs.request_icon_req_prioritized(req, front);
+        }
+    }
+
+    fn pane_viewport_window(&self, pane_idx: usize) -> (usize, usize, i32) {
+        let pane = &self.panes[pane_idx];
+        let len = pane.visible_entries.len();
+        if len == 0 {
+            return (0, 0, pane.view_mode.icon_px());
+        }
+        if pane.is_home_view {
+            let row_h = self.settings.row_density.list_row_height().max(24.0);
+            let rect_h = self.layout.pane_primary.h.max(400.0);
+            let vis = (rect_h / row_h).ceil() as usize + 4;
+            return (0, vis.min(len), 48);
+        }
+        let rect = if pane_idx == 0 {
+            self.layout.pane_primary
+        } else {
+            self.layout.pane_secondary.unwrap_or(self.layout.pane_primary)
+        };
+        let rw = if rect.w > 40.0 { rect.w } else { 860.0 };
+        let rh = if rect.h > 40.0 { rect.h } else { 620.0 };
+        let scroll_y = pane.scroll_y.max(0.0);
+        let icon_px = pane.view_mode.icon_px();
+        match pane.view_mode {
+            ViewMode::ExtraLargeIcons
+            | ViewMode::LargeIcons
+            | ViewMode::MediumIcons
+            | ViewMode::SmallIcons
+            | ViewMode::Tiles => {
+                let sc = self.settings.icon_size.scale();
+                let (min_w, cell_h, gap) = match pane.view_mode {
+                    ViewMode::ExtraLargeIcons => (168.0 * sc.max(0.95), 118.0 + 42.0 * sc, 14.0),
+                    ViewMode::LargeIcons => (142.0 * sc.max(0.94), 94.0 + 36.0 * sc, 12.0),
+                    ViewMode::SmallIcons => (190.0, (34.0 * sc.max(0.92)).max(30.0), 6.0),
+                    ViewMode::Tiles => (240.0 * sc.max(0.95), (62.0 + 8.0 * (sc - 1.0)).max(56.0), 10.0),
+                    _ => (126.0 * sc.max(0.94), 78.0 + 32.0 * sc, 12.0),
+                };
+                let pad = 18.0;
+                let usable_w = (rw - pad * 2.0 - 8.0).max(min_w);
+                let cols = ((usable_w + gap) / (min_w + gap)).floor().max(1.0) as usize;
+                let stride_y = (cell_h + gap).max(16.0);
+                let first_row = (((scroll_y - pad).max(0.0)) / stride_y).floor() as usize;
+                let last_row = ((scroll_y + rh) / stride_y).ceil() as usize + 1;
+                let first_vis = (first_row * cols).min(len);
+                let last_vis = (last_row * cols).min(len);
+                (first_vis, last_vis.max(first_vis), icon_px)
+            }
+            ViewMode::List => {
+                let row_h = (self.settings.row_density.list_row_height() - 5.0).clamp(24.0, 32.0);
+                let avail_h = (rh - 24.0).max(row_h);
+                let rows_per_col = ((avail_h / row_h).floor() as usize).max(1);
+                let col_w = 232.0_f32.min((rw - 20.0).max(160.0));
+                let first_col = ((scroll_y - 10.0).max(0.0) / col_w).floor() as usize;
+                let vis_cols = ((rw / col_w).ceil() as usize) + 2;
+                let first_vis = (first_col * rows_per_col).min(len);
+                let last_vis = ((first_col + vis_cols) * rows_per_col).min(len);
+                (first_vis, last_vis.max(first_vis), icon_px)
+            }
+            ViewMode::Content => {
+                let row_h = 54.0;
+                let first_vis = ((scroll_y / row_h).floor() as usize).min(len);
+                let last_vis = (first_vis + (rh / row_h).ceil() as usize + 2).min(len);
+                (first_vis, last_vis.max(first_vis), icon_px)
+            }
+            ViewMode::Details | ViewMode::Columns => {
+                let row_h = self.settings.row_density.list_row_height().max(20.0);
+                let body_h = (rh - theme::LIST_HEADER_HEIGHT).max(row_h);
+                let first_vis = ((scroll_y / row_h).floor() as usize).min(len);
+                let last_vis = (first_vis + (body_h / row_h).ceil() as usize + 2).min(len);
+                (first_vis, last_vis.max(first_vis), icon_px)
+            }
+        }
+    }
+
+    pub(crate) fn prequeue_pane_viewport_icons(&mut self, pane_idx: usize) {
+        let len = self.panes[pane_idx].visible_entries.len();
+        if len == 0 {
+            return;
+        }
+        let (first_vis, last_vis, icon_px) = self.pane_viewport_window(pane_idx);
+        let after_end = (last_vis + 80).min(len);
+        let before_start = first_vis.saturating_sub(24);
+        let entries = std::mem::take(&mut self.panes[pane_idx].visible_entries);
+        for i in (first_vis..last_vis).rev() {
+            self.queue_entry_icon_prioritized(&entries[i], icon_px, true);
+        }
+        self.flush_pending_dir_probes_prioritized(true);
+        for i in last_vis..after_end {
+            self.queue_entry_icon_prioritized(&entries[i], icon_px, false);
+        }
+        for i in (before_start..first_vis).rev() {
+            self.queue_entry_icon_prioritized(&entries[i], icon_px, false);
+        }
+        self.panes[pane_idx].visible_entries = entries;
+        self.flush_pending_dir_probes_prioritized(false);
+    }
+
+    fn flush_pending_dir_probes_prioritized(&mut self, front: bool) {
+        let probes = {
+            let mut p = self.pending_dir_probes.borrow_mut();
+            if p.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *p)
+            }
+        };
+        if !probes.is_empty() {
+            self.fs
+                .request_icon_req_prioritized(IconRequest::DirProbeBatch { paths: probes }, front);
         }
     }
 
@@ -1836,6 +2095,10 @@ impl VelumApp {
         };
         self.palette = base.with_selection_accent(self.settings.selection_accent);
         self.preview.font_bitmap = None;
+        self.ensure_installed_cloud_logos_loaded();
+        if self.panes.iter().any(|p| p.is_cloud_view) {
+            self.ensure_cloud_logos_loaded();
+        }
         win.set_mica_dark_mode(self.palette.is_dark);
     }
 
@@ -1868,7 +2131,37 @@ impl VelumApp {
         }
     }
 
+    fn collect_disk_cache_entries(&self) -> Vec<(String, u32, u32, Arc<[u8]>)> {
+        self.cpu_icon_cache
+            .iter()
+            .filter(|(k, _)| is_permanent_disk_cache_key(k))
+            .map(|(k, (w, h, px))| (k.clone(), *w, *h, Arc::clone(px)))
+            .collect()
+    }
+
+    fn spawn_save_disk_icon_cache(&mut self) {
+        if !self.disk_cache_dirty {
+            return;
+        }
+        self.disk_cache_dirty = false;
+        self.disk_cache_save_at = None;
+        let entries = self.collect_disk_cache_entries();
+        if !entries.is_empty() {
+            std::thread::spawn(move || {
+                crate::fs::save_disk_icon_cache(entries);
+            });
+        }
+    }
+
     fn persist_window_session(&mut self, win: &Window) {
+        if self.disk_cache_dirty {
+            self.disk_cache_dirty = false;
+            self.disk_cache_save_at = None;
+            let entries = self.collect_disk_cache_entries();
+            if !entries.is_empty() {
+                crate::fs::save_disk_icon_cache(entries);
+            }
+        }
         if self.settings.remember_window_bounds {
             if let Some((x, y, w, h, max)) = win.save_window_placement() {
                 self.settings.win_x = Some(x);
@@ -2528,6 +2821,7 @@ impl VelumApp {
     }
 
     fn restore_tab_to_pane(&mut self, tab: TabState, dest_pane: usize) {
+        self.fs.bump_thumb_generation();
         let vm = tab.view_mode;
         let sb = tab.sort_by;
         let sa = tab.sort_asc;
@@ -2561,13 +2855,65 @@ impl VelumApp {
         pane.sort_asc = sa;
         pane.group_by = gb;
         pane.git_mode = gm;
+        pane.scroll_y = sy;
+        pane.target_scroll_y = sy;
         pane.search_query = sq.clone();
         if dest_pane == self.active_pane_idx {
             self.search_input.set_text(sq, false);
         }
-        self.apply_filter_and_sort(dest_pane);
-        self.panes[dest_pane].scroll_y = sy;
-        self.panes[dest_pane].target_scroll_y = sy;
+        self.apply_filter_and_sort_with_scroll(dest_pane, true);
+    }
+
+    pub(crate) fn cached_bg_verbs(&mut self, dir: &Path) -> (Vec<(String, String, String)>, Option<String>) {
+        let cat_len = self.last_verb_catalog_len;
+        if let Some((ref cdir, clen, ref rows, ref term_k)) = self.menu_verb_cache_bg {
+            if cdir == dir && clen == cat_len {
+                return (rows.clone(), term_k.clone());
+            }
+        }
+        let verbs = self
+            .shell_verbs
+            .verbs_for_target(&crate::fs::shell_verbs::ShellVerbTarget::Background(dir.to_path_buf()));
+        self.ensure_verb_icons(&verbs);
+        let term_k = verbs
+            .iter()
+            .find(|v| v.label.to_ascii_lowercase().contains("terminal"))
+            .map(|v| v.icon_key.clone());
+        let rows: Vec<(String, String, String)> = verbs
+            .into_iter()
+            .map(|v| (v.id, v.label, v.icon_key))
+            .collect();
+        self.menu_verb_cache_bg = Some((dir.to_path_buf(), cat_len, rows.clone(), term_k.clone()));
+        (rows, term_k)
+    }
+
+    pub(crate) fn cached_target_verbs(
+        &mut self,
+        target: crate::fs::shell_verbs::ShellVerbTarget,
+    ) -> Vec<(String, String, String)> {
+        let kind_tag: u8 = match target {
+            crate::fs::shell_verbs::ShellVerbTarget::Directory(_) => 0,
+            crate::fs::shell_verbs::ShellVerbTarget::Drive(_) => 1,
+            crate::fs::shell_verbs::ShellVerbTarget::File(_) => 2,
+            crate::fs::shell_verbs::ShellVerbTarget::Background(ref p) => {
+                return self.cached_bg_verbs(p).0;
+            }
+        };
+        let cat_len = self.last_verb_catalog_len;
+        let path = target.path();
+        if let Some((ckind, ref cpath, clen, ref rows)) = self.menu_verb_cache_target {
+            if ckind == kind_tag && cpath == path && clen == cat_len {
+                return rows.clone();
+            }
+        }
+        let verbs = self.shell_verbs.verbs_for_target(&target);
+        self.ensure_verb_icons(&verbs);
+        let rows: Vec<(String, String, String)> = verbs
+            .into_iter()
+            .map(|v| (v.id, v.label, v.icon_key))
+            .collect();
+        self.menu_verb_cache_target = Some((kind_tag, path.clone(), cat_len, rows.clone()));
+        rows
     }
 
     pub(crate) fn ensure_verb_icons(&mut self, verbs: &[ShellVerb]) {
@@ -3172,6 +3518,68 @@ impl VelumApp {
             .collect()
     }
 
+    fn build_special_folder_map(places: &KnownPlaces) -> HashMap<String, SpecialFolderHint> {
+        let mut map = HashMap::with_capacity(24);
+        let mut key_buf = String::with_capacity(128);
+        for d in &places.drives {
+            normalize_cut_key_into(&d.path, &mut key_buf);
+            if !key_buf.is_empty() {
+                map.insert(
+                    key_buf.clone(),
+                    SpecialFolderHint::Drive {
+                        drv_key: format!("drive:{}", d.id),
+                        nav_key: format!("nav:drv-{}", d.id),
+                    },
+                );
+            }
+        }
+        for (idx, info) in places.cloud_drives.iter().enumerate() {
+            let norm = info
+                .path
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            let k = norm.trim_end_matches('\\').to_string();
+            if !k.is_empty() {
+                map.insert(
+                    k,
+                    SpecialFolderHint::Cloud {
+                        nav_key: format!("nav:cloud-{idx}"),
+                        logo_light: render::cloud_logo_key(&info.name, true),
+                        logo_dark: render::cloud_logo_key(&info.name, false),
+                        is_onedrive: info.provider == crate::fs::CloudProvider::OneDrive,
+                    },
+                );
+            }
+        }
+        for (path, qa_key, nav_key) in [
+            (&places.desktop, "qa:desktop", "nav:desktop"),
+            (&places.downloads, "qa:downloads", "nav:downloads"),
+            (&places.documents, "qa:documents", "nav:documents"),
+            (&places.pictures, "qa:pictures", "nav:pictures"),
+            (&places.music, "qa:music", "nav:music"),
+            (&places.videos, "qa:videos", "nav:videos"),
+        ] {
+            normalize_cut_key_into(path, &mut key_buf);
+            if !key_buf.is_empty() {
+                map.insert(key_buf.clone(), SpecialFolderHint::Qa { qa_key, nav_key });
+            }
+        }
+        if let Some(ref r) = places.repos {
+            normalize_cut_key_into(r, &mut key_buf);
+            if !key_buf.is_empty() {
+                map.insert(
+                    key_buf.clone(),
+                    SpecialFolderHint::Qa {
+                        qa_key: "qa:repos",
+                        nav_key: "nav:repos",
+                    },
+                );
+            }
+        }
+        map
+    }
+
     pub(crate) fn cloud_drive_for_path(&self, path: &Path) -> Option<(usize, &crate::fs::CloudDriveInfo)> {
         let p_str = path.to_string_lossy();
         let p_trim = p_str.trim_end_matches(['\\', '/']);
@@ -3198,6 +3606,7 @@ impl VelumApp {
         self.places.cloud_drives = crate::fs::discover_cloud_drives(&self.places.home, &self.places.drives);
         self.cloud_key_cache = Self::build_cloud_key_cache(&self.places);
         self.drive_key_cache = Self::build_drive_key_cache(&self.places);
+        self.special_folder_map = Self::build_special_folder_map(&self.places);
         self.ensure_installed_cloud_logos_loaded();
         self.sidebar_groups = build_sidebar_groups(&self.places, &self.settings);
         for pane in &mut self.panes {
@@ -3205,6 +3614,7 @@ impl VelumApp {
                 pane.home_drives = self.places.drives.clone();
             }
         }
+        let gdrive_covered = self.icon_cache.contains_key("cloud_logo:gdrive");
         let cloud_items: Vec<(usize, crate::fs::CloudDriveInfo)> = self
             .places
             .cloud_drives
@@ -3216,16 +3626,15 @@ impl VelumApp {
             if info.path.as_os_str().is_empty() {
                 continue;
             }
+            if info.provider == crate::fs::CloudProvider::GoogleDrive && gdrive_covered {
+                continue;
+            }
             let key = format!("nav:cloud-{idx}");
             self.requested_icons.remove(&key);
-            if info.provider == crate::fs::CloudProvider::OneDrive
-                && crate::fs::has_broken_desktop_ini_icon(&info.path)
-            {
-                self.request_icon_key(&key, IconRequest::Stock { key: key.clone(), kind: StockKind::OneDrive });
-            } else if let Some(spec) = info.icon_spec {
+            if let Some(spec) = info.icon_spec {
                 self.request_icon_key(&key, IconRequest::IconResource { key: key.clone(), spec });
-            } else if !crate::fs::has_broken_desktop_ini_icon(&info.path) {
-                self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path: info.path, size_px: 256, is_dir: true });
+            } else {
+                self.request_icon_key(&key, IconRequest::PathIconOnly { key: key.clone(), path: info.path, size_px: 48, is_dir: true });
             }
         }
         self.request_cloud_usage(false);
@@ -3328,6 +3737,7 @@ impl VelumApp {
     }
 
     pub(crate) fn load_cloud_view(&mut self, pane_idx: usize, push_history: bool) {
+        self.fs.bump_thumb_generation();
         self.ensure_cloud_logos_loaded();
         let was_cloud = self.panes[pane_idx].is_cloud_view;
         let old_dir = self.pane_history_token(pane_idx);
@@ -3363,6 +3773,7 @@ impl VelumApp {
     }
 
     pub(crate) fn navigate_ftp(&mut self, pane_idx: usize, loc: FtpLocation, push_history: bool) {
+        self.fs.bump_thumb_generation();
         self.record_saved_network(&loc.display_url());
         let old_dir = self.pane_history_token(pane_idx);
         if push_history && self.panes[pane_idx].ftp.as_ref() != Some(&loc) {
@@ -3539,7 +3950,10 @@ impl VelumApp {
     fn render_frame(&mut self) {
         self.sync_search_placeholder();
         let cur_menu_disc = self.active_menu.as_ref().map(std::mem::discriminant);
-        if cur_menu_disc.is_some() && cur_menu_disc != self.last_menu_disc {
+        if cur_menu_disc.is_none() {
+            self.menu_verb_cache_bg = None;
+            self.menu_verb_cache_target = None;
+        } else if cur_menu_disc != self.last_menu_disc {
             self.menu_opened_at = Instant::now();
         }
         self.last_menu_disc = cur_menu_disc;
@@ -3574,10 +3988,14 @@ impl VelumApp {
                 match rx.try_recv() {
                     Ok(hw) => {
                         let mut failed_keys: Vec<String> = Vec::new();
-                        let mut preserved: Vec<(String, (u32, u32, Vec<u8>))> = Vec::new();
+                        let mut preserved: Vec<(String, u32, u32, Arc<[u8]>)> = Vec::with_capacity(self.icon_cache.len());
                         for (k, bmp) in &self.icon_cache {
-                            if let Some(px) = gfx.read_bitmap_bgra(bmp) {
-                                preserved.push((k.clone(), px));
+                            if let Some((w, h, pixels)) = self.cpu_icon_cache.get(k) {
+                                preserved.push((k.clone(), *w, *h, Arc::clone(pixels)));
+                            } else if let Some((w, h, bgra)) = gfx.read_bitmap_bgra(bmp) {
+                                let arc: Arc<[u8]> = Arc::from(bgra);
+                                self.cpu_icon_cache.insert(k.clone(), (w, h, Arc::clone(&arc)));
+                                preserved.push((k.clone(), w, h, arc));
                             } else {
                                 failed_keys.push(k.clone());
                             }
@@ -3596,18 +4014,25 @@ impl VelumApp {
                             self.preview.pdf_requested.clear();
                             for k in failed_keys {
                                 self.requested_icons.remove(&k);
+                                self.cpu_icon_cache.remove(&k);
+                                self.icon_lru_gen.borrow_mut().remove(&k);
                             }
-                            for (k, (w, h, bgra)) in preserved {
+                            for (k, w, h, bgra) in preserved {
                                 if let Some(bmp) = gfx.create_bitmap_from_bgra(w, h, &bgra) {
                                     self.icon_cache.insert(k, bmp);
                                 } else {
                                     self.requested_icons.remove(&k);
+                                    self.cpu_icon_cache.remove(&k);
+                                    self.icon_lru_gen.borrow_mut().remove(&k);
                                 }
                             }
                             self.requested_icons.retain(|k| {
-                                !k.starts_with("thumb:") || self.icon_cache.contains_key(k)
+                                is_permanent_icon_key(k) || self.icon_cache.contains_key(k)
                             });
-                            self.thumb_order.retain(|k| self.icon_cache.contains_key(k));
+                            self.thumb_order.retain(|(k, _)| self.icon_cache.contains_key(k));
+                            self.non_thumb_icon_order.retain(|(k, _)| self.icon_cache.contains_key(k));
+                            self.icon_lru_gen.borrow_mut().retain(|k, _| self.icon_cache.contains_key(k));
+                            self.cpu_icon_cache.retain(|k, _| self.icon_cache.contains_key(k) || k.starts_with("cloud_logo:"));
                             self.gfx = Some(gfx);
                             self.ensure_installed_cloud_logos_loaded();
                             if self.panes.iter().any(|p| p.is_cloud_view) {
@@ -3634,11 +4059,14 @@ impl VelumApp {
             if gfx.device_generation != self.last_device_gen {
                 self.last_device_gen = gfx.device_generation;
                 self.icon_cache.clear();
+                self.cpu_icon_cache.clear();
                 self.git_avatars.clear();
                 self.color_picker_sv = None;
                 self.color_picker_hue = None;
                 self.requested_icons.clear();
                 self.thumb_order.clear();
+                self.non_thumb_icon_order.clear();
+                self.icon_lru_gen.borrow_mut().clear();
                 while let Some((_, payload)) = self.pending_icon_uploads.pop_front() {
                     match payload {
                         IconPayload::Bitmap(raw) => unsafe {
@@ -3647,7 +4075,7 @@ impl VelumApp {
                         IconPayload::Icon(raw) => unsafe {
                             let _ = DestroyIcon(HICON(raw as *mut _));
                         },
-                        IconPayload::File(_) => {}
+                        IconPayload::File(_) | IconPayload::Bgra { .. } => {}
                     }
                 }
                 self.preview.image_bmp = None;
@@ -3840,6 +4268,7 @@ impl VelumApp {
         loc: crate::fs::archive::ArchiveLocation,
         push_history: bool,
     ) {
+        self.fs.bump_thumb_generation();
         self.close_batch_rename();
         if !loc.archive_path.is_file() {
             self.show_toast_kind(ToastKind::Error, "Archive file not found");
@@ -4065,6 +4494,7 @@ impl VelumApp {
     }
 
     fn load_home_view(&mut self, pane_idx: usize, push_history: bool) {
+        self.fs.bump_thumb_generation();
         let was_home = self.panes[pane_idx].is_home_view;
         let old_dir = self.pane_history_token(pane_idx);
         if push_history && !was_home {
@@ -4107,6 +4537,7 @@ impl VelumApp {
     }
 
     fn load_recycle_bin_view(&mut self, pane_idx: usize, push_history: bool) {
+        self.fs.bump_thumb_generation();
         let was_recycle = self.panes[pane_idx].is_recycle_view;
         let old_dir = self.pane_history_token(pane_idx);
         if push_history && !was_recycle {
@@ -4144,6 +4575,7 @@ impl VelumApp {
     }
 
     fn load_network_view(&mut self, pane_idx: usize, container: Option<String>) {
+        self.fs.bump_thumb_generation();
         let gen_id = self.fs.request_network(pane_idx, container.clone());
         let pane = &mut self.panes[pane_idx];
         pane.clear_view_flags();
@@ -4262,6 +4694,7 @@ impl VelumApp {
     }
 
     fn load_pane_dir(&mut self, pane_idx: usize, dir: PathBuf, reset_scroll: bool) {
+        self.fs.bump_thumb_generation();
         self.apply_dir_sort_defaults(pane_idx, &dir, false);
         let gen_id = self.fs.request_dir(
             pane_idx,
@@ -4380,6 +4813,10 @@ impl VelumApp {
     }
 
     fn apply_filter_and_sort(&mut self, pane_idx: usize) {
+        self.apply_filter_and_sort_with_scroll(pane_idx, false);
+    }
+
+    fn apply_filter_and_sort_with_scroll(&mut self, pane_idx: usize, preserve_scroll: bool) {
         let query_str = if pane_idx == self.active_pane_idx {
             self.panes[pane_idx].search_query = self.search_input.text.clone();
             self.search_input.text.trim().to_string()
@@ -4394,8 +4831,10 @@ impl VelumApp {
             HashMap::new()
         };
         let pane = &mut self.panes[pane_idx];
-        pane.scroll_y = 0.0;
-        pane.target_scroll_y = 0.0;
+        if !preserve_scroll {
+            pane.scroll_y = 0.0;
+            pane.target_scroll_y = 0.0;
+        }
         pane.anchor_idx = None;
         if query_str.is_empty() {
             pane.is_search_mode = false;
@@ -4523,34 +4962,25 @@ impl VelumApp {
         if self.dual_pane && self.panes.iter().any(|p| p.compare_active) {
             self.recompute_pane_comparison();
         }
-        let (icon_px, is_archive_pane, skip_bg_probes): (i32, bool, bool) = {
+        let (is_archive_pane, skip_bg_probes): (bool, bool) = {
             self.panes[pane_idx].refresh_entry_flags();
             self.panes[pane_idx].refresh_selected_bytes(&self.folder_sizes);
             let pane = &self.panes[pane_idx];
             (
-                pane.view_mode.icon_px(),
                 pane.archive.is_some(),
                 pane.is_search_mode && pane.loading,
             )
         };
         if !skip_bg_probes {
-            let entries = std::mem::take(&mut self.panes[pane_idx].visible_entries);
-            let mut to_probe = Vec::new();
-            for e in entries.iter().take(120) {
-                if e.is_dir && !is_archive_pane && self.probed_dirs.insert(e.path.clone()) {
-                    to_probe.push(e.path.clone());
-                }
-                self.queue_entry_icon(e, icon_px);
-            }
-            self.panes[pane_idx].visible_entries = entries;
-            if !to_probe.is_empty() {
-                self.fs.request_icon_req(IconRequest::DirProbeBatch { paths: to_probe });
-            }
+            self.prequeue_pane_viewport_icons(pane_idx);
 
             if !is_archive_pane && self.show_file_sizes && self.show_folder_sizes {
-                let pending: Vec<PathBuf> = self.panes[pane_idx]
-                    .visible_entries
+                let (first_vis, _, _) = self.pane_viewport_window(pane_idx);
+                let entries = &self.panes[pane_idx].visible_entries;
+                let mut pending: Vec<PathBuf> = entries
                     .iter()
+                    .skip(first_vis)
+                    .chain(entries.iter().take(first_vis))
                     .filter(|e| {
                         e.is_dir
                             && !e.is_reparse
@@ -4564,7 +4994,7 @@ impl VelumApp {
                     self.requested_fsizes.insert(p.clone());
                 }
                 if !pending.is_empty() {
-                    self.fs.request_folder_sizes(pending);
+                    self.fs.request_folder_sizes(std::mem::take(&mut pending));
                 }
             }
         }
@@ -4598,6 +5028,7 @@ impl VelumApp {
     }
 
     fn load_tag_view(&mut self, tag: FileTag) {
+        self.fs.bump_thumb_generation();
         let paths = self.fs.tags.tagged_paths(tag);
         let mut entries = Vec::new();
         let now = now_unix_secs();
@@ -5963,6 +6394,8 @@ impl VelumApp {
     }
 
     fn rebuild_sidebar(&mut self) {
+        self.drive_key_cache = Self::build_drive_key_cache(&self.places);
+        self.special_folder_map = Self::build_special_folder_map(&self.places);
         self.sidebar_groups = build_sidebar_groups(&self.places, &self.settings);
         self.preload_shell_icons();
     }
@@ -10519,7 +10952,7 @@ impl VelumApp {
                                 pane.loading = false;
                                 let visible_paths: Vec<PathBuf> = pane.raw_entries.iter().take(120).map(|e| e.path.clone()).collect();
                                 let select_target = self.pending_select_paths[pane_id.min(1)].take();
-                                self.apply_filter_and_sort(pane_id);
+                                self.apply_filter_and_sort_with_scroll(pane_id, true);
                                 if let Some(target) = select_target {
                                     let target_s = target.to_string_lossy().to_ascii_lowercase();
                                     if let Some(idx) = self.panes[pane_id]
@@ -10572,6 +11005,7 @@ impl VelumApp {
                             pane.refresh_selected_bytes(&self.folder_sizes);
                         }
                     }
+                    self.prequeue_pane_viewport_icons(pane_id);
                 }
                 FsEvent::DirChanged { dir } => {
                     let throttle_xfer = self.transfer_active.is_some()
@@ -10681,6 +11115,7 @@ impl VelumApp {
                             pane.refresh_selected_bytes(&self.folder_sizes);
                         }
                     }
+                    self.prequeue_pane_viewport_icons(pane_id);
                 }
                 FsEvent::HomeLoaded { pane_id, gen_id, drives, recent } => {
                     let filtered_recent: Vec<FileEntry> = recent
@@ -10703,6 +11138,7 @@ impl VelumApp {
                             pane.refresh_selected_bytes(&self.folder_sizes);
                         }
                     }
+                    self.prequeue_pane_viewport_icons(pane_id);
                     self.request_cloud_usage(false);
                 }
                 FsEvent::RecycleBinLoaded { pane_id, gen_id, entries } => {
@@ -10715,6 +11151,7 @@ impl VelumApp {
                             pane.refresh_selected_bytes(&self.folder_sizes);
                         }
                     }
+                    self.prequeue_pane_viewport_icons(pane_id);
                 }
                 FsEvent::PreviewLoaded { gen_id, data } => {
                     if self.preview.gen_id == gen_id {
@@ -11038,7 +11475,7 @@ impl VelumApp {
                             }
                         }
                     } else if self.panes.get(pane_id).is_some_and(|p| p.archive_gen == gen_id) {
-                        self.apply_filter_and_sort(pane_id);
+                        self.apply_filter_and_sort_with_scroll(pane_id, true);
                     }
                 }
                 FsEvent::ArchiveOpenExtracted { result } => match result {
@@ -11463,7 +11900,7 @@ impl VelumApp {
                             pane.ftp = Some(loc);
                             pane.raw_entries = entries;
                             pane.loading = false;
-                            self.apply_filter_and_sort(pane_id);
+                            self.apply_filter_and_sort_with_scroll(pane_id, true);
                         }
                     }
                 }
@@ -11589,22 +12026,68 @@ impl VelumApp {
                 }
             }
         }
-        let mut uploaded = 0usize;
-        while uploaded < 128 {
+        let mut budget_used = 0usize;
+        while budget_used < 512 {
             let Some((key, payload)) = self.pending_icon_uploads.pop_front() else {
                 break;
             };
-            uploaded += 1;
+            budget_used += match payload {
+                IconPayload::Bgra { .. } => 1,
+                _ => 4,
+            };
             dirty = true;
             self.upload_icon_payload(key, payload);
         }
         dirty
     }
 
+    fn evict_lru_cache_entries(
+        order: &mut VecDeque<(String, u64)>,
+        cap: usize,
+        lru_gen: &mut HashMap<String, u64>,
+        icon_cache: &mut HashMap<String, ID2D1Bitmap1>,
+        cpu_icon_cache: &mut HashMap<String, (u32, u32, Arc<[u8]>)>,
+        requested_icons: &mut HashSet<String>,
+    ) {
+        let mut guard = order.len() * 2 + 8;
+        while order.len() > cap && guard > 0 {
+            guard -= 1;
+            let Some((old, pushed_gen)) = order.pop_front() else {
+                break;
+            };
+            if is_permanent_icon_key(&old) {
+                lru_gen.remove(&old);
+                continue;
+            }
+            if let Some(&cur_gen) = lru_gen.get(&old) {
+                if cur_gen != pushed_gen {
+                    order.push_back((old, cur_gen));
+                    continue;
+                }
+            }
+            lru_gen.remove(&old);
+            icon_cache.remove(&old);
+            cpu_icon_cache.remove(&old);
+            requested_icons.remove(&old);
+        }
+    }
+
     fn upload_icon_payload(&mut self, key: String, payload: IconPayload) {
-        const MAX_THUMBS: usize = 480;
+        const MAX_THUMBS: usize = 1024;
+        const MAX_NON_THUMB: usize = 512;
         let is_thumb = key.starts_with("thumb:");
+        let mut bgra_cpu: Option<(u32, u32, Arc<[u8]>)> = None;
         let bmp = match payload {
+            IconPayload::Bgra { width, height, pixels } => {
+                let out = self
+                    .gfx
+                    .as_ref()
+                    .and_then(|g| g.create_bitmap_from_bgra(width, height, &pixels));
+                if out.is_some() {
+                    bgra_cpu = Some((width, height, pixels));
+                }
+                out
+            }
             IconPayload::Bitmap(raw) => {
                 let h = HBITMAP(raw as *mut _);
                 let out = self.gfx.as_ref().and_then(|g| g.create_bitmap_from_hbitmap(h));
@@ -11624,34 +12107,80 @@ impl VelumApp {
             IconPayload::File(path) => self.gfx.as_ref().and_then(|g| g.load_bitmap_from_path(&path, 32)),
         };
         if let Some(bmp) = bmp {
-            if let Some(aliases) = self.icon_aliases.remove(&key) {
+            let mut permanent_changed = false;
+            if let Some((w, h, pixels)) = bgra_cpu {
+                if let Some(aliases) = self.icon_aliases.remove(&key) {
+                    for alias in aliases {
+                        self.icon_cache.insert(alias.clone(), bmp.clone());
+                        if is_permanent_disk_cache_key(&alias)
+                            && self
+                                .cpu_icon_cache
+                                .get(&alias)
+                                .is_none_or(|(ew, eh, ep)| *ew != w || *eh != h || ep.as_ref() != pixels.as_ref())
+                        {
+                            permanent_changed = true;
+                        }
+                        self.cpu_icon_cache.insert(alias, (w, h, Arc::clone(&pixels)));
+                    }
+                } else {
+                    let _ = self.icon_aliases.remove(&key);
+                }
+                if is_permanent_disk_cache_key(&key)
+                    && self
+                        .cpu_icon_cache
+                        .get(&key)
+                        .is_none_or(|(ew, eh, ep)| *ew != w || *eh != h || ep.as_ref() != pixels.as_ref())
+                {
+                    permanent_changed = true;
+                }
+                self.cpu_icon_cache.insert(key.clone(), (w, h, pixels));
+            } else if let Some(aliases) = self.icon_aliases.remove(&key) {
                 for alias in aliases {
                     self.icon_cache.insert(alias, bmp.clone());
                 }
             }
+            if permanent_changed {
+                self.disk_cache_dirty = true;
+                if self.disk_cache_save_at.is_none() {
+                    self.disk_cache_save_at = Some(Instant::now() + Duration::from_secs(2));
+                }
+            }
             self.icon_cache.insert(key.clone(), bmp);
             if is_thumb {
-                self.thumb_order.push_back(key);
-                while self.thumb_order.len() > MAX_THUMBS {
-                    if let Some(old) = self.thumb_order.pop_front() {
-                        self.icon_cache.remove(&old);
-                        self.requested_icons.remove(&old);
-                    }
+                let t = self.lru_tick.get().wrapping_add(1);
+                self.lru_tick.set(t);
+                let mut gens = self.icon_lru_gen.borrow_mut();
+                let is_new = gens.insert(key.clone(), t).is_none();
+                if is_new {
+                    self.thumb_order.push_back((key, t));
                 }
-            } else if !key.starts_with("__")
-                && !key.starts_with("stock:")
-                && !key.starts_with("nav:")
-                && !key.starts_with("qa:")
-                && !key.starts_with("drive:")
-                && !key.starts_with("cloud_logo:")
-            {
-                const MAX_NON_THUMB: usize = 384;
-                self.non_thumb_icon_order.push_back(key);
-                while self.non_thumb_icon_order.len() > MAX_NON_THUMB {
-                    if let Some(old) = self.non_thumb_icon_order.pop_front() {
-                        self.icon_cache.remove(&old);
-                        self.requested_icons.remove(&old);
-                    }
+                if self.thumb_order.len() > MAX_THUMBS {
+                    Self::evict_lru_cache_entries(
+                        &mut self.thumb_order,
+                        MAX_THUMBS,
+                        &mut gens,
+                        &mut self.icon_cache,
+                        &mut self.cpu_icon_cache,
+                        &mut self.requested_icons,
+                    );
+                }
+            } else if !is_permanent_icon_key(&key) {
+                let t = self.lru_tick.get().wrapping_add(1);
+                self.lru_tick.set(t);
+                let mut gens = self.icon_lru_gen.borrow_mut();
+                let is_new = gens.insert(key.clone(), t).is_none();
+                if is_new {
+                    self.non_thumb_icon_order.push_back((key, t));
+                }
+                if self.non_thumb_icon_order.len() > MAX_NON_THUMB {
+                    Self::evict_lru_cache_entries(
+                        &mut self.non_thumb_icon_order,
+                        MAX_NON_THUMB,
+                        &mut gens,
+                        &mut self.icon_cache,
+                        &mut self.cpu_icon_cache,
+                        &mut self.requested_icons,
+                    );
                 }
             }
         }
@@ -12520,6 +13049,11 @@ impl WindowHandler for VelumApp {
             }
         }
 
+        if let Some(at) = self.disk_cache_save_at {
+            let ms = at.saturating_duration_since(now).as_millis() as u32;
+            consider(ms.max(16));
+        }
+
         if let Some((_, expires, last_poll)) = self.pending_cloud_open {
             if now >= expires {
                 consider(16);
@@ -12625,6 +13159,11 @@ impl WindowHandler for VelumApp {
             }
             PlatformEvent::AnimTick => {
                 self.drain_async_events();
+                if let Some(at) = self.disk_cache_save_at {
+                    if Instant::now() >= at {
+                        self.spawn_save_disk_icon_cache();
+                    }
+                }
                 if let Some(deadline) = self.closing_after_transfer {
                     if self.transfer_controls.is_empty() || Instant::now() >= deadline {
                         self.closing_after_transfer = None;
@@ -14026,6 +14565,10 @@ impl WindowHandler for VelumApp {
                         theme::Palette::dark_mica()
                     };
                     self.palette = base.with_selection_accent(self.settings.selection_accent);
+                    self.ensure_installed_cloud_logos_loaded();
+                    if self.panes.iter().any(|p| p.is_cloud_view) {
+                        self.ensure_cloud_logos_loaded();
+                    }
                     win.set_mica_dark_mode(!is_light);
                     win.request_paint();
                 }

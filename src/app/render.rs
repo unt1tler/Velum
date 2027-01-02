@@ -501,7 +501,6 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
                 gfx.fill_rounded_rect(row, 8.0, hover_fill_color(app, pal));
             }
 
-            let nav_key = format!("nav:{}", item.id);
             let cloud_brand_bmp = if item.id.starts_with("cloud-") {
                 cloud_logo_key(&item.label, pal.is_dark).and_then(|k| app.icon_cache.get(k))
             } else if item.id.starts_with("drive-") {
@@ -528,7 +527,7 @@ fn draw_sidebar(app: &mut VelumApp, gfx: &Renderer, rect: Rect, pal: &Palette) {
             }).flatten();
             let shell_bmp = cloud_brand_bmp
                 .or(custom_pin_folder)
-                .or_else(|| app.icon_cache.get(&nav_key));
+                .or_else(|| app.icon_cache.get(&item.nav_key));
 
             if collapsed {
                 if let Some(bmp) = shell_bmp {
@@ -5804,15 +5803,15 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                 danger: false,
             }
         }
-        fn verb(v: &crate::fs::shell_verbs::ShellVerb, target: PathBuf) -> Self {
+        fn verb(id: String, label: String, icon_key: String, target: PathBuf) -> Self {
             Self {
                 dot: None,
                 icon: Some(theme::icons::OPEN_NEW_WINDOW),
-                icon_bmp: Some(v.icon_key.clone()),
+                icon_bmp: Some(icon_key),
                 icon_color: None,
-                label: v.label.clone(),
+                label,
                 right: "",
-                action: HitAction::CtxShellVerb { verb_id: v.id.clone(), target },
+                action: HitAction::CtxShellVerb { verb_id: id, target },
                 danger: false,
             }
         }
@@ -5825,34 +5824,27 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
     }
 
     let push_verbs = |app: &mut VelumApp, items: &mut Vec<MenuEntry>, target: crate::fs::shell_verbs::ShellVerbTarget| -> bool {
-        let verbs = app.shell_verbs.verbs_for_target(&target);
+        let p = target.path().clone();
+        let verbs = app.cached_target_verbs(target);
         if verbs.is_empty() {
             return false;
         }
-        app.ensure_verb_icons(&verbs);
         items.push(MenuEntry::Sep);
-        let p = target.path().clone();
         let mut has_term = false;
-        for v in &verbs {
-            if v.label.to_ascii_lowercase().contains("terminal") {
+        for (id, label, icon_key) in verbs {
+            if label.to_ascii_lowercase().contains("terminal") {
                 has_term = true;
             }
-            items.push(MenuEntry::Row(MenuRow::verb(v, p.clone())));
+            items.push(MenuEntry::Row(MenuRow::verb(id, label, icon_key, p.clone())));
         }
         has_term
     };
 
-    let term_verbs = app
-        .shell_verbs
-        .verbs_for_target(&crate::fs::shell_verbs::ShellVerbTarget::Background(app.active_pane().dir.clone()));
-    app.ensure_verb_icons(&term_verbs);
-    let term_key: Option<String> = term_verbs
-        .iter()
-        .find(|v| v.label.to_ascii_lowercase().contains("terminal"))
-        .map(|v| v.icon_key.clone());
-    let term_row = |label: &'static str, right: &'static str, action: HitAction| -> MenuRow {
-        if let Some(ref k) = term_key {
-            MenuRow::bmp(k.clone(), Some(theme::icons::TERMINAL), None, label, right, action)
+    let bg_dir = app.active_pane().dir.clone();
+    let term_row = |app: &mut VelumApp, label: &'static str, right: &'static str, action: HitAction| -> MenuRow {
+        let term_key = app.cached_bg_verbs(&bg_dir).1;
+        if let Some(k) = term_key {
+            MenuRow::bmp(k, Some(theme::icons::TERMINAL), None, label, right, action)
         } else {
             MenuRow::simple(Some(theme::icons::TERMINAL), None, label, right, action)
         }
@@ -6117,7 +6109,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::RENAME), None, "Batch Rename...", "", HitAction::MenuBatchRename)));
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::OPEN_NEW_WINDOW), None, "New Window", "Ctrl+N", HitAction::NewWindow)));
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::GIT_BRANCH), None, "Clone Git Repo...", "", HitAction::MenuGitCloneModal)));
-            items.push(MenuEntry::Row(term_row("Open Terminal Here", "Ctrl+`", HitAction::MenuOpenTerminal)));
+            items.push(MenuEntry::Row(term_row(app, "Open Terminal Here", "Ctrl+`", HitAction::MenuOpenTerminal)));
             items.push(MenuEntry::Sep);
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::GEAR), None, "Settings...", "Ctrl+,", HitAction::OpenSettingsModal)));
             (anchor.x + anchor.w - 236.0, anchor.y + anchor.h + 5.0, 236.0, false)
@@ -6393,7 +6385,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                             if !app.show_tags {
                                 items.push(MenuEntry::Sep);
                             }
-                            items.push(MenuEntry::Row(term_row("Open in Terminal", "", HitAction::CtxOpenTerminal)));
+                            items.push(MenuEntry::Row(term_row(app, "Open in Terminal", "", HitAction::CtxOpenTerminal)));
                         }
                     }
                     items.push(MenuEntry::Sep);
@@ -6435,7 +6427,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     let has_term = push_verbs(app, &mut items, crate::fs::shell_verbs::ShellVerbTarget::Background(pane_dir.clone()));
                     if !has_term {
                         items.push(MenuEntry::Sep);
-                        items.push(MenuEntry::Row(term_row("Open Terminal Here", "Ctrl+`", HitAction::CtxOpenTerminal)));
+                        items.push(MenuEntry::Row(term_row(app, "Open Terminal Here", "Ctrl+`", HitAction::CtxOpenTerminal)));
                     }
                     items.push(MenuEntry::Sep);
                 }
@@ -6567,7 +6559,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                 if !app.settings.hidden_qa_paths.is_empty() || !app.settings.hidden_recent_paths.is_empty() {
                     items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::SYNC), None, "Restore Quick access items", "", HitAction::CtxRestoreDefaultSidebar)));
                 }
-                items.push(MenuEntry::Row(term_row("Open Terminal Here", "Ctrl+`", HitAction::CtxOpenTerminal)));
+                items.push(MenuEntry::Row(term_row(app, "Open Terminal Here", "Ctrl+`", HitAction::CtxOpenTerminal)));
                 items.push(MenuEntry::Sep);
                 items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::GEAR), None, "Settings...", "Ctrl+,", HitAction::OpenSettingsModal)));
             }
@@ -6701,7 +6693,7 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
         ActiveMenu::ToolbarContext { x, y } => {
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::LINK), None, "Copy current path", "", HitAction::CopyCurrentPath)));
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::REFRESH), None, "Refresh", "F5", HitAction::NavRefresh)));
-            items.push(MenuEntry::Row(term_row("Open Terminal Here", "Ctrl+`", HitAction::CtxOpenTerminal)));
+            items.push(MenuEntry::Row(term_row(app, "Open Terminal Here", "Ctrl+`", HitAction::CtxOpenTerminal)));
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::PLUS), None, "New Tab", "Ctrl+T", HitAction::TabNew)));
             items.push(MenuEntry::Sep);
             items.push(MenuEntry::Row(MenuRow::simple(Some(theme::icons::GEAR), None, "Settings...", "Ctrl+,", HitAction::OpenSettingsModal)));
@@ -6861,9 +6853,14 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                             draw_eject_icon(gfx, Rect::new(icon_box.x + 1.0, icon_box.y + (icon_box.h - 14.0) * 0.5, 14.0, 14.0), icol);
                         }
                         _ => {
-                            if let Some(bmp) = row.icon_bmp.as_deref().and_then(|k| app.icon_cache.get(k)) {
-                                let dst = Rect::new(icon_box.x, icon_box.y + (icon_box.h - 16.0) * 0.5, 16.0, 16.0);
-                                draw_bitmap_fit(gfx, bmp, dst, 1.0);
+                            if let Some(key) = row.icon_bmp.as_deref() {
+                                if let Some(bmp) = app.icon_cache.get(key) {
+                                    app.touch_icon_lru(key);
+                                    let dst = Rect::new(icon_box.x, icon_box.y + (icon_box.h - 16.0) * 0.5, 16.0, 16.0);
+                                    draw_bitmap_fit(gfx, bmp, dst, 1.0);
+                                } else if let Some(ic) = row.icon {
+                                    gfx.draw_text(ic, icon_box, FontKey::Icon12, icol, TextAlign::Center);
+                                }
                             } else if let Some(ic) = row.icon {
                                 gfx.draw_text(ic, icon_box, FontKey::Icon12, icol, TextAlign::Center);
                             }
@@ -6937,9 +6934,14 @@ fn draw_active_menu(app: &mut VelumApp, gfx: &Renderer, win: Rect, pal: &Palette
                     }
                     let icon_box = Rect::new(rr.x + 9.0, rr.y, 16.0, rr.h);
                     let icol = row.icon_color.unwrap_or(if hov { pal.text_primary } else { pal.text_secondary });
-                    if let Some(bmp) = row.icon_bmp.as_deref().and_then(|k| app.icon_cache.get(k)) {
-                        let dst = Rect::new(icon_box.x, icon_box.y + (icon_box.h - 16.0) * 0.5, 16.0, 16.0);
-                        draw_bitmap_fit(gfx, bmp, dst, 1.0);
+                    if let Some(key) = row.icon_bmp.as_deref() {
+                        if let Some(bmp) = app.icon_cache.get(key) {
+                            app.touch_icon_lru(key);
+                            let dst = Rect::new(icon_box.x, icon_box.y + (icon_box.h - 16.0) * 0.5, 16.0, 16.0);
+                            draw_bitmap_fit(gfx, bmp, dst, 1.0);
+                        } else if let Some(ic) = row.icon {
+                            gfx.draw_text(ic, icon_box, FontKey::Icon12, icol, TextAlign::Center);
+                        }
                     } else if let Some(ic) = row.icon {
                         gfx.draw_text(ic, icon_box, FontKey::Icon12, icol, TextAlign::Center);
                     }
@@ -11962,73 +11964,56 @@ fn ensure_icon_for_entry(app: &mut VelumApp, entry: &FileEntry, is_grid: bool) {
 }
 
 fn ensure_icon_for_entry_px(app: &mut VelumApp, entry: &FileEntry, size_px: i32) {
-    app.queue_entry_icon(entry, size_px);
+    app.queue_entry_icon_prioritized(entry, size_px, true);
 }
 
 fn draw_entry_icon(app: &VelumApp, gfx: &Renderer, entry: &FileEntry, rect: Rect, size: f32, pal: &Palette) {
     draw_entry_icon_px(app, gfx, entry, rect, size, if size >= 40.0 { 128 } else { 48 }, pal);
 }
 
-#[inline]
-fn same_dir_ci(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let sa = a.to_string_lossy();
-    let sb = b.to_string_lossy();
-    let ta = sa.trim_end_matches(['\\', '/']);
-    let tb = sb.trim_end_matches(['\\', '/']);
-    !ta.is_empty() && ta.eq_ignore_ascii_case(tb)
-}
-
 fn special_folder_bitmap<'a>(
     app: &'a VelumApp,
     path: &std::path::Path,
 ) -> Option<&'a windows::Win32::Graphics::Direct2D::ID2D1Bitmap1> {
-    let places = &app.places;
-    let pair = if same_dir_ci(path, &places.desktop) {
-        Some(("qa:desktop", "nav:desktop"))
-    } else if same_dir_ci(path, &places.downloads) {
-        Some(("qa:downloads", "nav:downloads"))
-    } else if same_dir_ci(path, &places.documents) {
-        Some(("qa:documents", "nav:documents"))
-    } else if same_dir_ci(path, &places.pictures) {
-        Some(("qa:pictures", "nav:pictures"))
-    } else if same_dir_ci(path, &places.music) {
-        Some(("qa:music", "nav:music"))
-    } else if same_dir_ci(path, &places.videos) {
-        Some(("qa:videos", "nav:videos"))
-    } else if places.repos.as_ref().is_some_and(|r| same_dir_ci(path, r)) {
-        Some(("qa:repos", "nav:repos"))
-    } else {
-        None
+    let hint = {
+        let mut buf = app.special_probe_buf.borrow_mut();
+        super::normalize_cut_key_into(path, &mut buf);
+        if buf.contains('/') {
+            let norm = buf.replace('/', "\\");
+            buf.clear();
+            buf.push_str(&norm);
+        }
+        app.special_folder_map.get(buf.as_str())
     };
-    if let Some((qa_key, nav_key)) = pair {
-        return app.icon_cache.get(qa_key).or_else(|| app.icon_cache.get(nav_key));
-    }
-    let p_str = path.to_string_lossy();
-    let p_trim = p_str.trim_end_matches(['\\', '/']);
-    if let Some((idx, info)) = app.cloud_drive_for_path(path) {
-        if let Some((root_low, nav_key)) = app.cloud_key_cache.get(idx) {
-            if !root_low.is_empty() && p_trim.len() == root_low.len() && p_trim.eq_ignore_ascii_case(root_low) {
-                if let Some(logo_bmp) = cloud_logo_key(&info.name, app.palette.is_dark)
-                    .and_then(|k| app.icon_cache.get(k))
-                {
-                    return Some(logo_bmp);
-                }
-                if info.provider == crate::fs::CloudProvider::OneDrive {
-                    return app
-                        .icon_cache
-                        .get(nav_key.as_str())
-                        .or_else(|| app.icon_cache.get("stock:onedrive"));
-                }
-                return app.icon_cache.get(nav_key.as_str());
+    match hint {
+        Some(super::SpecialFolderHint::Qa { qa_key, nav_key }) => {
+            app.icon_cache.get(*qa_key).or_else(|| app.icon_cache.get(*nav_key))
+        }
+        Some(super::SpecialFolderHint::Cloud {
+            nav_key,
+            logo_light,
+            logo_dark,
+            is_onedrive,
+        }) => {
+            let logo_key = if app.palette.is_dark { *logo_light } else { *logo_dark };
+            if let Some(bmp) = logo_key.and_then(|k| app.icon_cache.get(k)) {
+                return Some(bmp);
+            }
+            if *is_onedrive {
+                app.icon_cache
+                    .get(nav_key.as_str())
+                    .or_else(|| app.icon_cache.get("stock:onedrive"))
+            } else {
+                app.icon_cache.get(nav_key.as_str())
             }
         }
-    }
-    for (root_low, drv_key, nav_key) in &app.drive_key_cache {
-        if p_trim.len() == root_low.len() && p_trim.eq_ignore_ascii_case(root_low) {
-            return app.icon_cache.get(drv_key.as_str()).or_else(|| app.icon_cache.get(nav_key.as_str()));
+        Some(super::SpecialFolderHint::Drive { drv_key, nav_key }) => {
+            app.icon_cache
+                .get(drv_key.as_str())
+                .or_else(|| app.icon_cache.get(nav_key.as_str()))
         }
+        None => None,
     }
-    None
 }
 
 fn draw_entry_icon_px(app: &VelumApp, gfx: &Renderer, entry: &FileEntry, rect: Rect, size: f32, thumb_px: i32, pal: &Palette) {
@@ -12051,47 +12036,70 @@ fn draw_entry_icon_px(app: &VelumApp, gfx: &Renderer, entry: &FileEntry, rect: R
 
     if app.settings.icon_style == crate::theme::IconStyle::Windows {
         use std::fmt::Write;
-        let path_s = entry.path.to_string_lossy();
         let ext_low = entry.ext.as_str();
         let allow_media_thumb = app.settings.show_thumbnails
             || matches!(entry.kind, FileKind::App)
             || matches!(ext_low, "exe" | "lnk" | "url" | "ico" | "cur" | "msi" | "appx" | "msix");
 
-        let lookup_thumb_px = |px: i32| {
+        let lookup_thumb_px = |px: i32, path_s: &str| {
             let mut buf = app.icon_probe_buf.borrow_mut();
             buf.clear();
             let _ = write!(&mut buf, "thumb:{px}:{path_s}");
-            app.icon_cache.get(buf.as_str())
+            let hit = app.icon_cache.get(buf.as_str());
+            if hit.is_some() {
+                app.touch_icon_lru(buf.as_str());
+            }
+            hit
         };
         let lookup_ext = |prefix: &str| {
             let mut buf = app.icon_probe_buf.borrow_mut();
             buf.clear();
             let _ = write!(&mut buf, "{prefix}{ext_low}");
-            app.icon_cache.get(buf.as_str())
+            let hit = app.icon_cache.get(buf.as_str());
+            if hit.is_some() {
+                app.touch_icon_lru(buf.as_str());
+            }
+            hit
         };
 
         let bmp = if entry.is_dir {
             if is_non_empty_dir {
-                lookup_thumb_px(thumb_px)
-                    .or_else(|| lookup_thumb_px(256))
-                    .or_else(|| special_folder_bitmap(app, &entry.path))
-                    .or_else(|| app.icon_cache.get("__folder_full_jumbo__"))
+                if thumb_px >= 64 {
+                    special_folder_bitmap(app, &entry.path)
+                        .or_else(|| app.icon_cache.get("__folder_full_jumbo__"))
+                        .or_else(|| app.icon_cache.get("__folder_jumbo__"))
+                        .or_else(|| app.icon_cache.get("__folder_full_sm__"))
+                        .or_else(|| app.icon_cache.get("__folder_sm__"))
+                } else {
+                    special_folder_bitmap(app, &entry.path)
+                        .or_else(|| app.icon_cache.get("__folder_full_sm__"))
+                        .or_else(|| app.icon_cache.get("__folder_sm__"))
+                        .or_else(|| app.icon_cache.get("__folder_full_jumbo__"))
+                        .or_else(|| app.icon_cache.get("__folder_jumbo__"))
+                }
+            } else if thumb_px >= 64 {
+                special_folder_bitmap(app, &entry.path)
                     .or_else(|| app.icon_cache.get("__folder_jumbo__"))
-                    .or_else(|| app.icon_cache.get("__folder_full_sm__"))
                     .or_else(|| app.icon_cache.get("__folder_sm__"))
             } else {
-                lookup_thumb_px(thumb_px)
-                    .or_else(|| lookup_thumb_px(256))
-                    .or_else(|| special_folder_bitmap(app, &entry.path))
-                    .or_else(|| app.icon_cache.get("__folder_jumbo__"))
+                special_folder_bitmap(app, &entry.path)
                     .or_else(|| app.icon_cache.get("__folder_sm__"))
+                    .or_else(|| app.icon_cache.get("__folder_jumbo__"))
             }
         } else {
-            let ext_bmp = lookup_ext("ext_lg:").or_else(|| lookup_ext("ext_sm:"));
+            let ext_bmp = if thumb_px >= 64 {
+                lookup_ext("ext_lg:").or_else(|| lookup_ext("ext_sm:"))
+            } else {
+                lookup_ext("ext_sm:").or_else(|| lookup_ext("ext_lg:"))
+            };
             if allow_media_thumb {
-                lookup_thumb_px(256)
-                    .or_else(|| lookup_thumb_px(thumb_px))
-                    .or(ext_bmp)
+                let path_s = entry.path.to_string_lossy();
+                let thumb_bmp = if thumb_px < 64 {
+                    lookup_thumb_px(48, &path_s).or_else(|| lookup_thumb_px(256, &path_s))
+                } else {
+                    lookup_thumb_px(256, &path_s)
+                };
+                thumb_bmp.or(ext_bmp)
             } else {
                 ext_bmp
             }

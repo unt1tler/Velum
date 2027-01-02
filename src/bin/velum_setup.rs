@@ -473,27 +473,27 @@ impl SetupApp {
 
                 gfx.draw_text(
                     "Install location",
-                    Rect::new(PAD_X, 168.0, inner_w, 16.0),
+                    Rect::new(PAD_X, 174.0, inner_w, 16.0),
                     FontKey::Ui115,
                     pal.text_muted,
                     TextAlign::Left,
                 );
 
-                let box_r = Rect::new(PAD_X, 189.0, inner_w, 38.0);
+                let box_r = Rect::new(PAD_X, 194.0, inner_w, 31.0);
                 gfx.fill_rounded_rect(box_r, 6.0, pal.bg_input);
                 gfx.stroke_rounded_rect(box_r, 6.0, pal.border_subtle, 1.0);
 
-                let browse_w = 64.0;
+                let browse_w = 56.0;
                 let browse_r = Rect::new(
-                    box_r.x + box_r.w - browse_w - 5.0,
-                    box_r.y + 5.0,
+                    box_r.x + box_r.w - browse_w - 4.0,
+                    box_r.y + 4.0,
                     browse_w,
-                    28.0,
+                    23.0,
                 );
-                let path_w = (browse_r.x - (box_r.x + 12.0) - 8.0).max(40.0);
+                let path_w = (browse_r.x - (box_r.x + 10.0) - 8.0).max(40.0);
                 gfx.draw_text(
                     &install_dir_str,
-                    Rect::new(box_r.x + 12.0, box_r.y, path_w, box_r.h),
+                    Rect::new(box_r.x + 10.0, box_r.y, path_w, box_r.h),
                     FontKey::Mono115,
                     pal.text_primary,
                     TextAlign::Left,
@@ -514,7 +514,7 @@ impl SetupApp {
                     cursor: CursorKind::Pointer,
                 });
 
-                let btn_r = Rect::new(PAD_X, 254.0, inner_w, 36.0);
+                let btn_r = Rect::new(PAD_X, 240.0, inner_w, 30.0);
                 draw_button(
                     gfx,
                     btn_r,
@@ -595,7 +595,7 @@ impl SetupApp {
                     });
                 }
 
-                let btn_r = Rect::new(PAD_X, 290.0, inner_w, 36.0);
+                let btn_r = Rect::new(PAD_X, 294.0, inner_w, 30.0);
                 let btn_lbl = if busy { "Installing..." } else { "Continue" };
                 draw_button(
                     gfx,
@@ -648,7 +648,7 @@ impl SetupApp {
                     TextAlign::Center,
                 );
 
-                let launch_r = Rect::new(PAD_X, 224.0, inner_w, 36.0);
+                let launch_r = Rect::new(PAD_X, 226.0, inner_w, 30.0);
                 draw_button(
                     gfx,
                     launch_r,
@@ -665,7 +665,7 @@ impl SetupApp {
                     cursor: CursorKind::Pointer,
                 });
 
-                let close_r = Rect::new(PAD_X, 270.0, inner_w, 32.0);
+                let close_r = Rect::new(PAD_X, 264.0, inner_w, 28.0);
                 draw_button(
                     gfx,
                     close_r,
@@ -727,7 +727,7 @@ impl SetupApp {
                     cursor: CursorKind::Pointer,
                 });
 
-                let uninst_r = Rect::new(PAD_X, 238.0, inner_w, 36.0);
+                let uninst_r = Rect::new(PAD_X, 240.0, inner_w, 30.0);
                 draw_button(
                     gfx,
                     uninst_r,
@@ -744,7 +744,7 @@ impl SetupApp {
                     cursor: CursorKind::Pointer,
                 });
 
-                let cancel_r = Rect::new(PAD_X, 282.0, inner_w, 32.0);
+                let cancel_r = Rect::new(PAD_X, 278.0, inner_w, 28.0);
                 draw_button(
                     gfx,
                     cancel_r,
@@ -796,7 +796,7 @@ impl SetupApp {
                     pal.text_primary,
                     TextAlign::Center,
                 );
-                let close_r = Rect::new(PAD_X, 236.0, inner_w, 36.0);
+                let close_r = Rect::new(PAD_X, 238.0, inner_w, 30.0);
                 draw_button(
                     gfx,
                     close_r,
@@ -826,7 +826,7 @@ impl SetupApp {
                 gfx.stroke_rounded_rect(err_r, 8.0, theme::ACCENT_RED.with_alpha(0.35), 1.0);
                 gfx.draw_text_wrapped(err_msg, err_r.inset(12.0, 10.0), FontKey::Ui12, pal.text_body);
 
-                let back_r = Rect::new(PAD_X, 256.0, inner_w, 34.0);
+                let back_r = Rect::new(PAD_X, 256.0, inner_w, 30.0);
                 draw_button(
                     gfx,
                     back_r,

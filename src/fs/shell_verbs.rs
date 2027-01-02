@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Sender, bounded, unbounded};
 use parking_lot::RwLock;
 use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::{
     SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem, SHDefExtractIconW,
     SHLoadIndirectString, ShellExecuteW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{HICON, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, SW_SHOWNORMAL};
 use windows::core::{GUID, PCWSTR, PWSTR, w};
 
 use crate::platform::{post_wake, to_wide_null};
@@ -138,21 +138,232 @@ pub struct ShellVerbEngine {
     tx: Sender<WorkerCmd>,
 }
 
+const SHELL_VERBS_CACHE_MAGIC: &[u8; 8] = b"VLMVRB1\0";
+const SHELL_VERBS_CACHE_VERSION: u32 = 1;
+const SHELL_VERBS_MAX_ENTRIES: usize = 512;
+
+fn shell_verbs_cache_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Velum")
+        .join("shell_verbs_v1.bin")
+}
+
+fn write_cache_str(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(u32::MAX as usize) as u32;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&bytes[..len as usize]);
+}
+
+fn write_cache_opt_str(buf: &mut Vec<u8>, opt: Option<&str>) {
+    match opt {
+        Some(s) => {
+            buf.push(1);
+            write_cache_str(buf, s);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn read_cache_u8(data: &[u8], pos: &mut usize) -> Option<u8> {
+    let b = *data.get(*pos)?;
+    *pos += 1;
+    Some(b)
+}
+
+fn read_cache_u16(data: &[u8], pos: &mut usize) -> Option<u16> {
+    let slice = data.get(*pos..*pos + 2)?;
+    *pos += 2;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_cache_u32(data: &[u8], pos: &mut usize) -> Option<u32> {
+    let slice = data.get(*pos..*pos + 4)?;
+    *pos += 4;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_cache_str(data: &[u8], pos: &mut usize) -> Option<String> {
+    let len = read_cache_u32(data, pos)? as usize;
+    if len > 65_536 {
+        return None;
+    }
+    let slice = data.get(*pos..pos.checked_add(len)?)?;
+    *pos += len;
+    std::str::from_utf8(slice).ok().map(|s| s.to_string())
+}
+
+fn read_cache_opt_str(data: &[u8], pos: &mut usize) -> Option<Option<String>> {
+    let tag = read_cache_u8(data, pos)?;
+    match tag {
+        0 => Some(None),
+        1 => read_cache_str(data, pos).map(Some),
+        _ => None,
+    }
+}
+
+pub(crate) fn load_shell_verbs_cache_from(path: &Path) -> Vec<ShellVerb> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if meta.len() < 16 || meta.len() > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    if bytes.len() < 16 || &bytes[0..8] != SHELL_VERBS_CACHE_MAGIC {
+        return Vec::new();
+    }
+    let mut pos = 8usize;
+    let Some(version) = read_cache_u32(&bytes, &mut pos) else {
+        return Vec::new();
+    };
+    if version != SHELL_VERBS_CACHE_VERSION {
+        return Vec::new();
+    }
+    let Some(count) = read_cache_u32(&bytes, &mut pos) else {
+        return Vec::new();
+    };
+    let count = count as usize;
+    if count > SHELL_VERBS_MAX_ENTRIES {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Some(id) = read_cache_str(&bytes, &mut pos) else {
+            return Vec::new();
+        };
+        let Some(label) = read_cache_str(&bytes, &mut pos) else {
+            return Vec::new();
+        };
+        let Some(icon_key) = read_cache_str(&bytes, &mut pos) else {
+            return Vec::new();
+        };
+        let Some(icon_spec) = read_cache_opt_str(&bytes, &mut pos) else {
+            return Vec::new();
+        };
+        let Some(target_mask) = read_cache_u8(&bytes, &mut pos) else {
+            return Vec::new();
+        };
+        let Some(ext_count) = read_cache_u16(&bytes, &mut pos) else {
+            return Vec::new();
+        };
+        let ext_count = ext_count as usize;
+        if ext_count > 256 {
+            return Vec::new();
+        }
+        let mut extensions = Vec::with_capacity(ext_count);
+        for _ in 0..ext_count {
+            let Some(ext) = read_cache_str(&bytes, &mut pos) else {
+                return Vec::new();
+            };
+            extensions.push(ext);
+        }
+        let Some(kind) = read_cache_u8(&bytes, &mut pos) else {
+            return Vec::new();
+        };
+        let handler = match kind {
+            0 => {
+                let Some(d1) = read_cache_u32(&bytes, &mut pos) else {
+                    return Vec::new();
+                };
+                let Some(d2) = read_cache_u16(&bytes, &mut pos) else {
+                    return Vec::new();
+                };
+                let Some(d3) = read_cache_u16(&bytes, &mut pos) else {
+                    return Vec::new();
+                };
+                let Some(d4_slice) = bytes.get(pos..pos + 8) else {
+                    return Vec::new();
+                };
+                pos += 8;
+                let mut d4 = [0u8; 8];
+                d4.copy_from_slice(d4_slice);
+                let Some(fallback_str) = read_cache_opt_str(&bytes, &mut pos) else {
+                    return Vec::new();
+                };
+                ShellVerbHandler::ExplorerCommand {
+                    clsid: GUID::from_values(d1, d2, d3, d4),
+                    fallback_exe: fallback_str.map(PathBuf::from),
+                }
+            }
+            1 => {
+                let Some(template) = read_cache_str(&bytes, &mut pos) else {
+                    return Vec::new();
+                };
+                ShellVerbHandler::RegistryCommand { template }
+            }
+            _ => return Vec::new(),
+        };
+        out.push(ShellVerb {
+            id,
+            label,
+            icon_key,
+            icon_spec,
+            target_mask,
+            extensions,
+            handler,
+        });
+    }
+    out
+}
+
+pub(crate) fn save_shell_verbs_cache_to(path: &Path, verbs: &[ShellVerb]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let capped = &verbs[..verbs.len().min(SHELL_VERBS_MAX_ENTRIES)];
+    let mut buf = Vec::with_capacity(16 + capped.len() * 128);
+    buf.extend_from_slice(SHELL_VERBS_CACHE_MAGIC);
+    buf.extend_from_slice(&SHELL_VERBS_CACHE_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(capped.len() as u32).to_le_bytes());
+    for v in capped {
+        write_cache_str(&mut buf, &v.id);
+        write_cache_str(&mut buf, &v.label);
+        write_cache_str(&mut buf, &v.icon_key);
+        write_cache_opt_str(&mut buf, v.icon_spec.as_deref());
+        buf.push(v.target_mask);
+        let ext_len = v.extensions.len().min(256) as u16;
+        buf.extend_from_slice(&ext_len.to_le_bytes());
+        for ext in &v.extensions[..ext_len as usize] {
+            write_cache_str(&mut buf, ext);
+        }
+        match &v.handler {
+            ShellVerbHandler::ExplorerCommand { clsid, fallback_exe } => {
+                buf.push(0);
+                buf.extend_from_slice(&clsid.data1.to_le_bytes());
+                buf.extend_from_slice(&clsid.data2.to_le_bytes());
+                buf.extend_from_slice(&clsid.data3.to_le_bytes());
+                buf.extend_from_slice(&clsid.data4);
+                let fb = fallback_exe.as_ref().map(|p| p.to_string_lossy().into_owned());
+                write_cache_opt_str(&mut buf, fb.as_deref());
+            }
+            ShellVerbHandler::RegistryCommand { template } => {
+                buf.push(1);
+                write_cache_str(&mut buf, template);
+            }
+        }
+    }
+    let tmp = path.with_extension("bin.tmp");
+    if std::fs::write(&tmp, &buf).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 impl ShellVerbEngine {
     pub fn new() -> Self {
-        let catalog = Arc::new(RwLock::new(Vec::new()));
+        let cached = load_shell_verbs_cache_from(&shell_verbs_cache_path());
+        let catalog = Arc::new(RwLock::new(cached));
         let (tx, rx) = unbounded::<WorkerCmd>();
         let cat_bg = Arc::clone(&catalog);
 
         std::thread::spawn(move || {
             let _com = super::init_sta();
-            let discovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                discover_all_shell_verbs()
-            }))
-            .unwrap_or_default();
-            *cat_bg.write() = discovered;
-            post_wake();
-
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     WorkerCmd::Invoke { handler, path } => {
@@ -162,6 +373,16 @@ impl ShellVerbEngine {
                     }
                 }
             }
+        });
+
+        std::thread::spawn(move || {
+            let discovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                discover_all_shell_verbs()
+            }))
+            .unwrap_or_default();
+            save_shell_verbs_cache_to(&shell_verbs_cache_path(), &discovered);
+            *cat_bg.write() = discovered;
+            post_wake();
         });
 
         Self { catalog, tx }
@@ -222,13 +443,20 @@ impl ShellVerbEngine {
 }
 
 fn discover_all_shell_verbs() -> Vec<ShellVerb> {
+    let (packaged, registry) = std::thread::scope(|s| {
+        let reg_handle = s.spawn(discover_registry_verbs);
+        let packaged = discover_packaged_explorer_verbs();
+        let registry = reg_handle.join().unwrap_or_default();
+        (packaged, registry)
+    });
+
     let mut map: HashMap<String, ShellVerb> = HashMap::new();
 
-    for verb in discover_packaged_explorer_verbs() {
+    for verb in packaged {
         merge_verb(&mut map, verb);
     }
 
-    for verb in discover_registry_verbs() {
+    for verb in registry {
         merge_verb(&mut map, verb);
     }
 
@@ -267,25 +495,29 @@ struct PackagedDecl {
 }
 
 struct ProbeRequest {
+    decl_idx: usize,
     clsid: GUID,
     target_mask: u8,
     extensions: Vec<String>,
 }
 
 struct ProbeResponse {
+    slot_id: usize,
+    decl_idx: usize,
     active_mask: u8,
     title: Option<String>,
     icon_spec: Option<String>,
     clsid_failed: bool,
 }
 
-fn spawn_sta_probe_worker(
+fn spawn_sta_probe_slot(
+    slot_id: usize,
     sample_dir: PathBuf,
     sample_drive: PathBuf,
     sample_file: PathBuf,
-) -> (Sender<ProbeRequest>, Receiver<ProbeResponse>) {
+    done_tx: Sender<ProbeResponse>,
+) -> Sender<ProbeRequest> {
     let (req_tx, req_rx) = bounded::<ProbeRequest>(1);
-    let (resp_tx, resp_rx) = bounded::<ProbeResponse>(1);
     std::thread::spawn(move || {
         let _com = super::init_sta();
         let arr_dir = shell_item_array_for_path(&sample_dir);
@@ -298,6 +530,8 @@ fn spawn_sta_probe_worker(
                     (unsafe { CoCreateInstance(&req.clsid, None, CLSCTX_ALL) })
                 else {
                     return ProbeResponse {
+                        slot_id,
+                        decl_idx: req.decl_idx,
                         active_mask: 0,
                         title: None,
                         icon_spec: None,
@@ -348,6 +582,8 @@ fn spawn_sta_probe_worker(
 
                 if active_mask == 0 {
                     return ProbeResponse {
+                        slot_id,
+                        decl_idx: req.decl_idx,
                         active_mask: 0,
                         title: None,
                         icon_spec: None,
@@ -364,6 +600,8 @@ fn spawn_sta_probe_worker(
                 };
 
                 ProbeResponse {
+                    slot_id,
+                    decl_idx: req.decl_idx,
                     active_mask,
                     title,
                     icon_spec,
@@ -372,17 +610,19 @@ fn spawn_sta_probe_worker(
             }));
 
             let resp = outcome.unwrap_or(ProbeResponse {
+                slot_id,
+                decl_idx: req.decl_idx,
                 active_mask: 0,
                 title: None,
                 icon_spec: None,
                 clsid_failed: true,
             });
-            if resp_tx.send(resp).is_err() {
+            if done_tx.send(resp).is_err() {
                 break;
             }
         }
     });
-    (req_tx, resp_rx)
+    req_tx
 }
 
 fn discover_packaged_explorer_verbs() -> Vec<ShellVerb> {
@@ -465,80 +705,169 @@ fn discover_packaged_explorer_verbs_with(registry: &BrokenClsidRegistry) -> Vec<
     let sample_drive = sys_drive;
     let sample_file = win_root.join(r"System32\notepad.exe");
 
-    let (mut req_tx, mut resp_rx) =
-        spawn_sta_probe_worker(sample_dir.clone(), sample_drive.clone(), sample_file.clone());
+    let decls: Vec<PackagedDecl> = decls_by_clsid
+        .into_values()
+        .filter(|d| !registry.is_broken(&d.clsid))
+        .collect();
+    if decls.is_empty() {
+        return Vec::new();
+    }
 
-    let mut out = Vec::new();
-    for (_clsid_key, decl) in decls_by_clsid {
-        if registry.is_broken(&decl.clsid) {
-            continue;
-        }
+    let worker_count = decls.len().min(6);
+    let (done_tx, done_rx) = unbounded::<ProbeResponse>();
+    let mut slot_txs: Vec<Sender<ProbeRequest>> = (0..worker_count)
+        .map(|slot_id| {
+            spawn_sta_probe_slot(
+                slot_id,
+                sample_dir.clone(),
+                sample_drive.clone(),
+                sample_file.clone(),
+                done_tx.clone(),
+            )
+        })
+        .collect();
+    let mut in_flight: Vec<Option<(usize, Instant)>> = vec![None; worker_count];
+    let mut next_decl = 0usize;
+    let mut active_count = 0usize;
 
-        let req = ProbeRequest {
-            clsid: decl.clsid,
-            target_mask: decl.target_mask,
-            extensions: decl.extensions.clone(),
-        };
-        if req_tx.send(req).is_err() {
-            (req_tx, resp_rx) =
-                spawn_sta_probe_worker(sample_dir.clone(), sample_drive.clone(), sample_file.clone());
-            registry.mark_broken(&decl.clsid);
-            continue;
-        }
-
-        let resp = match resp_rx.recv_timeout(COM_DISCOVERY_TIMEOUT) {
-            Ok(r) => r,
-            Err(_) => {
-                registry.mark_broken(&decl.clsid);
-                (req_tx, resp_rx) = spawn_sta_probe_worker(
-                    sample_dir.clone(),
-                    sample_drive.clone(),
-                    sample_file.clone(),
-                );
+    let dispatch_slot = |slot_id: usize,
+                         next_decl: &mut usize,
+                         slot_txs: &mut Vec<Sender<ProbeRequest>>,
+                         in_flight: &mut Vec<Option<(usize, Instant)>>,
+                         active_count: &mut usize| {
+        while *next_decl < decls.len() {
+            let idx = *next_decl;
+            *next_decl += 1;
+            let decl = &decls[idx];
+            if registry.is_broken(&decl.clsid) {
                 continue;
             }
-        };
-
-        if resp.clsid_failed {
-            registry.mark_broken(&decl.clsid);
-            continue;
-        }
-
-        if resp.active_mask == 0 {
-            continue;
-        }
-
-        let Some(title) = resp.title else {
-            continue;
-        };
-        let label = strip_mnemonic(&title);
-        if label.is_empty() || is_ignored_verb_label(&label) {
-            continue;
-        }
-
-        let mut icon_spec = resp.icon_spec;
-        if icon_spec.is_none() {
-            icon_spec = decl
-                .fallback_logo
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .or_else(|| decl.fallback_exe.as_ref().map(|p| p.to_string_lossy().into_owned()));
-        }
-
-        let id = format!("pkg:{}", decl.clsid_str);
-        let icon_key = format!("verb:{id}");
-        out.push(ShellVerb {
-            id,
-            label,
-            icon_key,
-            icon_spec,
-            target_mask: resp.active_mask,
-            extensions: decl.extensions,
-            handler: ShellVerbHandler::ExplorerCommand {
+            let req = ProbeRequest {
+                decl_idx: idx,
                 clsid: decl.clsid,
-                fallback_exe: decl.fallback_exe,
-            },
-        });
+                target_mask: decl.target_mask,
+                extensions: decl.extensions.clone(),
+            };
+            if slot_txs[slot_id].send(req).is_ok() {
+                in_flight[slot_id] = Some((idx, Instant::now()));
+                *active_count += 1;
+                return;
+            }
+            slot_txs[slot_id] = spawn_sta_probe_slot(
+                slot_id,
+                sample_dir.clone(),
+                sample_drive.clone(),
+                sample_file.clone(),
+                done_tx.clone(),
+            );
+            registry.mark_broken(&decl.clsid);
+        }
+    };
+
+    for slot_id in 0..worker_count {
+        dispatch_slot(
+            slot_id,
+            &mut next_decl,
+            &mut slot_txs,
+            &mut in_flight,
+            &mut active_count,
+        );
+    }
+
+    let mut out = Vec::new();
+    while active_count > 0 {
+        let now = Instant::now();
+        let wait_dur = in_flight
+            .iter()
+            .flatten()
+            .map(|&(_, started)| COM_DISCOVERY_TIMEOUT.saturating_sub(now.saturating_duration_since(started)))
+            .min()
+            .unwrap_or(COM_DISCOVERY_TIMEOUT);
+
+        match done_rx.recv_timeout(wait_dur) {
+            Ok(resp) => {
+                let slot_id = resp.slot_id;
+                let expected = in_flight
+                    .get(slot_id)
+                    .and_then(|s| *s)
+                    .map(|(d, _)| d == resp.decl_idx)
+                    .unwrap_or(false);
+                if !expected {
+                    continue;
+                }
+                in_flight[slot_id] = None;
+                active_count -= 1;
+
+                let decl = &decls[resp.decl_idx];
+                if resp.clsid_failed {
+                    registry.mark_broken(&decl.clsid);
+                } else if resp.active_mask != 0 {
+                    if let Some(title) = resp.title {
+                        let label = strip_mnemonic(&title);
+                        if !label.is_empty() && !is_ignored_verb_label(&label) {
+                            let icon_spec = resp.icon_spec.or_else(|| {
+                                decl.fallback_logo
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .or_else(|| {
+                                        decl.fallback_exe
+                                            .as_ref()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                    })
+                            });
+                            let id = format!("pkg:{}", decl.clsid_str);
+                            let icon_key = format!("verb:{id}");
+                            out.push(ShellVerb {
+                                id,
+                                label,
+                                icon_key,
+                                icon_spec,
+                                target_mask: resp.active_mask,
+                                extensions: decl.extensions.clone(),
+                                handler: ShellVerbHandler::ExplorerCommand {
+                                    clsid: decl.clsid,
+                                    fallback_exe: decl.fallback_exe.clone(),
+                                },
+                            });
+                        }
+                    }
+                }
+
+                dispatch_slot(
+                    slot_id,
+                    &mut next_decl,
+                    &mut slot_txs,
+                    &mut in_flight,
+                    &mut active_count,
+                );
+            }
+            Err(_) => {
+                let check_now = Instant::now();
+                for slot_id in 0..worker_count {
+                    if let Some((decl_idx, started)) = in_flight[slot_id] {
+                        if check_now.saturating_duration_since(started) >= COM_DISCOVERY_TIMEOUT {
+                            registry.mark_broken(&decls[decl_idx].clsid);
+                            in_flight[slot_id] = None;
+                            active_count -= 1;
+                            slot_txs[slot_id] = spawn_sta_probe_slot(
+                                slot_id,
+                                sample_dir.clone(),
+                                sample_drive.clone(),
+                                sample_file.clone(),
+                                done_tx.clone(),
+                            );
+                            dispatch_slot(
+                                slot_id,
+                                &mut next_decl,
+                                &mut slot_txs,
+                                &mut in_flight,
+                                &mut active_count,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     out
@@ -1061,7 +1390,7 @@ fn first_exe_from_cmd(cmd: &str) -> Option<String> {
     }
 }
 
-pub fn extract_icon_spec_hicon(spec: &str, size_px: u32) -> Option<HICON> {
+fn parse_icon_spec(spec: &str) -> Option<(String, i32)> {
     let trimmed = spec.trim().trim_matches('"');
     if trimmed.is_empty() {
         return None;
@@ -1075,8 +1404,66 @@ pub fn extract_icon_spec_hicon(spec: &str, size_px: u32) -> Option<HICON> {
     } else {
         (trimmed, 0)
     };
-
     let norm_path = super::expand_env_vars(raw_path).replace('/', "\\");
+    if norm_path.is_empty() {
+        return None;
+    }
+    Some((norm_path, idx))
+}
+
+fn icon_spec_cache() -> &'static RwLock<HashMap<(String, u32), (u32, u32, Arc<[u8]>)>> {
+    static CACHE: OnceLock<RwLock<HashMap<(String, u32), (u32, u32, Arc<[u8]>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn extract_icon_spec_bgra(spec: &str, size_px: u32) -> Option<(u32, u32, Arc<[u8]>)> {
+    let (norm_path, idx) = parse_icon_spec(spec)?;
+    let req_sz = size_px.clamp(16, 256);
+    let cache_key = (format!("{}|{idx}", norm_path.to_ascii_lowercase()), req_sz);
+    if let Some(hit) = icon_spec_cache().read().get(&cache_key) {
+        return Some(hit.clone());
+    }
+
+    let decoded = if idx == 0 {
+        let p = Path::new(&norm_path);
+        let is_raster = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp"))
+            .unwrap_or(false);
+        if is_raster && p.is_file() {
+            crate::gfx::decode_file_to_bgra(p, req_sz).map(|(w, h, px)| (w, h, Arc::from(px)))
+        } else {
+            extract_icon_spec_hicon(spec, req_sz).and_then(|hicon| {
+                let d = crate::gfx::decode_hicon_to_bgra(hicon);
+                unsafe {
+                    let _ = DestroyIcon(hicon);
+                }
+                d.map(|(w, h, px)| (w, h, Arc::from(px)))
+            })
+        }
+    } else {
+        extract_icon_spec_hicon(spec, req_sz).and_then(|hicon| {
+            let d = crate::gfx::decode_hicon_to_bgra(hicon);
+            unsafe {
+                let _ = DestroyIcon(hicon);
+            }
+            d.map(|(w, h, px)| (w, h, Arc::from(px)))
+        })
+    }?;
+
+    let mut guard = icon_spec_cache().write();
+    if let Some(hit) = guard.get(&cache_key) {
+        return Some(hit.clone());
+    }
+    if guard.len() < 512 {
+        guard.insert(cache_key, decoded.clone());
+    }
+    Some(decoded)
+}
+
+pub fn extract_icon_spec_hicon(spec: &str, size_px: u32) -> Option<HICON> {
+    let (norm_path, idx) = parse_icon_spec(spec)?;
     let wide = to_wide_null(&norm_path);
     let req_sz = size_px.clamp(16, 256);
     unsafe {
@@ -1310,6 +1697,63 @@ mod tests {
             std::thread::sleep(Duration::from_millis(120));
         });
         assert!(matches!(timed_out, ComExecResult::TimedOut));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_verbs_cache_roundtrip_and_icon_spec_cache() {
+        let dir = std::env::temp_dir().join(format!("velum_verb_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_file = dir.join("shell_verbs_v1.bin");
+
+        assert!(load_shell_verbs_cache_from(&cache_file).is_empty());
+
+        let clsid = parse_guid("6a1f6b13-3b82-48a1-9e06-7bb0a6d0bffd").unwrap();
+        let sample = vec![
+            ShellVerb {
+                id: "pkg:zed".to_string(),
+                label: "Open with Zed".to_string(),
+                icon_key: "verb:pkg:zed".to_string(),
+                icon_spec: Some(r"C:\Tools\zed.exe,0".to_string()),
+                target_mask: VERB_DIR | VERB_FILE,
+                extensions: vec!["*".to_string(), ".rs".to_string()],
+                handler: ShellVerbHandler::ExplorerCommand {
+                    clsid,
+                    fallback_exe: Some(PathBuf::from(r"C:\Tools\zed.exe")),
+                },
+            },
+            ShellVerb {
+                id: "reg:dir:term".to_string(),
+                label: "Open Terminal".to_string(),
+                icon_key: "verb:reg:dir:term".to_string(),
+                icon_spec: None,
+                target_mask: VERB_BG,
+                extensions: Vec::new(),
+                handler: ShellVerbHandler::RegistryCommand {
+                    template: r#"wt.exe -d "%V""#.to_string(),
+                },
+            },
+        ];
+        save_shell_verbs_cache_to(&cache_file, &sample);
+        let loaded = load_shell_verbs_cache_from(&cache_file);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, "pkg:zed");
+        assert_eq!(loaded[0].extensions, vec!["*", ".rs"]);
+        assert_eq!(loaded[1].label, "Open Terminal");
+
+        std::fs::write(&cache_file, b"BADMAGIC12345678").unwrap();
+        assert!(load_shell_verbs_cache_from(&cache_file).is_empty());
+
+        let spec = r"%SystemRoot%\System32\imageres.dll,-25";
+        let _com = crate::fs::init_sta();
+        let a = extract_icon_spec_bgra(spec, 64);
+        let b = extract_icon_spec_bgra(r"  %SystemRoot%/System32/IMAGERES.DLL , -25 ", 64);
+        if let (Some((wa, ha, pa)), Some((wb, hb, pb))) = (a, b) {
+            assert_eq!((wa, ha), (wb, hb));
+            assert!(Arc::ptr_eq(&pa, &pb));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

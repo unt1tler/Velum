@@ -1,11 +1,13 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::HBITMAP;
+use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, RRF_RT_REG_DWORD, RegCloseKey,
     RegGetValueW, RegOpenKeyExW, RegSetValueExW,
@@ -16,7 +18,8 @@ use windows::Win32::UI::Shell::{
     SIGDN_PARENTRELATIVEFORADDRESSBAR, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    DestroyIcon, HICON, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SendMessageTimeoutW,
+    WM_SETTINGCHANGE,
 };
 use windows::core::{GUID, Interface, PCWSTR, w};
 
@@ -27,6 +30,7 @@ use crate::platform::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const APPS_CACHE_MAGIC: &[u8; 8] = b"VAPP0001";
 
 #[derive(Clone, Debug)]
 pub struct ShellRunOutput {
@@ -37,7 +41,7 @@ pub struct ShellRunOutput {
     pub elapsed_ms: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledApp {
     pub name: String,
     pub subtitle: String,
@@ -45,20 +49,151 @@ pub struct InstalledApp {
     pub path: Option<PathBuf>,
 }
 
+pub fn stable_icon_key(app: &InstalledApp) -> String {
+    if let Some(ref p) = app.path {
+        format!("app:{}", p.to_string_lossy().to_ascii_lowercase())
+    } else if let Some(ref aumid) = app.aumid {
+        format!("app:{}", aumid.trim().to_ascii_lowercase())
+    } else {
+        format!("app:{}", app.name.to_ascii_lowercase())
+    }
+}
+
+pub fn load_apps_cache(path: &Path) -> Option<Vec<InstalledApp>> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 12 || &bytes[0..8] != APPS_CACHE_MAGIC {
+        return None;
+    }
+    let mut off = 8usize;
+    let read_u32 = |buf: &[u8], pos: &mut usize| -> Option<u32> {
+        let end = pos.checked_add(4)?;
+        let slice = buf.get(*pos..end)?;
+        *pos = end;
+        Some(u32::from_le_bytes(slice.try_into().ok()?))
+    };
+    let read_str = |buf: &[u8], pos: &mut usize| -> Option<String> {
+        let len = read_u32(buf, pos)? as usize;
+        let end = pos.checked_add(len)?;
+        let slice = buf.get(*pos..end)?;
+        *pos = end;
+        std::str::from_utf8(slice).ok().map(|s| s.to_string())
+    };
+    let count = (read_u32(&bytes, &mut off)? as usize).min(16_384);
+    let mut apps = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = read_str(&bytes, &mut off)?;
+        let subtitle = read_str(&bytes, &mut off)?;
+        let has_aumid = *bytes.get(off)?;
+        off += 1;
+        let aumid = if has_aumid != 0 {
+            Some(read_str(&bytes, &mut off)?)
+        } else {
+            None
+        };
+        let has_path = *bytes.get(off)?;
+        off += 1;
+        let app_path = if has_path != 0 {
+            Some(PathBuf::from(read_str(&bytes, &mut off)?))
+        } else {
+            None
+        };
+        apps.push(InstalledApp {
+            name,
+            subtitle,
+            aumid,
+            path: app_path,
+        });
+    }
+    Some(apps)
+}
+
+pub fn save_apps_cache(path: &Path, apps: &[InstalledApp]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut buf = Vec::with_capacity(apps.len() * 96 + 16);
+    buf.extend_from_slice(APPS_CACHE_MAGIC);
+    let count = apps.len().min(16_384);
+    buf.extend_from_slice(&(count as u32).to_le_bytes());
+    let write_str = |out: &mut Vec<u8>, s: &str| {
+        let b = s.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    };
+    for app in apps.iter().take(count) {
+        write_str(&mut buf, &app.name);
+        write_str(&mut buf, &app.subtitle);
+        if let Some(ref aumid) = app.aumid {
+            buf.push(1);
+            write_str(&mut buf, aumid);
+        } else {
+            buf.push(0);
+        }
+        if let Some(ref p) = app.path {
+            buf.push(1);
+            write_str(&mut buf, &p.to_string_lossy());
+        } else {
+            buf.push(0);
+        }
+    }
+    let tmp = path.with_extension("bin.tmp");
+    if let Ok(mut f) = std::fs::File::create(&tmp) {
+        if f.write_all(&buf).is_ok() {
+            let _ = f.flush();
+            drop(f);
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::write(path, &buf);
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return;
+        }
+    }
+    let _ = std::fs::write(path, &buf);
+}
+
 const FOLDERID_APPS: GUID = GUID::from_u128(0x1e87508d_89c2_42f0_8a7e_645a0f50ca58);
 
 pub fn discover_installed_apps() -> Vec<InstalledApp> {
-    let mut apps = Vec::with_capacity(128);
-    let mut seen: HashSet<String> = HashSet::with_capacity(128);
+    discover_installed_apps_streaming(|_| {})
+}
+
+pub fn discover_installed_apps_streaming(
+    mut on_partial: impl FnMut(Vec<InstalledApp>),
+) -> Vec<InstalledApp> {
+    let mut apps = Vec::with_capacity(192);
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(192);
+
+    let mut start_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        start_dirs.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(ad) = std::env::var_os("APPDATA") {
+        start_dirs.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    for root in start_dirs {
+        collect_start_menu_links(&root, 0, &mut seen, &mut apps);
+    }
+
+    if !apps.is_empty() {
+        let mut early = apps.clone();
+        early.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        on_partial(early);
+    }
 
     let _com = crate::fs::init_sta();
     unsafe {
         if let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_APPS, KF_FLAG_DEFAULT, None) {
             if let Ok(enum_items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) {
-                let mut batch: [Option<IShellItem>; 1] = [None];
-                let mut fetched = 0u32;
-                while enum_items.Next(&mut batch, Some(&mut fetched)).is_ok() && fetched == 1 {
-                    if let Some(item) = batch[0].take() {
+                let mut batch: [Option<IShellItem>; 32] = std::array::from_fn(|_| None);
+                loop {
+                    let mut fetched = 0u32;
+                    if enum_items.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                        break;
+                    }
+                    for slot in &mut batch[..fetched as usize] {
+                        let Some(item) = slot.take() else {
+                            continue;
+                        };
                         let name = item
                             .GetDisplayName(SIGDN_NORMALDISPLAY)
                             .ok()
@@ -94,11 +229,19 @@ pub fn discover_installed_apps() -> Vec<InstalledApp> {
                                 windows::Win32::System::Com::CoTaskMemFree(Some(pw.0 as *const _));
                                 s
                             });
-                        if (fs_path.is_some() || aumid.is_some()) && seen.insert(key) {
+                        if let Some(&existing_idx) = seen.get(&key) {
+                            if apps[existing_idx].aumid.is_none() && aumid.is_some() {
+                                apps[existing_idx].aumid = aumid;
+                            }
+                            continue;
+                        }
+                        if fs_path.is_some() || aumid.is_some() {
                             let subtitle = fs_path
                                 .as_ref()
                                 .map(|p| p.to_string_lossy().to_string())
                                 .unwrap_or_else(|| "Windows Application".to_string());
+                            let idx = apps.len();
+                            seen.insert(key, idx);
                             apps.push(InstalledApp {
                                 name: trimmed.to_string(),
                                 subtitle,
@@ -107,20 +250,12 @@ pub fn discover_installed_apps() -> Vec<InstalledApp> {
                             });
                         }
                     }
+                    if (fetched as usize) < batch.len() {
+                        break;
+                    }
                 }
             }
         }
-    }
-
-    let mut start_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(pd) = std::env::var_os("ProgramData") {
-        start_dirs.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    if let Some(ad) = std::env::var_os("APPDATA") {
-        start_dirs.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    for root in start_dirs {
-        collect_start_menu_links(&root, 0, &mut seen, &mut apps);
     }
 
     apps.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
@@ -130,7 +265,7 @@ pub fn discover_installed_apps() -> Vec<InstalledApp> {
 fn collect_start_menu_links(
     dir: &Path,
     depth: usize,
-    seen: &mut HashSet<String>,
+    seen: &mut HashMap<String, usize>,
     out: &mut Vec<InstalledApp>,
 ) {
     if depth > 4 || !dir.is_dir() {
@@ -160,7 +295,9 @@ fn collect_start_menu_links(
         if key.is_empty() || key.contains("uninstall") || key.contains("readme") {
             continue;
         }
-        if seen.insert(key) {
+        if !seen.contains_key(&key) {
+            let idx = out.len();
+            seen.insert(key, idx);
             out.push(InstalledApp {
                 name: stem.trim().to_string(),
                 subtitle: p.to_string_lossy().to_string(),
@@ -171,7 +308,55 @@ fn collect_start_menu_links(
     }
 }
 
+pub fn normalize_icon_payload_to_bgra(payload: IconPayload, max_dim: u32) -> Option<IconPayload> {
+    match payload {
+        IconPayload::Bgra { .. } => Some(payload),
+        IconPayload::Bitmap(raw) => {
+            let h = HBITMAP(raw as *mut _);
+            let dec = crate::gfx::decode_hbitmap_to_bgra(h);
+            unsafe {
+                let _ = DeleteObject(h.into());
+            }
+            dec.map(|(width, height, pixels)| IconPayload::Bgra {
+                width,
+                height,
+                pixels: Arc::from(pixels),
+            })
+        }
+        IconPayload::Icon(raw) => {
+            let h = HICON(raw as *mut _);
+            let dec = crate::gfx::decode_hicon_to_bgra(h);
+            unsafe {
+                let _ = DestroyIcon(h);
+            }
+            dec.map(|(width, height, pixels)| IconPayload::Bgra {
+                width,
+                height,
+                pixels: Arc::from(pixels),
+            })
+        }
+        IconPayload::File(path) => {
+            crate::gfx::decode_file_to_bgra(&path, max_dim).map(|(width, height, pixels)| {
+                IconPayload::Bgra {
+                    width,
+                    height,
+                    pixels: Arc::from(pixels),
+                }
+            })
+        }
+    }
+}
+
 pub fn extract_app_icon_payload(app: &InstalledApp, size_px: i32) -> Option<IconPayload> {
+    let sz = size_px.clamp(32, 96);
+    if let Some(ref p) = app.path {
+        if let Some(payload) = crate::fs::extract_path_icon_payload(p, sz, false) {
+            if let Some(bgra) = normalize_icon_payload_to_bgra(payload, sz as u32) {
+                return Some(bgra);
+            }
+        }
+    }
+
     let target_str = if let Some(ref p) = app.path {
         p.to_string_lossy().to_string()
     } else if let Some(ref aumid) = app.aumid {
@@ -180,7 +365,6 @@ pub fn extract_app_icon_payload(app: &InstalledApp, size_px: i32) -> Option<Icon
         return None;
     };
     let wide = to_wide_null(&target_str);
-    let sz = size_px.clamp(32, 96);
     unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
         let factory: IShellItemImageFactory = Interface::cast(&item).ok()?;
@@ -195,7 +379,13 @@ pub fn extract_app_icon_payload(app: &InstalledApp, size_px: i32) -> Option<Icon
                 flags,
             )
             .ok()?;
-        Some(IconPayload::Bitmap(hbmp.0 as isize))
+        let dec = crate::gfx::decode_hbitmap_to_bgra(hbmp);
+        let _ = DeleteObject(hbmp.into());
+        dec.map(|(width, height, pixels)| IconPayload::Bgra {
+            width,
+            height,
+            pixels: Arc::from(pixels),
+        })
     }
 }
 

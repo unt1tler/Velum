@@ -78,6 +78,7 @@ fn main() {
         platform::set_force_onboarding(force_onboarding);
         platform::set_pending_launch_path(launch_path);
         app::prewarm_startup();
+        app::prewarm_icons();
         gfx::prewarm_gfx();
         platform::run_app("Velum", 1220, 760, VelumApp::new);
     }
