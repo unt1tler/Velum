@@ -484,8 +484,8 @@ impl SetupApp {
                 gfx.draw_text(
                     &install_dir_str,
                     Rect::new(box_r.x + 10.0, box_r.y, path_w, box_r.h),
-                    FontKey::Mono115,
-                    pal.text_primary,
+                    FontKey::Ui115,
+                    pal.text_body,
                     TextAlign::Left,
                 );
                 draw_button(
@@ -525,7 +525,7 @@ impl SetupApp {
                 gfx.draw_text(
                     "Preferences",
                     Rect::new(PAD_X, 40.0, inner_w, 22.0),
-                    FontKey::Ui14Semi,
+                    FontKey::Ui13,
                     pal.text_primary,
                     TextAlign::Left,
                 );
@@ -626,14 +626,14 @@ impl SetupApp {
                 gfx.draw_text(
                     "Successfully installed",
                     Rect::new(PAD_X, 130.0, inner_w, 24.0),
-                    FontKey::Ui14Semi,
+                    FontKey::Ui13,
                     pal.text_primary,
                     TextAlign::Center,
                 );
                 gfx.draw_text(
                     &install_dir_str,
                     Rect::new(PAD_X, 158.0, inner_w, 18.0),
-                    FontKey::Mono11,
+                    FontKey::Ui11,
                     pal.text_muted,
                     TextAlign::Center,
                 );
@@ -663,14 +663,14 @@ impl SetupApp {
                 gfx.draw_text(
                     "Uninstall Velum",
                     Rect::new(PAD_X, 88.0, inner_w, 24.0),
-                    FontKey::Ui14Semi,
+                    FontKey::Ui13,
                     pal.text_primary,
                     TextAlign::Center,
                 );
                 gfx.draw_text(
                     &uninstall_dir_str,
                     Rect::new(PAD_X, 114.0, inner_w, 18.0),
-                    FontKey::Mono11,
+                    FontKey::Ui11,
                     pal.text_muted,
                     TextAlign::Center,
                 );
@@ -742,7 +742,7 @@ impl SetupApp {
                 gfx.draw_text(
                     "Removing Velum...",
                     Rect::new(PAD_X, 146.0, inner_w, 22.0),
-                    FontKey::Ui14Semi,
+                    FontKey::Ui13,
                     pal.text_primary,
                     TextAlign::Center,
                 );
@@ -765,7 +765,7 @@ impl SetupApp {
                 gfx.draw_text(
                     "Successfully uninstalled",
                     Rect::new(PAD_X, 136.0, inner_w, 24.0),
-                    FontKey::Ui14Semi,
+                    FontKey::Ui13,
                     pal.text_primary,
                     TextAlign::Center,
                 );
@@ -790,7 +790,7 @@ impl SetupApp {
                 gfx.draw_text(
                     if is_uninstall { "Uninstall failed" } else { "Installation failed" },
                     Rect::new(PAD_X, 48.0, inner_w, 24.0),
-                    FontKey::Ui14Semi,
+                    FontKey::Ui13,
                     theme::ACCENT_RED,
                     TextAlign::Center,
                 );
@@ -1068,7 +1068,7 @@ fn draw_button(
             gfx.draw_text(
                 label,
                 rect,
-                FontKey::Ui12Medium,
+                FontKey::Ui12,
                 Color::rgb(0x18, 0x18, 0x1B),
                 TextAlign::Center,
             );
@@ -1114,7 +1114,7 @@ fn draw_button(
             gfx.draw_text(
                 label,
                 rect,
-                FontKey::Ui12Medium,
+                FontKey::Ui12,
                 Color::rgb(0xFF, 0xFF, 0xFF),
                 TextAlign::Center,
             );
