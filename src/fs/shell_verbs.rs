@@ -375,7 +375,11 @@ impl ShellVerbEngine {
             }
         });
 
+        let has_cached = !catalog.read().is_empty();
         std::thread::spawn(move || {
+            if has_cached {
+                std::thread::sleep(std::time::Duration::from_millis(180));
+            }
             let discovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 discover_all_shell_verbs()
             }))

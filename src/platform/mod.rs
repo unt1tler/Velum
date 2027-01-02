@@ -87,6 +87,7 @@ const WM_VELUM_OLE_DRAG: u32 = WM_APP + 2;
 const WM_VELUM_SPOTLIGHT_SHOW: u32 = WM_APP + 3;
 const WM_VELUM_TRAY_ICON: u32 = WM_APP + 4;
 const WM_VELUM_SPOTLIGHT_RELOAD_HOTKEY: u32 = WM_APP + 5;
+const WM_VELUM_DESTROY: u32 = WM_APP + 6;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ANIM_ID: usize = 1;
 const HOTKEY_SPOTLIGHT_ID: i32 = 1;
@@ -326,7 +327,9 @@ impl Window {
     pub fn destroy(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = DestroyWindow(self.hwnd);
+            if PostMessageW(Some(self.hwnd), WM_VELUM_DESTROY, WPARAM(0), LPARAM(0)).is_err() {
+                let _ = DestroyWindow(self.hwnd);
+            }
         }
     }
 
@@ -1065,7 +1068,6 @@ fn run_window<H: WindowHandler + 'static>(
                     }
                     let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
                 }
-                let _ = DwmFlush();
                 let uncloak: i32 = 0;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
@@ -1884,6 +1886,11 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     dispatch(PlatformEvent::CloseRequested);
                     resync_timer();
                 }
+                return LRESULT(0);
+            }
+            WM_VELUM_DESTROY => {
+                let _ = RevokeDragDrop(hwnd);
+                let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
             WM_DESTROY => {

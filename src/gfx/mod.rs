@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_1_0,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_1_0,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH,
@@ -417,14 +417,28 @@ struct SendableDWrite {
 
 unsafe impl Send for SendableDWrite {}
 
+struct SendableD2DResources {
+    d2d_factory: ID2D1Factory1,
+    stroke_round: ID2D1StrokeStyle,
+    corner_spandrel: ID2D1PathGeometry,
+    velum_logo_body: ID2D1PathGeometry,
+    github_mark: ID2D1PathGeometry,
+    youtube_play: ID2D1PathGeometry,
+    dcomp_device: Option<IDCompositionDevice>,
+}
+
+unsafe impl Send for SendableD2DResources {}
+
 struct GfxPrewarm {
     d3d: Option<SendableD3DDevice>,
     dwrite: Option<SendableDWrite>,
+    d2d: Option<SendableD2DResources>,
 }
 
 struct GfxPrewarmHandles {
     d3d: std::thread::JoinHandle<Option<SendableD3DDevice>>,
     dwrite: std::thread::JoinHandle<Option<SendableDWrite>>,
+    d2d: std::thread::JoinHandle<Option<SendableD2DResources>>,
 }
 
 static GFX_PREWARM: OnceLock<Mutex<Option<GfxPrewarmHandles>>> = OnceLock::new();
@@ -449,7 +463,32 @@ pub fn prewarm_gfx() {
                     SendableDWrite { dwrite: dw, font_names }
                 })
         });
-        *guard = Some(GfxPrewarmHandles { d3d, dwrite });
+        let d2d = std::thread::spawn(|| unsafe {
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None).ok()?;
+            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            let stroke_round: ID2D1StrokeStyle = d2d_factory.CreateStrokeStyle(&stroke_props, None).ok()?.into();
+            let corner_spandrel = build_unit_corner_spandrel(&d2d_factory).ok()?;
+            let velum_logo_body = build_velum_logo_body(&d2d_factory).ok()?;
+            let github_mark = build_github_mark(&d2d_factory).ok()?;
+            let youtube_play = build_unit_youtube_play(&d2d_factory).ok()?;
+            let dcomp_device = DCompositionCreateDevice(None::<&IDXGIDevice>).ok();
+            Some(SendableD2DResources {
+                d2d_factory,
+                stroke_round,
+                corner_spandrel,
+                velum_logo_body,
+                github_mark,
+                youtube_play,
+                dcomp_device,
+            })
+        });
+        *guard = Some(GfxPrewarmHandles { d3d, dwrite, d2d });
     }
 }
 
@@ -457,6 +496,7 @@ fn take_prewarm_gfx() -> Option<GfxPrewarm> {
     GFX_PREWARM.get().and_then(|slot| slot.lock().take()).map(|h| GfxPrewarm {
         d3d: h.d3d.join().ok().flatten(),
         dwrite: h.dwrite.join().ok().flatten(),
+        d2d: h.d2d.join().ok().flatten(),
     })
 }
 
@@ -488,12 +528,30 @@ impl Renderer {
         prefer_warp: bool,
     ) -> Result<Self, windows::core::Error> {
         unsafe {
-            let d2d_factory: ID2D1Factory1 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let prewarm = if prefer_warp { take_prewarm_gfx() } else { None };
-            let (d3d_pre, dw_pre) = match prewarm {
-                Some(p) => (p.d3d, p.dwrite),
-                None => (None, None),
+            let (d3d_pre, dw_pre, d2d_pre) = match prewarm {
+                Some(p) => (p.d3d, p.dwrite, p.d2d),
+                None => (None, None, None),
+            };
+            let (d2d_factory, pre_stroke, pre_spandrel, pre_logo, pre_gh, pre_yt, pre_dcomp) = match d2d_pre {
+                Some(p) => (
+                    p.d2d_factory,
+                    Some(p.stroke_round),
+                    Some(p.corner_spandrel),
+                    Some(p.velum_logo_body),
+                    Some(p.github_mark),
+                    Some(p.youtube_play),
+                    p.dcomp_device,
+                ),
+                None => (
+                    D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
             };
             let (dwrite, font_names) = match dw_pre {
                 Some(dw) => (dw.dwrite, dw.font_names),
@@ -506,7 +564,7 @@ impl Renderer {
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
 
-            let dcomp_pair = create_persistent_dcomp(hwnd);
+            let dcomp_pair = bind_dcomp_hwnd(hwnd, pre_dcomp);
             let has_dcomp = dcomp_pair.is_some();
 
             let res = if let Some(SendableD3DDevice(d3d_dev, d3d_ctx)) = d3d_pre {
@@ -561,17 +619,34 @@ impl Renderer {
                 None,
             )?;
 
-            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                ..Default::default()
+            let stroke_round: ID2D1StrokeStyle = match pre_stroke {
+                Some(s) => s,
+                None => {
+                    let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        ..Default::default()
+                    };
+                    d2d_factory.CreateStrokeStyle(&stroke_props, None)?.into()
+                }
             };
-            let stroke_round: ID2D1StrokeStyle = d2d_factory.CreateStrokeStyle(&stroke_props, None)?.into();
-            let corner_spandrel = build_unit_corner_spandrel(&d2d_factory)?;
-            let velum_logo_body = build_velum_logo_body(&d2d_factory)?;
-            let github_mark = build_github_mark(&d2d_factory)?;
-            let youtube_play = build_unit_youtube_play(&d2d_factory)?;
+            let corner_spandrel = match pre_spandrel {
+                Some(g) => g,
+                None => build_unit_corner_spandrel(&d2d_factory)?,
+            };
+            let velum_logo_body = match pre_logo {
+                Some(g) => g,
+                None => build_velum_logo_body(&d2d_factory)?,
+            };
+            let github_mark = match pre_gh {
+                Some(g) => g,
+                None => build_github_mark(&d2d_factory)?,
+            };
+            let youtube_play = match pre_yt {
+                Some(g) => g,
+                None => build_unit_youtube_play(&d2d_factory)?,
+            };
 
             let dcomp_needs_commit = dcomp_device.is_some();
             let renderer = Self {
@@ -2993,17 +3068,26 @@ type DeviceResourceBundle = (
     ID2D1DeviceContext,
 );
 
-fn create_persistent_dcomp(
+fn bind_dcomp_hwnd(
     hwnd: HWND,
+    existing: Option<IDCompositionDevice>,
 ) -> Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)> {
     unsafe {
-        let dcomp_device: IDCompositionDevice =
-            DCompositionCreateDevice(None::<&IDXGIDevice>).ok()?;
+        let dcomp_device: IDCompositionDevice = match existing {
+            Some(d) => d,
+            None => DCompositionCreateDevice(None::<&IDXGIDevice>).ok()?,
+        };
         let dcomp_target = dcomp_device.CreateTargetForHwnd(hwnd, true).ok()?;
         let dcomp_visual = dcomp_device.CreateVisual().ok()?;
         dcomp_target.SetRoot(&dcomp_visual).ok()?;
         Some((dcomp_device, dcomp_target, dcomp_visual))
     }
+}
+
+fn create_persistent_dcomp(
+    hwnd: HWND,
+) -> Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)> {
+    bind_dcomp_hwnd(hwnd, None)
 }
 
 fn create_d3d_device_for_driver(

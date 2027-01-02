@@ -386,6 +386,43 @@ fn known_folder_path(id: &GUID) -> Option<PathBuf> {
     }
 }
 
+pub fn discover_places_fast() -> KnownPlaces {
+    let sys_drive = std::env::var_os("SystemDrive")
+        .map(|d| format!("{}\\", d.to_string_lossy().trim_end_matches(['\\', '/'])))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\"));
+    let home = known_folder_path(&FOLDERID_Profile)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .unwrap_or(sys_drive);
+    let desktop = known_folder_path(&FOLDERID_Desktop).unwrap_or_else(|| home.join("Desktop"));
+    let downloads = known_folder_path(&FOLDERID_Downloads).unwrap_or_else(|| home.join("Downloads"));
+    let documents = known_folder_path(&FOLDERID_Documents).unwrap_or_else(|| home.join("Documents"));
+    let pictures = known_folder_path(&FOLDERID_Pictures).unwrap_or_else(|| home.join("Pictures"));
+    let music = known_folder_path(&FOLDERID_Music).unwrap_or_else(|| home.join("Music"));
+    let videos = known_folder_path(&FOLDERID_Videos).unwrap_or_else(|| home.join("Videos"));
+
+    let repos_candidates = [
+        home.join("repos"),
+        home.join("source").join("repos"),
+        documents.join("Projects"),
+    ];
+    let repos = repos_candidates.into_iter().find(|p| p.is_dir());
+    let drives = enumerate_drives();
+
+    KnownPlaces {
+        home,
+        desktop,
+        downloads,
+        documents,
+        pictures,
+        music,
+        videos,
+        repos,
+        cloud_drives: Vec::new(),
+        drives,
+    }
+}
+
 pub fn discover_places() -> KnownPlaces {
     let sys_drive = std::env::var_os("SystemDrive")
         .map(|d| format!("{}\\", d.to_string_lossy().trim_end_matches(['\\', '/'])))
@@ -1253,6 +1290,10 @@ pub enum FsEvent {
     ShellNewReady {
         items: Vec<shell_new::ShellNewItem>,
     },
+    PlacesReady {
+        cloud_drives: Vec<CloudDriveInfo>,
+        mtp_drives: Vec<DriveInfo>,
+    },
     DirOccupancy {
         states: Vec<(PathBuf, bool)>,
     },
@@ -1403,6 +1444,10 @@ pub enum FsCommand {
         pane_id: usize,
         gen_id: u64,
         places: KnownPlaces,
+    },
+    RefreshPlaces {
+        home: PathBuf,
+        drives: Vec<DriveInfo>,
     },
     LoadRecycleBin {
         pane_id: usize,
@@ -1693,6 +1738,7 @@ impl FsEngine {
         {
             let evt_tx = evt_tx.clone();
             thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(180));
                 let items = shell_new::discover_shell_new_items();
                 let _ = evt_tx.send(FsEvent::ShellNewReady { items });
                 post_wake();
@@ -2127,6 +2173,35 @@ impl FsEngine {
                                     post_wake();
                                 }
                             }
+                            FsCommand::RefreshPlaces { home, drives } => {
+                                let (cloud_drives, mtp_raw) = std::thread::scope(|s| {
+                                    let h1 = s.spawn(|| discover_cloud_drives(&home, &drives));
+                                    let h2 = s.spawn(enumerate_mtp_devices);
+                                    (
+                                        h1.join().unwrap_or_default(),
+                                        h2.join().unwrap_or_default(),
+                                    )
+                                });
+                                let mtp_drives: Vec<DriveInfo> = mtp_raw
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, (name, parsing_path))| DriveInfo {
+                                        id: format!("mtp-{idx}"),
+                                        label: name,
+                                        path: PathBuf::from(&parsing_path),
+                                        free_bytes: 0,
+                                        total_bytes: 0,
+                                        kind: DriveKind::Removable,
+                                        is_ejectable: false,
+                                        fs_name: "MTP".to_string(),
+                                    })
+                                    .collect();
+                                let _ = evt_tx.send(FsEvent::PlacesReady {
+                                    cloud_drives,
+                                    mtp_drives,
+                                });
+                                post_wake();
+                            }
                             FsCommand::LoadHome {
                                 pane_id,
                                 gen_id,
@@ -2543,6 +2618,7 @@ impl FsEngine {
                         | FsCommand::LoadNetwork { .. }
                         | FsCommand::ConnectNetwork { .. }
                         | FsCommand::LoadHome { .. }
+                        | FsCommand::RefreshPlaces { .. }
                         | FsCommand::LoadRecycleBin { .. }
                         | FsCommand::RestoreRecycle { .. }
                         | FsCommand::LoadArchive { .. }
@@ -2940,6 +3016,10 @@ impl FsEngine {
             places,
         });
         gen_id
+    }
+
+    pub fn request_places_refresh(&self, home: PathBuf, drives: Vec<DriveInfo>) {
+        let _ = self.tx.send(FsCommand::RefreshPlaces { home, drives });
     }
 
     pub fn request_recycle_bin(&self, pane_id: usize) -> u64 {

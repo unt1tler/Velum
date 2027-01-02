@@ -24,7 +24,7 @@ use crate::fs::search::{
 use crate::fs::shell_verbs::{ShellVerb, ShellVerbEngine};
 use crate::fs::{
     FileEntry, FileKind, FileTag, FsEngine, FsEvent, IconPayload, IconRequest, KnownPlaces,
-    StockKind, discover_places, scan_directory_with_tags,
+    StockKind, discover_places_fast, scan_directory_with_tags,
 };
 use crate::ftp::{FtpCommand, FtpEngine, FtpEvent, FtpLocation, parse_ftp_url};
 use crate::gfx::{FontKey, Renderer, SendableD3DDevice, spawn_hardware_device_warmup};
@@ -42,7 +42,7 @@ pub fn prewarm_startup() {
     let mut guard = slot.lock();
     if guard.is_none() {
         *guard = Some(std::thread::spawn(|| StartupPrewarm {
-            places: discover_places(),
+            places: discover_places_fast(),
             actual_win_e: ops::is_win_e_explorer_replaced(),
         }));
     }
@@ -57,7 +57,7 @@ fn take_prewarm_startup() -> StartupPrewarm {
         }
     }
     StartupPrewarm {
-        places: discover_places(),
+        places: discover_places_fast(),
         actual_win_e: ops::is_win_e_explorer_replaced(),
     }
 }
@@ -4076,6 +4076,7 @@ impl VelumApp {
                         platform::post_wake();
                     });
                 }
+                self.fs.request_places_refresh(self.places.home.clone(), self.places.drives.clone());
                 self.request_cloud_usage(false);
             }
             if self.pending_spotlight_spawn {
@@ -11225,6 +11226,69 @@ impl VelumApp {
                 FsEvent::ShellNewReady { items } => {
                     self.shell_new_items = items;
                     self.ensure_shell_new_icons();
+                }
+                FsEvent::PlacesReady { cloud_drives, mtp_drives } => {
+                    self.places.cloud_drives = cloud_drives;
+                    self.places.drives.retain(|d| !d.id.starts_with("mtp-"));
+                    self.places.drives.extend(mtp_drives);
+                    self.cloud_key_cache = Self::build_cloud_key_cache(&self.places);
+                    self.drive_key_cache = Self::build_drive_key_cache(&self.places);
+                    self.special_folder_map = Self::build_special_folder_map(&self.places);
+                    self.rebuild_sidebar();
+                    self.ensure_installed_cloud_logos_loaded();
+                    self.ensure_cloud_logo_key("cloud_logo:gdrive");
+                    let gdrive_covered = self.icon_cache.contains_key("cloud_logo:gdrive");
+                    let cloud_items: Vec<(usize, crate::fs::CloudDriveInfo)> =
+                        self.places.cloud_drives.iter().cloned().enumerate().collect();
+                    for (idx, c) in cloud_items {
+                        if c.path.as_os_str().is_empty()
+                            || (c.provider == crate::fs::CloudProvider::GoogleDrive && gdrive_covered)
+                        {
+                            continue;
+                        }
+                        let key = format!("nav:cloud-{idx}");
+                        if !self.icon_cache.contains_key(&key) {
+                            if let Some(spec) = c.icon_spec {
+                                self.request_icon_key(
+                                    &key,
+                                    IconRequest::IconResource {
+                                        key: key.clone(),
+                                        spec,
+                                    },
+                                );
+                            } else if c.path.is_dir() {
+                                self.request_icon_key(
+                                    &key,
+                                    IconRequest::PathIconOnly {
+                                        key: key.clone(),
+                                        path: c.path,
+                                        size_px: 48,
+                                        is_dir: true,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    let mtp_list: Vec<(String, PathBuf)> = self
+                        .places
+                        .drives
+                        .iter()
+                        .filter(|d| d.id.starts_with("mtp-"))
+                        .map(|d| (format!("drive:{}", d.id), d.path.clone()))
+                        .collect();
+                    for (key, path) in mtp_list {
+                        if !self.icon_cache.contains_key(&key) {
+                            self.request_icon_key(
+                                &key,
+                                IconRequest::PathIconOnly {
+                                    key: key.clone(),
+                                    path,
+                                    size_px: 48,
+                                    is_dir: true,
+                                },
+                            );
+                        }
+                    }
                 }
                 FsEvent::OpToast { message, toast_key, ok, refresh_dir, select_path, open_dir } => {
                     let nav_dir = if ok == Some(true) { open_dir } else { None };
